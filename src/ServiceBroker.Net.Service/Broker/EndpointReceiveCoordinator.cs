@@ -5,22 +5,25 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Protocol.V1;
+using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
-/// Manages credit-gated SQL <c>WAITFOR (RECEIVE)</c> loops bound to connected gRPC <c>ConsumeStream</c> sessions,
-/// holding each SQL transaction open until explicit client <c>ACK</c>/<c>NACK</c>, disconnect, or lease expiry (<c>ADR-011</c>, <c>FR-046</c>).
+/// Manages credit-gated SQL <c>WAITFOR (RECEIVE TOP (@batchSize))</c> loops bound to connected gRPC <c>ConsumeStream</c> sessions,
+/// holding each SQL transaction open until explicit client <c>ACK</c>/<c>NACK</c>, disconnect, or lease expiry (<c>ADR-011</c>, <c>FR-020</c>, <c>FR-021</c>, <c>FR-024</c>, <c>FR-046</c>).
 /// </summary>
-public sealed partial class EndpointReceiveCoordinator
+public sealed partial class EndpointReceiveCoordinator : IDisposable
 {
     private readonly BrokerEngine _engine;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<EndpointReceiveCoordinator> _logger;
+    private readonly SemaphoreSlim _globalWorkerSlots;
+    private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
@@ -42,7 +45,16 @@ public sealed partial class EndpointReceiveCoordinator
         _hostLifetime = hostLifetime;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _globalWorkerSlots = new SemaphoreSlim(
+            Math.Max(1, engine.Options.MaxTotalSqlReceiveWorkers),
+            Math.Max(1, engine.Options.MaxTotalSqlReceiveWorkers));
     }
+
+    /// <summary>
+    /// Returns the cumulative number of non-empty SQL <c>RECEIVE</c> batches executed for <paramref name="endpointName"/>.
+    /// </summary>
+    public long GetReceiveBatchCount(string endpointName) =>
+        _receiveBatchCounts.TryGetValue(endpointName, out long count) ? count : 0;
 
     /// <summary>
     /// Runs a single bidirectional gRPC <c>ConsumeStream</c> session for a connected <c>ServiceBroker.Net.Client</c>.
@@ -68,14 +80,17 @@ public sealed partial class EndpointReceiveCoordinator
             .RegisterEndpointAsync(init.EndpointName, cancellationToken: callCancellationToken)
             .ConfigureAwait(false);
 
-        int initialCredits = Math.Clamp(init.InitialCredits <= 0 ? 1 : init.InitialCredits, 1, 64);
+        int initialCredits = Math.Clamp(init.InitialCredits <= 0 ? 1 : init.InitialCredits, 1, 256);
         int batchSize = Math.Clamp(init.ReceiveBatchSize <= 0 ? 1 : init.ReceiveBatchSize, 1, SqlServiceBrokerTransport.MaxReceiveBatchSize);
+        int effectiveBatchSize = Math.Min(batchSize, initialCredits);
+        int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _engine.Options.MaxTotalSqlReceiveWorkers));
 
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
 
         using var credits = new SemaphoreSlim(initialCredits, int.MaxValue);
         using var writeLock = new SemaphoreSlim(1, 1);
         using var stopAcceptingCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken, _hostLifetime.ApplicationStopping);
+        using var readerCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken);
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken);
         var pending = new ConcurrentDictionary<string, PendingDelivery>(StringComparer.Ordinal);
 
@@ -90,7 +105,7 @@ public sealed partial class EndpointReceiveCoordinator
         {
             try
             {
-                while (await requestStream.MoveNext(callCancellationToken).ConfigureAwait(false))
+                while (await requestStream.MoveNext(readerCts.Token).ConfigureAwait(false))
                 {
                     ConsumeClientFrame frame = requestStream.Current;
                     switch (frame.FrameCase)
@@ -170,11 +185,11 @@ public sealed partial class EndpointReceiveCoordinator
             }
         }, CancellationToken.None);
 
-        // Spawn credit-gated SQL WAITFOR (RECEIVE) worker loops
-        Task[] workerTasks = Enumerable.Range(0, initialCredits)
+        // Spawn credit-gated SQL WAITFOR (RECEIVE) worker loops (capped globally by MaxTotalSqlReceiveWorkers)
+        Task[] workerTasks = Enumerable.Range(0, workerCount)
             .Select(_ => RunReceiveWorkerLoopAsync(
                 endpoint,
-                batchSize,
+                effectiveBatchSize,
                 credits,
                 writeLock,
                 responseStream,
@@ -185,7 +200,6 @@ public sealed partial class EndpointReceiveCoordinator
 
         try
         {
-            // Wait for all workers to finish draining in-flight deliveries up to ShutdownTimeout
             Task allWorkers = Task.WhenAll(workerTasks);
             Task completed = await Task.WhenAny(allWorkers, readerTask).ConfigureAwait(false);
 
@@ -219,6 +233,7 @@ public sealed partial class EndpointReceiveCoordinator
         finally
         {
             await stopAcceptingCts.CancelAsync().ConfigureAwait(false);
+            await readerCts.CancelAsync().ConfigureAwait(false);
             try
             {
                 await readerTask.ConfigureAwait(false);
@@ -234,7 +249,7 @@ public sealed partial class EndpointReceiveCoordinator
 
     private async Task RunReceiveWorkerLoopAsync(
         EndpointTopologyModel endpoint,
-        int batchSize,
+        int maxBatchSize,
         SemaphoreSlim credits,
         SemaphoreSlim writeLock,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
@@ -242,179 +257,264 @@ public sealed partial class EndpointReceiveCoordinator
         CancellationToken stopAcceptingToken,
         CancellationToken abortToken)
     {
+        bool acquiredGlobalSlot = false;
+        try
+        {
+            await _globalWorkerSlots.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
+            acquiredGlobalSlot = true;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
         int waitTimeoutMs = Math.Clamp((int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds, 500, 10_000);
         string schemaName = _engine.CurrentModel.SchemaName;
+        SqlConnection? connection = null;
+        int outageAttempt = 0;
 
-        while (!stopAcceptingToken.IsCancellationRequested)
+        try
         {
-            bool creditAcquired = false;
-            try
+            while (!stopAcceptingToken.IsCancellationRequested)
             {
-                await credits.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
-                creditAcquired = true;
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-
-            bool deliveredToClient = false;
-            try
-            {
-                await using SqlConnection connection = await _engine.ConnectionFactory
-                    .CreateOpenConnectionAsync(stopAcceptingToken)
-                    .ConfigureAwait(false);
-
-                await using var transaction = (SqlTransaction)await connection
-                    .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stopAcceptingToken)
-                    .ConfigureAwait(false);
-
-                IReadOnlyList<ReceivedBrokerMessage> batch;
+                int acquiredCredits = 0;
                 try
                 {
-                    batch = await _engine.Transport.ReceiveBatchAsync(
-                        connection,
-                        transaction,
-                        schemaName,
-                        endpoint.QueueName,
-                        batchSize: batchSize,
-                        waitTimeoutMs: waitTimeoutMs,
-                        cancellationToken: stopAcceptingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
-                {
-                    await SafeRollbackAsync(transaction).ConfigureAwait(false);
-                    break;
-                }
-                catch (SqlException) when (stopAcceptingToken.IsCancellationRequested)
-                {
-                    await SafeRollbackAsync(transaction).ConfigureAwait(false);
-                    break;
-                }
+                    await credits.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
+                    acquiredCredits = 1;
 
-                if (batch.Count == 0)
-                {
-                    await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-                    continue;
-                }
-
-                bool shouldRollbackOuter = false;
-                foreach (ReceivedBrokerMessage message in batch)
-                {
-                    if (await _systemHandler.TryHandleAsync(
-                            connection,
-                            transaction,
-                            message,
-                            cancellationToken: abortToken).ConfigureAwait(false))
+                    // Greedily acquire up to maxBatchSize credits without blocking so RECEIVE TOP (@N) never exceeds client credit window
+                    while (acquiredCredits < maxBatchSize && credits.Wait(0))
                     {
-                        continue;
+                        acquiredCredits++;
                     }
-
-                    deliveredToClient = true;
-                    string deliveryId = Guid.CreateVersion7().ToString("N");
-                    DateTimeOffset now = _timeProvider.GetUtcNow();
-                    DateTimeOffset initialLeaseExpiry = now.Add(_engine.Options.DeliveryLeaseTimeout);
-                    DateTimeOffset maxLeaseExpiry = now.Add(_engine.Options.MaxDeliveryLeaseDuration);
-
-                    var delivery = new PendingDelivery(initialLeaseExpiry, maxLeaseExpiry);
-                    pending[deliveryId] = delivery;
-
-                    try
-                    {
-                        var frame = new ConsumeServerFrame
-                        {
-                            Delivery = new DeliveredMessage
-                            {
-                                DeliveryId = deliveryId,
-                                EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(message.MessageBody),
-                                ConversationGroupId = message.ConversationGroupId.ToString("D"),
-                                ConversationHandle = message.ConversationHandle.ToString("D"),
-                                MessageSequenceNumber = message.MessageSequenceNumber,
-                                ServiceName = message.ServiceName,
-                                ContractName = message.ContractName,
-                                RedeliveryAttempt = 0,
-                                LeaseExpiresUnixMs = initialLeaseExpiry.ToUnixTimeMilliseconds(),
-                                ExpectsResponse = false,
-                            },
-                        };
-
-                        await WriteFrameAsync(responseStream, writeLock, frame, abortToken).ConfigureAwait(false);
-
-                        DeliverySettlement settlement = await delivery
-                            .WaitForSettlementAsync(_timeProvider, abortToken)
-                            .ConfigureAwait(false);
-
-                        if (settlement.Kind == SettlementKind.Ack && settlement.Ack is not null)
-                        {
-                            foreach (OutgoingMessage downstream in settlement.Ack.DownstreamSends)
-                            {
-                                string targetServiceUri = _engine.ResolveTargetServiceUri(downstream.EndpointName);
-                                await _engine.SendOnTransactionAsync(
-                                    connection,
-                                    transaction,
-                                    targetServiceUri,
-                                    downstream.EnvelopeJsonUtf8.Memory,
-                                    abortToken).ConfigureAwait(false);
-                            }
-                        }
-                        else if (settlement.Kind == SettlementKind.Nack && settlement.Nack is not null)
-                        {
-                            if (settlement.Nack.Action == NackAction.Discard)
-                            {
-                                // Cleanly consume and discard (e.g., UnhandledMessagePolicy.Discard)
-                            }
-                            else
-                            {
-                                // Phase 9 adds full savepoint DLQ & DialogTimer routing; for now route raw/abandoned safely
-                                shouldRollbackOuter = true;
-                                break;
-                            }
-                        }
-                        else
-                        {
-                            // Abandoned / client disconnected / lease expired -> rollback so SQL retains message (NFR-001)
-                            shouldRollbackOuter = true;
-                            break;
-                        }
-                    }
-                    finally
-                    {
-                        pending.TryRemove(deliveryId, out _);
-                    }
-                }
-
-                if (shouldRollbackOuter)
-                {
-                    await SafeRollbackAsync(transaction).ConfigureAwait(false);
-                }
-                else
-                {
-                    await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                LogReceiveWorkerError(_logger, endpoint.EndpointName, ex);
-                try
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(250), stopAcceptingToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
-            }
-            finally
-            {
-                // If we never delivered an app message (timeout or system message), return unused credit immediately
-                if (creditAcquired && !deliveredToClient)
+
+                int deliveredAppMessages = 0;
+                try
                 {
-                    credits.Release();
+                    if (connection is null || connection.State != System.Data.ConnectionState.Open)
+                    {
+                        if (connection is not null)
+                        {
+                            await connection.DisposeAsync().ConfigureAwait(false);
+                            connection = null;
+                        }
+
+                        connection = await _engine.ConnectionFactory
+                            .CreateOpenConnectionAsync(stopAcceptingToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    await using var transaction = (SqlTransaction)await connection
+                        .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stopAcceptingToken)
+                        .ConfigureAwait(false);
+
+                    IReadOnlyList<ReceivedBrokerMessage> batch;
+                    try
+                    {
+                        batch = await _engine.Transport.ReceiveBatchAsync(
+                            connection,
+                            transaction,
+                            schemaName,
+                            endpoint.QueueName,
+                            batchSize: acquiredCredits,
+                            waitTimeoutMs: waitTimeoutMs,
+                            cancellationToken: stopAcceptingToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
+                    {
+                        await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (SqlException) when (stopAcceptingToken.IsCancellationRequested)
+                    {
+                        await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                        break;
+                    }
+
+                    if (outageAttempt > 0)
+                    {
+                        outageAttempt = 0;
+                        LogConnectivityRecovered(_logger, endpoint.EndpointName);
+                    }
+
+                    if (batch.Count == 0)
+                    {
+                        await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    bool countedAppBatch = false;
+                    bool shouldRollbackOuter = false;
+
+                    foreach (ReceivedBrokerMessage message in batch)
+                    {
+                        if (await _systemHandler.TryHandleAsync(
+                                connection,
+                                transaction,
+                                message,
+                                cancellationToken: abortToken).ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
+                        if (!countedAppBatch)
+                        {
+                            _receiveBatchCounts.AddOrUpdate(endpoint.EndpointName, 1, static (_, prev) => prev + 1);
+                            countedAppBatch = true;
+                        }
+
+                        deliveredAppMessages++;
+                        string deliveryId = Guid.CreateVersion7().ToString("N");
+                        DateTimeOffset now = _timeProvider.GetUtcNow();
+                        DateTimeOffset initialLeaseExpiry = now.Add(_engine.Options.DeliveryLeaseTimeout);
+                        DateTimeOffset maxLeaseExpiry = now.Add(_engine.Options.MaxDeliveryLeaseDuration);
+
+                        var delivery = new PendingDelivery(initialLeaseExpiry, maxLeaseExpiry);
+                        pending[deliveryId] = delivery;
+
+                        try
+                        {
+                            var frame = new ConsumeServerFrame
+                            {
+                                Delivery = new DeliveredMessage
+                                {
+                                    DeliveryId = deliveryId,
+                                    EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(message.MessageBody),
+                                    ConversationGroupId = message.ConversationGroupId.ToString("D"),
+                                    ConversationHandle = message.ConversationHandle.ToString("D"),
+                                    MessageSequenceNumber = message.MessageSequenceNumber,
+                                    ServiceName = message.ServiceName,
+                                    ContractName = message.ContractName,
+                                    RedeliveryAttempt = 0,
+                                    LeaseExpiresUnixMs = initialLeaseExpiry.ToUnixTimeMilliseconds(),
+                                    ExpectsResponse = false,
+                                },
+                            };
+
+                            await WriteFrameAsync(responseStream, writeLock, frame, abortToken).ConfigureAwait(false);
+
+                            DeliverySettlement settlement = await delivery
+                                .WaitForSettlementAsync(_timeProvider, abortToken)
+                                .ConfigureAwait(false);
+
+                            if (settlement.Kind == SettlementKind.Ack && settlement.Ack is not null)
+                            {
+                                foreach (OutgoingMessage downstream in settlement.Ack.DownstreamSends)
+                                {
+                                    string targetServiceUri = _engine.ResolveTargetServiceUri(downstream.EndpointName);
+                                    string? partitionKey = string.IsNullOrEmpty(downstream.PartitionKey)
+                                        ? null
+                                        : downstream.PartitionKey;
+                                    await _engine.SendOnTransactionAsync(
+                                        connection,
+                                        transaction,
+                                        targetServiceUri,
+                                        downstream.EnvelopeJsonUtf8.Memory,
+                                        partitionKey,
+                                        abortToken).ConfigureAwait(false);
+                                }
+                            }
+                            else if (settlement.Kind == SettlementKind.Nack && settlement.Nack is not null)
+                            {
+                                if (settlement.Nack.Action == NackAction.Discard)
+                                {
+                                    // Cleanly consume and discard (e.g., UnhandledMessagePolicy.Discard)
+                                }
+                                else
+                                {
+                                    // Phase 9 adds full savepoint DLQ & DialogTimer routing; rollback safely for now
+                                    shouldRollbackOuter = true;
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                // Abandoned / client disconnected / lease expired -> rollback so SQL retains message (NFR-001)
+                                shouldRollbackOuter = true;
+                                break;
+                            }
+                        }
+                        finally
+                        {
+                            pending.TryRemove(deliveryId, out _);
+                        }
+                    }
+
+                    if (shouldRollbackOuter)
+                    {
+                        await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
                 }
+                catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
+                    if (connection is not null)
+                    {
+                        try
+                        {
+                            SqlConnection.ClearPool(connection);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Best-effort pool scrub on broken socket.
+                        }
+
+                        await connection.DisposeAsync().ConfigureAwait(false);
+                        connection = null;
+                    }
+
+                    TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
+                        outageAttempt,
+                        _engine.Options.SqlReconnectMinDelay,
+                        _engine.Options.SqlReconnectMaxDelay,
+                        isDeadlock);
+                    outageAttempt++;
+
+                    LogReceiveWorkerError(_logger, endpoint.EndpointName, (int)delay.TotalMilliseconds, ex);
+                    try
+                    {
+                        await Task.Delay(delay, _timeProvider, stopAcceptingToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+                finally
+                {
+                    // Return any unused credits (e.g., empty WAITFOR timeout, system messages, or partial batch)
+                    int unusedCredits = acquiredCredits - deliveredAppMessages;
+                    if (unusedCredits > 0)
+                    {
+                        credits.Release(unusedCredits);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (connection is not null)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (acquiredGlobalSlot)
+            {
+                _globalWorkerSlots.Release();
             }
         }
     }
@@ -468,6 +568,12 @@ public sealed partial class EndpointReceiveCoordinator
         }
     }
 
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _globalWorkerSlots.Dispose();
+    }
+
     [LoggerMessage(
         EventId = 1002,
         Level = LogLevel.Information,
@@ -483,8 +589,14 @@ public sealed partial class EndpointReceiveCoordinator
     [LoggerMessage(
         EventId = 4001,
         Level = LogLevel.Warning,
-        Message = "SQL receive worker for endpoint '{EndpointName}' encountered a transient error.")]
-    private static partial void LogReceiveWorkerError(ILogger logger, string endpointName, Exception exception);
+        Message = "SQL receive worker for endpoint '{EndpointName}' encountered a transient outage; retrying in {DelayMs} ms.")]
+    private static partial void LogReceiveWorkerError(ILogger logger, string endpointName, int delayMs, Exception exception);
+
+    [LoggerMessage(
+        EventId = 4002,
+        Level = LogLevel.Information,
+        Message = "SQL receive worker for endpoint '{EndpointName}' recovered connectivity cleanly.")]
+    private static partial void LogConnectivityRecovered(ILogger logger, string endpointName);
 
     private enum SettlementKind
     {
@@ -544,7 +656,6 @@ public sealed partial class EndpointReceiveCoordinator
                 }
                 catch (TimeoutException)
                 {
-                    // Re-check whether a heartbeat extended _leaseExpiresAt while waiting
                     lock (_leaseLock)
                     {
                         if (timeProvider.GetUtcNow() < _leaseExpiresAt)

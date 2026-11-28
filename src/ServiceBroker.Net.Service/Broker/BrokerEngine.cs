@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -12,19 +11,17 @@ namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
 /// Core server-side Service Broker engine inside <c>ServiceBroker.Net.Service</c> coordinating
-/// topology readiness/registration, point-to-point SQL <c>SEND</c>, and basic dialog handle caching
-/// (expanded to full multi-slot <c>DialogPoolManager</c> with rotation in Phase 5).
+/// topology readiness/registration, connection pool guardrails, pooled dialog management, and point-to-point SQL <c>SEND</c>.
 /// </summary>
 public sealed class BrokerEngine : IDisposable
 {
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly IServiceBrokerTransport _transport;
     private readonly TopologyProvisioner _provisioner;
+    private readonly DialogPoolManager _dialogPool;
     private readonly SqlServerTransportOptions _options;
     private readonly SemaphoreSlim _topologyGate = new(1, 1);
     private readonly ConcurrentDictionary<string, EndpointTopologyDefinition> _registeredEndpoints = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Guid> _dialogHandles = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _dialogLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ILogger<BrokerEngine>? _logger;
     private TopologyModel _currentModel;
     private volatile bool _initialized;
@@ -36,17 +33,20 @@ public sealed class BrokerEngine : IDisposable
         ISqlConnectionFactory connectionFactory,
         IServiceBrokerTransport transport,
         TopologyProvisioner provisioner,
+        DialogPoolManager dialogPool,
         IOptions<SqlServerTransportOptions> options,
         ILogger<BrokerEngine>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(provisioner);
+        ArgumentNullException.ThrowIfNull(dialogPool);
         ArgumentNullException.ThrowIfNull(options);
 
         _connectionFactory = connectionFactory;
         _transport = transport;
         _provisioner = provisioner;
+        _dialogPool = dialogPool;
         _options = options.Value;
         _logger = logger;
 
@@ -74,8 +74,11 @@ public sealed class BrokerEngine : IDisposable
     /// <summary>Gets the low-level <see cref="IServiceBrokerTransport"/>.</summary>
     public IServiceBrokerTransport Transport => _transport;
 
+    /// <summary>Gets the persistent pooled dialog manager.</summary>
+    public DialogPoolManager DialogPool => _dialogPool;
+
     /// <summary>
-    /// Ensures base startup topology readiness and provisioning/validation have completed.
+    /// Ensures connection pool guardrails, startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.
     /// </summary>
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -92,9 +95,12 @@ public sealed class BrokerEngine : IDisposable
                 return;
             }
 
+            ConnectionPoolGuard.Validate(_options, _logger);
+
             TopologyOptions topoOptions = _options.ToTopologyOptions(_registeredEndpoints.Values);
             TopologyModel model = TopologyModel.Build(topoOptions);
             await _provisioner.ProvisionAsync(model, topoOptions, cancellationToken).ConfigureAwait(false);
+            await _dialogPool.CaptureServiceBrokerGuidAsync(cancellationToken).ConfigureAwait(false);
             _currentModel = model;
             _initialized = true;
         }
@@ -155,11 +161,13 @@ public sealed class BrokerEngine : IDisposable
     }
 
     /// <summary>
-    /// Sends a serialized canonical JSON envelope point-to-point to <paramref name="endpointName"/> inside a committed SQL transaction.
+    /// Sends a serialized canonical JSON envelope point-to-point to <paramref name="endpointName"/> inside a committed SQL transaction,
+    /// routing deterministically by <paramref name="partitionKey"/> when provided or round-robin across pooled dialogs otherwise.
     /// </summary>
     public async Task SendAsync(
         string endpointName,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
+        string? partitionKey = null,
         CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -174,7 +182,7 @@ public sealed class BrokerEngine : IDisposable
             .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
             .ConfigureAwait(false);
 
-        await SendOnTransactionAsync(connection, transaction, targetServiceUri, envelopeUtf8Bytes, cancellationToken)
+        await SendOnTransactionAsync(connection, transaction, targetServiceUri, envelopeUtf8Bytes, partitionKey, cancellationToken)
             .ConfigureAwait(false);
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -182,95 +190,57 @@ public sealed class BrokerEngine : IDisposable
 
     /// <summary>
     /// Executes a native SQL Service Broker <c>SEND</c> on an already-open caller/receive <see cref="SqlTransaction"/>
-    /// (ensuring dialog creation occurs autonomously outside the transaction so rollbacks never corrupt cached handles).
+    /// using <see cref="DialogPoolManager"/> with transparent broken-handle and <c>NEW_BROKER</c> recovery.
     /// </summary>
     public async Task SendOnTransactionAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         string targetServiceUri,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
+        string? partitionKey = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
-        Guid handle = await GetOrCreateDialogHandleAsync(targetServiceUri, cancellationToken).ConfigureAwait(false);
+        TopologyModel model = _currentModel;
+        int slotIndex = _dialogPool.SelectSlot(partitionKey);
+        DialogPoolManager.CachedDialogSlot slot = await _dialogPool
+            .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken)
+            .ConfigureAwait(false);
 
         try
         {
             await _transport
-                .SendAsync(connection, transaction, handle, _currentModel.EnvelopeMessageTypeUri, envelopeUtf8Bytes, cancellationToken)
+                .SendAsync(connection, transaction, slot.ConversationHandle, model.EnvelopeMessageTypeUri, envelopeUtf8Bytes, cancellationToken)
                 .ConfigureAwait(false);
+
+            slot.IncrementMessageCount();
         }
-        catch (SqlException ex) when (ex.Number is 8426 or 8429 or 8462)
+        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
-            InvalidateDialogHandle(handle);
-            Guid replacement = await GetOrCreateDialogHandleAsync(targetServiceUri, cancellationToken).ConfigureAwait(false);
-            await _transport
-                .SendAsync(connection, transaction, replacement, _currentModel.EnvelopeMessageTypeUri, envelopeUtf8Bytes, cancellationToken)
+            DialogPoolManager.CachedDialogSlot replacement = await _dialogPool
+                .RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, slot.ConversationHandle, cancellationToken)
                 .ConfigureAwait(false);
+
+            await _transport
+                .SendAsync(connection, transaction, replacement.ConversationHandle, model.EnvelopeMessageTypeUri, envelopeUtf8Bytes, cancellationToken)
+                .ConfigureAwait(false);
+
+            replacement.IncrementMessageCount();
         }
     }
 
     /// <summary>
-    /// Removes a closed or errored conversation handle from the in-memory cache.
+    /// Invalidates a closed or errored conversation handle from <see cref="DialogPoolManager"/> and <c>[sb].[DialogPool]</c>.
     /// </summary>
-    public void InvalidateDialogHandle(Guid handle)
-    {
-        foreach (KeyValuePair<string, Guid> entry in _dialogHandles)
-        {
-            if (entry.Value == handle)
-            {
-                _dialogHandles.TryRemove(entry);
-            }
-        }
-    }
-
-    private async Task<Guid> GetOrCreateDialogHandleAsync(string targetServiceUri, CancellationToken cancellationToken)
-    {
-        if (_dialogHandles.TryGetValue(targetServiceUri, out Guid existing))
-        {
-            return existing;
-        }
-
-        SemaphoreSlim gate = _dialogLocks.GetOrAdd(targetServiceUri, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (_dialogHandles.TryGetValue(targetServiceUri, out existing))
-            {
-                return existing;
-            }
-
-            // Autonomous dialog creation outside caller transaction (ADR-011 / SPEC-07)
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _connectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
-                .ConfigureAwait(false);
-            await using var tx = (SqlTransaction)await conn
-                .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-                .ConfigureAwait(false);
-
-            Guid handle = await _transport.BeginDialogAsync(
-                conn,
-                tx,
-                _currentModel.BusInitiatorServiceUri,
-                targetServiceUri,
-                _currentModel.MessagingContractUri,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            suppress.Complete();
-
-            _dialogHandles[targetServiceUri] = handle;
-            return handle;
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
+    public Task InvalidateDialogHandleAsync(
+        Guid handle,
+        SqlConnection? connection = null,
+        SqlTransaction? transaction = null,
+        CancellationToken cancellationToken = default) =>
+        _dialogPool.InvalidateHandleAsync(_currentModel.SchemaName, handle, connection, transaction, cancellationToken);
 
     private void EnforcePayloadSize(int length)
     {
@@ -289,11 +259,5 @@ public sealed class BrokerEngine : IDisposable
     public void Dispose()
     {
         _topologyGate.Dispose();
-        foreach (SemaphoreSlim gate in _dialogLocks.Values)
-        {
-            gate.Dispose();
-        }
-
-        _dialogLocks.Clear();
     }
 }

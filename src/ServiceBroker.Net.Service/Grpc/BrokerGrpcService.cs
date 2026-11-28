@@ -75,9 +75,14 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             ReadOnlyMemory<byte> bytes = request.Message.EnvelopeJsonUtf8.Memory;
             MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
 
+            string? partitionKey = string.IsNullOrEmpty(request.Message.PartitionKey)
+                ? null
+                : request.Message.PartitionKey;
+
             await _engine.SendAsync(
                 request.Message.EndpointName,
                 bytes,
+                partitionKey,
                 context.CancellationToken).ConfigureAwait(false);
 
             return new SendResponse { MessageId = envelope.MessageId.ToString("D") };

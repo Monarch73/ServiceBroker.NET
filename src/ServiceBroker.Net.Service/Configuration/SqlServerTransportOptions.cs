@@ -41,6 +41,24 @@ public sealed class SqlServerTransportOptions
     /// <summary>Gets or sets the maximum allowed message size in bytes (default 4 MiB, <c>NFR-018</c>).</summary>
     public int MaxMessageSizeBytes { get; set; } = 4 * 1024 * 1024;
 
+    /// <summary>Gets or sets the number of independent pooled dialogs per target service (default 16, range 1..256, <c>ADR-003</c>, <c>ADR-004</c>).</summary>
+    public int DialogPoolSize { get; set; } = 16;
+
+    /// <summary>Gets or sets the maximum lifetime of a pooled dialog before graceful rotation (default 1 hour, <c>FR-013</c>).</summary>
+    public TimeSpan MaxDialogAge { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>Gets or sets the maximum number of messages sent on a pooled dialog before graceful rotation (default 10,000, <c>FR-013</c>).</summary>
+    public long MaxMessagesPerDialog { get; set; } = 10_000;
+
+    /// <summary>Gets or sets the maximum total concurrent SQL receive workers across all endpoints on this service instance (default 64, <c>NFR-018</c>).</summary>
+    public int MaxTotalSqlReceiveWorkers { get; set; } = 64;
+
+    /// <summary>Gets or sets the minimum backoff delay when recovering from transient SQL outages (default 500 ms, <c>FR-024</c>).</summary>
+    public TimeSpan SqlReconnectMinDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Gets or sets the maximum backoff delay when recovering from transient SQL outages (default 30 seconds, <c>FR-024</c>).</summary>
+    public TimeSpan SqlReconnectMaxDelay { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>Gets the pre-configured receive endpoints.</summary>
     public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
 

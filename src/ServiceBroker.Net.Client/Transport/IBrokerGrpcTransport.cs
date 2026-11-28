@@ -92,6 +92,14 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         {
             MaxReceiveMessageSize = maxGrpcSize,
             MaxSendMessageSize = maxGrpcSize,
+            HttpHandler = new SocketsHttpHandler
+            {
+                EnableMultipleHttp2Connections = true,
+                PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
+                KeepAlivePingDelay = TimeSpan.FromSeconds(60),
+                KeepAlivePingTimeout = TimeSpan.FromSeconds(30),
+            },
+            DisposeHttpClient = true,
         };
         options.ConfigureGrpcChannel?.Invoke(channelOptions);
 

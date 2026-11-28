@@ -54,6 +54,12 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IServiceBrokerTransport, SqlServiceBrokerTransport>();
         services.AddSingleton<TopologyProvisioner>();
         services.AddSingleton<ServiceBrokerSystemMessageHandler>();
+        services.AddSingleton<DialogPoolManager>(sp => new DialogPoolManager(
+            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<IServiceBrokerTransport>(),
+            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
+            sp.GetService<ILogger<DialogPoolManager>>(),
+            sp.GetService<TimeProvider>()));
         services.AddSingleton<BrokerEngine>();
         services.AddSingleton<EndpointReceiveCoordinator>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
