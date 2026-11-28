@@ -1,0 +1,86 @@
+namespace ServiceBroker.Net.Service.Configuration;
+
+/// <summary>
+/// Runtime configuration for <c>ServiceBroker.Net.Service</c>'s SQL Server Service Broker engine (<c>SPEC-06</c> Section 4.1).
+/// </summary>
+public sealed class SqlServerTransportOptions
+{
+    /// <summary>Gets or sets the SQL Server connection string.</summary>
+    public string ConnectionString { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the SQL Server schema name (default <c>sb</c>).</summary>
+    public string SchemaName { get; set; } = "sb";
+
+    /// <summary>Gets or sets the Service Broker URI prefix (default <c>//servicebroker.net</c>).</summary>
+    public string ServicePrefix { get; set; } = "//servicebroker.net";
+
+    /// <summary>Gets or sets the logical broker service name slug (default <c>broker</c>).</summary>
+    public string BrokerServiceName { get; set; } = "broker";
+
+    /// <summary>Gets or sets an optional pre-provisioned static reply endpoint name (<c>OQ-03</c>).</summary>
+    public string? ReplyEndpointName { get; set; }
+
+    /// <summary>Gets or sets the startup provisioning mode (default <see cref="ProvisioningMode.AutoCreate"/>).</summary>
+    public ProvisioningMode ProvisioningMode { get; set; } = ProvisioningMode.AutoCreate;
+
+    /// <summary>Gets or sets whether to skip broker readiness check when <see cref="ProvisioningMode"/> is <see cref="ProvisioningMode.None"/>.</summary>
+    public bool SkipBrokerReadinessCheck { get; set; }
+
+    /// <summary>Gets or sets the default <c>WAITFOR (RECEIVE)</c> timeout (default 5 seconds).</summary>
+    public TimeSpan ReceiveWaitTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>Gets or sets the default delivery lease timeout while awaiting client settlement (default 30 seconds).</summary>
+    public TimeSpan DeliveryLeaseTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Gets or sets the maximum cumulative lease duration extendable via client heartbeats (default 5 minutes).</summary>
+    public TimeSpan MaxDeliveryLeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Gets or sets the graceful shutdown drain timeout (default 30 seconds, <c>NFR-019</c>).</summary>
+    public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Gets or sets the maximum allowed message size in bytes (default 4 MiB, <c>NFR-018</c>).</summary>
+    public int MaxMessageSizeBytes { get; set; } = 4 * 1024 * 1024;
+
+    /// <summary>Gets the pre-configured receive endpoints.</summary>
+    public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
+
+    /// <summary>
+    /// Converts these transport options into a <see cref="TopologyOptions"/> instance.
+    /// </summary>
+    /// <param name="additionalEndpoints">Optional dynamically registered endpoint definitions to include.</param>
+    /// <returns>A populated <see cref="TopologyOptions"/>.</returns>
+    public TopologyOptions ToTopologyOptions(IEnumerable<EndpointTopologyDefinition>? additionalEndpoints = null)
+    {
+        var topology = new TopologyOptions
+        {
+            SchemaName = SchemaName,
+            ServicePrefix = ServicePrefix,
+            BrokerServiceName = BrokerServiceName,
+            ReplyEndpointName = ReplyEndpointName,
+            ProvisioningMode = ProvisioningMode,
+            SkipBrokerReadinessCheck = SkipBrokerReadinessCheck,
+        };
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (EndpointTopologyDefinition endpoint in Endpoints)
+        {
+            if (seen.Add(endpoint.EndpointName))
+            {
+                topology.Endpoints.Add(endpoint);
+            }
+        }
+
+        if (additionalEndpoints is not null)
+        {
+            foreach (EndpointTopologyDefinition endpoint in additionalEndpoints)
+            {
+                if (seen.Add(endpoint.EndpointName))
+                {
+                    topology.Endpoints.Add(endpoint);
+                }
+            }
+        }
+
+        return topology;
+    }
+}

@@ -10,6 +10,7 @@ COPY src/ServiceBroker.Net.TestBench/ServiceBroker.Net.TestBench.csproj src/Serv
 
 RUN dotnet restore src/ServiceBroker.Net.TestBench/ServiceBroker.Net.TestBench.csproj
 
+COPY protos/ protos/
 COPY src/ServiceBroker.Net.Abstractions/ src/ServiceBroker.Net.Abstractions/
 COPY src/ServiceBroker.Net.Client/ src/ServiceBroker.Net.Client/
 COPY src/ServiceBroker.Net.TestBench/ src/ServiceBroker.Net.TestBench/

@@ -1,0 +1,145 @@
+syntax = "proto3";
+
+package servicebroker.v1;
+
+option csharp_namespace = "ServiceBroker.Net.Protocol.V1";
+
+service BrokerService {
+  // Endpoint declaration & subscription upsert
+  rpc RegisterEndpoint (RegisterEndpointRequest) returns (RegisterEndpointResponse);
+
+  // Point-to-point Send (single and atomic multi-message batch)
+  rpc Send (SendRequest) returns (SendResponse);
+  rpc SendBatch (SendBatchRequest) returns (SendBatchResponse);
+
+  // Publish/Subscribe Multicast (single and atomic multi-message batch)
+  rpc Publish (PublishRequest) returns (PublishResponse);
+  rpc PublishBatch (PublishBatchRequest) returns (PublishBatchResponse);
+
+  // Dedicated-dialog Request/Response RPC
+  rpc Request (BrokerRequestMessage) returns (BrokerResponseMessage);
+
+  // Bidirectional streaming consumer channel with flow-control credits & explicit ACK/NACK
+  rpc ConsumeStream (stream ConsumeClientFrame) returns (stream ConsumeServerFrame);
+}
+
+message OutgoingMessage {
+  string endpoint_name = 1;           // Populated for Send; empty for Publish
+  string partition_key = 2;           // Optional deterministic dialog slot affinity
+  repeated string message_types = 3;  // URN hierarchy for Publish subscriber resolution
+  bytes envelope_json_utf8 = 4;       // Canonical v1.0 UTF-8 JSON MessageEnvelope
+}
+
+message RegisterEndpointRequest {
+  string client_instance_id = 1;
+  string application_name = 2;
+  string endpoint_name = 3;
+  repeated string subscribed_message_types = 4; // Logical URN list
+  int32 concurrency_limit = 5;
+  int32 receive_batch_size = 6;
+  int32 receive_wait_timeout_ms = 7;
+  bool enable_native_poison_handling = 8;
+  int32 poison_rollback_threshold = 9;
+}
+
+message RegisterEndpointResponse {
+  bool provisioned_or_validated = 1;
+  string service_instance_id = 2;
+}
+
+message SendRequest { OutgoingMessage message = 1; }
+message SendResponse { string message_id = 1; }
+message SendBatchRequest { repeated OutgoingMessage messages = 1; }
+message SendBatchResponse { repeated string message_ids = 1; }
+
+message PublishRequest { OutgoingMessage message = 1; }
+message PublishResponse { string message_id = 1; int32 subscriber_count = 2; }
+message PublishBatchRequest { repeated OutgoingMessage messages = 1; }
+message PublishBatchResponse { repeated string message_ids = 1; }
+
+message BrokerRequestMessage {
+  string destination_endpoint = 1;
+  bytes envelope_json_utf8 = 2;
+  int32 timeout_ms = 3;
+}
+
+message BrokerResponseMessage {
+  bool is_fault = 1;
+  bytes envelope_json_utf8 = 2;       // Response or RequestFault canonical JSON envelope
+}
+
+message ConsumeClientFrame {
+  oneof frame {
+    ConsumeStreamInit init = 1;
+    GrantCredits credits = 2;
+    DeliveryHeartbeat heartbeat = 3;
+    DeliveryAck ack = 4;
+    DeliveryNack nack = 5;
+    DrainRequest drain = 6;
+  }
+}
+
+message ConsumeStreamInit {
+  string client_instance_id = 1;
+  string application_name = 2;
+  string endpoint_name = 3;
+  int32 initial_credits = 4;          // Matches Client ConcurrencyLimit
+  int32 receive_batch_size = 5;
+}
+
+message GrantCredits { int32 additional_credits = 1; }
+message DeliveryHeartbeat { string delivery_id = 1; }
+message DrainRequest {}
+
+message DeliveryAck {
+  string delivery_id = 1;
+  // Atomic consume-and-forward (FR-047): executed inside Service's exact SQL RECEIVE transaction!
+  repeated OutgoingMessage downstream_sends = 2;
+  repeated OutgoingMessage downstream_publishes = 3;
+  bytes response_envelope_json_utf8 = 4; // Populated when Consumer invoked RespondAsync
+}
+
+enum NackAction {
+  NACK_ACTION_UNSPECIFIED = 0;
+  NACK_ACTION_DELAYED_REDELIVERY = 1;
+  NACK_ACTION_DEAD_LETTER = 2;
+  NACK_ACTION_REQUEST_FAULT = 3;
+  NACK_ACTION_DISCARD = 4;            // For ExpiredMessagePolicy.Discard / UnhandledMessagePolicy.Discard
+}
+
+message DeliveryNack {
+  string delivery_id = 1;
+  NackAction action = 2;
+  int32 delay_seconds = 3;            // Used for NACK_ACTION_DELAYED_REDELIVERY (>= 1)
+  int32 dead_letter_reason = 4;       // Maps to DeadLetterReason enum
+  string exception_type = 5;
+  string fault_message = 6;           // Sanitized, max 2048 chars
+  string stack_trace = 7;             // Empty unless IncludeStackTraceInDeadLetters = true
+  int32 retry_attempts = 8;
+  string client_host_name = 9;
+  string fault_error_code = 10;       // Optional for RequestFaultException
+}
+
+message ConsumeServerFrame {
+  oneof frame {
+    DeliveredMessage delivery = 1;
+    ServerDraining draining = 2;
+    LeaseExtended lease_extended = 3;
+  }
+}
+
+message DeliveredMessage {
+  string delivery_id = 1;
+  bytes envelope_json_utf8 = 2;
+  string conversation_group_id = 3;
+  string conversation_handle = 4;
+  int64 message_sequence_number = 5;
+  string service_name = 6;
+  string contract_name = 7;
+  int32 redelivery_attempt = 8;
+  int64 lease_expires_unix_ms = 9;
+  bool expects_response = 10;
+}
+
+message ServerDraining { string reason = 1; }
+message LeaseExtended { string delivery_id = 1; int64 new_lease_expires_unix_ms = 2; }

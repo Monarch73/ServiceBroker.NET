@@ -1,0 +1,74 @@
+using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Service.Broker;
+using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Grpc;
+using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
+
+namespace ServiceBroker.Net.Service;
+
+/// <summary>
+/// Dependency injection and ASP.NET Core endpoint registration helpers for <c>ServiceBroker.Net.Service</c>.
+/// </summary>
+public static class ServiceBrokerServiceExtensions
+{
+    /// <summary>
+    /// Registers the SQL Server Service Broker engine, gRPC broker server, and background cleaner services.
+    /// </summary>
+    /// <param name="services">The target service collection.</param>
+    /// <param name="configure">Configuration callback for <see cref="SqlServerTransportOptions"/>.</param>
+    /// <returns>The updated <see cref="IServiceCollection"/>.</returns>
+    public static IServiceCollection AddServiceBrokerService(
+        this IServiceCollection services,
+        Action<SqlServerTransportOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        services.Configure(configure);
+
+        var tempOptions = new SqlServerTransportOptions();
+        configure(tempOptions);
+
+        int maxGrpcMessageSize = tempOptions.MaxMessageSizeBytes + (256 * 1024);
+        services.AddGrpc(grpc =>
+        {
+            grpc.MaxReceiveMessageSize = maxGrpcMessageSize;
+            grpc.MaxSendMessageSize = maxGrpcMessageSize;
+        });
+
+        services.AddSingleton<ISqlConnectionFactory>(sp =>
+        {
+            SqlServerTransportOptions opts = sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value;
+            return new SqlConnectionFactory(opts.ConnectionString);
+        });
+
+        services.AddSingleton<IMessageSerializer>(sp =>
+        {
+            SqlServerTransportOptions opts = sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value;
+            return new SystemTextJsonMessageSerializer(maxMessageSizeBytes: opts.MaxMessageSizeBytes);
+        });
+
+        services.AddSingleton<IServiceBrokerTransport, SqlServiceBrokerTransport>();
+        services.AddSingleton<TopologyProvisioner>();
+        services.AddSingleton<ServiceBrokerSystemMessageHandler>();
+        services.AddSingleton<BrokerEngine>();
+        services.AddSingleton<EndpointReceiveCoordinator>();
+        services.AddHostedService<InitiatorBusCleanerWorker>();
+
+        return services;
+    }
+
+    /// <summary>
+    /// Maps the <c>servicebroker.v1.BrokerService</c> gRPC endpoint onto the ASP.NET Core pipeline.
+    /// </summary>
+    /// <param name="endpoints">The endpoint route builder.</param>
+    /// <returns>The mapped gRPC endpoint convention builder.</returns>
+    public static GrpcServiceEndpointConventionBuilder MapServiceBrokerGrpc(this IEndpointRouteBuilder endpoints)
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+        return endpoints.MapGrpcService<BrokerGrpcService>();
+    }
+}

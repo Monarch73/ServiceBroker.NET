@@ -9,6 +9,7 @@ COPY src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj src/ServiceB
 
 RUN dotnet restore src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj
 
+COPY protos/ protos/
 COPY src/ServiceBroker.Net.Abstractions/ src/ServiceBroker.Net.Abstractions/
 COPY src/ServiceBroker.Net.Service/ src/ServiceBroker.Net.Service/
 

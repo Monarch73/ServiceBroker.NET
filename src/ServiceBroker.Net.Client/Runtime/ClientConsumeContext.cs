@@ -1,0 +1,289 @@
+using Microsoft.Extensions.DependencyInjection;
+using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Protocol;
+
+namespace ServiceBroker.Net.Client.Runtime;
+
+/// <summary>
+/// Scoped ambient accessor storing the active <see cref="ConsumeContext"/> inside a per-message <see cref="AsyncServiceScope"/>
+/// so scoped <see cref="ISendEndpointProvider"/> and <see cref="IPublishEndpoint"/> automatically inherit correlation and atomic buffering (<c>SPEC-06</c> Section 3.3).
+/// </summary>
+internal sealed class ConsumeContextAccessor
+{
+    public ConsumeContext? Current { get; set; }
+}
+
+/// <summary>
+/// Composes and executes <see cref="IConsumeFilter"/>, <see cref="ISendFilter"/>, and <see cref="IPublishFilter"/> chains in strict FIFO registration order (<c>FR-019</c>).
+/// </summary>
+internal static class FilterPipelineExecutor
+{
+    public static Task ExecuteSendFiltersAsync(
+        IServiceProvider serviceProvider,
+        IReadOnlyList<Type> filterTypes,
+        SendContext context,
+        Func<SendContext, CancellationToken, Task> terminal,
+        CancellationToken cancellationToken)
+    {
+        if (filterTypes.Count == 0)
+        {
+            return terminal(context, cancellationToken);
+        }
+
+        Func<SendContext, CancellationToken, Task> next = terminal;
+        for (int i = filterTypes.Count - 1; i >= 0; i--)
+        {
+            var filter = (ISendFilter)serviceProvider.GetRequiredService(filterTypes[i]);
+            Func<SendContext, CancellationToken, Task> capturedNext = next;
+            next = (ctx, ct) => filter.InvokeAsync(ctx, capturedNext, ct);
+        }
+
+        return next(context, cancellationToken);
+    }
+
+    public static Task ExecutePublishFiltersAsync(
+        IServiceProvider serviceProvider,
+        IReadOnlyList<Type> filterTypes,
+        SendContext context,
+        Func<SendContext, CancellationToken, Task> terminal,
+        CancellationToken cancellationToken)
+    {
+        if (filterTypes.Count == 0)
+        {
+            return terminal(context, cancellationToken);
+        }
+
+        Func<SendContext, CancellationToken, Task> next = terminal;
+        for (int i = filterTypes.Count - 1; i >= 0; i--)
+        {
+            var filter = (IPublishFilter)serviceProvider.GetRequiredService(filterTypes[i]);
+            Func<SendContext, CancellationToken, Task> capturedNext = next;
+            next = (ctx, ct) => filter.InvokeAsync(ctx, capturedNext, ct);
+        }
+
+        return next(context, cancellationToken);
+    }
+
+    public static Task ExecuteConsumeFiltersAsync(
+        IServiceProvider serviceProvider,
+        IReadOnlyList<Type> filterTypes,
+        ConsumeContext context,
+        Func<ConsumeContext, CancellationToken, Task> terminal,
+        CancellationToken cancellationToken)
+    {
+        if (filterTypes.Count == 0)
+        {
+            return terminal(context, cancellationToken);
+        }
+
+        Func<ConsumeContext, CancellationToken, Task> next = terminal;
+        for (int i = filterTypes.Count - 1; i >= 0; i--)
+        {
+            var filter = (IConsumeFilter)serviceProvider.GetRequiredService(filterTypes[i]);
+            Func<ConsumeContext, CancellationToken, Task> capturedNext = next;
+            next = (ctx, ct) => filter.InvokeAsync(ctx, capturedNext, ct);
+        }
+
+        return next(context, cancellationToken);
+    }
+}
+
+/// <summary>
+/// Concrete <see cref="ConsumeContext{TMessage}"/> buffering downstream sends/publishes for atomic <c>DeliveryAck</c> commit
+/// and automatically propagating <c>CorrelationId</c> and <c>CausationId</c> (<c>FR-014</c>, <c>FR-047</c>).
+/// </summary>
+internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
+    where TMessage : class
+{
+    private readonly MessageEnvelope _envelope;
+    private readonly IServiceProvider _scopedProvider;
+    private readonly ClientConfigurationSnapshot _config;
+    private readonly MessageTypeRegistry _registry;
+    private readonly IMessageSerializer _serializer;
+    private readonly TimeProvider _timeProvider;
+    private readonly List<OutgoingTransportMessage> _bufferedSends;
+
+    public ClientConsumeContext(
+        TMessage message,
+        MessageEnvelope envelope,
+        ServiceBrokerReceiveInfo brokerInfo,
+        IServiceProvider scopedProvider,
+        ClientConfigurationSnapshot config,
+        MessageTypeRegistry registry,
+        IMessageSerializer serializer,
+        TimeProvider timeProvider,
+        List<OutgoingTransportMessage> bufferedSends,
+        CancellationToken cancellationToken)
+    {
+        Message = message;
+        _envelope = envelope;
+        BrokerInfo = brokerInfo;
+        _scopedProvider = scopedProvider;
+        _config = config;
+        _registry = registry;
+        _serializer = serializer;
+        _timeProvider = timeProvider;
+        _bufferedSends = bufferedSends;
+        CancellationToken = cancellationToken;
+    }
+
+    public TMessage Message { get; }
+    public Guid MessageId => _envelope.MessageId;
+    public string MessageType => _envelope.MessageType;
+    public IReadOnlyList<string> MessageTypes => _envelope.MessageTypes;
+    public int SchemaVersion => _envelope.SchemaVersion;
+    public Guid? CorrelationId => _envelope.CorrelationId;
+    public Guid? CausationId => _envelope.CausationId;
+    public Guid? ConversationId => _envelope.ConversationId;
+    public DateTimeOffset SentAt => _envelope.SentAt;
+    public DateTimeOffset? ExpiresAt => _envelope.ExpiresAt;
+    public string SourceService => _envelope.SourceService;
+    public string DestinationService => _envelope.DestinationService ?? BrokerInfo.ServiceName;
+    public string? ResponseService => _envelope.ResponseService;
+    public IReadOnlyDictionary<string, string> Headers => _envelope.Headers;
+    public CancellationToken CancellationToken { get; }
+    public ServiceBrokerReceiveInfo BrokerInfo { get; }
+
+    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        return ValueTask.FromResult<ISendEndpoint>(new BufferedSendEndpoint(
+            endpointName,
+            this,
+            _scopedProvider,
+            _config,
+            _registry,
+            _serializer,
+            _timeProvider,
+            _bufferedSends));
+    }
+
+    public Task PublishAsync<TEvent>(TEvent message, CancellationToken cancellationToken = default) where TEvent : class =>
+        throw new NotSupportedException("PublishAsync is scheduled for Phase 6 (Pub/Sub & Multicast SEND).");
+
+    public Task PublishAsync<TEvent>(TEvent message, Action<PublishContext<TEvent>> configure, CancellationToken cancellationToken = default) where TEvent : class =>
+        throw new NotSupportedException("PublishAsync is scheduled for Phase 6 (Pub/Sub & Multicast SEND).");
+
+    public Task PublishBatchAsync<TEvent>(IEnumerable<TEvent> messages, Action<PublishContext<TEvent>>? configureEach = null, CancellationToken cancellationToken = default) where TEvent : class =>
+        throw new NotSupportedException("PublishBatchAsync is scheduled for Phase 8.");
+
+    public Task RespondAsync<TResponse>(TResponse response, CancellationToken cancellationToken = default) where TResponse : class =>
+        throw new NotSupportedException("RespondAsync is scheduled for Phase 7 (Request/Response).");
+
+    public Task RespondAsync<TResponse>(TResponse response, Action<SendContext<TResponse>> configure, CancellationToken cancellationToken = default) where TResponse : class =>
+        throw new NotSupportedException("RespondAsync is scheduled for Phase 7 (Request/Response).");
+
+    private sealed class BufferedSendEndpoint(
+        string endpointName,
+        ConsumeContext incomingContext,
+        IServiceProvider scopedProvider,
+        ClientConfigurationSnapshot config,
+        MessageTypeRegistry registry,
+        IMessageSerializer serializer,
+        TimeProvider timeProvider,
+        List<OutgoingTransportMessage> bufferedSends) : ISendEndpoint
+    {
+        public string EndpointName => endpointName;
+
+        public Task SendAsync<TOutgoing>(TOutgoing message, CancellationToken cancellationToken = default) where TOutgoing : class =>
+            SendInternalAsync(message, configure: null, cancellationToken);
+
+        public Task SendAsync<TOutgoing>(TOutgoing message, Action<SendContext<TOutgoing>> configure, CancellationToken cancellationToken = default) where TOutgoing : class
+        {
+            ArgumentNullException.ThrowIfNull(configure);
+            return SendInternalAsync(message, configure, cancellationToken);
+        }
+
+        public Task SendBatchAsync<TOutgoing>(IEnumerable<TOutgoing> messages, Action<SendContext<TOutgoing>>? configureEach = null, CancellationToken cancellationToken = default) where TOutgoing : class =>
+            throw new NotSupportedException("SendBatchAsync is scheduled for Phase 8.");
+
+        private async Task SendInternalAsync<TOutgoing>(
+            TOutgoing message,
+            Action<SendContext<TOutgoing>>? configure,
+            CancellationToken cancellationToken) where TOutgoing : class
+        {
+            ArgumentNullException.ThrowIfNull(message);
+
+            // Automatic CorrelationId & CausationId propagation per FR-014
+            var sendContext = new SendContext<TOutgoing>(message)
+            {
+                CorrelationId = incomingContext.CorrelationId ?? incomingContext.MessageId,
+                CausationId = incomingContext.MessageId,
+                ConversationId = incomingContext.ConversationId,
+            };
+            configure?.Invoke(sendContext);
+
+            await FilterPipelineExecutor.ExecuteSendFiltersAsync(
+                scopedProvider,
+                config.GlobalSendFilterTypes,
+                sendContext,
+                (ctx, _) =>
+                {
+                    MessageEnvelope envelope = EnvelopeFactory.Create(
+                        message,
+                        registry,
+                        serializer,
+                        config.Options.ApplicationName,
+                        destinationService: null,
+                        ctx,
+                        timeProvider);
+
+                    ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
+                    bufferedSends.Add(new OutgoingTransportMessage(
+                        endpointName,
+                        ctx.PartitionKey,
+                        envelope.MessageTypes,
+                        bytes));
+                    return Task.CompletedTask;
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+}
+
+internal static class EnvelopeFactory
+{
+    public static MessageEnvelope Create<TMessage>(
+        TMessage message,
+        MessageTypeRegistry registry,
+        IMessageSerializer serializer,
+        string sourceService,
+        string? destinationService,
+        SendContext context,
+        TimeProvider timeProvider) where TMessage : class
+    {
+        RegisteredMessageType reg = registry.Register(message.GetType());
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        Guid messageId = context.MessageId != Guid.Empty ? context.MessageId : Guid.CreateVersion7();
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string> kvp in context.Headers)
+        {
+            headers[kvp.Key] = kvp.Value;
+        }
+
+        if (!string.IsNullOrWhiteSpace(context.PartitionKey))
+        {
+            headers[ServiceBrokerHeaders.PartitionKey] = context.PartitionKey;
+        }
+
+        return new MessageEnvelope
+        {
+            EnvelopeVersion = "1.0",
+            MessageId = messageId,
+            MessageType = reg.PrimaryUrn,
+            MessageTypes = reg.MessageTypes,
+            SchemaVersion = reg.SchemaVersion,
+            CorrelationId = context.CorrelationId ?? messageId,
+            CausationId = context.CausationId,
+            ConversationId = context.ConversationId,
+            SentAt = now,
+            ExpiresAt = context.TimeToLive is { } ttl ? now.Add(ttl) : null,
+            SourceService = sourceService,
+            DestinationService = destinationService,
+            ContentType = serializer.ContentType,
+            Headers = headers,
+            Payload = serializer.SerializePayload(message, message.GetType()),
+        };
+    }
+}

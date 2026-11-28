@@ -1,0 +1,116 @@
+using Grpc.Core;
+using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Protocol.V1;
+using ServiceBroker.Net.Service.Broker;
+
+namespace ServiceBroker.Net.Service.Grpc;
+
+/// <summary>
+/// gRPC server implementation of <c>servicebroker.v1.BrokerService</c> (<c>ADR-011</c>, <c>SPEC-05</c> Section 8).
+/// </summary>
+internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
+{
+    private readonly BrokerEngine _engine;
+    private readonly EndpointReceiveCoordinator _receiveCoordinator;
+    private readonly IMessageSerializer _serializer;
+
+    public BrokerGrpcService(
+        BrokerEngine engine,
+        EndpointReceiveCoordinator receiveCoordinator,
+        IMessageSerializer serializer)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(receiveCoordinator);
+        ArgumentNullException.ThrowIfNull(serializer);
+
+        _engine = engine;
+        _receiveCoordinator = receiveCoordinator;
+        _serializer = serializer;
+    }
+
+    public override async Task<RegisterEndpointResponse> RegisterEndpoint(
+        RegisterEndpointRequest request,
+        ServerCallContext context)
+    {
+        try
+        {
+            await _engine.RegisterEndpointAsync(
+                request.EndpointName,
+                request.EnableNativePoisonHandling,
+                context.CancellationToken).ConfigureAwait(false);
+
+            return new RegisterEndpointResponse
+            {
+                ProvisionedOrValidated = true,
+                ServiceInstanceId = _engine.ServiceInstanceId,
+            };
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (TopologyValidationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
+        }
+        catch (ServiceBrokerNotEnabledException ex)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
+        }
+        catch (ServiceBrokerUnsupportedEngineException ex)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
+        }
+    }
+
+    public override async Task<SendResponse> Send(SendRequest request, ServerCallContext context)
+    {
+        if (request.Message is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "SendRequest.Message is required."));
+        }
+
+        try
+        {
+            ReadOnlyMemory<byte> bytes = request.Message.EnvelopeJsonUtf8.Memory;
+            MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
+
+            await _engine.SendAsync(
+                request.Message.EndpointName,
+                bytes,
+                context.CancellationToken).ConfigureAwait(false);
+
+            return new SendResponse { MessageId = envelope.MessageId.ToString("D") };
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageTooLargeException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageSerializationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+    }
+
+    public override Task<SendBatchResponse> SendBatch(SendBatchRequest request, ServerCallContext context) =>
+        throw new RpcException(new Status(StatusCode.Unimplemented, "SendBatch is scheduled for Phase 8."));
+
+    public override Task<PublishResponse> Publish(PublishRequest request, ServerCallContext context) =>
+        throw new RpcException(new Status(StatusCode.Unimplemented, "Publish is scheduled for Phase 6."));
+
+    public override Task<PublishBatchResponse> PublishBatch(PublishBatchRequest request, ServerCallContext context) =>
+        throw new RpcException(new Status(StatusCode.Unimplemented, "PublishBatch is scheduled for Phase 8."));
+
+    public override Task<BrokerResponseMessage> Request(BrokerRequestMessage request, ServerCallContext context) =>
+        throw new RpcException(new Status(StatusCode.Unimplemented, "Request/Response is scheduled for Phase 7."));
+
+    public override Task ConsumeStream(
+        IAsyncStreamReader<ConsumeClientFrame> requestStream,
+        IServerStreamWriter<ConsumeServerFrame> responseStream,
+        ServerCallContext context) =>
+        _receiveCoordinator.RunStreamSessionAsync(requestStream, responseStream, context.CancellationToken);
+}

@@ -205,7 +205,7 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace ServiceBroker.Net;
 
-public interface IRequestClient<in TRequest>
+public interface IRequestClient<TRequest>
     where TRequest : class
 {
     Task<Response<TResponse>> GetResponseAsync<TResponse>(

@@ -1,0 +1,355 @@
+using Google.Protobuf;
+using Grpc.Core;
+using Grpc.Net.Client;
+using ServiceBroker.Net.Protocol.V1;
+
+namespace ServiceBroker.Net.Client.Transport;
+
+/// <summary>
+/// Outgoing command/event envelope ready for transport submission or atomic <c>DeliveryAck</c> piggybacking.
+/// </summary>
+internal sealed record OutgoingTransportMessage(
+    string EndpointName,
+    string? PartitionKey,
+    IReadOnlyList<string> MessageTypes,
+    ReadOnlyMemory<byte> EnvelopeJsonUtf8);
+
+/// <summary>
+/// Incoming delivery received over the gRPC <c>ConsumeStream</c>.
+/// </summary>
+internal sealed record ReceivedClientDelivery(
+    string DeliveryId,
+    ReadOnlyMemory<byte> EnvelopeJsonUtf8,
+    ServiceBrokerReceiveInfo BrokerInfo,
+    bool ExpectsResponse);
+
+/// <summary>
+/// Client-side NACK action mapped to <c>servicebroker.v1.NackAction</c> on the wire.
+/// </summary>
+internal enum ClientNackAction
+{
+    Unspecified = 0,
+    RollbackRedeliver = 1,
+    DeadLetter = 2,
+    Discard = 3,
+}
+
+/// <summary>
+/// Client settlement instruction returned to <c>ServiceBroker.Net.Service</c> for a streamed delivery.
+/// </summary>
+internal sealed record DeliverySettlementRequest(
+    string DeliveryId,
+    bool IsAck,
+    IReadOnlyList<OutgoingTransportMessage>? DownstreamSends = null,
+    IReadOnlyList<OutgoingTransportMessage>? DownstreamPublishes = null,
+    ReadOnlyMemory<byte>? ResponseEnvelopeBytes = null,
+    ClientNackAction NackAction = ClientNackAction.Unspecified,
+    DeadLetterReason? DeadLetterReason = null,
+    string? ExceptionType = null,
+    string? FaultMessage = null,
+    string? StackTrace = null,
+    int RetryAttempts = 0);
+
+/// <summary>
+/// Active bidirectional consume stream abstraction enabling deterministic unit tests without network sockets.
+/// </summary>
+internal interface IBrokerConsumeStream : IAsyncDisposable
+{
+    IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(CancellationToken cancellationToken);
+    Task SendSettlementAsync(DeliverySettlementRequest settlement, CancellationToken cancellationToken);
+    Task GrantCreditsAsync(int additionalCredits, CancellationToken cancellationToken);
+    Task SendHeartbeatAsync(string deliveryId, CancellationToken cancellationToken);
+    Task SendDrainAsync(CancellationToken cancellationToken);
+    Task CompleteRequestsAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Internal transport boundary between <c>ServiceBroker.Net.Client</c> and <c>ServiceBroker.Net.Service</c> (<c>SPEC-03</c>).
+/// </summary>
+internal interface IBrokerGrpcTransport : IAsyncDisposable
+{
+    Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
+    Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
+    Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Production HTTP/2 gRPC transport backed by <see cref="GrpcChannel"/> and <c>servicebroker.v1.BrokerService</c>.
+/// </summary>
+internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
+{
+    private readonly ServiceBrokerClientOptions _options;
+    private readonly GrpcChannel _channel;
+    private readonly BrokerService.BrokerServiceClient _client;
+
+    public GrpcBrokerTransport(ServiceBrokerClientOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _options = options;
+
+        int maxGrpcSize = options.MaxMessageSizeBytes + (256 * 1024);
+        var channelOptions = new GrpcChannelOptions
+        {
+            MaxReceiveMessageSize = maxGrpcSize,
+            MaxSendMessageSize = maxGrpcSize,
+        };
+        options.ConfigureGrpcChannel?.Invoke(channelOptions);
+
+        _channel = GrpcChannel.ForAddress(options.ServiceAddress, channelOptions);
+        _client = new BrokerService.BrokerServiceClient(_channel);
+    }
+
+    public async Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+    {
+        var request = new RegisterEndpointRequest
+        {
+            ClientInstanceId = _options.ClientInstanceId,
+            ApplicationName = _options.ApplicationName,
+            EndpointName = endpoint.EndpointName,
+            ConcurrencyLimit = endpoint.ConcurrencyLimit,
+            ReceiveBatchSize = endpoint.ReceiveBatchSize,
+            ReceiveWaitTimeoutMs = (int)endpoint.ReceiveWaitTimeout.TotalMilliseconds,
+            EnableNativePoisonHandling = endpoint.EnableNativePoisonMessageHandling,
+            PoisonRollbackThreshold = endpoint.PoisonRollbackThreshold,
+        };
+        request.SubscribedMessageTypes.AddRange(
+            endpoint.ConsumerBindings.Select(static b => b.MessageTypeUrn).Distinct(StringComparer.Ordinal));
+
+        try
+        {
+            await _client.RegisterEndpointAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, $"Failed to register endpoint '{endpoint.EndpointName}' with ServiceBroker.Net.Service.");
+        }
+    }
+
+    public async Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
+    {
+        var request = new SendRequest
+        {
+            Message = ToProtoOutgoing(message),
+        };
+
+        try
+        {
+            await _client.SendAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, $"Failed to send message to endpoint '{message.EndpointName}'.");
+        }
+    }
+
+    public async Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+        ClientEndpointRegistration endpoint,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call =
+                _client.ConsumeStream(cancellationToken: cancellationToken);
+
+            await call.RequestStream.WriteAsync(
+                new ConsumeClientFrame
+                {
+                    Init = new ConsumeStreamInit
+                    {
+                        ClientInstanceId = _options.ClientInstanceId,
+                        ApplicationName = _options.ApplicationName,
+                        EndpointName = endpoint.EndpointName,
+                        InitialCredits = endpoint.ConcurrencyLimit,
+                        ReceiveBatchSize = endpoint.ReceiveBatchSize,
+                    },
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            return new GrpcBrokerConsumeStream(call);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, $"Failed to open ConsumeStream for endpoint '{endpoint.EndpointName}'.");
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        _channel.Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    internal static OutgoingMessage ToProtoOutgoing(OutgoingTransportMessage msg)
+    {
+        var proto = new OutgoingMessage
+        {
+            EndpointName = msg.EndpointName ?? string.Empty,
+            PartitionKey = msg.PartitionKey ?? string.Empty,
+            EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(msg.EnvelopeJsonUtf8),
+        };
+        proto.MessageTypes.AddRange(msg.MessageTypes);
+        return proto;
+    }
+
+    private static Exception TranslateRpcException(RpcException ex, string contextMessage) =>
+        ex.StatusCode switch
+        {
+            StatusCode.Unavailable or StatusCode.DeadlineExceeded =>
+                new BrokerUnavailableException($"{contextMessage} ({ex.Status.Detail})", ex),
+            StatusCode.InvalidArgument =>
+                new ServiceBrokerConfigurationException($"{contextMessage} ({ex.Status.Detail})", ex),
+            _ => new BrokerUnavailableException($"{contextMessage} [gRPC {ex.StatusCode}: {ex.Status.Detail}]", ex),
+        };
+
+    private sealed class GrpcBrokerConsumeStream(AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call)
+        : IBrokerConsumeStream
+    {
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (ConsumeServerFrame frame in call.ResponseStream.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (frame.FrameCase != ConsumeServerFrame.FrameOneofCase.Delivery || frame.Delivery is null)
+                {
+                    continue;
+                }
+
+                DeliveredMessage d = frame.Delivery;
+                var info = new ServiceBrokerReceiveInfo(
+                    DeliveryId: d.DeliveryId,
+                    ConversationGroupId: Guid.TryParse(d.ConversationGroupId, out Guid cg) ? cg : Guid.Empty,
+                    ConversationHandle: Guid.TryParse(d.ConversationHandle, out Guid ch) ? ch : Guid.Empty,
+                    MessageSequenceNumber: d.MessageSequenceNumber,
+                    ServiceName: d.ServiceName,
+                    ContractName: d.ContractName,
+                    RetryAttempt: 0,
+                    RedeliveryAttempt: d.RedeliveryAttempt,
+                    LeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(d.LeaseExpiresUnixMs));
+
+                yield return new ReceivedClientDelivery(
+                    d.DeliveryId,
+                    d.EnvelopeJsonUtf8.Memory,
+                    info,
+                    d.ExpectsResponse);
+            }
+        }
+
+        public async Task SendSettlementAsync(DeliverySettlementRequest settlement, CancellationToken cancellationToken)
+        {
+            ConsumeClientFrame frame;
+            if (settlement.IsAck)
+            {
+                var ack = new DeliveryAck { DeliveryId = settlement.DeliveryId };
+                if (settlement.DownstreamSends is not null)
+                {
+                    foreach (OutgoingTransportMessage send in settlement.DownstreamSends)
+                    {
+                        ack.DownstreamSends.Add(ToProtoOutgoing(send));
+                    }
+                }
+
+                if (settlement.DownstreamPublishes is not null)
+                {
+                    foreach (OutgoingTransportMessage pub in settlement.DownstreamPublishes)
+                    {
+                        ack.DownstreamPublishes.Add(ToProtoOutgoing(pub));
+                    }
+                }
+
+                if (settlement.ResponseEnvelopeBytes is { IsEmpty: false } resp)
+                {
+                    ack.ResponseEnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(resp);
+                }
+
+                frame = new ConsumeClientFrame { Ack = ack };
+            }
+            else
+            {
+                frame = new ConsumeClientFrame
+                {
+                    Nack = new DeliveryNack
+                    {
+                        DeliveryId = settlement.DeliveryId,
+                        Action = (NackAction)(int)settlement.NackAction,
+                        DeadLetterReason = (int)(settlement.DeadLetterReason ?? 0),
+                        ExceptionType = settlement.ExceptionType ?? string.Empty,
+                        FaultMessage = settlement.FaultMessage ?? string.Empty,
+                        StackTrace = settlement.StackTrace ?? string.Empty,
+                        RetryAttempts = settlement.RetryAttempts,
+                        ClientHostName = Environment.MachineName,
+                    },
+                };
+            }
+
+            await WriteFrameAsync(frame, cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task GrantCreditsAsync(int additionalCredits, CancellationToken cancellationToken) =>
+            WriteFrameAsync(
+                new ConsumeClientFrame { Credits = new GrantCredits { AdditionalCredits = additionalCredits } },
+                cancellationToken);
+
+        public Task SendHeartbeatAsync(string deliveryId, CancellationToken cancellationToken) =>
+            WriteFrameAsync(
+                new ConsumeClientFrame { Heartbeat = new DeliveryHeartbeat { DeliveryId = deliveryId } },
+                cancellationToken);
+
+        public Task SendDrainAsync(CancellationToken cancellationToken) =>
+            WriteFrameAsync(new ConsumeClientFrame { Drain = new DrainRequest() }, cancellationToken);
+
+        public async Task CompleteRequestsAsync(CancellationToken cancellationToken)
+        {
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await call.RequestStream.CompleteAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException)
+            {
+                // Stream already closed.
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await _writeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    await call.RequestStream.CompleteAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException)
+            {
+                // Stream already closed.
+            }
+
+            call.Dispose();
+            _writeLock.Dispose();
+        }
+
+        private async Task WriteFrameAsync(ConsumeClientFrame frame, CancellationToken cancellationToken)
+        {
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await call.RequestStream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+    }
+}
