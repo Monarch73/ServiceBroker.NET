@@ -196,8 +196,17 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         return PublishInternalAsync(message, configure, cancellationToken);
     }
 
-    public Task PublishBatchAsync<TEvent>(IEnumerable<TEvent> messages, Action<PublishContext<TEvent>>? configureEach = null, CancellationToken cancellationToken = default) where TEvent : class =>
-        throw new NotSupportedException("PublishBatchAsync is scheduled for Phase 8.");
+    public async Task PublishBatchAsync<TEvent>(
+        IEnumerable<TEvent> messages,
+        Action<PublishContext<TEvent>>? configureEach = null,
+        CancellationToken cancellationToken = default) where TEvent : class
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        foreach (TEvent message in messages)
+        {
+            await PublishInternalAsync(message, configureEach, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     private async Task PublishInternalAsync<TEvent>(
         TEvent message,
@@ -320,8 +329,17 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             return SendInternalAsync(message, configure, cancellationToken);
         }
 
-        public Task SendBatchAsync<TOutgoing>(IEnumerable<TOutgoing> messages, Action<SendContext<TOutgoing>>? configureEach = null, CancellationToken cancellationToken = default) where TOutgoing : class =>
-            throw new NotSupportedException("SendBatchAsync is scheduled for Phase 8.");
+        public async Task SendBatchAsync<TOutgoing>(
+            IEnumerable<TOutgoing> messages,
+            Action<SendContext<TOutgoing>>? configureEach = null,
+            CancellationToken cancellationToken = default) where TOutgoing : class
+        {
+            ArgumentNullException.ThrowIfNull(messages);
+            foreach (TOutgoing message in messages)
+            {
+                await SendInternalAsync(message, configureEach, cancellationToken).ConfigureAwait(false);
+            }
+        }
 
         private async Task SendInternalAsync<TOutgoing>(
             TOutgoing message,

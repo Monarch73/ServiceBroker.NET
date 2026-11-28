@@ -26,6 +26,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private readonly ILogger<EndpointReceiveCoordinator> _logger;
     private readonly SemaphoreSlim _globalWorkerSlots;
     private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
+    private long _leaseExtensionCount;
+    private long _leaseExpirationCount;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
@@ -60,6 +62,12 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     /// </summary>
     public long GetReceiveBatchCount(string endpointName) =>
         _receiveBatchCounts.TryGetValue(endpointName, out long count) ? count : 0;
+
+    /// <summary>Gets the cumulative count of delivery lease extensions granted in response to client heartbeats (<c>FR-046</c>).</summary>
+    public long LeaseExtensionCount => Volatile.Read(ref _leaseExtensionCount);
+
+    /// <summary>Gets the cumulative count of delivery leases that expired without settlement, triggering SQL rollback (<c>FR-046</c>).</summary>
+    public long LeaseExpirationCount => Volatile.Read(ref _leaseExpirationCount);
 
     /// <summary>
     /// Runs a single bidirectional gRPC <c>ConsumeStream</c> session for a connected <c>ServiceBroker.Net.Client</c>.
@@ -145,6 +153,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 DateTimeOffset? extended = hbTarget.TryExtendLease(_timeProvider.GetUtcNow(), _engine.Options.DeliveryLeaseTimeout);
                                 if (extended.HasValue)
                                 {
+                                    Interlocked.Increment(ref _leaseExtensionCount);
                                     await WriteFrameAsync(
                                         responseStream,
                                         writeLock,
@@ -526,9 +535,17 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     break;
                                 }
                             }
+                            else if (settlement.Kind == SettlementKind.LeaseExpired)
+                            {
+                                // Lease expired without settlement/heartbeat -> log EventId 2003 and roll back SQL tx cleanly (FR-046, NFR-001)
+                                Interlocked.Increment(ref _leaseExpirationCount);
+                                LogDeliveryLeaseExpired(_logger, endpoint.EndpointName, deliveryId, (int)_engine.Options.DeliveryLeaseTimeout.TotalSeconds);
+                                shouldRollbackOuter = true;
+                                break;
+                            }
                             else
                             {
-                                // Abandoned / client disconnected / lease expired -> rollback so SQL retains message (NFR-001)
+                                // Abandoned / client disconnected -> rollback so SQL retains message (NFR-001)
                                 shouldRollbackOuter = true;
                                 break;
                             }
@@ -747,11 +764,19 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         Message = "SQL receive worker for endpoint '{EndpointName}' recovered connectivity cleanly.")]
     private static partial void LogConnectivityRecovered(ILogger logger, string endpointName);
 
+    [LoggerMessage(
+        EventId = 2003,
+        EventName = "DeliveryLeaseExpired",
+        Level = LogLevel.Warning,
+        Message = "Delivery '{DeliveryId}' on endpoint '{EndpointName}' exceeded its delivery lease ({LeaseTimeoutSeconds}s); rolling back SQL transaction for redelivery.")]
+    private static partial void LogDeliveryLeaseExpired(ILogger logger, string endpointName, string deliveryId, int leaseTimeoutSeconds);
+
     private enum SettlementKind
     {
         Ack,
         Nack,
         Abandoned,
+        LeaseExpired,
     }
 
     private sealed record DeliverySettlement(SettlementKind Kind, DeliveryAck? Ack = null, DeliveryNack? Nack = null);
@@ -796,7 +821,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 TimeSpan remaining = currentExpiry - timeProvider.GetUtcNow();
                 if (remaining <= TimeSpan.Zero)
                 {
-                    return new DeliverySettlement(SettlementKind.Abandoned);
+                    return new DeliverySettlement(SettlementKind.LeaseExpired);
                 }
 
                 try
@@ -813,7 +838,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         }
                     }
 
-                    return new DeliverySettlement(SettlementKind.Abandoned);
+                    return new DeliverySettlement(SettlementKind.LeaseExpired);
                 }
                 catch (OperationCanceledException)
                 {

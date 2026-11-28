@@ -32,7 +32,7 @@ public static class ServiceBrokerServiceExtensions
         var tempOptions = new SqlServerTransportOptions();
         configure(tempOptions);
 
-        int maxGrpcMessageSize = tempOptions.MaxMessageSizeBytes + (256 * 1024);
+        int maxGrpcMessageSize = Math.Max(tempOptions.MaxMessageSizeBytes, tempOptions.MaxBatchPayloadBytes) + (256 * 1024);
         services.AddGrpc(grpc =>
         {
             grpc.MaxReceiveMessageSize = maxGrpcMessageSize;

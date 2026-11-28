@@ -288,9 +288,30 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
     {
         try
         {
-            DeliverySettlementRequest settlement = await _dispatcher
-                .DispatchAsync(session.Endpoint, delivery, abortExecutionToken)
-                .ConfigureAwait(false);
+            DeliverySettlementRequest settlement;
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
+            Task? heartbeatTask = StartDeliveryHeartbeatLoopIfEnabled(stream, delivery, heartbeatCts.Token);
+            try
+            {
+                settlement = await _dispatcher
+                    .DispatchAsync(session.Endpoint, delivery, abortExecutionToken)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                await heartbeatCts.CancelAsync().ConfigureAwait(false);
+                if (heartbeatTask is not null)
+                {
+                    try
+                    {
+                        await heartbeatTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected once consumer finishes.
+                    }
+                }
+            }
 
             await stream.SendSettlementAsync(settlement, abortExecutionToken).ConfigureAwait(false);
 
@@ -307,6 +328,57 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LogDeliveryProcessingError(_logger, session.Endpoint.EndpointName, delivery.DeliveryId, ex);
+        }
+    }
+
+    private Task? StartDeliveryHeartbeatLoopIfEnabled(
+        IBrokerConsumeStream stream,
+        ReceivedClientDelivery delivery,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan configured = _config.Options.DeliveryLeaseHeartbeatInterval;
+        if (configured == Timeout.InfiniteTimeSpan || configured <= TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        // Auto-clamp heartbeat cadence to 1/3 of server's granted lease if the server lease is shorter than 2 * configured
+        TimeSpan effectiveInterval = configured;
+        TimeSpan leaseDuration = delivery.BrokerInfo.LeaseExpiresAt - _timeProvider.GetUtcNow();
+        if (leaseDuration > TimeSpan.Zero && leaseDuration < configured * 2)
+        {
+            TimeSpan clamped = TimeSpan.FromMilliseconds(Math.Max(100, leaseDuration.TotalMilliseconds / 3.0));
+            if (clamped < effectiveInterval)
+            {
+                effectiveInterval = clamped;
+            }
+        }
+
+        return RunDeliveryHeartbeatLoopAsync(stream, delivery.DeliveryId, effectiveInterval, cancellationToken);
+    }
+
+    private async Task RunDeliveryHeartbeatLoopAsync(
+        IBrokerConsumeStream stream,
+        string deliveryId,
+        TimeSpan interval,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(interval, _timeProvider, cancellationToken).ConfigureAwait(false);
+                await stream.SendHeartbeatAsync(deliveryId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal completion once consumer settles.
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Stream dropped; supervisor loop handles reconnect and Service rolls back unsettled SQL tx.
+            _ = ex;
         }
     }
 

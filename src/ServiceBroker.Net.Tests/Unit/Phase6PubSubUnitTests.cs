@@ -224,11 +224,18 @@ public sealed class Phase6PubSubUnitTests
 
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
         {
             Published.Add(message);
             return Task.FromResult(1);
+        }
+
+        public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+        {
+            Published.AddRange(messages);
+            return Task.CompletedTask;
         }
 
         public Task<BrokerRequestTransportResponse> RequestAsync(

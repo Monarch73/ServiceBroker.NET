@@ -77,7 +77,9 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
 {
     Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
     Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
+    Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken);
     Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
+    Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken);
     Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,
@@ -101,7 +103,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         ArgumentNullException.ThrowIfNull(options);
         _options = options;
 
-        int maxGrpcSize = options.MaxMessageSizeBytes + (256 * 1024);
+        int maxGrpcSize = Math.Max(options.MaxMessageSizeBytes, options.MaxBatchPayloadBytes) + (256 * 1024);
         var channelOptions = new GrpcChannelOptions
         {
             MaxReceiveMessageSize = maxGrpcSize,
@@ -164,6 +166,29 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         }
     }
 
+    public async Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+    {
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        var request = new SendBatchRequest();
+        foreach (OutgoingTransportMessage msg in messages)
+        {
+            request.Messages.Add(ToProtoOutgoing(msg));
+        }
+
+        try
+        {
+            await _client.SendBatchAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, $"Failed to send batch of {messages.Count} message(s).");
+        }
+    }
+
     public async Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
     {
         var request = new PublishRequest
@@ -179,6 +204,29 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         catch (RpcException ex)
         {
             throw TranslateRpcException(ex, "Failed to publish event to ServiceBroker.Net.Service.");
+        }
+    }
+
+    public async Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+    {
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        var request = new PublishBatchRequest();
+        foreach (OutgoingTransportMessage msg in messages)
+        {
+            request.Messages.Add(ToProtoOutgoing(msg));
+        }
+
+        try
+        {
+            await _client.PublishBatchAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, $"Failed to publish batch of {messages.Count} event(s).");
         }
     }
 

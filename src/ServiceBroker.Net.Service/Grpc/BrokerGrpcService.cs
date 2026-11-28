@@ -115,8 +115,38 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         }
     }
 
-    public override Task<SendBatchResponse> SendBatch(SendBatchRequest request, ServerCallContext context) =>
-        throw new RpcException(new Status(StatusCode.Unimplemented, "SendBatch is scheduled for Phase 8."));
+    public override async Task<SendBatchResponse> SendBatch(SendBatchRequest request, ServerCallContext context)
+    {
+        try
+        {
+            var items = new List<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)>(request.Messages.Count);
+            var response = new SendBatchResponse();
+
+            foreach (OutgoingMessage msg in request.Messages)
+            {
+                ReadOnlyMemory<byte> bytes = msg.EnvelopeJsonUtf8.Memory;
+                MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
+                string? partitionKey = string.IsNullOrEmpty(msg.PartitionKey) ? null : msg.PartitionKey;
+                items.Add((msg.EndpointName, bytes, partitionKey));
+                response.MessageIds.Add(envelope.MessageId.ToString("D"));
+            }
+
+            await _engine.SendBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            return response;
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageTooLargeException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageSerializationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+    }
 
     public override async Task<PublishResponse> Publish(PublishRequest request, ServerCallContext context)
     {
@@ -162,8 +192,39 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         }
     }
 
-    public override Task<PublishBatchResponse> PublishBatch(PublishBatchRequest request, ServerCallContext context) =>
-        throw new RpcException(new Status(StatusCode.Unimplemented, "PublishBatch is scheduled for Phase 8."));
+    public override async Task<PublishBatchResponse> PublishBatch(PublishBatchRequest request, ServerCallContext context)
+    {
+        try
+        {
+            var items = new List<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)>(request.Messages.Count);
+            var response = new PublishBatchResponse();
+
+            foreach (OutgoingMessage msg in request.Messages)
+            {
+                ReadOnlyMemory<byte> bytes = msg.EnvelopeJsonUtf8.Memory;
+                MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
+                IReadOnlyList<string> messageTypes = msg.MessageTypes.Count > 0 ? msg.MessageTypes : envelope.MessageTypes;
+                string? partitionKey = string.IsNullOrEmpty(msg.PartitionKey) ? null : msg.PartitionKey;
+                items.Add((messageTypes, bytes, partitionKey));
+                response.MessageIds.Add(envelope.MessageId.ToString("D"));
+            }
+
+            await _engine.PublishBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            return response;
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageTooLargeException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageSerializationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+    }
 
     public override async Task<BrokerResponseMessage> Request(BrokerRequestMessage request, ServerCallContext context)
     {

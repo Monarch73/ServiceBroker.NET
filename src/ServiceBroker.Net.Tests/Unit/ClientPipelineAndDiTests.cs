@@ -381,10 +381,22 @@ public sealed class ClientPipelineAndDiTests
             return Task.CompletedTask;
         }
 
+        public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+        {
+            SentMessages.AddRange(messages);
+            return Task.CompletedTask;
+        }
+
         public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
         {
             PublishedMessages.Add(message);
             return Task.FromResult(1);
+        }
+
+        public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+        {
+            PublishedMessages.AddRange(messages);
+            return Task.CompletedTask;
         }
 
         public Task<BrokerRequestTransportResponse> RequestAsync(

@@ -41,6 +41,12 @@ public sealed class SqlServerTransportOptions
     /// <summary>Gets or sets the maximum allowed message size in bytes (default 4 MiB, <c>NFR-018</c>).</summary>
     public int MaxMessageSizeBytes { get; set; } = 4 * 1024 * 1024;
 
+    /// <summary>Gets or sets the maximum aggregate payload size for a single atomic batch RPC (default 16 MiB, <c>SPEC-05</c> §6.2).</summary>
+    public int MaxBatchPayloadBytes { get; set; } = 16 * 1024 * 1024;
+
+    /// <summary>Gets or sets the threshold after which a slow in-flight consumer triggers a structured warning (default 10 seconds, <c>SPEC-09</c> §4).</summary>
+    public TimeSpan SlowConsumerWarningThreshold { get; set; } = TimeSpan.FromSeconds(10);
+
     /// <summary>Gets or sets the number of independent pooled dialogs per target service (default 16, range 1..256, <c>ADR-003</c>, <c>ADR-004</c>).</summary>
     public int DialogPoolSize { get; set; } = 16;
 

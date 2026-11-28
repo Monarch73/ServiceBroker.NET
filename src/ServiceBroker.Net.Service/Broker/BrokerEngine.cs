@@ -307,6 +307,105 @@ public sealed class BrokerEngine : IDisposable
     }
 
     /// <summary>
+    /// Atomically sends a batch of serialized canonical JSON envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
+    /// Either every message in the batch commits together, or zero messages commit on failure.
+    /// </summary>
+    public async Task SendBatchAsync(
+        IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        EnforceBatchPayloadSize(messages.Sum(static m => (long)m.EnvelopeUtf8Bytes.Length));
+
+        await using SqlConnection connection = await _connectionFactory
+            .CreateOpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection
+            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+            .ConfigureAwait(false);
+
+        try
+        {
+            foreach ((string endpointName, ReadOnlyMemory<byte> body, string? partitionKey) in messages)
+            {
+                string targetServiceUri = ResolveTargetServiceUri(endpointName);
+                await SendOnTransactionAsync(connection, transaction, targetServiceUri, body, partitionKey, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // Already rolled back.
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Atomically publishes a batch of serialized canonical JSON event envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
+    /// Either every event in the batch commits together, or zero events commit on failure.
+    /// </summary>
+    public async Task PublishBatchAsync(
+        IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        EnforceBatchPayloadSize(messages.Sum(static m => (long)m.EnvelopeUtf8Bytes.Length));
+
+        await using SqlConnection connection = await _connectionFactory
+            .CreateOpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection
+            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+            .ConfigureAwait(false);
+
+        try
+        {
+            foreach ((IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> body, string? partitionKey) in messages)
+            {
+                await PublishOnTransactionAsync(connection, transaction, messageTypes, body, partitionKey, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // Already rolled back.
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Invalidates a closed or errored conversation handle from <see cref="DialogPoolManager"/> and <c>[sb].[DialogPool]</c>.
     /// </summary>
     public Task InvalidateDialogHandleAsync(
@@ -321,6 +420,15 @@ public sealed class BrokerEngine : IDisposable
         if (length > _options.MaxMessageSizeBytes)
         {
             throw new MessageTooLargeException(length, _options.MaxMessageSizeBytes);
+        }
+    }
+
+    private void EnforceBatchPayloadSize(long totalLength)
+    {
+        if (totalLength > _options.MaxBatchPayloadBytes)
+        {
+            int clamped = totalLength > int.MaxValue ? int.MaxValue : (int)totalLength;
+            throw new MessageTooLargeException(clamped, _options.MaxBatchPayloadBytes);
         }
     }
 

@@ -36,6 +36,9 @@ public sealed class ServiceBrokerClientOptions
     /// <summary>Gets or sets the maximum serialized message payload size in bytes (default 4 MiB, <c>NFR-018</c>).</summary>
     public int MaxMessageSizeBytes { get; set; } = ServiceBrokerClientDefaults.DefaultMaxMessageSizeBytes;
 
+    /// <summary>Gets or sets the maximum aggregate payload size in bytes for a single atomic batch RPC (default 16 MiB, <c>SPEC-05</c> §6.2).</summary>
+    public int MaxBatchPayloadBytes { get; set; } = 16 * 1024 * 1024;
+
     /// <summary>Gets or sets whether stack traces are attached to dead-letter fault metadata (default <see langword="false"/>).</summary>
     public bool IncludeStackTraceInDeadLetters { get; set; }
 

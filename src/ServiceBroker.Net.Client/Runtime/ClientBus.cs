@@ -54,8 +54,58 @@ internal sealed class ClientBus : IBus
         return PublishInternalAsync(message, configure, cancellationToken);
     }
 
-    public Task PublishBatchAsync<TMessage>(IEnumerable<TMessage> messages, Action<PublishContext<TMessage>>? configureEach = null, CancellationToken cancellationToken = default) where TMessage : class =>
-        throw new NotSupportedException("PublishBatchAsync is scheduled for Phase 8.");
+    public async Task PublishBatchAsync<TMessage>(
+        IEnumerable<TMessage> messages,
+        Action<PublishContext<TMessage>>? configureEach = null,
+        CancellationToken cancellationToken = default) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+
+        var outgoing = new List<OutgoingTransportMessage>();
+        long totalBytes = 0;
+
+        await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+        foreach (TMessage message in messages)
+        {
+            ArgumentNullException.ThrowIfNull(message);
+            var publishContext = new PublishContext<TMessage>(message);
+            configureEach?.Invoke(publishContext);
+
+            await FilterPipelineExecutor.ExecutePublishFiltersAsync(
+                scope.ServiceProvider,
+                _config.GlobalPublishFilterTypes,
+                publishContext,
+                (ctx, _) =>
+                {
+                    MessageEnvelope envelope = EnvelopeFactory.Create(
+                        message,
+                        _registry,
+                        _serializer,
+                        _config.Options.ApplicationName,
+                        destinationService: null,
+                        ctx,
+                        _timeProvider);
+
+                    ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                    totalBytes += bytes.Length;
+                    if (totalBytes > _config.Options.MaxBatchPayloadBytes)
+                    {
+                        throw new MessageTooLargeException(
+                            totalBytes > int.MaxValue ? int.MaxValue : (int)totalBytes,
+                            _config.Options.MaxBatchPayloadBytes);
+                    }
+
+                    outgoing.Add(new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes));
+                    return Task.CompletedTask;
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (outgoing.Count > 0)
+        {
+            await _transport.PublishBatchAsync(outgoing, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(string? destinationEndpoint = null, TimeSpan? timeout = null) where TRequest : class =>
         new ClientRequestClient<TRequest>(
@@ -121,8 +171,58 @@ internal sealed class ClientBus : IBus
             return SendInternalAsync(message, configure, cancellationToken);
         }
 
-        public Task SendBatchAsync<TMessage>(IEnumerable<TMessage> messages, Action<SendContext<TMessage>>? configureEach = null, CancellationToken cancellationToken = default) where TMessage : class =>
-            throw new NotSupportedException("SendBatchAsync is scheduled for Phase 8.");
+        public async Task SendBatchAsync<TMessage>(
+            IEnumerable<TMessage> messages,
+            Action<SendContext<TMessage>>? configureEach = null,
+            CancellationToken cancellationToken = default) where TMessage : class
+        {
+            ArgumentNullException.ThrowIfNull(messages);
+
+            var outgoing = new List<OutgoingTransportMessage>();
+            long totalBytes = 0;
+
+            await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+            foreach (TMessage message in messages)
+            {
+                ArgumentNullException.ThrowIfNull(message);
+                var sendContext = new SendContext<TMessage>(message);
+                configureEach?.Invoke(sendContext);
+
+                await FilterPipelineExecutor.ExecuteSendFiltersAsync(
+                    scope.ServiceProvider,
+                    config.GlobalSendFilterTypes,
+                    sendContext,
+                    (ctx, _) =>
+                    {
+                        MessageEnvelope envelope = EnvelopeFactory.Create(
+                            message,
+                            registry,
+                            serializer,
+                            config.Options.ApplicationName,
+                            destinationService: null,
+                            ctx,
+                            timeProvider);
+
+                        ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
+                        totalBytes += bytes.Length;
+                        if (totalBytes > config.Options.MaxBatchPayloadBytes)
+                        {
+                            throw new MessageTooLargeException(
+                                totalBytes > int.MaxValue ? int.MaxValue : (int)totalBytes,
+                                config.Options.MaxBatchPayloadBytes);
+                        }
+
+                        outgoing.Add(new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes));
+                        return Task.CompletedTask;
+                    },
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (outgoing.Count > 0)
+            {
+                await transport.SendBatchAsync(outgoing, cancellationToken).ConfigureAwait(false);
+            }
+        }
 
         private async Task SendInternalAsync<TMessage>(
             TMessage message,
