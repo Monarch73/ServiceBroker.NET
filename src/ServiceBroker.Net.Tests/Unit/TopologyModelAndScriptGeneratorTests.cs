@@ -1,0 +1,122 @@
+using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Topology;
+
+namespace ServiceBroker.Net.Tests.Unit;
+
+/// <summary>
+/// Verifies <see cref="TopologyModel"/> and <see cref="TopologyScriptGenerator"/> determinism,
+/// identifier safety (<c>NFR-010</c>), zero-activation compliance (<c>ADR-010</c>), and offline script hygiene (<c>NFR-020</c>).
+/// </summary>
+[TestClass]
+[TestCategory(TestCategories.Unit)]
+public sealed class TopologyModelAndScriptGeneratorTests
+{
+    [TestMethod]
+    public void BuildProducesCanonicalObjectNamesAndSortedEndpoints()
+    {
+        var options = new TopologyOptions
+        {
+            SchemaName = "sb",
+            ServicePrefix = "//servicebroker.net",
+            BrokerServiceName = "broker",
+            ReplyEndpointName = "pod-0",
+        };
+        options.Endpoints.Add(new EndpointTopologyDefinition("order-billing", EnableNativePoisonMessageHandling: false));
+        options.Endpoints.Add(new EndpointTopologyDefinition("analytics"));
+
+        TopologyModel model = TopologyModel.Build(options);
+
+        Assert.AreEqual("sb", model.SchemaName);
+        Assert.AreEqual("//servicebroker.net/v1/messages/envelope", model.EnvelopeMessageTypeUri);
+        Assert.AreEqual("//servicebroker.net/v1/messages/dlq", model.DlqMessageTypeUri);
+        Assert.AreEqual("//servicebroker.net/v1/messages/control", model.ControlMessageTypeUri);
+        Assert.AreEqual("//servicebroker.net/v1/contracts/messaging", model.MessagingContractUri);
+        Assert.AreEqual("//servicebroker.net/v1/contracts/dlq", model.DlqContractUri);
+        Assert.AreEqual("//servicebroker.net/v1/contracts/retry", model.RetryContractUri);
+        Assert.AreEqual("q_broker_bus", model.BusInitiatorQueueName);
+        Assert.AreEqual("//servicebroker.net/services/broker/bus", model.BusInitiatorServiceUri);
+        Assert.AreEqual("q_retry", model.RetryQueueName);
+        Assert.AreEqual("//servicebroker.net/services/system/retry", model.RetryServiceUri);
+        Assert.AreEqual("q_reply_pod_0", model.StaticReplyQueueName);
+        Assert.AreEqual("//servicebroker.net/services/broker/reply/pod-0", model.StaticReplyServiceUri);
+
+        Assert.AreEqual(3, model.MessageTypes.Count);
+        Assert.AreEqual(3, model.Contracts.Count);
+        Assert.AreEqual(4, model.MetadataTables.Count);
+        Assert.AreEqual(2, model.Endpoints.Count);
+
+        // Sorted deterministically: analytics before order-billing
+        Assert.AreEqual("analytics", model.Endpoints[0].EndpointName);
+        Assert.AreEqual("q_analytics", model.Endpoints[0].QueueName);
+        Assert.AreEqual("q_analytics_dlq", model.Endpoints[0].DeadLetterQueueName);
+        Assert.AreEqual("order-billing", model.Endpoints[1].EndpointName);
+        Assert.AreEqual("q_order_billing", model.Endpoints[1].QueueName);
+        Assert.IsFalse(model.Endpoints[1].EnableNativePoisonMessageHandling);
+
+        // Queues: bus + retry + static reply + 2 * (primary + dlq) = 7
+        Assert.AreEqual(7, model.Queues.Count);
+        Assert.AreEqual(7, model.Services.Count);
+    }
+
+    [TestMethod]
+    public void BuildRejectsDuplicateOrCollidingEndpointNames()
+    {
+        var duplicateOptions = new TopologyOptions();
+        duplicateOptions.Endpoints.Add(new EndpointTopologyDefinition("orders"));
+        duplicateOptions.Endpoints.Add(new EndpointTopologyDefinition("orders"));
+
+        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() => TopologyModel.Build(duplicateOptions));
+
+        var collidingOptions = new TopologyOptions();
+        collidingOptions.Endpoints.Add(new EndpointTopologyDefinition("order-a"));
+        collidingOptions.Endpoints.Add(new EndpointTopologyDefinition("order_a"));
+
+        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() => TopologyModel.Build(collidingOptions));
+    }
+
+    [TestMethod]
+    public void GenerateProvisioningScriptIsDeterministicCredentialFreeAndHasNoActivation()
+    {
+        var options = new TopologyOptions { ReplyEndpointName = "svc-0" };
+        options.Endpoints.Add(new EndpointTopologyDefinition("orders"));
+        options.Endpoints.Add(new EndpointTopologyDefinition("billing", EnableNativePoisonMessageHandling: false));
+        TopologyModel model = TopologyModel.Build(options);
+
+        string script1 = TopologyScriptGenerator.GenerateProvisioningScript(model);
+        string script2 = TopologyScriptGenerator.GenerateProvisioningScript(model);
+
+        Assert.AreEqual(script1, script2);
+        Assert.IsFalse(script1.Contains("ACTIVATION", StringComparison.OrdinalIgnoreCase), "Queues MUST NOT configure SQL internal activation (ADR-010).");
+        Assert.IsFalse(script1.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase), "Provisioning scripts MUST NOT contain WITH CLEANUP (ADR-003).");
+        Assert.IsFalse(script1.Contains("Password=", StringComparison.OrdinalIgnoreCase), "Offline scripts MUST contain zero credentials (NFR-020).");
+        StringAssert.Contains(script1, "RETENTION = OFF", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "POISON_MESSAGE_HANDLING (STATUS = ON)", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "POISON_MESSAGE_HANDLING (STATUS = OFF)", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_orders]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_orders_dlq]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_reply_svc_0]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE SERVICE [//servicebroker.net/services/orders]", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void GenerateLeastPrivilegeGrantScriptContainsZeroDdlGrantsAndRespectsDlqOption()
+    {
+        var options = new TopologyOptions();
+        options.Endpoints.Add(new EndpointTopologyDefinition("orders"));
+        TopologyModel model = TopologyModel.Build(options);
+
+        string grantsWithDlq = TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, "sb_service_runtime", includeDlqReceiveGrant: true);
+        string grantsWithoutDlq = TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, "sb_service_runtime", includeDlqReceiveGrant: false);
+
+        StringAssert.Contains(grantsWithDlq, "GRANT RECEIVE ON [sb].[q_orders_dlq] TO [sb_service_runtime];", StringComparison.Ordinal);
+        Assert.IsFalse(grantsWithoutDlq.Contains("GRANT RECEIVE ON [sb].[q_orders_dlq]", StringComparison.Ordinal));
+        StringAssert.Contains(grantsWithoutDlq, "GRANT RECEIVE ON [sb].[q_orders] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT SEND ON SERVICE::[//servicebroker.net/services/orders/dlq] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT VIEW DEFINITION ON SCHEMA::[sb] TO [sb_service_runtime];", StringComparison.Ordinal);
+        Assert.IsFalse(grantsWithDlq.Contains("CREATE QUEUE", StringComparison.OrdinalIgnoreCase));
+        Assert.IsFalse(grantsWithDlq.Contains("db_ddladmin", StringComparison.OrdinalIgnoreCase));
+
+        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
+            () => TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, "bad]; DROP TABLE x; --"));
+    }
+}
