@@ -94,15 +94,19 @@ namespace ServiceBroker.Net.Service.Health
                 // 4. Verify all active Service Broker queues in schema have is_receive_enabled = 1 (FR-039, FR-042, IT-REL-05)
                 List<string> disabledSqlQueues = await QueryDisabledQueuesAsync(connection, model.SchemaName, cancellationToken)
                     .ConfigureAwait(false);
-                if (disabledSqlQueues.Count > 0 || runtimeDisabled.Count > 0)
+                if (disabledSqlQueues.Count == 0 && runtimeDisabled.Count > 0)
                 {
-                    var allDisabled = new HashSet<string>(disabledSqlQueues, StringComparer.OrdinalIgnoreCase);
+                    // Live SQL Server catalog confirms all queues are re-enabled; reconcile stale worker flags
                     foreach (string ep in runtimeDisabled)
                     {
-                        allDisabled.Add(ep);
+                        _receiveCoordinator.ClearQueueDisabled(ep);
                     }
 
-                    string disabledList = string.Join(", ", allDisabled.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
+                    data.Remove("disabledQueues");
+                }
+                else if (disabledSqlQueues.Count > 0)
+                {
+                    string disabledList = string.Join(", ", disabledSqlQueues.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
                     data["disabledQueues"] = disabledList;
                     return HealthCheckResult.Unhealthy(
                         $"One or more Service Broker queues are disabled (is_receive_enabled = 0): {disabledList}.",

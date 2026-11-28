@@ -4,6 +4,7 @@ using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -15,19 +16,25 @@ namespace ServiceBroker.Net.Service;
 public static class ServiceBrokerServiceExtensions
 {
     /// <summary>
-    /// Registers the SQL Server Service Broker engine, gRPC broker server, and background cleaner services.
+    /// Registers the SQL Server Service Broker engine, gRPC broker server, management service, and background cleaner services.
     /// </summary>
     /// <param name="services">The target service collection.</param>
     /// <param name="configure">Configuration callback for <see cref="SqlServerTransportOptions"/>.</param>
+    /// <param name="configureManagement">Optional configuration callback for <see cref="ManagementOptions"/>.</param>
     /// <returns>The updated <see cref="IServiceCollection"/>.</returns>
     public static IServiceCollection AddServiceBrokerService(
         this IServiceCollection services,
-        Action<SqlServerTransportOptions> configure)
+        Action<SqlServerTransportOptions> configure,
+        Action<ManagementOptions>? configureManagement = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
 
         services.Configure(configure);
+        if (configureManagement is not null)
+        {
+            services.Configure(configureManagement);
+        }
 
         var tempOptions = new SqlServerTransportOptions();
         configure(tempOptions);
@@ -86,6 +93,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<EndpointReceiveCoordinator>();
         services.AddSingleton<ReplyEndpointManager>();
         services.AddSingleton<DelayedRetryWorker>();
+        services.AddSingleton<ServiceBrokerManagementService>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());

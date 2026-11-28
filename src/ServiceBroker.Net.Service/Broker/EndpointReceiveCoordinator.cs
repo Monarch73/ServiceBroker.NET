@@ -7,6 +7,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -36,6 +37,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _poisonThresholds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _disabledQueues = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConnectedClientStreamDto> _connectedStreams = new(StringComparer.Ordinal);
     private long _leaseExtensionCount;
     private long _leaseExpirationCount;
     private long _quarantinedPoisonCount;
@@ -110,6 +112,16 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     /// <summary>Returns a snapshot of endpoint names currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
     public IReadOnlyList<string> GetDisabledEndpoints() => [.. _disabledQueues.Keys];
 
+    /// <summary>Clears any stale runtime disabled-queue flag once SQL catalog confirms <c>is_receive_enabled = 1</c>.</summary>
+    public void ClearQueueDisabled(string endpointName) => _disabledQueues.TryRemove(endpointName, out _);
+
+    /// <summary>Returns a live snapshot of all currently connected gRPC <c>ConsumeStream</c> sessions (<c>FR-048</c>, <c>FR-049</c>).</summary>
+    public IReadOnlyList<ConnectedClientStreamDto> GetConnectedClients() =>
+        _connectedStreams.Values
+            .OrderBy(static c => c.EndpointName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static c => c.ConnectedAtUtc)
+            .ToArray();
+
     /// <summary>Records an endpoint's poison rollback quarantine threshold (<c>1..4</c>, strictly below SQL Server's 5-rollback limit).</summary>
     public void SetPoisonRollbackThreshold(string endpointName, int threshold)
     {
@@ -147,6 +159,16 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         int batchSize = Math.Clamp(init.ReceiveBatchSize <= 0 ? 1 : init.ReceiveBatchSize, 1, SqlServiceBrokerTransport.MaxReceiveBatchSize);
         int effectiveBatchSize = Math.Min(batchSize, initialCredits);
         int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _engine.Options.MaxTotalSqlReceiveWorkers));
+
+        string streamId = Guid.CreateVersion7().ToString("N");
+        _connectedStreams[streamId] = new ConnectedClientStreamDto(
+            StreamId: streamId,
+            ClientInstanceId: init.ClientInstanceId,
+            ApplicationName: init.ApplicationName,
+            EndpointName: endpoint.EndpointName,
+            InitialCredits: initialCredits,
+            ReceiveBatchSize: effectiveBatchSize,
+            ConnectedAtUtc: _timeProvider.GetUtcNow());
 
         Interlocked.Increment(ref _activeStreamCount);
         ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", +1);
@@ -309,6 +331,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 // Normal termination.
             }
 
+            _connectedStreams.TryRemove(streamId, out _);
             Interlocked.Decrement(ref _activeStreamCount);
             ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", -1);
             LogClientDisconnected(_logger, init.ClientInstanceId, endpoint.EndpointName);

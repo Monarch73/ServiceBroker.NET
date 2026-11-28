@@ -1,6 +1,7 @@
 using System.Data;
 using System.Transactions;
 using Microsoft.Data.SqlClient;
+using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -140,6 +141,82 @@ public sealed class SubscriptionRegistry : IDisposable
     /// Immediately invalidates the in-memory subscription cache so the next publish refreshes from <c>[sb].[Subscriptions]</c>.
     /// </summary>
     public void InvalidateCache() => _snapshot = null;
+
+    /// <summary>
+    /// Lists all durable rows currently stored in <c>[sb].[Subscriptions]</c> (<c>FR-049</c>).
+    /// </summary>
+    public async Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(
+        string schemaName,
+        CancellationToken cancellationToken = default)
+    {
+        string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, TopologyModel.SubscriptionsTableName);
+
+        var rows = new List<SubscriptionDto>();
+        await using SqlConnection conn = await _connectionFactory
+            .CreateOpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using var cmd = new SqlCommand(
+            $"""
+             SELECT [MessageType], [SubscriberService], [EndpointName], [RegisteredAtUtc], [LastSeenAtUtc]
+             FROM {tableName}
+             ORDER BY [MessageType] ASC, [EndpointName] ASC, [SubscriberService] ASC;
+             """,
+            conn);
+
+        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new SubscriptionDto(
+                MessageType: reader.GetString(0),
+                SubscriberService: reader.GetString(1),
+                EndpointName: reader.GetString(2),
+                RegisteredAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc)),
+                LastSeenAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc))));
+        }
+
+        return rows;
+    }
+
+    /// <summary>
+    /// Permanently removes a subscription row from <c>[sb].[Subscriptions]</c> and invalidates the local cache (<c>FR-049</c>).
+    /// </summary>
+    /// <returns><see langword="true"/> if a matching row was deleted; otherwise <see langword="false"/>.</returns>
+    public async Task<bool> DeleteSubscriptionAsync(
+        string schemaName,
+        string messageType,
+        string subscriberService,
+        CancellationToken cancellationToken = default)
+    {
+        string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
+        DefaultMessageTypeNameFormatter.ValidateUrn(messageType, requireCanonicalMessageFormat: false);
+        string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberService);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, TopologyModel.SubscriptionsTableName);
+
+        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
+        await using SqlConnection conn = await _connectionFactory
+            .CreateOpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using var cmd = new SqlCommand(
+            $"""
+             DELETE FROM {tableName}
+             WHERE [MessageType]       = @messageType
+               AND [SubscriberService] = @subscriberService;
+             """,
+            conn);
+        cmd.Parameters.Add(new SqlParameter("@messageType", SqlDbType.NVarChar, 256) { Value = messageType });
+        cmd.Parameters.Add(new SqlParameter("@subscriberService", SqlDbType.NVarChar, 256) { Value = validServiceUri });
+
+        int affected = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        suppress.Complete();
+
+        if (affected > 0)
+        {
+            InvalidateCache();
+        }
+
+        return affected > 0;
+    }
 
     /// <summary>
     /// Pure helper resolving and deduplicating subscriber service URIs across a polymorphic <paramref name="messageTypes"/> list.

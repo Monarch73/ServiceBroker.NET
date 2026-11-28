@@ -40,7 +40,19 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await _engine.InitializeAsync(stoppingToken).ConfigureAwait(false);
+        try
+        {
+            await _engine.InitializeAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (SqlException) when (stoppingToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         TopologyModel model = _engine.CurrentModel;
         int waitTimeoutMs = Math.Clamp((int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds, 500, 10_000);
         int outageAttempt = 0;

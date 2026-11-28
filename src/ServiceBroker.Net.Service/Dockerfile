@@ -21,8 +21,9 @@ RUN dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.cspro
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 
-# HTTP control plane (Monitoring WebUI, Management REST/OpenAPI, /health/*) and gRPC HTTP/2 data plane
-ENV ASPNETCORE_URLS="http://+:5000"
+# Separate HTTP control plane (:5000 WebUI, Management REST/OpenAPI, /health/*) and gRPC HTTP/2 data plane (:5001) (NFR-021)
+ENV ServiceBroker__HttpPort="5000" \
+    ServiceBroker__GrpcPort="5001"
 EXPOSE 5000
 EXPOSE 5001
 
