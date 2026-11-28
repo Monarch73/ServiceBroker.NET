@@ -1,0 +1,190 @@
+# ServiceBroker.Net.Client
+
+Zero-SQL **gRPC HTTP/2 Client SDK** for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET)—a `.NET 11` MassTransit-inspired durable messaging broker powered natively by **Microsoft SQL Server Service Broker**.
+
+Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Server credentials**, **zero `Microsoft.Data.SqlClient` dependencies**, and communicate exclusively over HTTP/2 gRPC with a running [`ServiceBroker.Net.Service`](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) container.
+
+## Key Features
+
+- **Zero SQL Credentials in Apps:** Only `ServiceBroker.Net.Service` talks to SQL Server; clients connect over gRPC (port `5001`).
+- **Familiar Ergonomics:** `IBus`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with scoped DI lifetimes.
+- **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
+- **Atomic Consume-and-Forward:** `context.SendAsync` / `context.PublishAsync` called inside a consumer commit atomically in the exact same SQL `RECEIVE` transaction on `ACK`—and discard cleanly on retry or failure.
+- **Four-Tier Reliability:** Fast in-process immediate retries (`UseImmediateRetry`), durable SQL `DialogTimer` delayed redelivery (`UseDelayedRedelivery`), automatic poison-message quarantine, and native Dead-Letter Queues (DLQs).
+- **Observability & Health Built In:** W3C OpenTelemetry trace propagation (`ServiceBroker.Net`), `System.Diagnostics.Metrics` counters/histograms, and ASP.NET Core `AddServiceBrokerClientHealthCheck()`.
+
+## Installation
+
+```bash
+dotnet add package ServiceBroker.Net.Client
+```
+
+> `ServiceBroker.Net.Abstractions` is automatically installed as a transitive dependency. For shared DTO/contract-only projects (e.g., `MyCompany.Contracts.csproj`), install **`ServiceBroker.Net.Abstractions`** directly so contract libraries remain free of gRPC/Protobuf dependencies.
+
+### Prerequisites
+
+- **`.NET 11`** (`net11.0`)
+- A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2019 / 2022 / 2025 or Azure SQL Managed Instance.
+
+## Quickstart
+
+### 1. Define Message Contracts
+
+Annotate message contracts with a stable URN via `[MessageType]` (no CLR assembly-qualified names are sent on the wire):
+
+```csharp
+using ServiceBroker.Net;
+
+namespace MyCompany.Orders.Contracts;
+
+[MessageType("urn:message:orders:submit-order:v1")]
+public sealed record SubmitOrder(string OrderId, string CustomerId, decimal TotalAmount);
+
+[MessageType("urn:message:orders:order-submitted:v1")]
+public sealed record OrderSubmitted(string OrderId, decimal TotalAmount, DateTimeOffset SubmittedAt);
+
+[MessageType("urn:message:orders:get-order-status:v1")]
+public sealed record GetOrderStatus(string OrderId);
+
+[MessageType("urn:message:orders:order-status-reply:v1")]
+public sealed record OrderStatusReply(string OrderId, string Status);
+```
+
+### 2. Publisher / Sender (ASP.NET Core API or Producer)
+
+Register the client in `Program.cs` and inject `ISendEndpointProvider`, `IPublishEndpoint`, or `IBus`:
+
+```csharp
+using ServiceBroker.Net;
+using ServiceBroker.Net.Client;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri(
+            builder.Configuration["ServiceBroker:GrpcAddress"] ?? "http://localhost:5001");
+        opt.ApplicationName = "checkout-api";
+    });
+});
+
+builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
+
+var app = builder.Build();
+
+// Point-to-point command with strict per-order FIFO ordering
+app.MapPost("/orders", async (SubmitOrder cmd, ISendEndpointProvider endpoints, CancellationToken ct) =>
+{
+    ISendEndpoint ordersQueue = await endpoints.GetSendEndpointAsync("orders", ct);
+    await ordersQueue.SendAsync(
+        cmd,
+        ctx =>
+        {
+            ctx.PartitionKey = cmd.OrderId;
+            ctx.TimeToLive = TimeSpan.FromMinutes(30);
+        },
+        ct);
+
+    return Results.Accepted($"/orders/{cmd.OrderId}");
+});
+
+// Atomic multi-message batch (single SQL transaction)
+app.MapPost("/orders/batch", async (IReadOnlyList<SubmitOrder> commands, ISendEndpointProvider endpoints, CancellationToken ct) =>
+{
+    ISendEndpoint ordersQueue = await endpoints.GetSendEndpointAsync("orders", ct);
+    await ordersQueue.SendBatchAsync(commands, ctx => ctx.PartitionKey = ctx.Message.OrderId, ct);
+    return Results.Accepted();
+});
+
+// Pub/Sub event broadcast to all subscribed endpoints
+app.MapPost("/orders/{orderId}/notify", async (string orderId, IPublishEndpoint publisher, CancellationToken ct) =>
+{
+    await publisher.PublishAsync(new OrderSubmitted(orderId, 149.95m, DateTimeOffset.UtcNow), ct);
+    return Results.Ok();
+});
+
+// Asynchronous Request / Response
+app.MapGet("/orders/{orderId}/status", async (string orderId, IBus bus, CancellationToken ct) =>
+{
+    IRequestClient<GetOrderStatus> client = bus.CreateRequestClient<GetOrderStatus>("orders", TimeSpan.FromSeconds(10));
+    Response<OrderStatusReply> reply = await client.GetResponseAsync<OrderStatusReply>(new GetOrderStatus(orderId), ct);
+    return Results.Ok(reply.Message);
+});
+
+app.Run();
+```
+
+### 3. Consumer Worker
+
+Implement `IConsumer<TMessage>` (each delivery runs inside a fresh DI `AsyncServiceScope`):
+
+```csharp
+using ServiceBroker.Net;
+
+public sealed class OrderCommandConsumer(ILogger<OrderCommandConsumer> logger)
+    : IConsumer<SubmitOrder>, IConsumer<GetOrderStatus>
+{
+    public async Task ConsumeAsync(ConsumeContext<SubmitOrder> context, CancellationToken cancellationToken = default)
+    {
+        SubmitOrder order = context.Message;
+        logger.LogInformation("Processing order {OrderId} (CorrelationId={CorrelationId})", order.OrderId, context.CorrelationId);
+
+        // Atomic Consume-and-Forward: commits in the same SQL transaction as the incoming RECEIVE
+        await context.PublishAsync(
+            new OrderSubmitted(order.OrderId, order.TotalAmount, DateTimeOffset.UtcNow),
+            cancellationToken);
+    }
+
+    public Task ConsumeAsync(ConsumeContext<GetOrderStatus> context, CancellationToken cancellationToken = default) =>
+        context.RespondAsync(new OrderStatusReply(context.Message.OrderId, "Processing"), cancellationToken);
+}
+```
+
+Register receive endpoints, concurrency, and retry policies in your worker host:
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using ServiceBroker.Net.Client;
+
+var builder = Host.CreateApplicationBuilder(args);
+
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri(
+            builder.Configuration["ServiceBroker:GrpcAddress"] ?? "http://localhost:5001");
+        opt.ApplicationName = "orders-worker";
+    });
+
+    cfg.ReceiveEndpoint("orders", ep =>
+    {
+        ep.ConcurrencyLimit = 8; // Concurrent credit-gated gRPC deliveries
+        ep.ReceiveBatchSize = 1; // Increase (e.g., 10) for ultra-high throughput fast handlers
+        ep.ConfigureConsumer<OrderCommandConsumer>();
+
+        // Tier 1: Fast in-process retries (no SQL rollback; buffered sends reset per attempt)
+        ep.UseImmediateRetry(r => r
+            .Exponential(retryLimit: 3, minInterval: TimeSpan.FromMilliseconds(100), maxInterval: TimeSpan.FromSeconds(2))
+            .Ignore<ValidationException>());
+
+        // Tier 2: Durable SQL DialogTimer delayed redelivery
+        ep.UseDelayedRedelivery(r => r
+            .Intervals(TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)));
+    });
+});
+
+builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
+
+var host = builder.Build();
+await host.RunAsync();
+```
+
+## Documentation & Resources
+
+- **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
+- **Technical Specification & ADRs:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)
+- **DBA & Operations Runbook:** [docs/operations-runbook.md](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/operations-runbook.md)
+- **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)
