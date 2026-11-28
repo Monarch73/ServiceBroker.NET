@@ -59,6 +59,12 @@ public sealed class SqlServerTransportOptions
     /// <summary>Gets or sets the maximum backoff delay when recovering from transient SQL outages (default 30 seconds, <c>FR-024</c>).</summary>
     public TimeSpan SqlReconnectMaxDelay { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>Gets or sets the in-memory subscription cache TTL across <c>Service</c> replicas (default 30 seconds, <c>FR-026</c>, <c>ADR-007</c>).</summary>
+    public TimeSpan SubscriptionCacheTtl { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Gets or sets the maximum number of conversation handles per native SQL multicast <c>SEND</c> chunk (default 64, range 1..256, <c>FR-027</c>, <c>ADR-007</c>).</summary>
+    public int MaxMulticastBatchSize { get; set; } = 64;
+
     /// <summary>Gets the pre-configured receive endpoints.</summary>
     public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
 

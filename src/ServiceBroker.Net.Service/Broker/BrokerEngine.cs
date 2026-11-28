@@ -19,6 +19,8 @@ public sealed class BrokerEngine : IDisposable
     private readonly IServiceBrokerTransport _transport;
     private readonly TopologyProvisioner _provisioner;
     private readonly DialogPoolManager _dialogPool;
+    private readonly SubscriptionRegistry _subscriptionRegistry;
+    private readonly MulticastPublishEndpoint _multicastPublish;
     private readonly SqlServerTransportOptions _options;
     private readonly SemaphoreSlim _topologyGate = new(1, 1);
     private readonly ConcurrentDictionary<string, EndpointTopologyDefinition> _registeredEndpoints = new(StringComparer.OrdinalIgnoreCase);
@@ -34,6 +36,8 @@ public sealed class BrokerEngine : IDisposable
         IServiceBrokerTransport transport,
         TopologyProvisioner provisioner,
         DialogPoolManager dialogPool,
+        SubscriptionRegistry subscriptionRegistry,
+        MulticastPublishEndpoint multicastPublish,
         IOptions<SqlServerTransportOptions> options,
         ILogger<BrokerEngine>? logger = null)
     {
@@ -41,12 +45,16 @@ public sealed class BrokerEngine : IDisposable
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(provisioner);
         ArgumentNullException.ThrowIfNull(dialogPool);
+        ArgumentNullException.ThrowIfNull(subscriptionRegistry);
+        ArgumentNullException.ThrowIfNull(multicastPublish);
         ArgumentNullException.ThrowIfNull(options);
 
         _connectionFactory = connectionFactory;
         _transport = transport;
         _provisioner = provisioner;
         _dialogPool = dialogPool;
+        _subscriptionRegistry = subscriptionRegistry;
+        _multicastPublish = multicastPublish;
         _options = options.Value;
         _logger = logger;
 
@@ -76,6 +84,12 @@ public sealed class BrokerEngine : IDisposable
 
     /// <summary>Gets the persistent pooled dialog manager.</summary>
     public DialogPoolManager DialogPool => _dialogPool;
+
+    /// <summary>Gets the durable Publish/Subscribe registry.</summary>
+    public SubscriptionRegistry Subscriptions => _subscriptionRegistry;
+
+    /// <summary>Gets the native SQL multicast publish engine.</summary>
+    public MulticastPublishEndpoint MulticastPublish => _multicastPublish;
 
     /// <summary>
     /// Ensures connection pool guardrails, startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.
@@ -230,6 +244,66 @@ public sealed class BrokerEngine : IDisposable
 
             replacement.IncrementMessageCount();
         }
+    }
+
+    /// <summary>
+    /// Publishes a serialized canonical JSON event envelope to all subscribed endpoints using native SQL multicast <c>SEND</c>
+    /// inside a committed SQL transaction (<c>FR-025</c>, <c>FR-027</c>, <c>FR-028</c>).
+    /// </summary>
+    /// <returns>The number of unique subscriber endpoints delivered to.</returns>
+    public async Task<int> PublishAsync(
+        IReadOnlyList<string> messageTypes,
+        ReadOnlyMemory<byte> envelopeUtf8Bytes,
+        string? partitionKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(messageTypes);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        EnforcePayloadSize(envelopeUtf8Bytes.Length);
+
+        await using SqlConnection connection = await _connectionFactory
+            .CreateOpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection
+            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+            .ConfigureAwait(false);
+
+        int count = await PublishOnTransactionAsync(
+            connection,
+            transaction,
+            messageTypes,
+            envelopeUtf8Bytes,
+            partitionKey,
+            cancellationToken).ConfigureAwait(false);
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return count;
+    }
+
+    /// <summary>
+    /// Executes a native SQL Service Broker multicast <c>SEND</c> on an already-open caller/receive <see cref="SqlTransaction"/>.
+    /// </summary>
+    public Task<int> PublishOnTransactionAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        IReadOnlyList<string> messageTypes,
+        ReadOnlyMemory<byte> envelopeUtf8Bytes,
+        string? partitionKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(messageTypes);
+        EnforcePayloadSize(envelopeUtf8Bytes.Length);
+
+        return _multicastPublish.PublishOnTransactionAsync(
+            _currentModel,
+            connection,
+            transaction,
+            messageTypes,
+            envelopeUtf8Bytes,
+            partitionKey,
+            cancellationToken);
     }
 
     /// <summary>

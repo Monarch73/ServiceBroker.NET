@@ -46,6 +46,17 @@ public static partial class ConnectionPoolGuard
             throw new ServiceBrokerConfigurationException("MaxTotalSqlReceiveWorkers must be at least 1.");
         }
 
+        if (options.SubscriptionCacheTtl < TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException("SubscriptionCacheTtl cannot be negative.");
+        }
+
+        if (options.MaxMulticastBatchSize is < 1 or > 256)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"MaxMulticastBatchSize must be between 1 and 256 (configured: {options.MaxMulticastBatchSize}).");
+        }
+
         if (string.IsNullOrWhiteSpace(options.ConnectionString))
         {
             return;

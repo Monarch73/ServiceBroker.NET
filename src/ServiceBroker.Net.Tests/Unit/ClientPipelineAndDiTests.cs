@@ -370,6 +370,7 @@ public sealed class ClientPipelineAndDiTests
     private sealed class FakeBrokerGrpcTransport : IBrokerGrpcTransport
     {
         public List<OutgoingTransportMessage> SentMessages { get; } = [];
+        public List<OutgoingTransportMessage> PublishedMessages { get; } = [];
 
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
@@ -378,6 +379,12 @@ public sealed class ClientPipelineAndDiTests
         {
             SentMessages.Add(message);
             return Task.CompletedTask;
+        }
+
+        public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
+        {
+            PublishedMessages.Add(message);
+            return Task.FromResult(1);
         }
 
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>

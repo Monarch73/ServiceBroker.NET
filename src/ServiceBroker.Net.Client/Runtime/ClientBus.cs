@@ -74,7 +74,22 @@ internal sealed class ClientBus : IBus
             scope.ServiceProvider,
             _config.GlobalPublishFilterTypes,
             publishContext,
-            (_, _) => throw new NotSupportedException("PublishAsync transport execution is scheduled for Phase 6 (Pub/Sub & Multicast SEND)."),
+            async (ctx, ct) =>
+            {
+                MessageEnvelope envelope = EnvelopeFactory.Create(
+                    message,
+                    _registry,
+                    _serializer,
+                    _config.Options.ApplicationName,
+                    destinationService: null,
+                    ctx,
+                    _timeProvider);
+
+                ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                await _transport.PublishAsync(
+                    new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes),
+                    ct).ConfigureAwait(false);
+            },
             cancellationToken).ConfigureAwait(false);
     }
 

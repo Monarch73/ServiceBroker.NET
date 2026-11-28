@@ -34,10 +34,20 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     {
         try
         {
-            await _engine.RegisterEndpointAsync(
+            Topology.EndpointTopologyModel endpoint = await _engine.RegisterEndpointAsync(
                 request.EndpointName,
                 request.EnableNativePoisonHandling,
                 context.CancellationToken).ConfigureAwait(false);
+
+            if (request.SubscribedMessageTypes.Count > 0)
+            {
+                await _engine.Subscriptions.UpsertSubscriptionsAsync(
+                    _engine.CurrentModel.SchemaName,
+                    endpoint.ServiceUri,
+                    endpoint.EndpointName,
+                    request.SubscribedMessageTypes,
+                    context.CancellationToken).ConfigureAwait(false);
+            }
 
             return new RegisterEndpointResponse
             {
@@ -104,8 +114,49 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     public override Task<SendBatchResponse> SendBatch(SendBatchRequest request, ServerCallContext context) =>
         throw new RpcException(new Status(StatusCode.Unimplemented, "SendBatch is scheduled for Phase 8."));
 
-    public override Task<PublishResponse> Publish(PublishRequest request, ServerCallContext context) =>
-        throw new RpcException(new Status(StatusCode.Unimplemented, "Publish is scheduled for Phase 6."));
+    public override async Task<PublishResponse> Publish(PublishRequest request, ServerCallContext context)
+    {
+        if (request.Message is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "PublishRequest.Message is required."));
+        }
+
+        try
+        {
+            ReadOnlyMemory<byte> bytes = request.Message.EnvelopeJsonUtf8.Memory;
+            MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
+            IReadOnlyList<string> messageTypes = request.Message.MessageTypes.Count > 0
+                ? request.Message.MessageTypes
+                : envelope.MessageTypes;
+            string? partitionKey = string.IsNullOrEmpty(request.Message.PartitionKey)
+                ? null
+                : request.Message.PartitionKey;
+
+            int subscriberCount = await _engine.PublishAsync(
+                messageTypes,
+                bytes,
+                partitionKey,
+                context.CancellationToken).ConfigureAwait(false);
+
+            return new PublishResponse
+            {
+                MessageId = envelope.MessageId.ToString("D"),
+                SubscriberCount = subscriberCount,
+            };
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageTooLargeException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageSerializationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+    }
 
     public override Task<PublishBatchResponse> PublishBatch(PublishBatchRequest request, ServerCallContext context) =>
         throw new RpcException(new Status(StatusCode.Unimplemented, "PublishBatch is scheduled for Phase 8."));

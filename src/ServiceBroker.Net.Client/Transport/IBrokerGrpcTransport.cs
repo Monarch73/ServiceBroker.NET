@@ -70,6 +70,7 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
 {
     Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
     Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
+    Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
     Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
 }
 
@@ -147,6 +148,24 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         catch (RpcException ex)
         {
             throw TranslateRpcException(ex, $"Failed to send message to endpoint '{message.EndpointName}'.");
+        }
+    }
+
+    public async Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
+    {
+        var request = new PublishRequest
+        {
+            Message = ToProtoOutgoing(message),
+        };
+
+        try
+        {
+            PublishResponse response = await _client.PublishAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return response.SubscriberCount;
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, "Failed to publish event to ServiceBroker.Net.Service.");
         }
     }
 

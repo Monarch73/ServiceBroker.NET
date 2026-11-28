@@ -102,6 +102,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
     private readonly List<OutgoingTransportMessage> _bufferedSends;
+    private readonly List<OutgoingTransportMessage> _bufferedPublishes;
 
     public ClientConsumeContext(
         TMessage message,
@@ -113,6 +114,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         IMessageSerializer serializer,
         TimeProvider timeProvider,
         List<OutgoingTransportMessage> bufferedSends,
+        List<OutgoingTransportMessage> bufferedPublishes,
         CancellationToken cancellationToken)
     {
         Message = message;
@@ -124,6 +126,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         _serializer = serializer;
         _timeProvider = timeProvider;
         _bufferedSends = bufferedSends;
+        _bufferedPublishes = bufferedPublishes;
         CancellationToken = cancellationToken;
     }
 
@@ -159,13 +162,58 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     }
 
     public Task PublishAsync<TEvent>(TEvent message, CancellationToken cancellationToken = default) where TEvent : class =>
-        throw new NotSupportedException("PublishAsync is scheduled for Phase 6 (Pub/Sub & Multicast SEND).");
+        PublishInternalAsync(message, configure: null, cancellationToken);
 
-    public Task PublishAsync<TEvent>(TEvent message, Action<PublishContext<TEvent>> configure, CancellationToken cancellationToken = default) where TEvent : class =>
-        throw new NotSupportedException("PublishAsync is scheduled for Phase 6 (Pub/Sub & Multicast SEND).");
+    public Task PublishAsync<TEvent>(TEvent message, Action<PublishContext<TEvent>> configure, CancellationToken cancellationToken = default) where TEvent : class
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        return PublishInternalAsync(message, configure, cancellationToken);
+    }
 
     public Task PublishBatchAsync<TEvent>(IEnumerable<TEvent> messages, Action<PublishContext<TEvent>>? configureEach = null, CancellationToken cancellationToken = default) where TEvent : class =>
         throw new NotSupportedException("PublishBatchAsync is scheduled for Phase 8.");
+
+    private async Task PublishInternalAsync<TEvent>(
+        TEvent message,
+        Action<PublishContext<TEvent>>? configure,
+        CancellationToken cancellationToken) where TEvent : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        // Automatic CorrelationId & CausationId propagation + atomic ACK buffering (FR-014, FR-025, FR-047)
+        var publishContext = new PublishContext<TEvent>(message)
+        {
+            CorrelationId = CorrelationId ?? MessageId,
+            CausationId = MessageId,
+            ConversationId = ConversationId,
+        };
+        configure?.Invoke(publishContext);
+
+        await FilterPipelineExecutor.ExecutePublishFiltersAsync(
+            _scopedProvider,
+            _config.GlobalPublishFilterTypes,
+            publishContext,
+            (ctx, _) =>
+            {
+                MessageEnvelope envelope = EnvelopeFactory.Create(
+                    message,
+                    _registry,
+                    _serializer,
+                    _config.Options.ApplicationName,
+                    destinationService: null,
+                    ctx,
+                    _timeProvider);
+
+                ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                _bufferedPublishes.Add(new OutgoingTransportMessage(
+                    string.Empty,
+                    ctx.PartitionKey,
+                    envelope.MessageTypes,
+                    bytes));
+                return Task.CompletedTask;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
 
     public Task RespondAsync<TResponse>(TResponse response, CancellationToken cancellationToken = default) where TResponse : class =>
         throw new NotSupportedException("RespondAsync is scheduled for Phase 7 (Request/Response).");

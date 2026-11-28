@@ -60,6 +60,17 @@ public static class ServiceBrokerServiceExtensions
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<ILogger<DialogPoolManager>>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<SubscriptionRegistry>(sp => new SubscriptionRegistry(
+            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<MulticastPublishEndpoint>(sp => new MulticastPublishEndpoint(
+            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<IServiceBrokerTransport>(),
+            sp.GetRequiredService<SubscriptionRegistry>(),
+            sp.GetRequiredService<DialogPoolManager>(),
+            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
+            sp.GetService<ILogger<MulticastPublishEndpoint>>()));
         services.AddSingleton<BrokerEngine>();
         services.AddSingleton<EndpointReceiveCoordinator>();
         services.AddHostedService<InitiatorBusCleanerWorker>();

@@ -286,6 +286,8 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
 
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
 
+        public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.FromResult(0);
+
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             var stream = new FakeConsumeStream();

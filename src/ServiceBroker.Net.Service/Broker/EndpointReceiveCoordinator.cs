@@ -419,6 +419,20 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         partitionKey,
                                         abortToken).ConfigureAwait(false);
                                 }
+
+                                foreach (OutgoingMessage downstreamPublish in settlement.Ack.DownstreamPublishes)
+                                {
+                                    string? partitionKey = string.IsNullOrEmpty(downstreamPublish.PartitionKey)
+                                        ? null
+                                        : downstreamPublish.PartitionKey;
+                                    await _engine.PublishOnTransactionAsync(
+                                        connection,
+                                        transaction,
+                                        downstreamPublish.MessageTypes,
+                                        downstreamPublish.EnvelopeJsonUtf8.Memory,
+                                        partitionKey,
+                                        abortToken).ConfigureAwait(false);
+                                }
                             }
                             else if (settlement.Kind == SettlementKind.Nack && settlement.Nack is not null)
                             {

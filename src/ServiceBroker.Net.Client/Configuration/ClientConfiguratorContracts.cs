@@ -28,6 +28,9 @@ public interface IServiceBrokerClientConfigurator
     /// <summary>Registers a schema upcaster executed prior to payload deserialization (<c>FR-005</c>).</summary>
     IServiceBrokerClientConfigurator AddMessageUpcaster<TUpcaster>() where TUpcaster : class, IMessageUpcaster;
 
+    /// <summary>Pre-registers a concrete message contract type in <see cref="MessageTypeRegistry"/> (enabling interface-based polymorphic deserialization, <c>FR-028</c>).</summary>
+    IServiceBrokerClientConfigurator AddMessageType<TMessage>() where TMessage : class;
+
     /// <summary>Adds a global consume middleware filter executed in FIFO registration order (<c>FR-019</c>).</summary>
     IServiceBrokerClientConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter;
 
@@ -112,6 +115,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     private readonly List<Action<ServiceBrokerClientOptions>> _optionCallbacks = [];
     private readonly List<Action<JsonSerializerOptions>> _jsonCallbacks = [];
     private readonly List<Type> _registeredConsumerTypes = [];
+    private readonly List<Type> _registeredMessageTypes = [];
     private readonly List<Type> _upcasterTypes = [];
     private readonly List<Type> _globalConsumeFilters = [];
     private readonly List<Type> _globalSendFilters = [];
@@ -164,6 +168,16 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     public IServiceBrokerClientConfigurator AddMessageUpcaster<TUpcaster>() where TUpcaster : class, IMessageUpcaster
     {
         _upcasterTypes.Add(typeof(TUpcaster));
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddMessageType<TMessage>() where TMessage : class
+    {
+        if (!_registeredMessageTypes.Contains(typeof(TMessage)))
+        {
+            _registeredMessageTypes.Add(typeof(TMessage));
+        }
+
         return this;
     }
 
@@ -257,6 +271,11 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         if (string.IsNullOrWhiteSpace(options.ApplicationName))
         {
             options.ApplicationName = Assembly.GetEntryAssembly()?.GetName().Name?.ToLowerInvariant() ?? "servicebroker-client";
+        }
+
+        foreach (Type explicitMessageType in _registeredMessageTypes)
+        {
+            registry.Register(explicitMessageType);
         }
 
         if (_configureEndpointsInvoked)

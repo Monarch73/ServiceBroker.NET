@@ -92,6 +92,7 @@ internal sealed partial class MessageDispatcher
         }
 
         var bufferedSends = new List<OutgoingTransportMessage>();
+        var bufferedPublishes = new List<OutgoingTransportMessage>();
         List<Type> combinedFilters = [.. _config.GlobalConsumeFilterTypes, .. endpoint.EndpointConsumeFilterTypes];
 
         await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
@@ -109,6 +110,7 @@ internal sealed partial class MessageDispatcher
                         byMessageType.Select(static b => b.ConsumerType).ToArray(),
                         combinedFilters,
                         bufferedSends,
+                        bufferedPublishes,
                         cancellationToken,
                     ])!;
 
@@ -118,17 +120,20 @@ internal sealed partial class MessageDispatcher
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: true,
-                DownstreamSends: bufferedSends);
+                DownstreamSends: bufferedSends,
+                DownstreamPublishes: bufferedPublishes);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Discard buffered sends and propagate cancellation so Service rolls back cleanly
+            // Discard buffered sends/publishes and propagate cancellation so Service rolls back cleanly
             bufferedSends.Clear();
+            bufferedPublishes.Clear();
             throw;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             bufferedSends.Clear();
+            bufferedPublishes.Clear();
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: false,
@@ -147,10 +152,22 @@ internal sealed partial class MessageDispatcher
         IReadOnlyList<Type> consumerTypes,
         IReadOnlyList<Type> filterTypes,
         List<OutgoingTransportMessage> bufferedSends,
+        List<OutgoingTransportMessage> bufferedPublishes,
         CancellationToken cancellationToken)
         where TMessage : class
     {
-        var payload = (TMessage)_serializer.DeserializePayload(envelope.Payload, typeof(TMessage));
+        // Support polymorphic interface & base-class dispatch (FR-028): deserialize concrete registered CLR type when assignable
+        Type deserializationType = typeof(TMessage);
+        if (_registry.TryGetClrType(envelope.MessageType, out Type? concreteType)
+            && concreteType is not null
+            && !concreteType.IsInterface
+            && !concreteType.IsAbstract
+            && typeof(TMessage).IsAssignableFrom(concreteType))
+        {
+            deserializationType = concreteType;
+        }
+
+        var payload = (TMessage)_serializer.DeserializePayload(envelope.Payload, deserializationType);
         var consumeContext = new ClientConsumeContext<TMessage>(
             payload,
             envelope,
@@ -161,6 +178,7 @@ internal sealed partial class MessageDispatcher
             _serializer,
             _timeProvider,
             bufferedSends,
+            bufferedPublishes,
             cancellationToken);
 
         ConsumeContextAccessor accessor = scopedProvider.GetRequiredService<ConsumeContextAccessor>();
