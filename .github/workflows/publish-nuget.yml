@@ -153,13 +153,13 @@ jobs:
             $zip.Dispose()
           }
 
-      - name: Consumer Smoke Test (Local NuGet Feed Install & Compile)
+      - name: Consumer Smoke Test (Local NuGet Feed Install, Compile & Run)
         shell: bash
         run: |
           VER="${{ steps.version.outputs.semver }}"
           SMOKE_DIR="$(mktemp -d)"
           NUPKG_DIR="$(pwd)/artifacts/nupkg"
-          dotnet new console -o "$SMOKE_DIR" -f net11.0
+
           cat > "$SMOKE_DIR/nuget.config" <<EOF
           <?xml version="1.0" encoding="utf-8"?>
           <configuration>
@@ -170,8 +170,23 @@ jobs:
             </packageSources>
           </configuration>
           EOF
-          dotnet add "$SMOKE_DIR" package ServiceBroker.Net.Client --version "$VER" --configfile "$SMOKE_DIR/nuget.config"
-          dotnet add "$SMOKE_DIR" package Microsoft.Extensions.DependencyInjection --configfile "$SMOKE_DIR/nuget.config"
+
+          cat > "$SMOKE_DIR/SmokeTest.csproj" <<EOF
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net11.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="ServiceBroker.Net.Client" Version="$VER" />
+              <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
+            </ItemGroup>
+          </Project>
+          EOF
+
           cat > "$SMOKE_DIR/Program.cs" <<'EOF'
           using Microsoft.Extensions.DependencyInjection;
           using ServiceBroker.Net;
@@ -190,7 +205,8 @@ jobs:
           _ = sp.GetRequiredService<IBus>();
           Console.WriteLine("Smoke test compile & DI wiring OK.");
           EOF
-          dotnet build "$SMOKE_DIR" --configuration Release
+
+          dotnet run --project "$SMOKE_DIR/SmokeTest.csproj" --configuration Release
 
       - name: Upload NuGet Package Artifacts
         uses: actions/upload-artifact@v4
