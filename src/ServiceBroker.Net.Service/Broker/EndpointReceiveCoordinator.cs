@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -38,6 +40,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private long _leaseExpirationCount;
     private long _quarantinedPoisonCount;
     private long _queueDisabledDetectionCount;
+    private long _activeStreamCount;
+    private long _activeSqlWorkerCount;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
@@ -94,8 +98,17 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     /// <summary>Gets the cumulative count of SQL error <c>9617</c> disabled-queue detections (<c>FR-039</c>).</summary>
     public long QueueDisabledDetectionCount => Volatile.Read(ref _queueDisabledDetectionCount);
 
+    /// <summary>Gets the current number of connected bidirectional gRPC <c>ConsumeStream</c> sessions.</summary>
+    public long ActiveStreamCount => Volatile.Read(ref _activeStreamCount);
+
+    /// <summary>Gets the current number of active SQL Server <c>WAITFOR (RECEIVE)</c> workers.</summary>
+    public long ActiveSqlWorkerCount => Volatile.Read(ref _activeSqlWorkerCount);
+
     /// <summary>Returns <see langword="true"/> if <paramref name="endpointName"/> is currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
     public bool IsQueueDisabled(string endpointName) => _disabledQueues.ContainsKey(endpointName);
+
+    /// <summary>Returns a snapshot of endpoint names currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
+    public IReadOnlyList<string> GetDisabledEndpoints() => [.. _disabledQueues.Keys];
 
     /// <summary>Records an endpoint's poison rollback quarantine threshold (<c>1..4</c>, strictly below SQL Server's 5-rollback limit).</summary>
     public void SetPoisonRollbackThreshold(string endpointName, int threshold)
@@ -135,6 +148,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         int effectiveBatchSize = Math.Min(batchSize, initialCredits);
         int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _engine.Options.MaxTotalSqlReceiveWorkers));
 
+        Interlocked.Increment(ref _activeStreamCount);
+        ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", +1);
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
 
         using var credits = new SemaphoreSlim(initialCredits, int.MaxValue);
@@ -294,6 +309,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 // Normal termination.
             }
 
+            Interlocked.Decrement(ref _activeStreamCount);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", -1);
             LogClientDisconnected(_logger, init.ClientInstanceId, endpoint.EndpointName);
         }
     }
@@ -313,6 +330,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         {
             await _globalWorkerSlots.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
             acquiredGlobalSlot = true;
+            Interlocked.Increment(ref _activeSqlWorkerCount);
+            ServiceBrokerMetrics.AdjustActiveSqlWorkers(endpoint.EndpointName, +1);
         }
         catch (OperationCanceledException)
         {
@@ -403,6 +422,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         continue;
                     }
 
+                    ServiceBrokerMetrics.RecordSqlReceiveBatchSize(endpoint.EndpointName, batch.Count);
+
                     bool countedAppBatch = false;
                     bool shouldRollbackOuter = false;
                     int poisonThreshold = _poisonThresholds.TryGetValue(endpoint.EndpointName, out int configuredThreshold)
@@ -459,6 +480,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 abortToken).ConfigureAwait(false);
 
                             Interlocked.Increment(ref _quarantinedPoisonCount);
+                            ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.EndpointName);
                             LogPoisonMessageQuarantined(_logger, endpoint.EndpointName, message.ConversationHandle, message.MessageSequenceNumber, rollbackCount);
                             committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                             continue;
@@ -470,6 +492,13 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             .ConfigureAwait(false);
 
                         deliveredAppMessages++;
+                        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, "service");
+                        using Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
+                            endpoint.EndpointName,
+                            parsedEnvelope,
+                            message.ConversationHandle,
+                            message.MessageBody.Length);
+
                         string deliveryId = Guid.CreateVersion7().ToString("N");
                         DateTimeOffset now = _timeProvider.GetUtcNow();
                         DateTimeOffset initialLeaseExpiry = now.Add(_engine.Options.DeliveryLeaseTimeout);
@@ -692,6 +721,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             {
                                 // Lease expired without settlement/heartbeat -> record poison rollback, log EventId 2003, roll back SQL tx cleanly (FR-046, NFR-001)
                                 Interlocked.Increment(ref _leaseExpirationCount);
+                                ServiceBrokerMetrics.RecordLeaseExpired(endpoint.EndpointName);
                                 _poisonGuard.RecordFailure(
                                     message.ConversationHandle,
                                     message.MessageSequenceNumber,
@@ -754,6 +784,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     {
                         _disabledQueues[endpoint.EndpointName] = _timeProvider.GetUtcNow();
                         Interlocked.Increment(ref _queueDisabledDetectionCount);
+                        ServiceBrokerMetrics.RecordQueueDisabled(endpoint.EndpointName);
                         LogQueueDisabledDetected(_logger, endpoint.EndpointName, endpoint.QueueName);
                     }
 
@@ -813,6 +844,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
             if (acquiredGlobalSlot)
             {
+                Interlocked.Decrement(ref _activeSqlWorkerCount);
+                ServiceBrokerMetrics.AdjustActiveSqlWorkers(endpoint.EndpointName, -1);
                 _globalWorkerSlots.Release();
             }
         }
@@ -944,24 +977,28 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
     [LoggerMessage(
         EventId = 1002,
+        EventName = "ClientStreamConnected",
         Level = LogLevel.Information,
         Message = "Client '{ClientInstanceId}' connected to endpoint '{EndpointName}' with {InitialCredits} initial credit(s).")]
     private static partial void LogClientConnected(ILogger logger, string clientInstanceId, string endpointName, int initialCredits);
 
     [LoggerMessage(
         EventId = 1003,
+        EventName = "ClientStreamDisconnected",
         Level = LogLevel.Information,
         Message = "Client '{ClientInstanceId}' disconnected from endpoint '{EndpointName}'.")]
     private static partial void LogClientDisconnected(ILogger logger, string clientInstanceId, string endpointName);
 
     [LoggerMessage(
         EventId = 4001,
+        EventName = "TransientOutageDetected",
         Level = LogLevel.Warning,
         Message = "SQL receive worker for endpoint '{EndpointName}' encountered a transient outage; retrying in {DelayMs} ms.")]
     private static partial void LogReceiveWorkerError(ILogger logger, string endpointName, int delayMs, Exception exception);
 
     [LoggerMessage(
         EventId = 4002,
+        EventName = "ConnectivityRecovered",
         Level = LogLevel.Information,
         Message = "SQL receive worker for endpoint '{EndpointName}' recovered connectivity cleanly.")]
     private static partial void LogConnectivityRecovered(ILogger logger, string endpointName);

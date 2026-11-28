@@ -71,6 +71,9 @@ public sealed class SqlServerTransportOptions
     /// <summary>Gets or sets the maximum number of conversation handles per native SQL multicast <c>SEND</c> chunk (default 64, range 1..256, <c>FR-027</c>, <c>ADR-007</c>).</summary>
     public int MaxMulticastBatchSize { get; set; } = 64;
 
+    /// <summary>Gets or sets whether raw message payloads may be emitted to debug diagnostics (default <see langword="false"/>, <c>NFR-011</c>).</summary>
+    public bool LogMessagePayloads { get; set; }
+
     /// <summary>Gets the pre-configured receive endpoints.</summary>
     public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
 

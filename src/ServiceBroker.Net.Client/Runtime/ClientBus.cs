@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Runtime;
@@ -77,6 +79,15 @@ internal sealed class ClientBus : IBus
                 publishContext,
                 (ctx, _) =>
                 {
+                    RegisteredMessageType reg = _registry.Register(message.GetType());
+                    using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                        "publish",
+                        reg.PrimaryUrn,
+                        ctx.MessageId,
+                        reg.PrimaryUrn,
+                        ctx.CorrelationId,
+                        ctx.ConversationId);
+
                     MessageEnvelope envelope = EnvelopeFactory.Create(
                         message,
                         _registry,
@@ -87,6 +98,7 @@ internal sealed class ClientBus : IBus
                         _timeProvider);
 
                     ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
                     totalBytes += bytes.Length;
                     if (totalBytes > _config.Options.MaxBatchPayloadBytes)
                     {
@@ -96,6 +108,7 @@ internal sealed class ClientBus : IBus
                     }
 
                     outgoing.Add(new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes));
+                    ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "client");
                     return Task.CompletedTask;
                 },
                 cancellationToken).ConfigureAwait(false);
@@ -134,19 +147,38 @@ internal sealed class ClientBus : IBus
             publishContext,
             async (ctx, ct) =>
             {
-                MessageEnvelope envelope = EnvelopeFactory.Create(
-                    message,
-                    _registry,
-                    _serializer,
-                    _config.Options.ApplicationName,
-                    destinationService: null,
-                    ctx,
-                    _timeProvider);
+                RegisteredMessageType reg = _registry.Register(message.GetType());
+                using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                    "publish",
+                    reg.PrimaryUrn,
+                    ctx.MessageId,
+                    reg.PrimaryUrn,
+                    ctx.CorrelationId,
+                    ctx.ConversationId);
 
-                ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
-                await _transport.PublishAsync(
-                    new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes),
-                    ct).ConfigureAwait(false);
+                try
+                {
+                    MessageEnvelope envelope = EnvelopeFactory.Create(
+                        message,
+                        _registry,
+                        _serializer,
+                        _config.Options.ApplicationName,
+                        destinationService: null,
+                        ctx,
+                        _timeProvider);
+
+                    ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                    await _transport.PublishAsync(
+                        new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes),
+                        ct).ConfigureAwait(false);
+                    ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "client");
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    ServiceBrokerDiagnostics.RecordException(activity, ex);
+                    throw;
+                }
             },
             cancellationToken).ConfigureAwait(false);
     }
@@ -194,6 +226,15 @@ internal sealed class ClientBus : IBus
                     sendContext,
                     (ctx, _) =>
                     {
+                        RegisteredMessageType reg = registry.Register(message.GetType());
+                        using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                            "send",
+                            endpointName,
+                            ctx.MessageId,
+                            reg.PrimaryUrn,
+                            ctx.CorrelationId,
+                            ctx.ConversationId);
+
                         MessageEnvelope envelope = EnvelopeFactory.Create(
                             message,
                             registry,
@@ -204,6 +245,7 @@ internal sealed class ClientBus : IBus
                             timeProvider);
 
                         ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
+                        activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
                         totalBytes += bytes.Length;
                         if (totalBytes > config.Options.MaxBatchPayloadBytes)
                         {
@@ -213,6 +255,7 @@ internal sealed class ClientBus : IBus
                         }
 
                         outgoing.Add(new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes));
+                        ServiceBrokerMetrics.RecordMessageSent(endpointName, "client");
                         return Task.CompletedTask;
                     },
                     cancellationToken).ConfigureAwait(false);
@@ -240,19 +283,38 @@ internal sealed class ClientBus : IBus
                 sendContext,
                 async (ctx, ct) =>
                 {
-                    MessageEnvelope envelope = EnvelopeFactory.Create(
-                        message,
-                        registry,
-                        serializer,
-                        config.Options.ApplicationName,
-                        destinationService: null,
-                        ctx,
-                        timeProvider);
+                    RegisteredMessageType reg = registry.Register(message.GetType());
+                    using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                        "send",
+                        endpointName,
+                        ctx.MessageId,
+                        reg.PrimaryUrn,
+                        ctx.CorrelationId,
+                        ctx.ConversationId);
 
-                    ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
-                    await transport.SendAsync(
-                        new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes),
-                        ct).ConfigureAwait(false);
+                    try
+                    {
+                        MessageEnvelope envelope = EnvelopeFactory.Create(
+                            message,
+                            registry,
+                            serializer,
+                            config.Options.ApplicationName,
+                            destinationService: null,
+                            ctx,
+                            timeProvider);
+
+                        ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
+                        activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                        await transport.SendAsync(
+                            new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes),
+                            ct).ConfigureAwait(false);
+                        ServiceBrokerMetrics.RecordMessageSent(endpointName, "client");
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        ServiceBrokerDiagnostics.RecordException(activity, ex);
+                        throw;
+                    }
                 },
                 cancellationToken).ConfigureAwait(false);
         }

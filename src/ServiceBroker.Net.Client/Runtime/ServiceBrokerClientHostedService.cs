@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
 
 namespace ServiceBroker.Net.Client.Runtime;
 
@@ -43,10 +44,27 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         return session?.State ?? EndpointStreamState.Stopped;
     }
 
+    public IReadOnlyDictionary<string, EndpointStreamState> GetEndpointStates()
+    {
+        var result = new Dictionary<string, EndpointStreamState>(StringComparer.OrdinalIgnoreCase);
+        foreach (EndpointStreamSession session in _sessions)
+        {
+            result[session.Endpoint.EndpointName] = session.State;
+        }
+
+        return result;
+    }
+
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (_config.Options.LogMessagePayloads)
+        {
+            LogPayloadLoggingEnabledWarning(_logger, _config.Options.ApplicationName);
+        }
+
         if (_config.Endpoints.Count == 0)
         {
+            LogClientStarted(_logger, _config.Options.ApplicationName, 0);
             return;
         }
 
@@ -71,6 +89,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             {
                 State = EndpointStreamState.Connected,
             };
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "client", +1);
             session.PumpTask = RunEndpointSupervisorAsync(session, _stopAcceptingCts.Token, _abortExecutionCts.Token);
             _sessions.Add(session);
         }
@@ -144,7 +163,13 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
         foreach (EndpointStreamSession session in _sessions)
         {
+            bool wasConnected = session.State == EndpointStreamState.Connected;
             session.State = EndpointStreamState.Stopped;
+            if (wasConnected)
+            {
+                ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", -1);
+            }
+
             IBrokerConsumeStream? stream = session.SwapStream(null);
             if (stream is not null)
             {
@@ -208,6 +233,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
                     session.SwapStream(reconnected);
                     session.State = EndpointStreamState.Connected;
+                    ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", +1);
                     reconnectAttempt = 0;
                     LogConnectivityRecovered(_logger, session.Endpoint.EndpointName);
                     stream = reconnected;
@@ -257,7 +283,13 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             }
 
             // Dispose broken/closed stream and transition to Reconnecting on next iteration
+            bool wasConnected = session.State == EndpointStreamState.Connected;
             session.State = EndpointStreamState.Reconnecting;
+            if (wasConnected)
+            {
+                ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", -1);
+            }
+
             IBrokerConsumeStream? broken = session.SwapStream(null);
             if (broken is not null)
             {
@@ -430,9 +462,17 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
     [LoggerMessage(
         EventId = 1001,
+        EventName = "BusStarted",
         Level = LogLevel.Information,
         Message = "ServiceBroker.Net.Client '{ApplicationName}' started with {EndpointCount} active receive endpoint(s).")]
     private static partial void LogClientStarted(ILogger logger, string applicationName, int endpointCount);
+
+    [LoggerMessage(
+        EventId = 1011,
+        EventName = "PayloadLoggingEnabledWarning",
+        Level = LogLevel.Warning,
+        Message = "ServiceBroker.Net.Client '{ApplicationName}' has LogMessagePayloads enabled; disable this diagnostic option in production to prevent sensitive data leakage (NFR-011).")]
+    private static partial void LogPayloadLoggingEnabledWarning(ILogger logger, string applicationName);
 
     [LoggerMessage(
         EventId = 4001,

@@ -1,0 +1,342 @@
+using System.Diagnostics;
+
+namespace ServiceBroker.Net.Diagnostics;
+
+/// <summary>
+/// Shared OpenTelemetry <see cref="ActivitySource"/>, Messaging Semantic Convention tags, and W3C Trace Context
+/// propagation helpers for both <c>ServiceBroker.Net.Client</c> and <c>ServiceBroker.Net.Service</c>
+/// (<c>FR-040</c>, <c>NFR-011</c>, <c>NFR-014</c>).
+/// </summary>
+public static class ServiceBrokerDiagnostics
+{
+    /// <summary>The canonical OpenTelemetry <see cref="System.Diagnostics.ActivitySource"/> name.</summary>
+    public const string ActivitySourceName = "ServiceBroker.Net";
+
+    /// <summary>The OpenTelemetry <c>messaging.system</c> semantic attribute value.</summary>
+    public const string MessagingSystem = "mssql.service_broker";
+
+    /// <summary>The shared <see cref="System.Diagnostics.ActivitySource"/> used by Client and Service components.</summary>
+    public static readonly ActivitySource ActivitySource = new(ActivitySourceName, "2.0.0");
+
+    /// <summary>OpenTelemetry Messaging Semantic Convention and ServiceBroker.NET tag names.</summary>
+    public static class Tags
+    {
+        /// <summary>Messaging system identifier (<c>"mssql.service_broker"</c>).</summary>
+        public const string MessagingSystem = "messaging.system";
+
+        /// <summary>Operation type (<c>"send"</c>, <c>"publish"</c>, <c>"receive"</c>, <c>"process"</c>, <c>"request"</c>).</summary>
+        public const string MessagingOperationType = "messaging.operation.type";
+
+        /// <summary>Operation name (<c>"send"</c>, <c>"publish"</c>, <c>"receive"</c>, <c>"process"</c>, <c>"request"</c>).</summary>
+        public const string MessagingOperationName = "messaging.operation.name";
+
+        /// <summary>Target endpoint or queue destination name.</summary>
+        public const string MessagingDestinationName = "messaging.destination.name";
+
+        /// <summary>Envelope message identifier (UUIDv7).</summary>
+        public const string MessagingMessageId = "messaging.message.id";
+
+        /// <summary>Logical conversation identifier or SQL conversation handle.</summary>
+        public const string MessagingConversationId = "messaging.message.conversation_id";
+
+        /// <summary>Serialized envelope size in bytes (never the payload content itself, <c>NFR-011</c>).</summary>
+        public const string MessagingMessageBodySize = "messaging.message.body.size";
+
+        /// <summary>Logical URN message type identifier.</summary>
+        public const string ServiceBrokerMessageType = "servicebroker.message_type";
+
+        /// <summary>Workflow correlation identifier.</summary>
+        public const string ServiceBrokerCorrelationId = "servicebroker.correlation_id";
+
+        /// <summary>Emitting component (<c>"client"</c> or <c>"service"</c>).</summary>
+        public const string ServiceBrokerComponent = "servicebroker.component";
+
+        /// <summary>Current immediate retry attempt number.</summary>
+        public const string ServiceBrokerRetryAttempt = "servicebroker.retry_attempt";
+
+        /// <summary>Current delayed redelivery attempt number.</summary>
+        public const string ServiceBrokerRedeliveryAttempt = "servicebroker.redelivery_attempt";
+
+        /// <summary>Dead-letter reason when a message is routed to native DLQ.</summary>
+        public const string ServiceBrokerDlqReason = "servicebroker.dlq.reason";
+
+        /// <summary>Outcome classification (<c>"ack"</c>, <c>"nack"</c>, <c>"fault"</c>, <c>"dead_letter"</c>, <c>"delayed_redelivery"</c>).</summary>
+        public const string ServiceBrokerOutcome = "servicebroker.outcome";
+
+        /// <summary>Retry tier classification (<c>"immediate"</c> or <c>"delayed"</c>).</summary>
+        public const string ServiceBrokerRetryTier = "servicebroker.retry_tier";
+    }
+
+    /// <summary>
+    /// Starts a <see cref="ActivityKind.Producer"/> span for an outgoing send, publish, or request operation in <c>Client</c>.
+    /// </summary>
+    public static Activity? StartClientProduceActivity(
+        string operationType,
+        string destinationName,
+        Guid messageId,
+        string messageType,
+        Guid? correlationId = null,
+        Guid? conversationId = null,
+        int? bodySizeBytes = null)
+    {
+        Activity? activity = ActivitySource.StartActivity(
+            $"{operationType} {destinationName}",
+            ActivityKind.Producer);
+
+        if (activity is null)
+        {
+            return null;
+        }
+
+        if (activity.IsAllDataRequested)
+        {
+            PopulateCommonTags(activity, operationType, destinationName, messageId, messageType, correlationId, conversationId, bodySizeBytes, "client");
+        }
+
+        return activity;
+    }
+
+    /// <summary>
+    /// Starts a <see cref="ActivityKind.Server"/> span inside <c>ServiceBroker.Net.Service</c> when handling an inbound
+    /// gRPC <c>Send</c>, <c>Publish</c>, or <c>Request</c> RPC, parented to the propagated W3C trace context.
+    /// </summary>
+    public static Activity? StartServiceIngestActivity(
+        string operationType,
+        string destinationName,
+        MessageEnvelope envelope,
+        ActivityContext? parentContext,
+        int bodySizeBytes)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+
+        ActivityContext resolvedParent = parentContext ?? (TryExtractTraceContext(envelope.Headers, out ActivityContext extracted) ? extracted : default);
+
+        Activity? activity = resolvedParent != default
+            ? ActivitySource.StartActivity($"{operationType} {destinationName}", ActivityKind.Server, resolvedParent)
+            : ActivitySource.StartActivity($"{operationType} {destinationName}", ActivityKind.Server);
+
+        if (activity is null)
+        {
+            return null;
+        }
+
+        if (activity.IsAllDataRequested)
+        {
+            PopulateCommonTags(
+                activity,
+                operationType,
+                destinationName,
+                envelope.MessageId,
+                envelope.MessageType,
+                envelope.CorrelationId,
+                envelope.ConversationId,
+                bodySizeBytes,
+                "service");
+        }
+
+        return activity;
+    }
+
+    /// <summary>
+    /// Starts a <see cref="ActivityKind.Consumer"/> span inside <c>ServiceBroker.Net.Service</c> when a message is
+    /// dequeued from native SQL Server Service Broker and streamed to a connected client.
+    /// </summary>
+    public static Activity? StartServiceReceiveActivity(
+        string endpointName,
+        MessageEnvelope? envelope,
+        Guid conversationHandle,
+        int bodySizeBytes)
+    {
+        ActivityContext parentContext = envelope is not null && TryExtractTraceContext(envelope.Headers, out ActivityContext extracted)
+            ? extracted
+            : default;
+
+        Activity? activity = parentContext != default
+            ? ActivitySource.StartActivity($"receive {endpointName}", ActivityKind.Consumer, parentContext)
+            : ActivitySource.StartActivity($"receive {endpointName}", ActivityKind.Consumer);
+
+        if (activity is null)
+        {
+            return null;
+        }
+
+        if (activity.IsAllDataRequested)
+        {
+            PopulateCommonTags(
+                activity,
+                "receive",
+                endpointName,
+                envelope?.MessageId ?? Guid.Empty,
+                envelope?.MessageType ?? "unknown",
+                envelope?.CorrelationId,
+                envelope?.ConversationId ?? conversationHandle,
+                bodySizeBytes,
+                "service");
+        }
+
+        return activity;
+    }
+
+    /// <summary>
+    /// Starts a <see cref="ActivityKind.Consumer"/> span inside <c>ServiceBroker.Net.Client</c> covering consumer pipeline execution,
+    /// linked via W3C <c>traceparent</c>/<c>tracestate</c> carried in the message envelope headers.
+    /// </summary>
+    public static Activity? StartClientConsumeActivity(
+        string endpointName,
+        MessageEnvelope envelope,
+        ServiceBrokerReceiveInfo brokerInfo,
+        int bodySizeBytes)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        ArgumentNullException.ThrowIfNull(brokerInfo);
+
+        ActivityContext parentContext = TryExtractTraceContext(envelope.Headers, out ActivityContext extracted)
+            ? extracted
+            : default;
+
+        Activity? activity = parentContext != default
+            ? ActivitySource.StartActivity($"process {endpointName}", ActivityKind.Consumer, parentContext)
+            : ActivitySource.StartActivity($"process {endpointName}", ActivityKind.Consumer);
+
+        if (activity is null)
+        {
+            return null;
+        }
+
+        if (activity.IsAllDataRequested)
+        {
+            PopulateCommonTags(
+                activity,
+                "process",
+                endpointName,
+                envelope.MessageId,
+                envelope.MessageType,
+                envelope.CorrelationId,
+                envelope.ConversationId ?? brokerInfo.ConversationHandle,
+                bodySizeBytes,
+                "client");
+            activity.SetTag(Tags.ServiceBrokerRedeliveryAttempt, brokerInfo.RedeliveryAttempt);
+        }
+
+        return activity;
+    }
+
+    /// <summary>
+    /// Injects W3C <c>traceparent</c> and <c>tracestate</c> from <paramref name="activity"/> (or <see cref="Activity.Current"/>)
+    /// into the outgoing message header dictionary.
+    /// </summary>
+    public static void InjectTraceContext(IDictionary<string, string> headers, Activity? activity = null)
+    {
+        ArgumentNullException.ThrowIfNull(headers);
+
+        Activity? source = activity ?? Activity.Current;
+        if (source is null || string.IsNullOrEmpty(source.Id))
+        {
+            return;
+        }
+
+        headers[ServiceBrokerHeaders.TraceParent] = source.Id;
+        if (!string.IsNullOrEmpty(source.TraceStateString))
+        {
+            headers[ServiceBrokerHeaders.TraceState] = source.TraceStateString;
+        }
+    }
+
+    /// <summary>
+    /// Extracts a remote W3C <see cref="ActivityContext"/> from message headers when a valid <c>traceparent</c> header is present.
+    /// </summary>
+    public static bool TryExtractTraceContext(IReadOnlyDictionary<string, string>? headers, out ActivityContext context)
+    {
+        if (headers is not null
+            && headers.TryGetValue(ServiceBrokerHeaders.TraceParent, out string? traceParent)
+            && !string.IsNullOrWhiteSpace(traceParent))
+        {
+            headers.TryGetValue(ServiceBrokerHeaders.TraceState, out string? traceState);
+            if (ActivityContext.TryParse(traceParent, traceState, isRemote: true, out context))
+            {
+                return true;
+            }
+        }
+
+        context = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Extracts a remote W3C <see cref="ActivityContext"/> from explicit <paramref name="traceParent"/> and optional <paramref name="traceState"/> strings.
+    /// </summary>
+    public static bool TryParseTraceContext(string? traceParent, string? traceState, out ActivityContext context)
+    {
+        if (!string.IsNullOrWhiteSpace(traceParent)
+            && ActivityContext.TryParse(traceParent, traceState, isRemote: true, out context))
+        {
+            return true;
+        }
+
+        context = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Records an exception on <paramref name="activity"/> using sanitized metadata only (zero secrets or payloads, <c>NFR-011</c>).
+    /// </summary>
+    public static void RecordException(Activity? activity, Exception exception)
+    {
+        if (activity is null || exception is null)
+        {
+            return;
+        }
+
+        string safeMessage = SensitiveDataRedactor.ScrubSecrets(exception.Message);
+        activity.SetStatus(ActivityStatusCode.Error, safeMessage);
+        if (activity.IsAllDataRequested)
+        {
+            activity.AddEvent(new ActivityEvent(
+                "exception",
+                tags: new ActivityTagsCollection
+                {
+                    { "exception.type", exception.GetType().FullName ?? exception.GetType().Name },
+                    { "exception.message", safeMessage },
+                }));
+        }
+    }
+
+    private static void PopulateCommonTags(
+        Activity activity,
+        string operationType,
+        string destinationName,
+        Guid messageId,
+        string messageType,
+        Guid? correlationId,
+        Guid? conversationId,
+        int? bodySizeBytes,
+        string component)
+    {
+        activity.SetTag(Tags.MessagingSystem, MessagingSystem);
+        activity.SetTag(Tags.MessagingOperationType, operationType);
+        activity.SetTag(Tags.MessagingOperationName, operationType);
+        activity.SetTag(Tags.MessagingDestinationName, destinationName);
+        activity.SetTag(Tags.ServiceBrokerComponent, component);
+        activity.SetTag(Tags.ServiceBrokerMessageType, messageType);
+
+        if (messageId != Guid.Empty)
+        {
+            activity.SetTag(Tags.MessagingMessageId, messageId.ToString("D"));
+        }
+
+        if (correlationId.HasValue && correlationId.Value != Guid.Empty)
+        {
+            activity.SetTag(Tags.ServiceBrokerCorrelationId, correlationId.Value.ToString("D"));
+        }
+
+        if (conversationId.HasValue && conversationId.Value != Guid.Empty)
+        {
+            activity.SetTag(Tags.MessagingConversationId, conversationId.Value.ToString("D"));
+        }
+
+        if (bodySizeBytes.HasValue)
+        {
+            activity.SetTag(Tags.MessagingMessageBodySize, bodySizeBytes.Value);
+        }
+    }
+}

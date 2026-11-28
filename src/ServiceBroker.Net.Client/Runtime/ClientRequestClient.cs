@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Runtime;
@@ -147,22 +149,41 @@ internal sealed class ClientRequestClient<TRequest>(
             sendContext,
             async (ctx, ct) =>
             {
-                MessageEnvelope requestEnvelope = EnvelopeFactory.Create(
-                    request,
-                    registry,
-                    serializer,
-                    config.Options.ApplicationName,
-                    destinationService: null,
-                    ctx,
-                    timeProvider);
+                RegisteredMessageType reg = registry.Register(request.GetType());
+                using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                    "request",
+                    destinationEndpoint ?? reg.PrimaryUrn,
+                    ctx.MessageId,
+                    reg.PrimaryUrn,
+                    ctx.CorrelationId,
+                    ctx.ConversationId);
 
-                ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(requestEnvelope);
-                rawResponse = await transport.RequestAsync(
-                    destinationEndpoint,
-                    requestEnvelope.MessageId,
-                    bytes,
-                    effectiveTimeout,
-                    ct).ConfigureAwait(false);
+                try
+                {
+                    MessageEnvelope requestEnvelope = EnvelopeFactory.Create(
+                        request,
+                        registry,
+                        serializer,
+                        config.Options.ApplicationName,
+                        destinationService: null,
+                        ctx,
+                        timeProvider);
+
+                    ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(requestEnvelope);
+                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                    rawResponse = await transport.RequestAsync(
+                        destinationEndpoint,
+                        requestEnvelope.MessageId,
+                        bytes,
+                        effectiveTimeout,
+                        ct).ConfigureAwait(false);
+                    ServiceBrokerMetrics.RecordMessageSent(destinationEndpoint ?? reg.PrimaryUrn, "client");
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    ServiceBrokerDiagnostics.RecordException(activity, ex);
+                    throw;
+                }
             },
             cancellationToken).ConfigureAwait(false);
 

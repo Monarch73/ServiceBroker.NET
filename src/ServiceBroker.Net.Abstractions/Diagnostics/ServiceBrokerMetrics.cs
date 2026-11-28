@@ -1,0 +1,189 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+
+namespace ServiceBroker.Net.Diagnostics;
+
+/// <summary>
+/// Shared OpenTelemetry <see cref="System.Diagnostics.Metrics.Meter"/> instruments for both
+/// <c>ServiceBroker.Net.Client</c> and <c>ServiceBroker.Net.Service</c> (<c>FR-040</c>, <c>FR-025</c>, <c>FR-039</c>).
+/// </summary>
+public static class ServiceBrokerMetrics
+{
+    /// <summary>The canonical OpenTelemetry <see cref="System.Diagnostics.Metrics.Meter"/> name.</summary>
+    public const string MeterName = "ServiceBroker.Net";
+
+    /// <summary>The shared <see cref="System.Diagnostics.Metrics.Meter"/> instance.</summary>
+    public static readonly Meter Meter = new(MeterName, "2.0.0");
+
+    private static readonly Counter<long> MessagesSentCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.sent",
+        unit: "{message}",
+        description: "Total messages sent point-to-point.");
+
+    private static readonly Counter<long> MessagesPublishedCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.published",
+        unit: "{message}",
+        description: "Total events published.");
+
+    private static readonly Counter<long> PublishUnsubscribedCounter = Meter.CreateCounter<long>(
+        "servicebroker.publish.unsubscribed",
+        unit: "{message}",
+        description: "Total events published with zero active subscribers (FR-025).");
+
+    private static readonly Counter<long> MessagesReceivedCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.received",
+        unit: "{message}",
+        description: "Total messages received from SQL Service Broker or gRPC stream.");
+
+    private static readonly Counter<long> MessagesConsumedCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.consumed",
+        unit: "{message}",
+        description: "Total messages settled by client consumers.");
+
+    private static readonly Counter<long> MessagesRetriedCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.retried",
+        unit: "{message}",
+        description: "Total immediate and delayed retry attempts scheduled.");
+
+    private static readonly Counter<long> MessagesDeadLetteredCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.dead_lettered",
+        unit: "{message}",
+        description: "Total messages routed to native SQL Service Broker dead-letter queues.");
+
+    private static readonly Counter<long> QueueDisabledCounter = Meter.CreateCounter<long>(
+        "servicebroker.queue.disabled",
+        unit: "{event}",
+        description: "Total SQL error 9617 / disabled queue detections (FR-039).");
+
+    private static readonly Counter<long> DialogErrorsCounter = Meter.CreateCounter<long>(
+        "servicebroker.dialog.errors",
+        unit: "{event}",
+        description: "Total Service Broker Error system messages handled (SPEC-08 §6).");
+
+    private static readonly Counter<long> PoisonQuarantinedCounter = Meter.CreateCounter<long>(
+        "servicebroker.poison.quarantined",
+        unit: "{message}",
+        description: "Total messages quarantined to DLQ by PoisonMessageGuard (FR-039).");
+
+    private static readonly Counter<long> LeasesExpiredCounter = Meter.CreateCounter<long>(
+        "servicebroker.leases.expired",
+        unit: "{event}",
+        description: "Total delivery leases expired without settlement (FR-046).");
+
+    private static readonly UpDownCounter<long> ActiveGrpcStreamsCounter = Meter.CreateUpDownCounter<long>(
+        "servicebroker.grpc.streams.active",
+        unit: "{stream}",
+        description: "Current number of active bidirectional gRPC ConsumeStream sessions.");
+
+    private static readonly UpDownCounter<long> ActiveSqlWorkersCounter = Meter.CreateUpDownCounter<long>(
+        "servicebroker.sql.workers.active",
+        unit: "{worker}",
+        description: "Current number of active SQL Server WAITFOR (RECEIVE) workers.");
+
+    private static readonly Histogram<double> ProcessDurationMsHistogram = Meter.CreateHistogram<double>(
+        "servicebroker.message.process.duration",
+        unit: "ms",
+        description: "Client consumer message processing duration in milliseconds.");
+
+    private static readonly Histogram<int> SqlReceiveBatchSizeHistogram = Meter.CreateHistogram<int>(
+        "servicebroker.sql.receive.batch_size",
+        unit: "{message}",
+        description: "Number of messages returned per non-empty SQL RECEIVE batch.");
+
+    /// <summary>Records one or more point-to-point sent messages.</summary>
+    public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
+        MessagesSentCounter.Add(
+            count,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationEndpoint),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>Records one or more published events.</summary>
+    public static void RecordMessagePublished(string messageType, string component, long count = 1) =>
+        MessagesPublishedCounter.Add(
+            count,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerMessageType, messageType),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>Records an event published with zero registered subscribers (<c>FR-025</c>).</summary>
+    public static void RecordPublishUnsubscribed(string messageType) =>
+        PublishUnsubscribedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerMessageType, messageType));
+
+    /// <summary>Records messages received from SQL Server or over a gRPC stream.</summary>
+    public static void RecordMessageReceived(string endpointName, string component, long count = 1) =>
+        MessagesReceivedCounter.Add(
+            count,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>Records a settled consumer delivery together with its outcome and processing duration.</summary>
+    public static void RecordMessageConsumed(string endpointName, string outcome, double durationMs)
+    {
+        var tags = new TagList
+        {
+            { ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName },
+            { ServiceBrokerDiagnostics.Tags.ServiceBrokerOutcome, outcome },
+            { ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, "client" },
+        };
+        MessagesConsumedCounter.Add(1, tags);
+        ProcessDurationMsHistogram.Record(durationMs, tags);
+    }
+
+    /// <summary>Records an immediate or delayed retry attempt.</summary>
+    public static void RecordMessageRetried(string endpointName, string retryTier) =>
+        MessagesRetriedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryTier, retryTier));
+
+    /// <summary>Records a message routed to a native dead-letter queue.</summary>
+    public static void RecordMessageDeadLettered(string endpointName, DeadLetterReason reason) =>
+        MessagesDeadLetteredCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, reason.ToString()));
+
+    /// <summary>Records a SQL error <c>9617</c> / disabled queue detection (<c>FR-039</c>).</summary>
+    public static void RecordQueueDisabled(string endpointName) =>
+        QueueDisabledCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>Records a SQL Service Broker <c>Error</c> system message (<c>SPEC-08</c> §6).</summary>
+    public static void RecordDialogError(string queueName) =>
+        DialogErrorsCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, queueName));
+
+    /// <summary>Records a poison message quarantined to native DLQ by <c>PoisonMessageGuard</c>.</summary>
+    public static void RecordPoisonQuarantined(string endpointName) =>
+        PoisonQuarantinedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>Records a delivery lease expiration rollback.</summary>
+    public static void RecordLeaseExpired(string endpointName) =>
+        LeasesExpiredCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>Adjusts the active gRPC <c>ConsumeStream</c> count (+1 on connect, -1 on disconnect).</summary>
+    public static void AdjustActiveGrpcStreams(string endpointName, string component, long delta) =>
+        ActiveGrpcStreamsCounter.Add(
+            delta,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>Adjusts the active SQL receive worker count (+1 on worker start, -1 on worker exit).</summary>
+    public static void AdjustActiveSqlWorkers(string endpointName, long delta) =>
+        ActiveSqlWorkersCounter.Add(
+            delta,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>Records the size of a non-empty SQL <c>RECEIVE</c> batch.</summary>
+    public static void RecordSqlReceiveBatchSize(string endpointName, int batchSize) =>
+        SqlReceiveBatchSizeHistogram.Record(
+            batchSize,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+}

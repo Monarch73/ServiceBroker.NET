@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Grpc.Core;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
@@ -93,6 +95,13 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         {
             ReadOnlyMemory<byte> bytes = request.Message.EnvelopeJsonUtf8.Memory;
             MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
+            ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
+            using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
+                "send",
+                request.Message.EndpointName,
+                envelope,
+                grpcParent,
+                bytes.Length);
 
             string? partitionKey = string.IsNullOrEmpty(request.Message.PartitionKey)
                 ? null
@@ -104,6 +113,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 partitionKey,
                 context.CancellationToken).ConfigureAwait(false);
 
+            ServiceBrokerMetrics.RecordMessageSent(request.Message.EndpointName, "service");
             return new SendResponse { MessageId = envelope.MessageId.ToString("D") };
         }
         catch (ServiceBrokerConfigurationException ex)
@@ -137,6 +147,11 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             }
 
             await _engine.SendBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            foreach ((string endpointName, _, _) in items)
+            {
+                ServiceBrokerMetrics.RecordMessageSent(endpointName, "service");
+            }
+
             return response;
         }
         catch (ServiceBrokerConfigurationException ex)
@@ -164,6 +179,14 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         {
             ReadOnlyMemory<byte> bytes = request.Message.EnvelopeJsonUtf8.Memory;
             MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
+            ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
+            using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
+                "publish",
+                envelope.MessageType,
+                envelope,
+                grpcParent,
+                bytes.Length);
+
             IReadOnlyList<string> messageTypes = request.Message.MessageTypes.Count > 0
                 ? request.Message.MessageTypes
                 : envelope.MessageTypes;
@@ -177,6 +200,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 partitionKey,
                 context.CancellationToken).ConfigureAwait(false);
 
+            ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "service");
             return new PublishResponse
             {
                 MessageId = envelope.MessageId.ToString("D"),
@@ -215,6 +239,12 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             }
 
             await _engine.PublishBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            foreach ((IReadOnlyList<string> messageTypes, _, _) in items)
+            {
+                string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "unknown";
+                ServiceBrokerMetrics.RecordMessagePublished(primaryType, "service");
+            }
+
             return response;
         }
         catch (ServiceBrokerConfigurationException ex)
@@ -244,12 +274,25 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
         try
         {
+            MessageEnvelope requestEnvelope = _serializer.DeserializeEnvelope(request.EnvelopeJsonUtf8.Memory);
+            ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
+            string destination = string.IsNullOrWhiteSpace(request.DestinationEndpoint)
+                ? requestEnvelope.MessageType
+                : request.DestinationEndpoint;
+            using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
+                "request",
+                destination,
+                requestEnvelope,
+                grpcParent,
+                request.EnvelopeJsonUtf8.Length);
+
             BrokerRequestResult result = await _replyManager.SendRequestAsync(
                 string.IsNullOrWhiteSpace(request.DestinationEndpoint) ? null : request.DestinationEndpoint,
                 request.EnvelopeJsonUtf8.Memory,
                 timeout,
                 context.CancellationToken).ConfigureAwait(false);
 
+            ServiceBrokerMetrics.RecordMessageSent(destination, "service");
             return new BrokerResponseMessage
             {
                 IsFault = result.IsFault,
@@ -279,4 +322,18 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IServerStreamWriter<ConsumeServerFrame> responseStream,
         ServerCallContext context) =>
         _receiveCoordinator.RunStreamSessionAsync(requestStream, responseStream, context.CancellationToken);
+
+    private static ActivityContext? ExtractGrpcTraceContext(Metadata? headers)
+    {
+        if (headers is null || headers.Count == 0)
+        {
+            return null;
+        }
+
+        string? traceParent = headers.GetValue(ServiceBrokerHeaders.TraceParent);
+        string? traceState = headers.GetValue(ServiceBrokerHeaders.TraceState);
+        return ServiceBrokerDiagnostics.TryParseTraceContext(traceParent, traceState, out ActivityContext extracted)
+            ? extracted
+            : null;
+    }
 }

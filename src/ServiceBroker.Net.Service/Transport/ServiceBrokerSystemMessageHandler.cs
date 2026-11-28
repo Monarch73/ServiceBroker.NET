@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Diagnostics;
 
 namespace ServiceBroker.Net.Service.Transport;
 
@@ -74,6 +75,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
                 errorInfo = new ServiceBrokerErrorInfo(null, $"Unparseable Service Broker Error XML: {ex.Message}");
             }
 
+            ServiceBrokerMetrics.RecordDialogError(message.ServiceName);
             if (_logger is not null)
             {
                 LogDialogError(_logger, message.ConversationHandle, message.ServiceName, errorInfo.Code, errorInfo.Description);
@@ -106,6 +108,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
 
     [LoggerMessage(
         EventId = 3002,
+        EventName = "ServiceBrokerDialogError",
         Level = LogLevel.Error,
         Message = "Service Broker dialog error on handle {ConversationHandle} (Service='{ServiceName}', Code={ErrorCode}): {ErrorDescription}")]
     private static partial void LogDialogError(

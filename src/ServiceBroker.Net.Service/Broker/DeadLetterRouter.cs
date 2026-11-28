@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
@@ -131,6 +132,7 @@ public sealed partial class DeadLetterRouter : IDisposable
         }
 
         Interlocked.Increment(ref _deadLetteredCount);
+        ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.EndpointName, reason);
         if (_logger is not null)
         {
             LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, parsedEnvelope?.MessageId ?? Guid.Empty, fault.ExceptionType);

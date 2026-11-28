@@ -86,7 +86,8 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();
         services.AddScoped(typeof(IRequestClient<>), typeof(ScopedRequestClient<>));
         services.AddSingleton<MessageDispatcher>();
-        services.AddHostedService<ServiceBrokerClientHostedService>();
+        services.AddSingleton<ServiceBrokerClientHostedService>();
+        services.AddHostedService(static sp => sp.GetRequiredService<ServiceBrokerClientHostedService>());
 
         return services;
     }

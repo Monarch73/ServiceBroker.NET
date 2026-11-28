@@ -2,6 +2,7 @@ using System.Data;
 using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
@@ -129,6 +130,7 @@ public sealed partial class DelayedRetryScheduler
             cancellationToken).ConfigureAwait(false);
 
         Interlocked.Increment(ref _scheduledCount);
+        ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, "delayed");
         if (_logger is not null)
         {
             LogDelayedRedeliveryScheduled(_logger, endpoint.EndpointName, originalEnvelope.MessageId, nextRedelivery, clampedDelaySeconds);

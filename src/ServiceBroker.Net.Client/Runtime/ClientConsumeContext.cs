@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Runtime;
@@ -230,6 +232,15 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             publishContext,
             (ctx, _) =>
             {
+                RegisteredMessageType reg = _registry.Register(message.GetType());
+                using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                    "publish",
+                    reg.PrimaryUrn,
+                    ctx.MessageId,
+                    reg.PrimaryUrn,
+                    ctx.CorrelationId,
+                    ctx.ConversationId);
+
                 MessageEnvelope envelope = EnvelopeFactory.Create(
                     message,
                     _registry,
@@ -240,6 +251,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                     _timeProvider);
 
                 ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "client");
                 _bufferedPublishes.Add(new OutgoingTransportMessage(
                     string.Empty,
                     ctx.PartitionKey,
@@ -363,6 +376,15 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                 sendContext,
                 (ctx, _) =>
                 {
+                    RegisteredMessageType reg = registry.Register(message.GetType());
+                    using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
+                        "send",
+                        endpointName,
+                        ctx.MessageId,
+                        reg.PrimaryUrn,
+                        ctx.CorrelationId,
+                        ctx.ConversationId);
+
                     MessageEnvelope envelope = EnvelopeFactory.Create(
                         message,
                         registry,
@@ -373,6 +395,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                         timeProvider);
 
                     ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
+                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                    ServiceBrokerMetrics.RecordMessageSent(endpointName, "client");
                     bufferedSends.Add(new OutgoingTransportMessage(
                         endpointName,
                         ctx.PartitionKey,
@@ -409,6 +433,11 @@ internal static class EnvelopeFactory
         if (!string.IsNullOrWhiteSpace(context.PartitionKey))
         {
             headers[ServiceBrokerHeaders.PartitionKey] = context.PartitionKey;
+        }
+
+        if (!headers.ContainsKey(ServiceBrokerHeaders.TraceParent))
+        {
+            ServiceBrokerDiagnostics.InjectTraceContext(headers);
         }
 
         return new MessageEnvelope

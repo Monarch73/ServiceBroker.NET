@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
@@ -88,9 +89,10 @@ public sealed partial class MulticastPublishEndpoint
         if (subscribers.Count == 0)
         {
             Interlocked.Increment(ref _unsubscribedPublishCount);
+            string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "(unknown)";
+            ServiceBrokerMetrics.RecordPublishUnsubscribed(primaryType);
             if (_logger is not null)
             {
-                string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "(unknown)";
                 LogUnsubscribedPublish(_logger, primaryType);
             }
 

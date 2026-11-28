@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Runtime;
@@ -48,6 +50,9 @@ internal sealed partial class MessageDispatcher
         ReceivedClientDelivery delivery,
         CancellationToken cancellationToken)
     {
+        long startTimestamp = Stopwatch.GetTimestamp();
+        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, "client");
+
         MessageEnvelope envelope;
         try
         {
@@ -56,6 +61,10 @@ internal sealed partial class MessageDispatcher
         }
         catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
         {
+            ServiceBrokerMetrics.RecordMessageConsumed(
+                endpoint.EndpointName,
+                "dead_letter",
+                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: false,
@@ -64,6 +73,12 @@ internal sealed partial class MessageDispatcher
                 ExceptionType: ex.GetType().FullName,
                 FaultMessage: TruncateMessage(ex.Message));
         }
+
+        using Activity? consumeActivity = ServiceBrokerDiagnostics.StartClientConsumeActivity(
+            endpoint.EndpointName,
+            envelope,
+            delivery.BrokerInfo,
+            delivery.EnvelopeJsonUtf8.Length);
 
         // Resolve matching bindings across envelope.MessageTypes
         List<ConsumerMessageBinding> matchedBindings = endpoint.ConsumerBindings
@@ -76,14 +91,26 @@ internal sealed partial class MessageDispatcher
             if (endpoint.UnhandledMessagePolicy == UnhandledMessagePolicy.LogAndDiscard)
             {
                 LogUnhandledMessage(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType);
+                ServiceBrokerMetrics.RecordMessageConsumed(
+                    endpoint.EndpointName,
+                    "discard",
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
             }
 
             if (endpoint.UnhandledMessagePolicy == UnhandledMessagePolicy.Discard)
             {
+                ServiceBrokerMetrics.RecordMessageConsumed(
+                    endpoint.EndpointName,
+                    "discard",
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
             }
 
+            ServiceBrokerMetrics.RecordMessageConsumed(
+                endpoint.EndpointName,
+                "dead_letter",
+                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: false,
@@ -136,6 +163,11 @@ internal sealed partial class MessageDispatcher
                     await task.ConfigureAwait(false);
                 }
 
+                ServiceBrokerMetrics.RecordMessageConsumed(
+                    endpoint.EndpointName,
+                    "ack",
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
                 return new DeliverySettlementRequest(
                     delivery.DeliveryId,
                     IsAck: true,
@@ -165,6 +197,8 @@ internal sealed partial class MessageDispatcher
                     && immediatePolicy.TryGetDelay(retryAttempt, out TimeSpan immediateDelay))
                 {
                     retryAttempt++;
+                    consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, retryAttempt);
+                    ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, "immediate");
                     LogImmediateRetryScheduled(
                         _logger,
                         endpoint.EndpointName,
@@ -181,15 +215,22 @@ internal sealed partial class MessageDispatcher
                     continue;
                 }
 
+                ServiceBrokerDiagnostics.RecordException(consumeActivity, unwrapped);
+
                 // Request/Response fault fast-path (FR-031)
                 if (delivery.ExpectsResponse)
                 {
+                    ServiceBrokerMetrics.RecordMessageConsumed(
+                        endpoint.EndpointName,
+                        "fault",
+                        Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
                     return new DeliverySettlementRequest(
                         delivery.DeliveryId,
                         IsAck: false,
                         NackAction: ClientNackAction.RequestFault,
                         ExceptionType: unwrapped.GetType().FullName,
-                        FaultMessage: TruncateMessage(unwrapped.Message),
+                        FaultMessage: TruncateMessage(SensitiveDataRedactor.ScrubSecrets(unwrapped.Message)),
                         StackTrace: _config.Options.IncludeExceptionDetailsInFaults ? unwrapped.StackTrace : null,
                         RetryAttempts: retryAttempt);
                 }
@@ -199,12 +240,17 @@ internal sealed partial class MessageDispatcher
                     && delayedPolicy.TryGetDelay(currentRedeliveryAttempt, out TimeSpan delayedWait))
                 {
                     int delaySeconds = Math.Max(1, (int)Math.Ceiling(delayedWait.TotalSeconds));
+                    ServiceBrokerMetrics.RecordMessageConsumed(
+                        endpoint.EndpointName,
+                        "delayed_redelivery",
+                        Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
                     return new DeliverySettlementRequest(
                         delivery.DeliveryId,
                         IsAck: false,
                         NackAction: ClientNackAction.DelayedRedelivery,
                         ExceptionType: unwrapped.GetType().FullName,
-                        FaultMessage: TruncateMessage(unwrapped.Message),
+                        FaultMessage: TruncateMessage(SensitiveDataRedactor.ScrubSecrets(unwrapped.Message)),
                         RetryAttempts: retryAttempt,
                         DelaySeconds: delaySeconds);
                 }
@@ -214,13 +260,19 @@ internal sealed partial class MessageDispatcher
                     ? DeadLetterReason.RetryExhausted
                     : DeadLetterReason.NonRetryableException;
 
+                consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, reason.ToString());
+                ServiceBrokerMetrics.RecordMessageConsumed(
+                    endpoint.EndpointName,
+                    "dead_letter",
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
                 return new DeliverySettlementRequest(
                     delivery.DeliveryId,
                     IsAck: false,
                     NackAction: ClientNackAction.DeadLetter,
                     DeadLetterReason: reason,
                     ExceptionType: unwrapped.GetType().FullName,
-                    FaultMessage: TruncateMessage(unwrapped.Message),
+                    FaultMessage: TruncateMessage(SensitiveDataRedactor.ScrubSecrets(unwrapped.Message)),
                     StackTrace: _config.Options.IncludeStackTraceInDeadLetters ? unwrapped.StackTrace : null,
                     RetryAttempts: retryAttempt);
             }

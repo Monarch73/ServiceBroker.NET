@@ -13,7 +13,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Core server-side Service Broker engine inside <c>ServiceBroker.Net.Service</c> coordinating
 /// topology readiness/registration, connection pool guardrails, pooled dialog management, and point-to-point SQL <c>SEND</c>.
 /// </summary>
-public sealed class BrokerEngine : IDisposable
+public sealed partial class BrokerEngine : IDisposable
 {
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly IServiceBrokerTransport _transport;
@@ -117,6 +117,26 @@ public sealed class BrokerEngine : IDisposable
             await _dialogPool.CaptureServiceBrokerGuidAsync(cancellationToken).ConfigureAwait(false);
             _currentModel = model;
             _initialized = true;
+
+            if (_logger is not null)
+            {
+                if (_options.LogMessagePayloads && _logger.IsEnabled(LogLevel.Warning))
+                {
+                    string sqlTarget = _connectionFactory.DescribeTarget();
+                    LogPayloadLoggingEnabledWarning(_logger, sqlTarget);
+                }
+
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    string sqlTarget = _connectionFactory.DescribeTarget();
+                    LogBrokerStarted(
+                        _logger,
+                        ServiceInstanceId,
+                        sqlTarget,
+                        model.Endpoints.Count,
+                        _options.MaxTotalSqlReceiveWorkers);
+                }
+            }
         }
         finally
         {
@@ -442,4 +462,18 @@ public sealed class BrokerEngine : IDisposable
     {
         _topologyGate.Dispose();
     }
+
+    [LoggerMessage(
+        EventId = 1001,
+        EventName = "BusStarted",
+        Level = LogLevel.Information,
+        Message = "ServiceBroker.Net.Service instance '{ServiceInstanceId}' initialized against SQL target '{SqlTarget}' with {EndpointCount} configured endpoint(s) and max {MaxSqlWorkers} SQL receive worker(s).")]
+    private static partial void LogBrokerStarted(ILogger logger, string serviceInstanceId, string sqlTarget, int endpointCount, int maxSqlWorkers);
+
+    [LoggerMessage(
+        EventId = 1011,
+        EventName = "PayloadLoggingEnabledWarning",
+        Level = LogLevel.Warning,
+        Message = "ServiceBroker.Net.Service targeting '{SqlTarget}' has LogMessagePayloads enabled; disable this diagnostic option in production to prevent sensitive data leakage (NFR-011).")]
+    private static partial void LogPayloadLoggingEnabledWarning(ILogger logger, string sqlTarget);
 }

@@ -3,7 +3,7 @@ using ServiceBroker.Net.Service;
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOpenApi();
-builder.Services.AddHealthChecks();
+IHealthChecksBuilder healthChecks = builder.Services.AddHealthChecks();
 
 string? sqlConnection = builder.Configuration.GetConnectionString("ServiceBroker");
 if (!string.IsNullOrWhiteSpace(sqlConnection))
@@ -12,6 +12,10 @@ if (!string.IsNullOrWhiteSpace(sqlConnection))
     {
         builder.Configuration.GetSection("ServiceBroker").Bind(options);
         options.ConnectionString = sqlConnection;
+    });
+    healthChecks.AddServiceBrokerHealthCheck(options =>
+    {
+        builder.Configuration.GetSection("ServiceBroker:HealthCheck").Bind(options);
     });
 }
 else
@@ -26,7 +30,7 @@ if (app.Environment.IsDevelopment())
     app.MapOpenApi();
 }
 
-app.MapHealthChecks("/health/live");
+app.MapServiceBrokerHealthChecks();
 
 if (!string.IsNullOrWhiteSpace(sqlConnection))
 {

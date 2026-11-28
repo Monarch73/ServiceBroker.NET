@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using Google.Protobuf;
 using Grpc.Core;
 using Grpc.Net.Client;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol.V1;
 
 namespace ServiceBroker.Net.Client.Transport;
@@ -159,7 +161,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 
         try
         {
-            await _client.SendAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _client.SendAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (RpcException ex)
         {
@@ -182,7 +184,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 
         try
         {
-            await _client.SendBatchAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _client.SendBatchAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (RpcException ex)
         {
@@ -199,7 +201,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 
         try
         {
-            PublishResponse response = await _client.PublishAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+            PublishResponse response = await _client.PublishAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
             return response.SubscriberCount;
         }
         catch (RpcException ex)
@@ -223,7 +225,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 
         try
         {
-            await _client.PublishBatchAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _client.PublishBatchAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (RpcException ex)
         {
@@ -251,7 +253,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         try
         {
             BrokerResponseMessage response = await _client
-                .RequestAsync(request, deadline: grpcDeadline, cancellationToken: cancellationToken)
+                .RequestAsync(request, headers: CreateTraceMetadata(), deadline: grpcDeadline, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
             return new BrokerRequestTransportResponse(response.IsFault, response.EnvelopeJsonUtf8.Memory);
@@ -317,6 +319,27 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         };
         proto.MessageTypes.AddRange(msg.MessageTypes);
         return proto;
+    }
+
+    private static Metadata? CreateTraceMetadata()
+    {
+        Activity? current = Activity.Current;
+        if (current is null || string.IsNullOrEmpty(current.Id))
+        {
+            return null;
+        }
+
+        var metadata = new Metadata
+        {
+            { ServiceBrokerHeaders.TraceParent, current.Id },
+        };
+
+        if (!string.IsNullOrEmpty(current.TraceStateString))
+        {
+            metadata.Add(ServiceBrokerHeaders.TraceState, current.TraceStateString);
+        }
+
+        return metadata;
     }
 
     private static Exception TranslateRpcException(RpcException ex, string contextMessage) =>
