@@ -28,13 +28,13 @@ ServiceBroker.NET explicitly distinguishes two frequently conflated guarantees:
 ### 2.2 Application-Enlisted Mode (`ITransactionalBus.UseTransaction(conn, tx)`)
 - Uses the caller's exact open `SqlConnection` and active `SqlTransaction`.
 - **Crucial Design Subtlety — Dialog Pool Creation Inside Caller Transactions:**
-  - Suppose a caller starts a SQL transaction `T1`, calls `txBus.PublishAsync(...)`, and then **rolls back `T1`**.
+  - Suppose a caller starts a SQL transaction `T1`, calls `txBus.PublishAsync(orderSubmitted, cancellationToken)`, and then **rolls back `T1`**.
   - If `BEGIN DIALOG CONVERSATION` and `INSERT INTO [sb].[DialogPool]` ran inside `T1`, rolling back `T1` would roll back the newly created dialog, leaving the in-memory `DialogPoolManager` cache holding a **non-existent dialog handle**!
   - **Specification Rule:** When `DialogPoolManager` must create a brand-new dialog slot (cache miss / rotation), it MUST create and persist the dialog in `[sb].[DialogPool]` on a **separate short-lived autonomous connection/transaction** *before* executing `SEND ON CONVERSATION (@handle)` on the caller's transaction `T1`!
   - Result: If `T1` rolls back, the `SEND` rolls back cleanly (zero messages sent), while the pooled dialog handle remains valid and reusable for future transactions!
 
 ### 2.3 Ambient `TransactionScope` Compatibility
-- When an ambient `System.Transactions.Transaction.Current` exists and the user has NOT explicitly called `UseTransaction(...)`:
+- When an ambient `System.Transactions.Transaction.Current` exists and the user has NOT explicitly called `UseTransaction(connection, transaction)`:
   - `Microsoft.Data.SqlClient` automatically enlists the opened connection in the local SQL Server transaction.
   - **Warning / Limitation:** Opening a *second* simultaneous connection to SQL Server inside the same `TransactionScope` (e.g., if `DialogPoolManager` opens an autonomous connection) can trigger **MSDTC escalation** (which fails on Linux or Azure SQL Managed Instance without DTC!).
   - Therefore, when `Transaction.Current != null`, autonomous dialog creation MUST run inside `new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled)` so it never promotes the caller's local transaction to a distributed MSDTC transaction!
@@ -59,7 +59,18 @@ To enable **both** atomic consumer DB updates **and** safe retries / dead-letter
 -- Outer worker transaction:
 BEGIN TRANSACTION;
 
-WAITFOR (RECEIVE TOP (@batchSize) ... FROM [sb].[q_orders]), TIMEOUT @timeoutMs;
+WAITFOR (
+    RECEIVE TOP (@batchSize)
+        [conversation_group_id],
+        [conversation_handle],
+        [message_sequence_number],
+        [message_type_name],
+        [message_body],
+        [service_name],
+        [service_contract_name],
+        [queuing_order]
+    FROM [sb].[q_orders]
+), TIMEOUT @timeoutMs;
 
 -- Before invoking consumer for message i:
 SAVE TRANSACTION sb_msg_0;

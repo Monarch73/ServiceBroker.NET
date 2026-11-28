@@ -41,7 +41,7 @@
 > - `RETENTION = OFF` on receive queues; pooled dialogs (`DialogPoolSize = 16`); `ConcurrencyLimit = 8`.
 
 ### NFR-004: Point-to-Point End-to-End Latency (Unloaded Queue)
-- **Requirement:** Under the baseline environment with an idle queue, median (`p50`) send-to-consume-start latency MUST be `<= 15 ms` and `p99` MUST be `<= 50 ms` (using `WAITFOR (RECEIVE ...)` with zero polling delay).
+- **Requirement:** Under the baseline environment with an idle queue, median (`p50`) send-to-consume-start latency MUST be `<= 15 ms` and `p99` MUST be `<= 50 ms` (using `WAITFOR (RECEIVE)` with zero polling delay).
 - **Verification:** BenchmarkDotNet / latency harness in `ServiceBroker.Net.Benchmarks`.
 - **Mapped Phases:** Phase 3, Phase 5, Phase 12.
 
@@ -77,13 +77,13 @@
 ## 5. Security
 
 ### NFR-009: Runtime Least-Privilege Separation
-- **Requirement:** When `ProvisioningMode = ValidateOnly` or `None`, the runtime SQL Server database principal MUST function with **zero DDL permissions** (`CREATE QUEUE`, `CREATE SERVICE`, `ALTER ANY ...`, `db_ddladmin`, `db_owner` NOT required). Only `SEND ON SERVICE`, `RECEIVE ON QUEUE`, `VIEW DEFINITION` (if `ValidateOnly`), and DML (`SELECT`/`INSERT`/`UPDATE`/`DELETE`) on framework metadata tables in the `[sb]` schema are required.
+- **Requirement:** When `ProvisioningMode = ValidateOnly` or `None`, the runtime SQL Server database principal MUST function with **zero DDL permissions** (`CREATE QUEUE`, `CREATE SERVICE`, `ALTER ANY QUEUE`, `ALTER ANY SERVICE`, `db_ddladmin`, `db_owner` NOT required). Only `SEND ON SERVICE`, `RECEIVE ON QUEUE`, `VIEW DEFINITION` (if `ValidateOnly`), and DML (`SELECT`/`INSERT`/`UPDATE`/`DELETE`) on framework metadata tables in the `[sb]` schema are required.
 - **Verification:** Integration test executing full send, publish, consume, request/response, retry, and DLQ lifecycle under a restricted SQL login with strictly granted least-privilege permissions.
 - **Mapped Phases:** Phase 2, Phase 10, Phase 12.
 
 ### NFR-010: SQL Injection & Identifier Safety
 - **Requirement:** All dynamic values MUST be passed via typed `SqlParameter` bindings. All T-SQL identifiers (schema names, queue names, service names, message type names, contract names) MUST be strictly validated against an explicit allowlist regex and bracket-escaped (`QUOTENAME`-equivalent escaping) prior to SQL construction.
-- **Verification:** Unit tests with adversarial names (`]; DROP TABLE ...; --`) verify rejection at configuration time and safe escaping.
+- **Verification:** Unit tests with adversarial names (`]; DROP TABLE dbo.Orders; --`) verify rejection at configuration time and safe escaping.
 - **Mapped Phases:** Phase 2, Phase 3, Phase 12.
 
 ### NFR-011: Credential & Payload Confidentiality in Diagnostics
@@ -123,9 +123,9 @@
 
 ## 8. Compatibility
 
-### NFR-016: SQL Server Version Compatibility
-- **Requirement:** All generated T-SQL MUST be compatible with SQL Server 2019, SQL Server 2022, SQL Server 2025, and Azure SQL Managed Instance without relying on engine-specific trace flags or undocumented system procedures.
-- **Verification:** Integration test suite run against SQL Server 2019 and SQL Server 2022 container images in CI.
+### NFR-016: Platform Support Boundaries & SQL Server Compatibility
+- **Requirement:** All generated T-SQL MUST be compatible with SQL Server 2019, SQL Server 2022, SQL Server 2025 (both Windows and Linux hosts), and Azure SQL Managed Instance (`EngineEdition IN (2, 3, 4, 8)`) without relying on engine-specific trace flags, MSDTC, SQLCLR, or undocumented system procedures. Unsupported platforms—specifically Azure SQL Database Single DB / Elastic Pool (`EngineEdition = 5`)—MUST be explicitly rejected at startup rather than failing with obscure DDL errors.
+- **Verification:** Integration test suite run against SQL Server 2019 and SQL Server 2022 Linux container images in CI; unit tests verifying `EngineEdition` allowlist (`2, 3, 4, 8`) and rejection of `5, 6, 9, 11`.
 - **Mapped Phases:** Phase 2, Phase 12.
 
 ### NFR-017: Wire Protocol Backward Compatibility

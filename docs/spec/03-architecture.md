@@ -88,16 +88,16 @@ flowchart LR
 ```
 
 ### 2.1 `src/ServiceBroker.Net.Abstractions`
-- **Purpose:** Lightweight contracts package for shared message libraries and domain projects that only define messages or consumers without taking a dependency on `Microsoft.Data.SqlClient`.
-- **Dependencies:** Minimal (`Microsoft.Extensions.DependencyInjection.Abstractions` optional or none; `System.Data.Common` built-in for `DbConnection`/`DbTransaction` base references, or dedicated `IServiceBrokerDatabaseContext` interface).
+- **Purpose:** Lightweight contracts package for shared message libraries and domain projects without taking a dependency on the transport runtime.
+- **Dependencies:** Strictly `Microsoft.Data.SqlClient` (for strongly typed `SqlConnection`/`SqlTransaction` enlistment in `ITransactionalBus` and `IServiceBrokerDatabaseContext`) and the .NET 10 Base Class Library (`System.Text.Json`). Zero third-party dependencies.
 - **Contains:**
-  - `IBus`, `IPublishEndpoint`, `ISendEndpoint`, `ISendEndpointProvider`, `ITransactionalBus`
-  - `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `ConsumeContext`
-  - `IRequestClient<TRequest>`, `Response<T>`, `Response<T1, T2>`
-  - `SendContext`, `PublishContext`, `MessageHeaders`, `MessageEnvelope`
-  - `[MessageType]` attribute, `IMessageSerializer`, `IMessageUpcaster`
+  - `IBus`, `IPublishEndpoint`, `ISendEndpoint`, `ISendEndpointProvider`, `ITransactionalBus`, `ITransactionalBusScope`
+  - `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `ConsumeContext`, `IServiceBrokerDatabaseContext`, `ServiceBrokerReceiveInfo`
+  - `IRequestClient<TRequest>`, `Response<TResponse>`, `Response<T1, T2>`
+  - `SendContext`, `SendContext<TMessage>`, `PublishContext<TMessage>`, `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`
+  - `[MessageType]` attribute, `IMessageSerializer`, `IMessageUpcaster`, `IMessageTypeNameFormatter`, `IEndpointNameFormatter`
   - `IConsumeFilter`, `ISendFilter`, `IPublishFilter`
-  - Public exception hierarchy (`ServiceBrokerException`, `RequestTimeoutException`, `RequestFaultException`, etc.)
+  - Public exception hierarchy (`ServiceBrokerException`, `DuplicateMessageTypeException`, `ServiceBrokerNotEnabledException`, `ServiceBrokerUnsupportedEngineException`, `TopologyValidationException`, `IncompatibleSchemaVersionException`, `MessageTooLargeException`, `MessageSerializationException`, `QueueDisabledException`, `RequestTimeoutException`, `RequestFaultException`)
 
 ### 2.2 `src/ServiceBroker.Net`
 - **Purpose:** Complete runtime implementation for SQL Server Service Broker.
@@ -134,7 +134,7 @@ flowchart LR
 
 | Component | Layer | Primary Responsibility |
 | :--- | :--- | :--- |
-| **`MessageTypeRegistry`** | Protocol | Maps CLR types <-> logical URN identifiers (`urn:message:...`), tracks polymorphic base/interface contracts, validates uniqueness at startup. |
+| **`MessageTypeRegistry`** | Protocol | Maps CLR types to logical URN identifiers (`urn:message:<namespace>:<name>:v<version>`), tracks polymorphic base/interface contracts, validates uniqueness at startup. |
 | **`SystemTextJsonMessageSerializer`** | Protocol | Serializes/deserializes `MessageEnvelope` and typed payloads to/from UTF-8 byte arrays; invokes `IMessageUpcaster` chain when needed. |
 | **`TopologyProvisioner`** | Transport | Verifies `is_broker_enabled = 1`, acquires `sp_getapplock`, validates or idempotently creates SQL schema, Service Broker objects, and metadata tables; tracks `[sb].[SchemaVersions]`. |
 | **`TopologyScriptGenerator`** | Transport | Generates deterministic T-SQL DDL scripts from the exact same topology model used by `TopologyProvisioner` (single source of truth). |
@@ -180,7 +180,7 @@ sequenceDiagram
 
     loop Until Shutdown Requested
         W->>SQL: BEGIN TRANSACTION
-        W->>SQL: WAITFOR (RECEIVE TOP(@batch) ... FROM [sb].[q_endpoint]), TIMEOUT 5000
+        W->>SQL: WAITFOR (RECEIVE TOP(@batch) conversation_group_id, conversation_handle, message_sequence_number, message_type_name, message_body FROM [sb].[q_endpoint]), TIMEOUT 5000
         alt Timeout (0 rows)
             W->>SQL: COMMIT (empty tx, release immediately)
         else System Message (EndDialog / Error / DialogTimer)
@@ -239,7 +239,7 @@ Detailed rationale and alternatives are documented in [Architecture Decision Rec
 - **[ADR-004](adr/ADR-004.md):** Multi-worker `WAITFOR (RECEIVE TOP(N))` with dialog-pool sharding and `PartitionKey` conversation-group affinity.
 - **[ADR-005](adr/ADR-005.md):** Explicit `SqlTransaction` ownership with T-SQL `SAVE TRANSACTION` savepoints for atomic consumer DB updates + safe retry/DLQ rollback isolation.
 - **[ADR-006](adr/ADR-006.md):** Unified topology model driving both runtime `AutoCreate`/`ValidateOnly` and offline `servicebroker-cli script` DDL generation.
-- **[ADR-007](adr/ADR-007.md):** Publish/Subscribe via `[sb].[Subscriptions]` registry + native SQL Server multicast `SEND ON CONVERSATION (@h1, @h2, ...)`.
+- **[ADR-007](adr/ADR-007.md):** Publish/Subscribe via `[sb].[Subscriptions]` registry + native SQL Server multicast `SEND ON CONVERSATION (@h1, @h2, @hN)`.
 - **[ADR-008](adr/ADR-008.md):** Three-tier reliability: savepoint immediate retries, native `BEGIN CONVERSATION TIMER` delayed redelivery, and native Service Broker DLQ queues.
 - **[ADR-009](adr/ADR-009.md):** Dedicated per-request dialogs and per-instance reply queues for Request/Response.
 - **[ADR-010](adr/ADR-010.md):** External .NET `IHostedService` workers rather than SQL Server internal stored-procedure activation.

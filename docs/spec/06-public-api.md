@@ -2,23 +2,30 @@
 
 **Document ID:** `SPEC-06`  
 **Status:** Draft (Baseline Specification v1.0)  
-**Scope:** Complete public programming model, interfaces, generic constraints, DI lifetimes, configuration fluent DSL, and idiomatic C# 14 / .NET 10 usage examples.
+**Scope:** Complete public programming model, .NET 10 / C# 14 interfaces, record/class definitions, generic constraints, fluent configuration DSL, DI lifetimes, health check extensions, exception hierarchy, and idiomatic usage examples.
 
 ---
 
-## 1. API Design Philosophy
+## 1. API Design Philosophy & Dependency Boundaries
 
-- **Familiar to MassTransit Developers:** Core concepts (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `ISendEndpointProvider`, `IConsumer<T>`, `ConsumeContext<T>`, `IRequestClient<T>`, `AddServiceBroker(...)`) follow intuitive naming and ergonomics.
-- **Honest to SQL Server Service Broker:** Rather than pretending endpoints are RabbitMQ exchanges/queues, APIs expose Service Broker strengths cleanly—especially **first-class `SqlConnection`/`SqlTransaction` enlistment**, **`PartitionKey` conversation-group affinity**, **endpoint names mapped to Service Broker services**, and **provisioning modes**.
-- **Async-First & Cancellation-Aware:** All I/O methods return `Task` or `ValueTask`, accept `CancellationToken cancellationToken = default`, and follow .NET naming conventions.
+- **Familiar to MassTransit Developers:** Core concepts (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `AddServiceBroker`) follow intuitive naming and ergonomics.
+- **Honest to SQL Server Service Broker:** Rather than pretending endpoints are RabbitMQ exchanges or AMQP channels, APIs expose Service Broker's native strengths directly—specifically **first-class `SqlConnection` / `SqlTransaction` enlistment**, **`PartitionKey` conversation-group affinity**, **Service Broker endpoint names**, and **explicit provisioning modes**.
+- **.NET 10 & C# 14 Idioms:**
+  - `#nullable enable` across every public signature and type.
+  - Primary constructors, `sealed record` types, `init` / `required` properties, `Guid.CreateVersion7()`, `TimeProvider`, `IReadOnlyDictionary<string, string>`, `ReadOnlyMemory<byte>`, and `params ReadOnlySpan<T>` overloads where appropriate.
+  - Explicit `CancellationToken cancellationToken = default` parameter on **every** asynchronous method (`Task` and `ValueTask`).
+- **Strict Dependency Boundary:** All public APIs depend **exclusively** on the .NET 10 Base Class Library (`System.*`), `Microsoft.Data.SqlClient`, and `Microsoft.Extensions.*` abstractions (`Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions`, `Microsoft.Extensions.Hosting.Abstractions`, `Microsoft.Extensions.Logging.Abstractions`, `Microsoft.Extensions.Options`). No third-party serialization, ORM, or DI container abstractions appear in public signatures.
 
 ---
 
-## 2. Core Public Interfaces (`ServiceBroker.Net.Abstractions`)
+## 2. Core Public Messaging Contracts (`ServiceBroker.Net.Abstractions`)
 
-### 2.1 Publishing & Sending
+### 2.1 Publishing & Point-to-Point Sending
 
 ```csharp
+#nullable enable
+using Microsoft.Data.SqlClient;
+
 namespace ServiceBroker.Net;
 
 /// <summary>
@@ -68,7 +75,7 @@ public interface ISendEndpointProvider
 }
 
 /// <summary>
-/// Root messaging bus combining publishing, point-to-point sending, and request clients.
+/// Root messaging bus combining event publishing, point-to-point sending, and request/response clients.
 /// </summary>
 public interface IBus : IPublishEndpoint, ISendEndpointProvider
 {
@@ -82,41 +89,65 @@ public interface IBus : IPublishEndpoint, ISendEndpointProvider
 ### 2.2 Transactional Enlistment (Application Transactions)
 
 ```csharp
+#nullable enable
+using Microsoft.Data.SqlClient;
+
 namespace ServiceBroker.Net;
 
 /// <summary>
-/// Creates a messaging scope bound directly to an active SQL Server transaction,
-/// ensuring domain database writes and Service Broker SENDs commit atomically.
+/// Creates a messaging scope bound directly to an active SQL Server connection and transaction,
+/// ensuring application domain writes and Service Broker SEND statements commit atomically.
 /// </summary>
 public interface ITransactionalBus
 {
     /// <summary>
-    /// Binds send/publish operations to the specified open SqlConnection and SqlTransaction.
-    /// Does NOT commit, rollback, or dispose the caller's connection or transaction.
+    /// Binds send and publish operations to the specified open <see cref="SqlConnection"/>
+    /// and active <see cref="SqlTransaction"/>.
+    /// The returned scope MUST NOT commit, roll back, or dispose the caller's connection or transaction.
     /// </summary>
-    ITransactionalBusScope UseTransaction(DbConnection connection, DbTransaction transaction);
+    ITransactionalBusScope UseTransaction(SqlConnection connection, SqlTransaction transaction);
 }
 
+/// <summary>
+/// Messaging publisher and sender enlisted in a caller-owned SQL Server transaction.
+/// </summary>
 public interface ITransactionalBusScope : IPublishEndpoint, ISendEndpointProvider
 {
+    SqlConnection Connection { get; }
+    SqlTransaction Transaction { get; }
 }
 ```
 
 ### 2.3 Consumers & Consume Context
 
 ```csharp
+#nullable enable
+using Microsoft.Data.SqlClient;
+
 namespace ServiceBroker.Net;
 
+/// <summary>
+/// Processes incoming strongly typed messages of type <typeparamref name="TMessage"/>.
+/// A fresh DI scope is created per consumed message.
+/// </summary>
 public interface IConsumer<in TMessage>
     where TMessage : class
 {
-    Task ConsumeAsync(ConsumeContext<TMessage> context);
+    Task ConsumeAsync(
+        ConsumeContext<TMessage> context,
+        CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Untyped metadata, database transaction context, and downstream messaging entry point
+/// for a received Service Broker message.
+/// </summary>
 public interface ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 {
     Guid MessageId { get; }
     string MessageType { get; }
+    IReadOnlyList<string> MessageTypes { get; }
+    int SchemaVersion { get; }
     Guid? CorrelationId { get; }
     Guid? CausationId { get; }
     Guid? ConversationId { get; }
@@ -124,37 +155,53 @@ public interface ConsumeContext : IPublishEndpoint, ISendEndpointProvider
     DateTimeOffset? ExpiresAt { get; }
     string SourceService { get; }
     string DestinationService { get; }
+    string? ResponseService { get; }
     IReadOnlyDictionary<string, string> Headers { get; }
     CancellationToken CancellationToken { get; }
 
     /// <summary>
-    /// Native SQL Server Service Broker metadata for the received message.
+    /// Native SQL Server Service Broker queue and dialog metadata for the received message.
     /// </summary>
     ServiceBrokerReceiveInfo BrokerInfo { get; }
 
     /// <summary>
     /// Exposes the active SQL Server connection and transaction owning this RECEIVE.
     /// Consumers MAY execute domain SQL commands on this transaction so business state
-    /// changes commit/rollback atomically with message consumption.
+    /// mutations commit or roll back atomically with message consumption.
     /// </summary>
     IServiceBrokerDatabaseContext Database { get; }
 
     /// <summary>
     /// Sends a response on the current request conversation dialog.
-    /// Throws InvalidOperationException if the message is not a request expecting a reply.
+    /// Throws <see cref="InvalidOperationException"/> if the incoming message is not a request expecting a reply.
     /// </summary>
     Task RespondAsync<TResponse>(
         TResponse response,
         CancellationToken cancellationToken = default)
         where TResponse : class;
+
+    /// <summary>
+    /// Sends a response on the current request conversation dialog with custom send headers.
+    /// </summary>
+    Task RespondAsync<TResponse>(
+        TResponse response,
+        Action<SendContext<TResponse>> configure,
+        CancellationToken cancellationToken = default)
+        where TResponse : class;
 }
 
+/// <summary>
+/// Typed consume context exposing the deserialized <typeparamref name="TMessage"/> payload.
+/// </summary>
 public interface ConsumeContext<out TMessage> : ConsumeContext
     where TMessage : class
 {
     TMessage Message { get; }
 }
 
+/// <summary>
+/// Native SQL Server Service Broker queue metadata for a received message.
+/// </summary>
 public sealed record ServiceBrokerReceiveInfo(
     Guid ConversationGroupId,
     Guid ConversationHandle,
@@ -164,25 +211,43 @@ public sealed record ServiceBrokerReceiveInfo(
     int RetryAttempt,
     int RedeliveryAttempt);
 
+/// <summary>
+/// Exposes the active <see cref="SqlConnection"/> and <see cref="SqlTransaction"/>
+/// backing the current RECEIVE transaction.
+/// </summary>
 public interface IServiceBrokerDatabaseContext
 {
-    DbConnection Connection { get; }
-    DbTransaction Transaction { get; }
+    SqlConnection Connection { get; }
+    SqlTransaction Transaction { get; }
 }
 ```
 
-> **Note on `ConsumeContext` Downstream Messaging:** Calling `context.PublishAsync(...)` or `(await context.GetSendEndpointAsync(...)).SendAsync(...)` inside a consumer **automatically enlists** in `context.Database.Transaction` and **automatically propagates** `CorrelationId`, `CausationId = context.MessageId`, and W3C `traceparent`!
+> **Automatic Enlistment & Context Propagation:** Calling `context.PublishAsync` or `(await context.GetSendEndpointAsync("billing", cancellationToken)).SendAsync` inside a consumer **automatically enlists** in `context.Database.Transaction` and **automatically propagates** `CorrelationId`, sets `CausationId = context.MessageId`, and forwards W3C `traceparent` / `tracestate` headers.
 
 ### 2.4 Request / Response
 
 ```csharp
+#nullable enable
+using System.Diagnostics.CodeAnalysis;
+
 namespace ServiceBroker.Net;
 
+/// <summary>
+/// Sends strongly typed request messages over dedicated Service Broker dialogs
+/// and asynchronously awaits typed responses.
+/// </summary>
 public interface IRequestClient<in TRequest>
     where TRequest : class
 {
     Task<Response<TResponse>> GetResponseAsync<TResponse>(
         TRequest request,
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
+        where TResponse : class;
+
+    Task<Response<TResponse>> GetResponseAsync<TResponse>(
+        TRequest request,
+        Action<SendContext<TRequest>> configure,
         CancellationToken cancellationToken = default,
         TimeSpan? timeout = null)
         where TResponse : class;
@@ -193,78 +258,249 @@ public interface IRequestClient<in TRequest>
         TimeSpan? timeout = null)
         where T1 : class
         where T2 : class;
+
+    Task<Response<T1, T2>> GetResponseAsync<T1, T2>(
+        TRequest request,
+        Action<SendContext<TRequest>> configure,
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
+        where T1 : class
+        where T2 : class;
 }
 
-public sealed class Response<T> where T : class
+/// <summary>
+/// Strongly typed response wrapper returned by <see cref="IRequestClient{TRequest}"/>.
+/// </summary>
+public sealed class Response<TResponse>(
+    TResponse message,
+    Guid messageId,
+    Guid? correlationId,
+    IReadOnlyDictionary<string, string> headers)
+    where TResponse : class
 {
-    public T Message { get; }
-    public Guid MessageId { get; }
-    public Guid? CorrelationId { get; }
-    public IReadOnlyDictionary<string, string> Headers { get; }
+    public TResponse Message { get; } = message ?? throw new ArgumentNullException(nameof(message));
+    public Guid MessageId { get; } = messageId;
+    public Guid? CorrelationId { get; } = correlationId;
+    public IReadOnlyDictionary<string, string> Headers { get; } = headers ?? throw new ArgumentNullException(nameof(headers));
 }
 
+/// <summary>
+/// Discriminated two-branch response wrapper for multi-response Request/Response contracts.
+/// </summary>
 public sealed class Response<T1, T2>
     where T1 : class
     where T2 : class
 {
-    public bool Is<T>([NotNullWhen(true)] out Response<T>? result) where T : class;
+    private readonly Response<T1>? _first;
+    private readonly Response<T2>? _second;
+
+    public Response(Response<T1> first)
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        _first = first;
+    }
+
+    public Response(Response<T2> second)
+    {
+        ArgumentNullException.ThrowIfNull(second);
+        _second = second;
+    }
+
+    public bool Is<T>([NotNullWhen(true)] out Response<T>? result)
+        where T : class
+    {
+        if (typeof(T) == typeof(T1) && _first is Response<T> firstMatch)
+        {
+            result = firstMatch;
+            return true;
+        }
+
+        if (typeof(T) == typeof(T2) && _second is Response<T> secondMatch)
+        {
+            result = secondMatch;
+            return true;
+        }
+
+        result = null;
+        return false;
+    }
 }
 ```
 
-### 2.5 Send / Publish Contexts & Filters
+### 2.5 Send / Publish Contexts & Middleware Filters
 
 ```csharp
+#nullable enable
+
 namespace ServiceBroker.Net;
 
+/// <summary>
+/// Mutable outgoing message metadata configured before serialization and SEND execution.
+/// </summary>
 public class SendContext
 {
-    public Guid MessageId { get; set; }
+    public Guid MessageId { get; set; } = Guid.CreateVersion7();
     public Guid? CorrelationId { get; set; }
     public Guid? CausationId { get; set; }
+    public Guid? ConversationId { get; set; }
     public TimeSpan? TimeToLive { get; set; }
     public string? PartitionKey { get; set; }
-    public IDictionary<string, string> Headers { get; }
+    public IDictionary<string, string> Headers { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 }
 
-public sealed class SendContext<TMessage> : SendContext where TMessage : class
+public sealed class SendContext<TMessage>(TMessage message) : SendContext
+    where TMessage : class
 {
-    public TMessage Message { get; }
+    public TMessage Message { get; } = message ?? throw new ArgumentNullException(nameof(message));
 }
 
-public sealed class PublishContext<TMessage> : SendContext where TMessage : class
+public sealed class PublishContext<TMessage>(TMessage message) : SendContext
+    where TMessage : class
 {
-    public TMessage Message { get; }
+    public TMessage Message { get; } = message ?? throw new ArgumentNullException(nameof(message));
 }
 
+/// <summary>
+/// Middleware filter intercepting incoming message consumption inside the receive scope.
+/// </summary>
 public interface IConsumeFilter
 {
-    Task InvokeAsync(ConsumeContext context, Func<ConsumeContext, Task> next);
+    Task InvokeAsync(
+        ConsumeContext context,
+        Func<ConsumeContext, CancellationToken, Task> next,
+        CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Middleware filter intercepting outgoing point-to-point SEND operations.
+/// </summary>
 public interface ISendFilter
 {
-    Task InvokeAsync(SendContext context, Func<SendContext, Task> next);
+    Task InvokeAsync(
+        SendContext context,
+        Func<SendContext, CancellationToken, Task> next,
+        CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Middleware filter intercepting outgoing Publish/Subscribe PUBLISH operations.
+/// </summary>
 public interface IPublishFilter
 {
-    Task InvokeAsync(SendContext context, Func<SendContext, Task> next);
+    Task InvokeAsync(
+        SendContext context,
+        Func<SendContext, CancellationToken, Task> next,
+        CancellationToken cancellationToken = default);
 }
 ```
 
-### 2.6 Serialization & Versioning Extensibility
+### 2.6 Wire Envelope, Serialization & Schema Versioning Contracts
 
 ```csharp
+#nullable enable
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
 namespace ServiceBroker.Net;
 
-[AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface, Inherited = false)]
+/// <summary>
+/// Assigns an explicit, CLR-independent logical URN message type identifier to a message contract.
+/// </summary>
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface, Inherited = false, AllowMultiple = false)]
 public sealed class MessageTypeAttribute : Attribute
 {
-    public MessageTypeAttribute(string urn) { ... }
-    public MessageTypeAttribute(string @namespace, string name) { ... }
+    public MessageTypeAttribute(string urn)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(urn);
+        Urn = urn;
+    }
+
+    public MessageTypeAttribute(string @namespace, string name, int version = 1)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(@namespace);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentOutOfRangeException.ThrowIfLessThan(version, 1);
+
+        Urn = $"urn:message:{@namespace}:{name}:v{version}";
+        Version = version;
+    }
+
+    public string Urn { get; }
     public int Version { get; init; } = 1;
 }
 
+/// <summary>
+/// Canonical v1.0 wire message envelope serialized as UTF-8 JSON inside Service Broker message bodies.
+/// </summary>
+public sealed record MessageEnvelope
+{
+    public string EnvelopeVersion { get; init; } = "1.0";
+    public required Guid MessageId { get; init; }
+    public required string MessageType { get; init; }
+    public IReadOnlyList<string> MessageTypes { get; init; } = [];
+    public int SchemaVersion { get; init; } = 1;
+    public Guid? CorrelationId { get; init; }
+    public Guid? CausationId { get; init; }
+    public Guid? ConversationId { get; init; }
+    public required DateTimeOffset SentAt { get; init; }
+    public DateTimeOffset? ExpiresAt { get; init; }
+    public required string SourceService { get; init; }
+    public string? DestinationService { get; init; }
+    public string? ResponseService { get; init; }
+    public string ContentType { get; init; } = "application/json; charset=utf-8";
+    public IReadOnlyDictionary<string, string> Headers { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public required JsonElement Payload { get; init; }
+}
+
+public enum DeadLetterReason
+{
+    RetryExhausted = 1,
+    NonRetryableException = 2,
+    DeserializationFailed = 3,
+    UnhandledMessageType = 4,
+    MessageExpired = 5,
+    PoisonMessageQuarantined = 6
+}
+
+public sealed record FaultMetadata(
+    string ExceptionType,
+    string Message,
+    string? StackTrace,
+    int RetryAttempts,
+    int RedeliveryAttempts,
+    string HostName);
+
+public sealed record DeadLetterEnvelope(
+    string DlqVersion,
+    DateTimeOffset DeadLetteredAt,
+    DeadLetterReason Reason,
+    string OriginalEndpoint,
+    string OriginalService,
+    Guid OriginalConversationHandle,
+    long OriginalMessageSequenceNumber,
+    FaultMetadata Fault,
+    MessageEnvelope? OriginalEnvelope,
+    string? RawBodyBase64);
+
+/// <summary>
+/// Formats logical URN message type identifiers for CLR message contracts without emitting assembly names.
+/// </summary>
+public interface IMessageTypeNameFormatter
+{
+    string FormatMessageType(Type messageType);
+}
+
+/// <summary>
+/// Formats convention-based receive endpoint names from consumer CLR types.
+/// </summary>
+public interface IEndpointNameFormatter
+{
+    string FormatEndpointName(Type consumerType);
+}
+
+/// <summary>
+/// Pluggable envelope and payload serializer (default implementation uses System.Text.Json).
+/// </summary>
 public interface IMessageSerializer
 {
     string ContentType { get; }
@@ -274,6 +510,9 @@ public interface IMessageSerializer
     JsonElement SerializePayload(object message, Type messageType);
 }
 
+/// <summary>
+/// Transforms an older JSON message payload version into a newer contract schema prior to deserialization.
+/// </summary>
 public interface IMessageUpcaster
 {
     string SourceMessageType { get; }
@@ -284,31 +523,229 @@ public interface IMessageUpcaster
 
 ---
 
-## 3. Dependency Injection Lifetimes
+## 3. Configuration & Registration API (`ServiceBroker.Net`)
 
-| Service Interface | DI Lifetime | Notes |
-| :--- | :--- | :--- |
-| `IBus` | **Singleton** | Thread-safe; uses pooled SQL connections on demand. |
-| `ISendEndpointProvider` | **Scoped** (resolves to `ConsumeContext` when inside a consumer scope, or `IBus` outside) | Ensures downstream sends inside a consumer automatically enlist in the active receive transaction! |
-| `IPublishEndpoint` | **Scoped** (same ambient-scope behavior as `ISendEndpointProvider`) | Prevents accidental non-transactional publishes when injected into services called by consumers. |
-| `ITransactionalBus` | **Singleton** | Stateless factory creating lightweight `ITransactionalBusScope` structs/objects. |
-| `IRequestClient<TRequest>` | **Scoped** | Propagates ambient `CorrelationId`/trace context when resolved inside HTTP or consumer scopes. |
-| `IConsumer<TMessage>` | **Scoped** | Fresh `AsyncServiceScope` created per consumed message. |
-| `IConsumeFilter` / `ISendFilter` / `IPublishFilter` | **Scoped** (or Singleton if explicitly registered) | Resolved from message scope so filters can depend on scoped services. |
-| `IMessageSerializer` | **Singleton** | Thread-safe `System.Text.Json` serializer. |
+### 3.1 Dependency Injection & Health Check Extensions
+
+```csharp
+#nullable enable
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+
+namespace ServiceBroker.Net;
+
+public static class ServiceBrokerServiceCollectionExtensions
+{
+    /// <summary>
+    /// Registers ServiceBroker.NET services, consumers, request clients, and hosted receive workers.
+    /// </summary>
+    public static IServiceCollection AddServiceBroker(
+        this IServiceCollection services,
+        Action<IServiceBrokerConfigurator> configure);
+}
+
+public static class ServiceBrokerHealthCheckBuilderExtensions
+{
+    /// <summary>
+    /// Adds an <see cref="IHealthCheck"/> verifying SQL connectivity, Service Broker readiness,
+    /// receive queue status, worker liveness, and optional transmission/DLQ backlog thresholds.
+    /// </summary>
+    public static IHealthChecksBuilder AddServiceBrokerHealthCheck(
+        this IHealthChecksBuilder builder,
+        string name = "servicebroker",
+        HealthStatus? failureStatus = null,
+        IEnumerable<string>? tags = null,
+        TimeSpan? timeout = null,
+        Action<ServiceBrokerHealthCheckOptions>? configure = null);
+}
+```
+
+### 3.2 Fluent Configuration Interfaces & Option Records
+
+```csharp
+#nullable enable
+using System.Reflection;
+using System.Text.Json;
+using Microsoft.Data.SqlClient;
+
+namespace ServiceBroker.Net;
+
+public enum ProvisioningMode
+{
+    AutoCreate = 0,
+    ValidateOnly = 1,
+    None = 2
+}
+
+public enum UnhandledMessagePolicy
+{
+    MoveToDeadLetter = 0,
+    LogAndDiscard = 1,
+    Discard = 2
+}
+
+public enum ExpiredMessagePolicy
+{
+    Discard = 0,
+    MoveToDeadLetter = 1
+}
+
+public interface IServiceBrokerConfigurator
+{
+    IServiceBrokerConfigurator UseSqlServer(Action<SqlServerTransportOptions> configure);
+    IServiceBrokerConfigurator ConfigureJsonOptions(Action<JsonSerializerOptions> configure);
+    IServiceBrokerConfigurator UseMessageSerializer<TSerializer>() where TSerializer : class, IMessageSerializer;
+    IServiceBrokerConfigurator UseEndpointNameFormatter<TFormatter>() where TFormatter : class, IEndpointNameFormatter;
+    IServiceBrokerConfigurator UseMessageTypeNameFormatter<TFormatter>() where TFormatter : class, IMessageTypeNameFormatter;
+
+    IServiceBrokerConfigurator AddMessageUpcaster<TUpcaster>() where TUpcaster : class, IMessageUpcaster;
+    IServiceBrokerConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter;
+    IServiceBrokerConfigurator AddSendFilter<TFilter>() where TFilter : class, ISendFilter;
+    IServiceBrokerConfigurator AddPublishFilter<TFilter>() where TFilter : class, IPublishFilter;
+
+    IServiceBrokerConfigurator AddConsumer<TConsumer>() where TConsumer : class;
+    IServiceBrokerConfigurator AddConsumers(params ReadOnlySpan<Assembly> assemblies);
+    IServiceBrokerConfigurator AddRequestClient<TRequest>(string destinationEndpoint, TimeSpan? timeout = null)
+        where TRequest : class;
+
+    IServiceBrokerConfigurator ReceiveEndpoint(string endpointName, Action<IReceiveEndpointConfigurator> configure);
+    IServiceBrokerConfigurator ConfigureEndpoints();
+
+    IServiceBrokerConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure);
+    IServiceBrokerConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
+}
+
+public interface IReceiveEndpointConfigurator
+{
+    int ConcurrencyLimit { get; set; }
+    int ReceiveBatchSize { get; set; }
+    TimeSpan ReceiveWaitTimeout { get; set; }
+    TimeSpan SlowConsumerWarningThreshold { get; set; }
+    bool EnableNativePoisonMessageHandling { get; set; }
+    int PoisonRollbackThreshold { get; set; }
+    bool StopOnBatchFailure { get; set; }
+    UnhandledMessagePolicy UnhandledMessagePolicy { get; set; }
+    ExpiredMessagePolicy ExpiredMessagePolicy { get; set; }
+
+    IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class;
+    IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure);
+    IReceiveEndpointConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
+    IReceiveEndpointConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter;
+}
+
+public interface IRetryConfigurator
+{
+    IRetryConfigurator None();
+    IRetryConfigurator Immediate(int retryLimit);
+    IRetryConfigurator Interval(int retryLimit, TimeSpan interval);
+    IRetryConfigurator Intervals(params ReadOnlySpan<TimeSpan> intervals);
+    IRetryConfigurator Exponential(
+        int retryLimit,
+        TimeSpan minInterval,
+        TimeSpan maxInterval,
+        TimeSpan? delta = null,
+        bool useJitter = true);
+
+    IRetryConfigurator Handle<TException>(Func<TException, bool>? predicate = null)
+        where TException : Exception;
+    IRetryConfigurator Ignore<TException>(Func<TException, bool>? predicate = null)
+        where TException : Exception;
+}
+
+public interface IDelayedRedeliveryConfigurator
+{
+    IDelayedRedeliveryConfigurator None();
+    IDelayedRedeliveryConfigurator Intervals(params ReadOnlySpan<TimeSpan> intervals);
+    IDelayedRedeliveryConfigurator Exponential(
+        int retryLimit,
+        TimeSpan minInterval,
+        TimeSpan maxInterval,
+        bool useJitter = true);
+
+    IDelayedRedeliveryConfigurator Handle<TException>(Func<TException, bool>? predicate = null)
+        where TException : Exception;
+    IDelayedRedeliveryConfigurator Ignore<TException>(Func<TException, bool>? predicate = null)
+        where TException : Exception;
+}
+
+public sealed class SqlServerTransportOptions
+{
+    public string ConnectionString { get; set; } = string.Empty;
+    public Func<CancellationToken, ValueTask<SqlConnection>>? ConnectionFactory { get; set; }
+    public string SchemaName { get; set; } = "sb";
+    public string ServicePrefix { get; set; } = "//servicebroker.net";
+    public string ApplicationName { get; set; } = string.Empty;
+    public string? ReplyEndpointName { get; set; }
+    public ProvisioningMode ProvisioningMode { get; set; } = ProvisioningMode.AutoCreate;
+    public bool SkipBrokerReadinessCheck { get; set; }
+    public int DefaultDialogPoolSize { get; set; } = 16;
+    public TimeSpan MaxDialogAge { get; set; } = TimeSpan.FromHours(1);
+    public long MaxMessagesPerDialog { get; set; } = 10_000;
+    public int MaxMulticastBatchSize { get; set; } = 64;
+    public TimeSpan SubscriptionCacheTtl { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public int MaxMessageSizeBytes { get; set; } = 4 * 1024 * 1024;
+    public bool StrictOrderingMode { get; set; }
+    public bool IncludeStackTraceInDeadLetters { get; set; }
+    public bool IncludeExceptionDetailsInFaults { get; set; }
+    public bool LogMessagePayloads { get; set; }
+    public IDictionary<string, EndpointRoutingOptions> EndpointRoutes { get; } =
+        new Dictionary<string, EndpointRoutingOptions>(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class EndpointRoutingOptions
+{
+    public bool EnableDialogEncryption { get; set; }
+    public Guid? RemoteBrokerInstanceGuid { get; set; }
+    public int? DialogPoolSizeOverride { get; set; }
+    public Guid? RelatedConversationGroupId { get; set; }
+}
+
+public sealed class ServiceBrokerHealthCheckOptions
+{
+    public int DegradedTransmissionQueueThreshold { get; set; } = 100;
+    public int? DegradedDeadLetterQueueThreshold { get; set; }
+    public bool CheckTransmissionQueue { get; set; } = true;
+}
+```
 
 ---
 
-## 4. Complete Usage Examples
+## 4. Dependency Injection Lifetimes
 
-### 4.1 Dependency Injection & Configuration (`Program.cs`)
+| Service Interface | DI Lifetime | Resolution & Behavior Notes |
+| :--- | :--- | :--- |
+| `IBus` | **Singleton** | Thread-safe root entry point; borrows pooled `SqlConnection` instances per operation. |
+| `ISendEndpointProvider` | **Scoped** | Resolves to the active `ConsumeContext` when inside a consumer `AsyncServiceScope`, or delegates to `IBus` outside a consumer scope—ensuring downstream sends automatically enlist in the active receive `SqlTransaction`. |
+| `IPublishEndpoint` | **Scoped** | Same ambient-scope delegation as `ISendEndpointProvider`; prevents accidental non-transactional publishes inside services invoked by consumers. |
+| `ITransactionalBus` | **Singleton** | Stateless factory creating lightweight `ITransactionalBusScope` wrappers bound to a caller's `SqlConnection` and `SqlTransaction`. |
+| `IRequestClient<TRequest>` | **Scoped** | Automatically propagates ambient `CorrelationId` and W3C `Activity` trace context when resolved in HTTP or consumer scopes. |
+| `IConsumer<TMessage>` | **Scoped** | Resolved from a fresh `AsyncServiceScope` created per consumed message and deterministically disposed via `DisposeAsync()`. |
+| `IConsumeFilter` / `ISendFilter` / `IPublishFilter` | **Scoped** | Resolved inside the active scope so filters can inject scoped dependencies (`ILogger`, tenant context, etc.). |
+| `IMessageSerializer` | **Singleton** | Thread-safe `System.Text.Json` serializer backed by cached `JsonSerializerOptions`. |
+| `ServiceBrokerHostedService` | **Singleton (`IHostedService`)** | Coordinates startup validation/provisioning, subscription sync, reply listener, retry timer worker, and receive loops. |
+
+---
+
+## 5. Complete Usage Examples
+
+### 5.1 Dependency Injection & Configuration (`Program.cs`)
 
 ```csharp
+#nullable enable
+using System.ComponentModel.DataAnnotations;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using ServiceBroker.Net;
+
+var builder = Host.CreateApplicationBuilder(args);
+
 builder.Services.AddServiceBroker(cfg =>
 {
     cfg.UseSqlServer(sql =>
     {
-        sql.ConnectionString = builder.Configuration.GetConnectionString("DefaultConnection")!;
+        sql.ConnectionString = builder.Configuration.GetConnectionString("DefaultConnection")
+            ?? throw new InvalidOperationException("Connection string 'DefaultConnection' is required.");
         sql.SchemaName = "sb";
         sql.ApplicationName = "orders-service";
         sql.ProvisioningMode = builder.Environment.IsDevelopment()
@@ -319,48 +756,61 @@ builder.Services.AddServiceBroker(cfg =>
         sql.MaxMessagesPerDialog = 10_000;
     });
 
-    // Global retry defaults
     cfg.UseImmediateRetry(r => r
-        .Exponential(retryLimit: 3, minInterval: TimeSpan.FromMilliseconds(100), maxInterval: TimeSpan.FromSeconds(2))
+        .Exponential(
+            retryLimit: 3,
+            minInterval: TimeSpan.FromMilliseconds(100),
+            maxInterval: TimeSpan.FromSeconds(2))
         .Ignore<ValidationException>());
 
     cfg.UseDelayedRedelivery(r => r
-        .Intervals(TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)));
+        .Intervals(
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromMinutes(1),
+            TimeSpan.FromMinutes(5)));
 
-    // Register consumers & request clients
     cfg.AddConsumer<OrderSubmittedConsumer>();
     cfg.AddConsumer<CheckInventoryConsumer>();
     cfg.AddRequestClient<CheckInventoryRequest>("inventory", timeout: TimeSpan.FromSeconds(15));
 
-    // Configure receive endpoints explicitly (or call cfg.ConfigureEndpoints())
-    cfg.ReceiveEndpoint("orders", e =>
+    cfg.ReceiveEndpoint("orders", endpoint =>
     {
-        e.ConcurrencyLimit = 8;
-        e.ReceiveBatchSize = 1;
-        e.ReceiveWaitTimeout = TimeSpan.FromSeconds(5);
-        e.ConfigureConsumer<OrderSubmittedConsumer>();
+        endpoint.ConcurrencyLimit = 8;
+        endpoint.ReceiveBatchSize = 1;
+        endpoint.ReceiveWaitTimeout = TimeSpan.FromSeconds(5);
+        endpoint.ConfigureConsumer<OrderSubmittedConsumer>();
     });
 
-    cfg.ReceiveEndpoint("inventory", e =>
+    cfg.ReceiveEndpoint("inventory", endpoint =>
     {
-        e.ConcurrencyLimit = 4;
-        e.ConfigureConsumer<CheckInventoryConsumer>();
+        endpoint.ConcurrencyLimit = 4;
+        endpoint.ConfigureConsumer<CheckInventoryConsumer>();
     });
 });
 
-// Health Checks (Phase 10)
 builder.Services.AddHealthChecks()
-    .AddServiceBrokerHealthCheck(name: "sql-service-broker");
+    .AddServiceBrokerHealthCheck(
+        name: "sql-service-broker",
+        tags: ["ready", "messaging"]);
 ```
 
-### 4.2 Message Contracts
+### 5.2 Message Contracts
 
 ```csharp
+#nullable enable
+using ServiceBroker.Net;
+
 [MessageType("urn:message:orders:order-submitted:v1")]
 public sealed record OrderSubmitted(
     Guid OrderId,
     string CustomerId,
     decimal TotalAmount);
+
+[MessageType("urn:message:orders:order-processing-started:v1")]
+public sealed record OrderProcessingStarted(Guid OrderId);
+
+[MessageType("urn:message:billing:charge-customer:v1")]
+public sealed record ChargeCustomer(Guid OrderId, decimal TotalAmount);
 
 [MessageType("urn:message:inventory:check-inventory:v1")]
 public sealed record CheckInventoryRequest(string Sku, int Quantity);
@@ -372,129 +822,216 @@ public sealed record InventoryAvailable(string Sku, int ReservedQuantity);
 public sealed record InventoryInsufficient(string Sku, int AvailableQuantity);
 ```
 
-### 4.3 Publishing Events & Point-to-Point Sending
+### 5.3 Publishing Events & Point-to-Point Sending
 
 ```csharp
-// Publish to all subscribed endpoints (native multicast SEND)
+// Publish to all subscribed endpoints using native SQL Server multicast SEND
 await publishEndpoint.PublishAsync(
     new OrderSubmitted(order.Id, order.CustomerId, order.Total),
     ctx =>
     {
-        ctx.PartitionKey = order.CustomerId; // FIFO ordering per customer
+        ctx.PartitionKey = order.CustomerId;
         ctx.Headers["x-tenant-id"] = tenantId;
     },
     cancellationToken);
 
 // Point-to-point Send to a specific endpoint
-var endpoint = await sendEndpointProvider.GetSendEndpointAsync("billing", cancellationToken);
-await endpoint.SendAsync(new ChargeCustomer(order.Id, order.Total), cancellationToken);
+ISendEndpoint billingEndpoint = await sendEndpointProvider.GetSendEndpointAsync("billing", cancellationToken);
+await billingEndpoint.SendAsync(new ChargeCustomer(order.Id, order.Total), cancellationToken);
 ```
 
-### 4.4 Atomic Application Transaction Integration (Zero Outbox!)
+### 5.4 Atomic Application Transaction Integration (Zero Outbox)
 
 ```csharp
+using System.Data;
+using Microsoft.Data.SqlClient;
+
 await using var connection = new SqlConnection(connectionString);
 await connection.OpenAsync(cancellationToken);
 await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
 
-// 1. Insert domain row
-await using var cmd = new SqlCommand(
-    "INSERT INTO dbo.Orders (Id, CustomerId, Total) VALUES (@Id, @CustomerId, @Total)",
+// 1. Insert domain row using typed SqlParameter bindings (NFR-010)
+await using var command = new SqlCommand(
+    "INSERT INTO dbo.Orders (Id, CustomerId, Total) VALUES (@Id, @CustomerId, @Total);",
     connection,
     transaction);
-cmd.Parameters.AddWithValue("@Id", order.Id);
-cmd.Parameters.AddWithValue("@CustomerId", order.CustomerId);
-cmd.Parameters.AddWithValue("@Total", order.Total);
-await cmd.ExecuteNonQueryAsync(cancellationToken);
+command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = order.Id;
+command.Parameters.Add("@CustomerId", SqlDbType.NVarChar, 64).Value = order.CustomerId;
+command.Parameters.Add("@Total", SqlDbType.Decimal).Value = order.Total;
+await command.ExecuteNonQueryAsync(cancellationToken);
 
-// 2. Publish Service Broker message in the EXACT SAME SQL transaction
-var txBus = transactionalBus.UseTransaction(connection, transaction);
-await txBus.PublishAsync(new OrderSubmitted(order.Id, order.CustomerId, order.Total), cancellationToken);
+// 2. Publish Service Broker message in the exact same SQL Server transaction
+ITransactionalBusScope txBus = transactionalBus.UseTransaction(connection, transaction);
+await txBus.PublishAsync(
+    new OrderSubmitted(order.Id, order.CustomerId, order.Total),
+    cancellationToken);
 
-// 3. Single atomic commit: either BOTH the row and message exist, or NEITHER does!
+// 3. Single atomic commit: either both the row and message commit, or neither does
 await transaction.CommitAsync(cancellationToken);
 ```
 
-### 4.5 Strongly Typed Consumer Using Active Receive Transaction
+### 5.5 Strongly Typed Consumer Using Active Receive Transaction
 
 ```csharp
+#nullable enable
+using System.Data;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using ServiceBroker.Net;
+
 public sealed class OrderSubmittedConsumer(ILogger<OrderSubmittedConsumer> logger)
     : IConsumer<OrderSubmitted>
 {
-    public async Task ConsumeAsync(ConsumeContext<OrderSubmitted> context)
+    public async Task ConsumeAsync(
+        ConsumeContext<OrderSubmitted> context,
+        CancellationToken cancellationToken = default)
     {
-        var order = context.Message;
+        OrderSubmitted order = context.Message;
         logger.LogInformation("Processing order {OrderId}", order.OrderId);
 
-        // Execute domain SQL in the SAME transaction as RECEIVE
-        await using var cmd = context.Database.Connection.CreateCommand();
-        cmd.Transaction = context.Database.Transaction;
-        cmd.CommandText = "UPDATE dbo.Orders SET Status = 'Processing' WHERE Id = @Id";
-        var p = cmd.CreateParameter();
-        p.ParameterName = "@Id";
-        p.Value = order.OrderId;
-        cmd.Parameters.Add(p);
-        await cmd.ExecuteNonQueryAsync(context.CancellationToken);
+        // Execute domain SQL in the exact same transaction as RECEIVE
+        await using var command = new SqlCommand(
+            "UPDATE dbo.Orders SET Status = N'Processing' WHERE Id = @Id;",
+            context.Database.Connection,
+            context.Database.Transaction);
+        command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = order.OrderId;
+        await command.ExecuteNonQueryAsync(cancellationToken);
 
         // Downstream publish automatically enlists in context.Database.Transaction
         // and propagates CorrelationId + CausationId
         await context.PublishAsync(
             new OrderProcessingStarted(order.OrderId),
-            context.CancellationToken);
+            cancellationToken);
     }
 }
 ```
 
-### 4.6 Request / Response (Multi-Response)
+### 5.6 Request / Response (Multi-Response)
 
 ```csharp
-// Consumer
+#nullable enable
+using ServiceBroker.Net;
+
 public sealed class CheckInventoryConsumer(IInventoryStore store)
     : IConsumer<CheckInventoryRequest>
 {
-    public async Task ConsumeAsync(ConsumeContext<CheckInventoryRequest> context)
+    public async Task ConsumeAsync(
+        ConsumeContext<CheckInventoryRequest> context,
+        CancellationToken cancellationToken = default)
     {
-        var available = await store.GetAvailableAsync(context.Message.Sku, context.CancellationToken);
+        int available = await store.GetAvailableAsync(context.Message.Sku, cancellationToken);
         if (available >= context.Message.Quantity)
         {
-            await context.RespondAsync(new InventoryAvailable(context.Message.Sku, context.Message.Quantity));
+            await context.RespondAsync(
+                new InventoryAvailable(context.Message.Sku, context.Message.Quantity),
+                cancellationToken);
         }
         else
         {
-            await context.RespondAsync(new InventoryInsufficient(context.Message.Sku, available));
+            await context.RespondAsync(
+                new InventoryInsufficient(context.Message.Sku, available),
+                cancellationToken);
         }
     }
 }
 
-// Caller
-var response = await requestClient.GetResponseAsync<InventoryAvailable, InventoryInsufficient>(
-    new CheckInventoryRequest("SKU-100", 5),
-    cancellationToken);
+// Caller invocation
+Response<InventoryAvailable, InventoryInsufficient> response =
+    await requestClient.GetResponseAsync<InventoryAvailable, InventoryInsufficient>(
+        new CheckInventoryRequest("SKU-100", 5),
+        cancellationToken);
 
-if (response.Is<InventoryAvailable>(out var ok))
+if (response.Is<InventoryAvailable>(out Response<InventoryAvailable>? availableResponse))
 {
-    Console.WriteLine($"Reserved {ok.Message.ReservedQuantity}");
+    Console.WriteLine($"Reserved {availableResponse.Message.ReservedQuantity}");
 }
-else if (response.Is<InventoryInsufficient>(out var insufficient))
+else if (response.Is<InventoryInsufficient>(out Response<InventoryInsufficient>? insufficientResponse))
 {
-    Console.WriteLine($"Only {insufficient.Message.AvailableQuantity} left");
+    Console.WriteLine($"Only {insufficientResponse.Message.AvailableQuantity} available");
 }
 ```
 
 ---
 
-## 5. Exception Hierarchy
+## 6. Exception Hierarchy (`ServiceBroker.Net.Abstractions`)
 
-```text
-ServiceBrokerException (abstract base)
-├── ServiceBrokerConfigurationException    (invalid options, duplicate endpoints/URNs)
-├── ServiceBrokerNotEnabledException       (is_broker_enabled = 0)
-├── ServiceBrokerUnsupportedEngineException(Azure SQL Single DB, etc.)
-├── TopologyValidationException            (missing objects in ValidateOnly mode)
-├── IncompatibleSchemaVersionException     (DB schema newer than library)
-├── MessageTooLargeException               (exceeds MaxMessageSizeBytes)
-├── MessageSerializationException          (JSON serialization/deserialization error)
-├── QueueDisabledException                 (SQL Server disabled queue, error 9617)
-├── RequestTimeoutException                (Request/Response timed out)
-└── RequestFaultException                  (Remote consumer faulted a request)
+```csharp
+#nullable enable
+
+namespace ServiceBroker.Net;
+
+public abstract class ServiceBrokerException(string message, Exception? innerException = null)
+    : Exception(message, innerException);
+
+public sealed class ServiceBrokerConfigurationException(string message, Exception? innerException = null)
+    : ServiceBrokerException(message, innerException);
+
+public sealed class DuplicateMessageTypeException(string messageTypeUrn, Type firstType, Type secondType)
+    : ServiceBrokerException($"Logical message type '{messageTypeUrn}' is mapped to both '{firstType.FullName}' and '{secondType.FullName}'.")
+{
+    public string MessageTypeUrn { get; } = messageTypeUrn;
+    public Type FirstType { get; } = firstType;
+    public Type SecondType { get; } = secondType;
+}
+
+public sealed class ServiceBrokerNotEnabledException(string databaseName)
+    : ServiceBrokerException($"SQL Server Service Broker is disabled on database '{databaseName}'. Run: ALTER DATABASE [{databaseName}] SET ENABLE_BROKER;")
+{
+    public string DatabaseName { get; } = databaseName;
+}
+
+public sealed class ServiceBrokerUnsupportedEngineException(int engineEdition, string message)
+    : ServiceBrokerException(message)
+{
+    public int EngineEdition { get; } = engineEdition;
+}
+
+public sealed class TopologyValidationException(string message, IReadOnlyList<string> missingObjects)
+    : ServiceBrokerException(message)
+{
+    public IReadOnlyList<string> MissingObjects { get; } = missingObjects;
+}
+
+public sealed class IncompatibleSchemaVersionException(int databaseVersion, int maxSupportedVersion)
+    : ServiceBrokerException($"Database schema version {databaseVersion} is newer than maximum supported library schema version {maxSupportedVersion}.")
+{
+    public int DatabaseVersion { get; } = databaseVersion;
+    public int MaxSupportedVersion { get; } = maxSupportedVersion;
+}
+
+public sealed class MessageTooLargeException(int actualSizeBytes, int maxAllowedBytes)
+    : ServiceBrokerException($"Serialized message size ({actualSizeBytes} bytes) exceeds MaxMessageSizeBytes ({maxAllowedBytes} bytes).")
+{
+    public int ActualSizeBytes { get; } = actualSizeBytes;
+    public int MaxAllowedBytes { get; } = maxAllowedBytes;
+}
+
+public sealed class MessageSerializationException(string message, Exception? innerException = null)
+    : ServiceBrokerException(message, innerException);
+
+public sealed class QueueDisabledException(string queueName, Exception? innerException = null)
+    : ServiceBrokerException($"Service Broker queue '{queueName}' is disabled (is_receive_enabled = 0).", innerException)
+{
+    public string QueueName { get; } = queueName;
+}
+
+public sealed class RequestTimeoutException(Guid requestMessageId, TimeSpan timeout)
+    : ServiceBrokerException($"Request '{requestMessageId}' timed out after {timeout.TotalMilliseconds:F0} ms.")
+{
+    public Guid RequestMessageId { get; } = requestMessageId;
+    public TimeSpan Timeout { get; } = timeout;
+}
+
+public sealed class RequestFaultException(
+    Guid requestMessageId,
+    string remoteExceptionType,
+    string remoteMessage,
+    string? errorCode = null)
+    : ServiceBrokerException($"Remote consumer faulted request '{requestMessageId}' ({remoteExceptionType}): {remoteMessage}")
+{
+    public Guid RequestMessageId { get; } = requestMessageId;
+    public string RemoteExceptionType { get; } = remoteExceptionType;
+    public string RemoteMessage { get; } = remoteMessage;
+    public string? ErrorCode { get; } = errorCode;
+}
 ```

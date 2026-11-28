@@ -25,7 +25,7 @@
 - **Priority:** P0
 - **Acceptance Criteria:**
   1. Plain C# `record` and `class` types with public properties or primary constructors can be sent, published, and consumed without implementing framework interfaces.
-  2. Messages can optionally be decorated with `[MessageType("urn:...")]` to override default type identifier conventions.
+  2. Messages can optionally be decorated with `[MessageType("urn:message:<namespace>:<name>:v<version>")]` to override default type identifier conventions.
 - **Dependencies:** None
 - **Implementation Phase:** Phase 3
 
@@ -73,12 +73,13 @@
 
 ## 3. Topology Provisioning & Management
 
-### FR-006: Service Broker Readiness Verification
-- **Description:** The framework MUST verify at startup that the target SQL Server database has Service Broker enabled (`sys.databases.is_broker_enabled = 1`) and fail fast with an actionable diagnostic error if disabled.
+### FR-006: Platform Boundary & Service Broker Readiness Verification
+- **Description:** The framework MUST verify at startup that the target database engine is within supported platform boundaries (`SERVERPROPERTY('EngineEdition') IN (2, 3, 4, 8)` — SQL Server on Windows/Linux or Azure SQL Managed Instance) and that Service Broker is enabled (`sys.databases.is_broker_enabled = 1`), failing fast with actionable diagnostics otherwise.
 - **Priority:** P0
 - **Acceptance Criteria:**
-  1. Connecting to a database with `is_broker_enabled = 0` throws `ServiceBrokerNotEnabledException` containing the database name and remediation SQL (`ALTER DATABASE [...] SET ENABLE_BROKER`).
-  2. Connecting to an unsupported engine (e.g., Azure SQL Single Database where `ENGINEEDITION = 5`) throws a clear `NotSupportedException` / `ServiceBrokerUnsupportedEngineException`.
+  1. Connecting to a database with `is_broker_enabled = 0` throws `ServiceBrokerNotEnabledException` containing the database name and remediation SQL (`ALTER DATABASE [<DatabaseName>] SET ENABLE_BROKER`).
+  2. Connecting to an unsupported engine (specifically Azure SQL Database `EngineEdition = 5`, Synapse/Fabric `6`/`11`, or SQL Edge `9`) throws `ServiceBrokerUnsupportedEngineException` explaining that native Service Broker requires SQL Server (Windows/Linux) or Azure SQL Managed Instance.
+  3. Connecting to SQL Server Express (`EngineEdition = 4`) succeeds and logs an informational/warning diagnostic noting single-database/dev scope.
 - **Dependencies:** None
 - **Implementation Phase:** Phase 2
 
@@ -127,10 +128,10 @@
 - **Implementation Phase:** Phase 3
 
 ### FR-011: Native Service Broker Message Receiving
-- **Description:** The framework MUST receive messages exclusively via native Service Broker `WAITFOR (RECEIVE ...), TIMEOUT @timeoutMs` commands against Service Broker queues and MUST NOT poll ordinary SQL tables.
+- **Description:** The framework MUST receive messages exclusively via native Service Broker `WAITFOR (RECEIVE TOP (@batchSize) <columns> FROM [<schema>].[q_<endpoint>]), TIMEOUT @timeoutMs` commands against Service Broker queues and MUST NOT poll ordinary SQL tables.
 - **Priority:** P0
 - **Acceptance Criteria:**
-  1. Queue readers execute `WAITFOR (RECEIVE ...)` with configurable wait timeout (default 5,000 ms).
+  1. Queue readers execute `WAITFOR (RECEIVE)` with configurable wait timeout (default 5,000 ms).
   2. When a queue is empty, the reader blocks efficiently inside SQL Server until either a message arrives or the timeout elapses, consuming negligible CPU.
   3. Cancellation tokens interrupt active `WAITFOR` waits promptly during shutdown.
 - **Dependencies:** FR-007
@@ -171,7 +172,7 @@
 ## 5. Consumers, Pipeline & Dependency Injection
 
 ### FR-015: Strongly Typed Consumer Programming Model
-- **Description:** The framework MUST provide an `IConsumer<TMessage>` interface with `Task ConsumeAsync(ConsumeContext<TMessage> context)` for processing incoming messages.
+- **Description:** The framework MUST provide an `IConsumer<TMessage>` interface with `Task ConsumeAsync(ConsumeContext<TMessage> context, CancellationToken cancellationToken = default)` for processing incoming messages.
 - **Priority:** P0
 - **Acceptance Criteria:**
   1. A class implementing `IConsumer<OrderSubmitted>` receives deserialized `OrderSubmitted` instances wrapped in `ConsumeContext<OrderSubmitted>`.
@@ -181,7 +182,7 @@
 - **Implementation Phase:** Phase 4
 
 ### FR-016: Dependency Injection & Scoped Consumer Lifetime
-- **Description:** The framework MUST integrate with `Microsoft.Extensions.DependencyInjection` via `services.AddServiceBroker(...)` and MUST create a new `IServiceScope` per received message (or per message within a received batch) so scoped services (e.g., `DbContext`, repositories) are cleanly isolated and disposed.
+- **Description:** The framework MUST integrate with `Microsoft.Extensions.DependencyInjection` via `services.AddServiceBroker(configure)` and MUST create a new `IServiceScope` per received message (or per message within a received batch) so scoped services (for example, repositories and database contexts) are cleanly isolated and disposed.
 - **Priority:** P0
 - **Acceptance Criteria:**
   1. Each message execution resolves `IConsumer<T>` and its dependencies from a fresh `AsyncServiceScope`.
@@ -191,7 +192,7 @@
 - **Implementation Phase:** Phase 4
 
 ### FR-017: Consumer Registration & Endpoint Mapping
-- **Description:** The framework MUST support both explicit consumer registration (`cfg.AddConsumer<T>()`) and assembly scanning (`cfg.AddConsumers(assembly)`), as well as explicit and convention-based receive endpoint configuration (`cfg.ReceiveEndpoint("orders", e => ...)`).
+- **Description:** The framework MUST support both explicit consumer registration (`cfg.AddConsumer<TConsumer>()`) and assembly scanning (`cfg.AddConsumers(assemblies)`), as well as explicit and convention-based receive endpoint configuration (`cfg.ReceiveEndpoint("orders", configure)`).
 - **Priority:** P1
 - **Acceptance Criteria:**
   1. Explicitly registered consumers bind to configured receive endpoints.
@@ -235,7 +236,7 @@
 - **Implementation Phase:** Phase 5
 
 ### FR-021: Conversation-Group-Scoped Receive Batching
-- **Description:** The framework MUST support configurable `ReceiveBatchSize` (`RECEIVE TOP (@batchSize) ...`) so a worker can retrieve and process multiple sequential messages from the same locked conversation group within a single SQL round-trip.
+- **Description:** The framework MUST support configurable `ReceiveBatchSize` (`RECEIVE TOP (@batchSize)`) so a worker can retrieve and process multiple sequential messages from the same locked conversation group within a single SQL round-trip.
 - **Priority:** P1
 - **Acceptance Criteria:**
   1. When `ReceiveBatchSize > 1`, `RECEIVE TOP (@batchSize)` retrieves up to `N` messages belonging to the locked conversation group in `message_sequence_number` order.
@@ -276,7 +277,7 @@
 ## 7. Publish/Subscribe
 
 ### FR-025: Asynchronous Event Publishing
-- **Description:** The framework MUST provide `IPublishEndpoint.Publish<T>(T message, ...)` to broadcast domain events to all currently subscribed receive endpoints without the publisher knowing subscriber names.
+- **Description:** The framework MUST provide `IPublishEndpoint.PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken)` to broadcast domain events to all currently subscribed receive endpoints without the publisher knowing subscriber names.
 - **Priority:** P0
 - **Acceptance Criteria:**
   1. Publishing an event with 3 subscribed endpoints delivers an independent copy of the event to all 3 endpoint queues.
@@ -288,17 +289,17 @@
 - **Description:** The framework MUST maintain a durable subscription registry in `[sb].[Subscriptions]` mapping logical `MessageType` URNs to subscriber Service Broker service names, automatically upserted on startup when consumers are registered.
 - **Priority:** P0
 - **Acceptance Criteria:**
-  1. Starting an application with `IConsumer<OrderCreated>` on endpoint `billing` registers `(urn:message:...:order-created:v1 -> //servicebroker.net/services/billing)` in `[sb].[Subscriptions]`.
+  1. Starting an application with `IConsumer<OrderCreated>` on endpoint `billing` registers `(urn:message:orders:order-created:v1 -> //servicebroker.net/services/billing)` in `[sb].[Subscriptions]`.
   2. Multiple application instances hosting the same endpoint perform idempotent upserts without conflict.
   3. Publishers cache subscription lookups with configurable refresh/invalidation (`SubscriptionCacheTtl`, default 30 seconds, plus explicit refresh API).
 - **Dependencies:** FR-007, FR-017, FR-025
 - **Implementation Phase:** Phase 6
 
 ### FR-027: Native Service Broker Multicast SEND Fan-Out
-- **Description:** When publishing to multiple subscribers, the framework MUST use SQL Server's native multi-handle `SEND ON CONVERSATION (@h1, @h2, ...)` syntax so SQL Server stores the payload once and atomically fans out delivery.
+- **Description:** When publishing to multiple subscribers, the framework MUST use SQL Server's native multi-handle `SEND ON CONVERSATION (@h1, @h2, @hN)` syntax so SQL Server stores the payload once and atomically fans out delivery.
 - **Priority:** P1
 - **Acceptance Criteria:**
-  1. Publishing to `K` subscribers (`K > 1`, up to configurable chunk size e.g. 64 handles per batch) executes a single `SEND ON CONVERSATION (@h1, ..., @hK)` statement.
+  1. Publishing to `K` subscribers (`K > 1`, up to configurable chunk size of 64 handles per batch) executes a single multi-handle `SEND ON CONVERSATION` statement per chunk.
   2. If a cached handle in the multicast set has transitioned to `ER`/`DI`/`DO`, the publisher detects the failure, refreshes the broken handle(s), and retries the multicast `SEND` transparently.
 - **Dependencies:** FR-013, FR-025, FR-026
 - **Implementation Phase:** Phase 6
@@ -371,7 +372,7 @@
 - **Description:** `ConsumeContext<T>` MUST expose the active receive `SqlConnection` and `SqlTransaction` (via `ConsumeContext.Database`) so consumers can perform atomic domain database updates and downstream sends/publishes inside the same transaction that owns the `RECEIVE`.
 - **Priority:** P0
 - **Acceptance Criteria:**
-  1. A consumer updates a business table using `context.Database.Connection` / `context.Database.Transaction` and publishes a follow-up event via `context.PublishAsync(...)`.
+  1. A consumer updates a business table using `context.Database.Connection` and `context.Database.Transaction` and publishes a follow-up event via `context.PublishAsync`.
   2. On success, the `RECEIVE`, business table update, and follow-up `SEND` commit as a single atomic unit.
   3. On consumer exception, both the business table update and the follow-up `SEND` are rolled back completely.
 - **Dependencies:** FR-015, FR-032, FR-033
@@ -474,7 +475,7 @@
 - **Implementation Phase:** Phase 11
 
 ### FR-044: Message Expiration (TTL) & Cross-Database / Encryption Hooks
-- **Description:** The framework MUST support optional per-message `TimeToLive` (skipping expired messages upon receive according to policy) and configuration hooks for Service Broker dialog `ENCRYPTION = ON | OFF`, `TO SERVICE ... broker_instance_guid`, and custom `WITH RELATED_CONVERSATION_GROUP`.
+- **Description:** The framework MUST support optional per-message `TimeToLive` (skipping expired messages upon receive according to policy) and configuration hooks for Service Broker dialog `ENCRYPTION = ON | OFF`, `TO SERVICE '<targetService>', '<brokerInstanceGuid>'`, and custom `WITH RELATED_CONVERSATION_GROUP`.
 - **Priority:** P2
 - **Acceptance Criteria:**
   1. A message whose `expiresAt` UTC timestamp has passed before consumption is skipped (routed to DLQ or discarded per endpoint `ExpiredMessagePolicy`) without invoking `IConsumer<T>`.

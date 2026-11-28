@@ -8,15 +8,29 @@
 
 ## 1. Native Service Broker vs. Framework Layer
 
-Service Broker is **not** an AMQP/RabbitMQ broker. It is a transactional, dialog-oriented, guaranteed-delivery messaging subsystem inside SQL Server. The table below explicitly distinguishes native SQL Server capabilities from features implemented in .NET by ServiceBroker.NET:
+Service Broker is **not** an AMQP/RabbitMQ broker. It is a transactional, dialog-oriented, guaranteed-delivery messaging subsystem inside SQL Server.
+
+### 1.1 Five Architectural Realities Driving This Design
+
+Every major design choice in ServiceBroker.NET directly addresses five concrete SQL Server Service Broker realities:
+
+1. **Stateful Dialog Lifecycle & Reuse (No Per-Message Dialogs):** Opening a dialog per message (`BEGIN DIALOG` -> `SEND` -> `END CONVERSATION`) creates 2 `sys.conversation_endpoints` rows per message (retained ~30 minutes in `CD` state), doubles queue traffic with `EndDialog` acknowledgements, and causes `DI` leaks / `tempdb` inflation if handshakes are missed. ServiceBroker.NET therefore **reuses pooled dialogs** (`[sb].[DialogPool]`) with periodic graceful rotation while draining `EndDialog` and `Error` system messages on **both** target queues and the initiator bus queue (`[sb].[q_{app}_bus]`)—and strictly forbids `END CONVERSATION WITH CLEANUP` in runtime code (Section 5, [ADR-003](adr/ADR-003.md)).
+2. **Conversation Group Lock Partitioning (Preventing `RECEIVE` Serialization):** When `RECEIVE` dequeues a message, SQL Server takes an **exclusive lock on the entire `conversation_group_id`** until `COMMIT`/`ROLLBACK`. If all messages share a single dialog (or dialogs linked via `RELATED_CONVERSATION_GROUP`), all concurrent `RECEIVE` workers serialize onto 1 active thread! ServiceBroker.NET therefore **partitions traffic across `N = DialogPoolSize` independent dialogs** (each getting its own `conversation_group_id`), enabling `N`-way parallel `RECEIVE` consumption while optionally hashing `PartitionKey` onto a deterministic conversation group for strict FIFO ordering (Section 6, [09 - Performance](09-performance.md), [ADR-004](adr/ADR-004.md)).
+3. **Native `POISON_MESSAGE_HANDLING` vs. Framework Retries & DLQ:** SQL Server automatically sets `STATUS = OFF` on an **entire queue** after **5 consecutive rollbacks** of transactions containing `RECEIVE`—halting healthy messages too. ServiceBroker.NET keeps native `POISON_MESSAGE_HANDLING (STATUS = ON)` as a last-resort crash-loop circuit breaker (configurable), while using **T-SQL savepoints**, **framework-managed retry counters** (immediate in-process + native `DialogTimer` delayed redelivery), **in-process `PoisonMessageGuard` (`< 5` threshold)**, and **native Service Broker DLQ queues** so normal exceptions commit cleanly (`0` SQL rollbacks) and never disable the queue (Section 4 & 7.5–7.6, [08 - Reliability](08-reliability.md), [ADR-008](adr/ADR-008.md)).
+4. **1-to-Many Publish/Subscribe Over Strictly 1-to-1 Dialogs:** Every Service Broker dialog is strictly **1-to-1** between one initiating service and one target service; there are no native topics or exchanges. ServiceBroker.NET realizes 1-to-many Pub/Sub by pairing a durable `[sb].[Subscriptions]` registry with independent per-subscriber 1-to-1 dialog pools and issuing a single SQL Server 2012+ **multi-handle multicast `SEND ON CONVERSATION (@h1, @h2, @hN)`**, storing the payload once while isolating each subscriber in its own queue (Section 7.2, [ADR-007](adr/ADR-007.md)).
+5. **Strict Platform Support Boundaries:** Native Service Broker exists on **SQL Server (Windows & Linux)** (`EngineEdition` `2`, `3`, `4`) and **Azure SQL Managed Instance** (`EngineEdition = 8`), and does **not** exist on **Azure SQL Database (Single DB / Elastic Pool)** (`EngineEdition = 5`). Startup explicitly validates `SERVERPROPERTY('EngineEdition')` and `is_broker_enabled = 1` and fails fast rather than degrading to table queues (Section 8.1, [00 - Overview](00-project-overview.md#52-platform-support-boundaries-database-engines)).
+
+### 1.2 Capability Responsibility Matrix
+
+The table below explicitly distinguishes native SQL Server capabilities from features implemented in .NET by ServiceBroker.NET:
 
 | Capability | Native Service Broker | ServiceBroker.NET (.NET Layer) |
 | :--- | :--- | :--- |
 | **Durable FIFO Queues** | Native (`CREATE QUEUE`, internal hidden queue table managed by SQL engine) | Wraps with typed receive endpoints |
 | **Exactly-Once-In-Order (EOIO) Transport** | Native per dialog/conversation group | Leverages via `PartitionKey` -> dialog slot |
 | **Transactional SEND / RECEIVE** | Native (enlists automatically in local SQL transaction) | Exposes active `SqlTransaction` & savepoint isolation |
-| **Multicast Fan-Out Storage Optimization** | Native (`SEND ON CONVERSATION (@h1, @h2, ...)`) | Resolves subscribers from `[sb].[Subscriptions]` and invokes multicast `SEND` |
-| **Long-Wait Dequeue (No Polling)** | Native (`WAITFOR (RECEIVE ...), TIMEOUT`) | Manages concurrent worker loops & cancellation |
+| **Multicast Fan-Out Storage Optimization** | Native (`SEND ON CONVERSATION (@h1, @h2, @hN)`) | Resolves subscribers from `[sb].[Subscriptions]` and invokes multicast `SEND` |
+| **Long-Wait Dequeue (No Polling)** | Native (`WAITFOR (RECEIVE), TIMEOUT`) | Manages concurrent worker loops & cancellation |
 | **Delayed Scheduling / Timers** | Native (`BEGIN CONVERSATION TIMER` -> `DialogTimer` msg) | Pairs timer dialog with `[sb].[DelayedRetryState]` payload lookup |
 | **Poison Message Safety Net** | Native (`POISON_MESSAGE_HANDLING = ON`, disables queue after 5 rollbacks) | Proactive retry/DLQ routing before rollback threshold + disabled-queue detection |
 | **Message Type Routing & Schemas** | Native `MESSAGE TYPE` & immutable `CONTRACT` | Fixed v1 transport contract; logical URN message types inside UTF-8 JSON envelope |
@@ -133,7 +147,7 @@ ON QUEUE [sb].[q_orders_dlq]
 
 **Design Rationale:**
 - **`RETENTION = OFF` (Default):** Per official Microsoft guidance, `RETENTION = ON` retains every sent/received message in the queue until the conversation ends, significantly degrading performance and bloating storage—especially on pooled long-lived dialogs. Users requiring auditing should use an explicit audit consumer or application audit table.
-- **`ACTIVATION` Omitted:** Internal T-SQL activation is NOT configured; external .NET `IHostedService` workers execute `WAITFOR (RECEIVE ...)` (see [ADR-010](adr/ADR-010.md)).
+- **`ACTIVATION` Omitted:** Internal T-SQL activation is NOT configured; external .NET `IHostedService` workers execute `WAITFOR (RECEIVE)` (see [ADR-010](adr/ADR-010.md)).
 - **`POISON_MESSAGE_HANDLING (STATUS = ON)`:** Retained as an emergency circuit breaker against catastrophic crash loops (5 consecutive rollbacks disable the queue rather than burning 100% CPU forever). Application-level savepoints + DLQ prevent normal exceptions from ever hitting this threshold.
 - **Bus Initiator Service (`q_{app}_bus`):** Every application that sends/publishes messages MUST have an initiator service/queue so SQL Server can deliver `EndDialog` and `Error` system messages back to the initiator. A lightweight background initiator-cleaner loop drains `q_{app}_bus` to complete `END CONVERSATION` handshakes and log dialog errors!
 
@@ -191,22 +205,37 @@ stateDiagram-v2
    - Default thresholds: `MaxDialogAge = 1 hour`, `MaxMessagesPerDialog = 10,000`.
    - When a slot reaches rotation threshold, the manager atomically starts a **new** dialog for that `SlotIndex` (updating `[sb].[DialogPool]`), and sends a `//servicebroker.net/v1/messages/control` (`retire`) message or directly calls standard **`END CONVERSATION @oldHandle`** (WITHOUT `WITH CLEANUP`).
    - Note on ordering during rotation with `PartitionKey`: Because SQL Server delivers `EndDialog` on `@oldHandle` after all messages sent on `@oldHandle`, rotating a partitioned slot sends a retirement boundary; strict ordering across rotation boundaries is documented as an edge case in [07 - Transaction and Delivery Semantics](07-transactions.md) (recommended: use long `MaxDialogAge` for strict partitions or wait for `EndDialog` ack on strict-order endpoints).
-4. **Target Side Handling of `EndDialog`:**
-   - When the target worker receives `message_type_name = 'http://schemas.microsoft.com/SQL/ServiceBroker/EndDialog'`, it simply executes `END CONVERSATION @handle;` and commits.
-   - SQL Server sends the closure acknowledgement back to the initiator's bus queue (`[sb].[q_{app}_bus]`), transitioning both sides cleanly to `CD` (`CLOSED`).
+4. **Two-Way Handling of `EndDialog` & `Error` System Messages (Zero Leaks):**
+   - **Target Queue (`[sb].[q_{endpoint}]`):**
+     - Receiving `http://schemas.microsoft.com/SQL/ServiceBroker/EndDialog` executes `END CONVERSATION @handle;` and commits, causing SQL Server to send the closure acknowledgement back to the initiator's bus queue and transition both endpoints cleanly to `CD` (`CLOSED`).
+     - Receiving `http://schemas.microsoft.com/SQL/ServiceBroker/Error` parses `<Code>` and `<Description>` safely (`DtdProcessing.Prohibit`), logs a structured error (`EventId 3002`), executes `END CONVERSATION @handle;`, and commits.
+   - **Initiator Bus Queue (`[sb].[q_{app}_bus]`):**
+     - A dedicated lightweight background cleaner loop drains `[sb].[q_{app}_bus]` using `WAITFOR (RECEIVE)`.
+     - Receiving `EndDialog` (e.g., if a target service closed a dialog early) invalidates that handle in `DialogPoolManager` / `[sb].[DialogPool]`, executes `END CONVERSATION @handle;`, and commits.
+     - Receiving `Error` (e.g., `-8490` remote service not found, `-8494` dialog lifetime exceeded, contract violation) parses the XML error, logs `EventId 3002`, increments `servicebroker.dialog.errors`, invalidates the broken slot in `DialogPoolManager` / `[sb].[DialogPool]`, executes `END CONVERSATION @handle;`, and commits.
+   - **Producer Send-Time Recovery:** If a producer calls `SEND ON CONVERSATION (@handle)` against a cached dialog that transitioned to `ER`/`DI`/`DO`/`CD` before the initiator cleaner invalidated it (SQL errors `8426`, `8429`, `8462`), the transport catches the error, replaces the slot autonomously, and retries `SEND` seamlessly.
 5. **Strict Prohibition:** `END CONVERSATION @handle WITH CLEANUP` MUST NEVER appear in runtime library code.
 
 ---
 
-## 6. Conversation Group Strategy
+## 6. Conversation Group Strategy & Concurrency Partitioning
 
+### 6.1 The Conversation Group Serialization Reality
 - Every Service Broker dialog automatically belongs to a `conversation_group_id`.
-- When a worker executes `WAITFOR (RECEIVE TOP(@n) ... FROM [sb].[q_orders])`, SQL Server **automatically selects the highest-priority available conversation group with unlocked messages, locks that entire conversation group exclusively for the duration of the transaction, and returns up to `@n` messages from that single conversation group only** (in `message_sequence_number` order).
-- Because each slot in `[sb].[DialogPool]` is created via a separate `BEGIN DIALOG CONVERSATION` (without `RELATED_CONVERSATION_GROUP`), each slot gets its own distinct `conversation_group_id`.
-- Therefore:
-  - `DialogPoolSize = 16` allows up to **16 concurrent workers** (across 1 or multiple app instances) to process messages from `[sb].[q_orders]` simultaneously with zero lock contention!
-  - Messages sharing a `PartitionKey` hash to the same slot -> same dialog -> same `conversation_group_id` -> strictly serialized in FIFO order!
-- **Rule of Thumb:** `DialogPoolSize` SHOULD always be `>= TotalMaxConcurrentWorkersAcrossAllInstances` for high-throughput unordered queues (e.g., `DialogPoolSize >= 2 * ConcurrencyLimit`).
+- When a worker executes `WAITFOR (RECEIVE TOP(@batchSize) conversation_group_id, conversation_handle, message_sequence_number, message_type_name, message_body FROM [sb].[q_orders])`, SQL Server **automatically selects the highest-priority available conversation group with unlocked messages, acquires an exclusive (`X`) lock on that entire conversation group for the duration of the transaction, and returns up to `@batchSize` messages from that single conversation group only** (in `message_sequence_number` order).
+- **Critical Consequence:** Any two messages belonging to the same `conversation_group_id` (whether on the same dialog or on distinct dialogs explicitly linked with `WITH RELATED_CONVERSATION_GROUP`) **cannot be processed concurrently**—the second worker skips the locked group or blocks waiting on `WAITFOR` until the first transaction commits!
+
+### 6.2 How Conversation Groups Are Partitioned for Concurrent `RECEIVE`
+ServiceBroker.NET explicitly partitions conversation groups by creating `N = DialogPoolSize` **independent dialogs without `RELATED_CONVERSATION_GROUP`** for each `(InitiatorService, TargetService)` pair, so SQL Server automatically assigns **`N` distinct `conversation_group_id`s**:
+
+| Workload Pattern | Partitioning Mechanism | Conversation Groups Used | Concurrency & Ordering Result |
+| :--- | :--- | :--- | :--- |
+| **Unordered High-Throughput** (`PartitionKey == null`) | Round-robin / thread-local random slot `0 .. DialogPoolSize - 1` | All `N` independent conversation groups | Up to `N` concurrent `RECEIVE` workers (across 1 or `K` instances) process in parallel with **zero lock serialization**. |
+| **Ordered Key Partitioning** (`PartitionKey != null`) | Deterministic `XxHash32(PartitionKey) % DialogPoolSize` | 1 dedicated conversation group per hash shard | All messages with the same `PartitionKey` serialize strictly in FIFO order; distinct keys hash to different conversation groups and process concurrently! |
+| **Request / Response** | Dedicated one-shot dialog per request | 1 unique conversation group per in-flight request | Maximum parallelism; zero head-of-line blocking between concurrent RPC calls. |
+| **Explicit Group Affinity** (Phase 12 opt-in) | Optional `RelatedConversationGroupId` | Caller-specified shared group | Opt-in serialization across distinct dialogs when domain workflows require cross-dialog locking. |
+
+- **Sizing Rule of Thumb:** To prevent worker starvation (idle workers waiting for unlocked conversation groups), configure `DialogPoolSize >= 2 * TotalConcurrentWorkersAcrossAllInstances` (default `16`, configurable up to `256`).
 
 ---
 
@@ -222,9 +251,30 @@ SEND ON CONVERSATION (@handle)
     (@envelopeUtf8Bytes);
 ```
 
-### 7.2 Publish/Subscribe (Multicast SEND)
+### 7.2 Realizing 1-to-Many Publish/Subscribe Over Strictly 1-to-1 Dialogs
 
-1. Look up active subscriber services in `[sb].[Subscriptions]` (via local cache):
+SQL Server Service Broker dialogs are **strictly 1-to-1** (`FROM SERVICE` -> single `TO SERVICE`); there is no native topic or broadcast object. ServiceBroker.NET builds reliable 1-to-many Pub/Sub fan-out by combining a durable subscription table with independent per-subscriber 1-to-1 dialog pools and SQL Server 2012+ **multi-handle multicast `SEND`**:
+
+```mermaid
+flowchart LR
+    Pub["Publisher<br/>(//servicebroker.net/services/checkout/bus)"]
+    SubTbl["[sb].[Subscriptions]<br/>(OrderSubmitted -> billing, shipping, analytics)"]
+
+    Pub -. "1. Resolve subscribers<br/>(cached)" .-> SubTbl
+
+    subgraph FanOut["2. Single Multicast SEND ON CONVERSATION (@h_bill, @h_ship, @h_ana)<br/>(Payload stored ONCE in SQL Server; fanned out over 3 independent 1-to-1 dialogs)"]
+        D1["1-to-1 Dialog @h_bill<br/>(Slot k -> billing)"]
+        D2["1-to-1 Dialog @h_ship<br/>(Slot k -> shipping)"]
+        D3["1-to-1 Dialog @h_ana<br/>(Slot k -> analytics)"]
+    end
+
+    Pub --> D1 & D2 & D3
+    D1 --> Q1["[sb].[q_billing]<br/>(Independent Consumer &amp; DLQ)"]
+    D2 --> Q2["[sb].[q_shipping]<br/>(Independent Consumer &amp; DLQ)"]
+    D3 --> Q3["[sb].[q_analytics]<br/>(Independent Consumer &amp; DLQ)"]
+```
+
+1. **Subscription Registry (`[sb].[Subscriptions]`):** Each subscriber endpoint idempotently registers its logical `MessageType` URNs on startup:
 ```sql
 CREATE TABLE [sb].[Subscriptions] (
     [MessageType]       NVARCHAR(256) NOT NULL,
@@ -235,15 +285,17 @@ CREATE TABLE [sb].[Subscriptions] (
     CONSTRAINT [PK_sb_Subscriptions] PRIMARY KEY CLUSTERED ([MessageType], [SubscriberService])
 );
 ```
-2. Resolve one active pooled dialog handle per unique subscriber service (`@h0, @h1, ..., @hK`).
-3. Execute a **single native multicast `SEND`** (SQL Server 2012+):
+2. **Per-Subscriber 1-to-1 Dialog Resolution:** For each unique subscribed service (deduplicated across polymorphic `messageTypes`), resolve one active 1-to-1 pooled dialog handle (`@h0` through `@hK`), applying `PartitionKey` consistently across each subscriber's pool so ordered events maintain per-key FIFO order independently at every subscriber.
+3. **Single Native Multicast `SEND` (SQL Server 2012+):**
 ```sql
 SEND ON CONVERSATION (@h0, @h1, @h2)
     MESSAGE TYPE [//servicebroker.net/v1/messages/envelope]
     (@envelopeUtf8Bytes);
 ```
+- **Subscriber Fault Isolation:** Because each subscriber receives its message on an independent 1-to-1 dialog into its own queue, a slow, paused, or disabled subscriber queue (`analytics`) never blocks message consumption on healthy subscribers (`billing`, `shipping`).
 - **Chunking:** If there are more than `MaxMulticastBatchSize` (default `64`) subscribers, split into sequential multicast `SEND` batches within the same transaction.
-- **Broken Handle Recovery:** Because multicast `SEND` is atomic (one errored handle fails the whole statement, e.g., SQL error `8426` / `8429` / `8462`), the transport catches dialog-state errors, probes/refreshes the invalid handle(s) in the pool, and retries the `SEND` before surfacing any error.
+- **Atomic Multicast Broken-Handle Recovery:** Because multicast `SEND` fails atomically if *any* listed handle is in `ER`/`DI`/`DO` state (SQL errors `8426` / `8429` / `8462`), the transport catches dialog-state errors, probes/refreshes only the invalid 1-to-1 handle(s) in `[sb].[DialogPool]`, and retries the multicast `SEND` transparently.
+- **Safe Unsubscription Policy:** Removing a consumer during a rolling deployment does **not** automatically delete rows from `[sb].[Subscriptions]` (preventing dropped events while older/newer replicas overlap); retiring an obsolete subscription permanently is an explicit CLI/administrative operation (`servicebroker-cli subscriptions remove`).
 
 ### 7.3 Request/Response
 
@@ -325,7 +377,7 @@ VALUES
 BEGIN CONVERSATION TIMER (@timerHandle) TIMEOUT = @delaySeconds;
 ```
 
-When `@delaySeconds` elapses, SQL Server natively delivers `http://schemas.microsoft.com/SQL/ServiceBroker/DialogTimer` to `[sb].[q_retry]`. The retry worker wakes from `WAITFOR (RECEIVE ...)` with zero polling, reads and deletes the row from `[sb].[DelayedRetryState]` by `conversation_handle`, `SEND`s `@EnvelopeBody` back to `@TargetService` (preserving `PartitionKey`), ends `@timerHandle`, and commits!
+When `@delaySeconds` elapses, SQL Server natively delivers `http://schemas.microsoft.com/SQL/ServiceBroker/DialogTimer` to `[sb].[q_retry]`. The retry worker wakes from `WAITFOR (RECEIVE)` with zero polling, reads and deletes the row from `[sb].[DelayedRetryState]` by `conversation_handle`, `SEND`s `@EnvelopeBody` back to `@TargetService` (preserving `PartitionKey`), ends `@timerHandle`, and commits!
 
 ### 7.6 Dead-Letter Routing
 
@@ -340,10 +392,21 @@ SEND ON CONVERSATION (@dlqDialogHandle)
 
 ## 8. Provisioning Strategy & Concurrency Safety
 
-### 8.1 Startup Provisioning Flow
-1. Check `SELECT is_broker_enabled, service_broker_guid FROM sys.databases WHERE database_id = DB_ID()`.
-   - If `is_broker_enabled = 0`: throw `ServiceBrokerNotEnabledException`.
-2. If `ProvisioningMode == None`: return immediately.
+### 8.1 Startup Provisioning & Platform Boundary Flow
+1. Execute platform & broker readiness probe:
+   ```sql
+   SELECT
+       CAST(SERVERPROPERTY('EngineEdition') AS INT) AS EngineEdition,
+       d.is_broker_enabled,
+       d.service_broker_guid,
+       d.name AS DatabaseName
+   FROM sys.databases AS d
+   WHERE d.database_id = DB_ID();
+   ```
+   - If `EngineEdition NOT IN (2, 3, 4, 8)` (for example, `5` = Azure SQL Database Single DB/Elastic Pool, `6`/`11` = Synapse/Fabric, `9` = SQL Edge): fail fast immediately with `ServiceBrokerUnsupportedEngineException`.
+   - If `EngineEdition = 4` (SQL Server Express / LocalDB): proceed and log an informational diagnostic noting single-database/dev scope.
+   - If `is_broker_enabled = 0`: throw `ServiceBrokerNotEnabledException` with exact remediation command `ALTER DATABASE [{DatabaseName}] SET ENABLE_BROKER;`.
+2. If `ProvisioningMode == None`: return immediately (note: readiness check still runs unless explicitly disabled via `SkipBrokerReadinessCheck = true`).
 3. If `ProvisioningMode == ValidateOnly`: query `sys.schemas`, `sys.service_message_types`, `sys.service_contracts`, `sys.service_queues`, `sys.services`, and `sys.tables` to confirm every object in `ITopologyModel` exists and has compatible schema version. Throw `TopologyValidationException` if any mismatch is found.
 4. If `ProvisioningMode == AutoCreate`:
    - Acquire an exclusive database-scoped application lock inside a transaction:
@@ -355,7 +418,7 @@ SEND ON CONVERSATION (@dlqDialogHandle)
          @LockTimeout = 30000;
      ```
    - Check `[sb].[SchemaVersions]` (creating schema `[sb]` and table if absent).
-   - Execute idempotent `IF NOT EXISTS (...) CREATE ...` DDL for all message types, contracts, metadata tables, queues, and services.
+   - Execute idempotent `IF NOT EXISTS` DDL guards (`CREATE MESSAGE TYPE`, `CREATE CONTRACT`, `CREATE TABLE`, `CREATE QUEUE`, `CREATE SERVICE`) for all topology objects.
    - Record schema version in `[sb].[SchemaVersions]`.
    - Commit transaction (releasing `sp_getapplock`).
 
@@ -384,8 +447,8 @@ SEND ON CONVERSATION (@dlqDialogHandle)
    ```
 2. **Additive Contract Evolution:** Because `v1` contracts are immutable in SQL Server:
    - Minor framework upgrades (`1.x`) MUST NOT alter existing Service Broker `MESSAGE TYPE` or `CONTRACT` definitions.
-   - Metadata table additions (e.g., new nullable columns or indexes) are applied as idempotent forward migrations (`Version = 1, 2, ...`).
-   - A future breaking transport protocol (`v2`) would introduce `//servicebroker.net/v2/...` contracts alongside `v1` contracts on existing services via `ALTER SERVICE ... (ADD CONTRACT [//servicebroker.net/v2/contracts/messaging])`, enabling zero-downtime rolling upgrades!
+   - Metadata table additions (such as new nullable columns or indexes) are applied as idempotent sequential forward migrations (`Version = 1, 2, 3`, monotonically increasing).
+   - A future breaking transport protocol (`v2`) would introduce `//servicebroker.net/v2/contracts/messaging` alongside `v1` contracts on existing services via `ALTER SERVICE [//servicebroker.net/services/<endpoint>] (ADD CONTRACT [//servicebroker.net/v2/contracts/messaging])`, enabling zero-downtime rolling upgrades!
 3. **Database Restore / Cloning Awareness:**
    - Restoring a SQL Server backup disables Service Broker (`is_broker_enabled = 0`).
    - Running `ALTER DATABASE [db] SET NEW_BROKER` invalidates all existing dialogs in `[sb].[DialogPool]` and `[sb].[DelayedRetryState]`.

@@ -28,7 +28,7 @@ This file defines mandatory rules for all AI coding agents and contributors work
 
 Never violate these core constraints (see [`ADR-001`](docs/spec/adr/ADR-001.md)–[`ADR-010`](docs/spec/adr/ADR-010.md)):
 
-1. **No Table-Based Message Queues:** Never implement message queues using ordinary SQL tables or polling loops. All queued messages (including DLQs and reply queues) MUST use native SQL Server Service Broker `QUEUE`s and `WAITFOR (RECEIVE ...)`.
+1. **No Table-Based Message Queues:** Never implement message queues using ordinary SQL tables or polling loops. All queued messages (including DLQs and reply queues) MUST use native SQL Server Service Broker `QUEUE`s and `WAITFOR (RECEIVE)`.
 2. **No `END CONVERSATION WITH CLEANUP` in Runtime Code:** `WITH CLEANUP` is strictly forbidden in `ServiceBroker.Net` and `ServiceBroker.Net.Abstractions`. It is permitted **only** behind explicit `--force` confirmation flags in `ServiceBroker.Net.Cli` (Phase 11).
 3. **No CLR Assembly-Qualified Names on the Wire:** Never emit `Type.AssemblyQualifiedName` in serialized message envelopes. Always use URN logical message type identifiers (`SPEC-05`).
 4. **No String-Interpolated SQL Values:** Always use typed `SqlParameter` bindings for values, and strict allowlist validation + bracket escaping for SQL identifiers (`NFR-010`).

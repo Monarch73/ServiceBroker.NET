@@ -84,7 +84,7 @@ flowchart TD
 - **Scope:**
   - `[MessageType]` attribute, `MessageTypeRegistry`, URN convention formatter (forbidding CLR names).
   - `MessageEnvelope` model, `IMessageSerializer`, `SystemTextJsonMessageSerializer` (UTF-8, camelCase, `UnmappedMemberHandling.Skip`, `MaxMessageSizeBytes`), `IMessageUpcaster` pipeline.
-  - Low-level `IServiceBrokerTransport` / `SqlServiceBrokerTransport` executing `BEGIN DIALOG`, `SEND ON CONVERSATION`, `WAITFOR (RECEIVE ...)`, `END CONVERSATION`, and native system message handling (`EndDialog`, `Error` XML parsing with XXE protection, `DialogTimer` stub).
+  - Low-level `IServiceBrokerTransport` / `SqlServiceBrokerTransport` executing `BEGIN DIALOG`, `SEND ON CONVERSATION`, `WAITFOR (RECEIVE)`, `END CONVERSATION`, and native system message handling (`EndDialog`, `Error` XML parsing with XXE protection, `DialogTimer` stub).
   - Basic `ISendEndpoint` and transactional `RECEIVE` proof-of-concept.
 - **Requirements Covered:** `FR-001`, `FR-002`, `FR-003`, `FR-004`, `FR-005`, `FR-010`, `FR-011`, `FR-012`, `FR-014` (headers), `FR-032` (transport tx), `NFR-001` (commit durability), `NFR-006`, `NFR-008`, `NFR-017`, `NFR-018` (size guard).
 - **Dependencies:** Phase 1, Phase 2.
@@ -96,7 +96,7 @@ flowchart TD
 ---
 
 ### Phase 4: Strongly Typed Consumers, Pipeline & Dependency Injection
-- **Objectives:** Deliver the MassTransit-inspired developer experience: `AddServiceBroker(...)`, `IConsumer<T>`, `ConsumeContext<T>`, filter pipeline, and `IHostedService` background worker with graceful shutdown.
+- **Objectives:** Deliver the MassTransit-inspired developer experience: `AddServiceBroker`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, filter pipeline, and `IHostedService` background worker with graceful shutdown.
 - **Scope:**
   - `AddServiceBroker(Action<IServiceBrokerConfigurator>)` DI registration and options validation.
   - `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `MessageDispatcher` creating an `AsyncServiceScope` per message.
@@ -131,7 +131,7 @@ flowchart TD
 ---
 
 ### Phase 6: Publish/Subscribe & Native Multicast Fan-Out
-- **Objectives:** Implement event broadcasting (`IPublishEndpoint.PublishAsync<T>`) using durable subscription registration and native SQL Server multicast `SEND ON CONVERSATION (@h1, @h2, ...)`.
+- **Objectives:** Implement event broadcasting (`IPublishEndpoint.PublishAsync<TMessage>`) using durable subscription registration and native SQL Server multicast `SEND ON CONVERSATION (@h1, @h2, @hN)`.
 - **Scope:**
   - `SubscriptionRegistry` upserting configured consumer endpoints into `[sb].[Subscriptions]` at startup and caching lookups with TTL/refresh.
   - `MulticastPublishEndpoint` acquiring pooled dialog handles per subscriber and issuing chunked native multicast `SEND` with automatic broken-handle refresh/retry.
@@ -219,6 +219,7 @@ flowchart TD
     - `validate` — Runs live `ValidateOnly` topology audit.
     - `inspect` — Prints queue depths, `is_receive_enabled`, `sys.conversation_endpoints` state histogram, and `sys.transmission_queue` errors.
     - `dlq peek` / `dlq replay` / `dlq purge` — Transactional DLQ management.
+    - `subscriptions list` / `subscriptions remove` — Inspect or permanently retire obsolete rows in `[sb].[Subscriptions]`.
     - `cleanup-dialogs --force --older-than <duration>` — Explicit administrative `END CONVERSATION WITH CLEANUP` for orphaned dialogs (with confirmation gate).
 - **Requirements Covered:** `FR-043`, `NFR-020`.
 - **Dependencies:** Phase 2, Phase 6, Phase 9.
@@ -262,7 +263,7 @@ flowchart TD
 | `FR-008` | Provisioning modes (`AutoCreate`/`ValidateOnly`/`None`) | `SPEC-04`, `ADR-006` | Phase 2 | `IT-TOPO-03`, `IT-SEC-01` |
 | `FR-009` | Topology schema version tracking & migrations | `SPEC-04`, `ADR-006` | Phase 2 | `IT-TOPO-01` |
 | `FR-010` | Point-to-point `ISendEndpoint.SendAsync<T>` | `SPEC-04`, `SPEC-06` | Phase 3 | `IT-MSG-01` |
-| `FR-011` | Native `WAITFOR (RECEIVE ...)` (no table polling) | `SPEC-04`, `ADR-001` | Phase 3 | `IT-MSG-01` |
+| `FR-011` | Native `WAITFOR (RECEIVE)` (no table polling) | `SPEC-04`, `ADR-001` | Phase 3 | `IT-MSG-01` |
 | `FR-012` | Native system message handling (`EndDialog`/`Error`/`Timer`) | `SPEC-04`, `SPEC-08` | Phase 3 | `UT-07`, `IT-MSG-02` |
 | `FR-013` | Pooled dialog recycling (zero `WITH CLEANUP`) | `SPEC-04`, `ADR-003` | Phase 5 | `IT-MSG-02`, `IT-REL-08` |
 | `FR-014` | Headers, `CorrelationId`, `CausationId` propagation | `SPEC-05`, `SPEC-06` | Phase 3, Phase 4 | `IT-MSG-01` |
@@ -278,7 +279,7 @@ flowchart TD
 | `FR-024` | Transient SQL outage recovery & backoff | `SPEC-08` | Phase 5 | `IT-REL-07` |
 | `FR-025` | `IPublishEndpoint.PublishAsync<T>` event broadcast | `SPEC-06`, `ADR-007` | Phase 6 | `IT-MSG-03` |
 | `FR-026` | Durable `[sb].[Subscriptions]` registry & caching | `SPEC-04`, `ADR-007` | Phase 6 | `IT-MSG-03` |
-| `FR-027` | Native multicast `SEND ON CONVERSATION (@h1, ...)` | `SPEC-04`, `ADR-007` | Phase 6 | `IT-MSG-03`, `IT-MSG-04` |
+| `FR-027` | Native multicast `SEND ON CONVERSATION (@h1, @h2, @hN)` | `SPEC-04`, `ADR-007` | Phase 6 | `IT-MSG-03`, `IT-MSG-04` |
 | `FR-028` | Polymorphic event dispatch & deduplication | `SPEC-05`, `ADR-007` | Phase 6 | `IT-MSG-03` |
 | `FR-029` | `IRequestClient<T>` async request/response & timeout | `SPEC-06`, `ADR-009` | Phase 7 | `IT-MSG-05` |
 | `FR-030` | Dedicated request dialog & reply routing | `SPEC-04`, `ADR-009` | Phase 7 | `IT-MSG-05` |

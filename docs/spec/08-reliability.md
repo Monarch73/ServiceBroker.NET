@@ -64,7 +64,7 @@ For longer backoff windows (10 seconds, 1 minute, 15 minutes, 1 hour) where hold
    - Execute `BEGIN CONVERSATION TIMER (@timerHandle) TIMEOUT = @delaySeconds;` (minimum 1 second; integer seconds per SQL Server syntax).
    - `COMMIT` the outer receive transaction—immediately releasing the SQL connection, transaction log hold, and conversation group lock!
 2. **Timer Expiration & Forwarding (`DelayedRetryWorker`):**
-   - A dedicated lightweight worker runs `WAITFOR (RECEIVE TOP(10) ... FROM [sb].[q_retry]), TIMEOUT 5000` (zero table polling!).
+   - A dedicated lightweight worker runs `WAITFOR (RECEIVE TOP (10) conversation_group_id, conversation_handle, message_sequence_number, message_type_name, message_body FROM [sb].[q_retry]), TIMEOUT 5000` (zero table polling!).
    - When `http://schemas.microsoft.com/SQL/ServiceBroker/DialogTimer` arrives for `@timerHandle`:
      - Within a single SQL transaction:
        - `DELETE FROM [sb].[DelayedRetryState] OUTPUT DELETED.* WHERE ConversationHandle = @timerHandle`.
@@ -76,24 +76,39 @@ For longer backoff windows (10 seconds, 1 minute, 15 minutes, 1 hour) where hold
 
 ---
 
-## 4. Tier 3: Poison Message Handling
+## 4. Tier 3: Native `POISON_MESSAGE_HANDLING` vs. Framework Poison Defense
 
-### 4.1 Why Native SQL Server Poison Message Detection Alone Is Insufficient
-SQL Server's built-in `POISON_MESSAGE_HANDLING (STATUS = ON)` automatically executes `ALTER QUEUE ... SET STATUS = OFF` after **5 consecutive transaction rollbacks** on a queue. While this stops runaway CPU/log loops, disabling the entire queue halts processing for **all healthy messages** until a DBA manually intervenes.
+### 4.1 Native SQL Server `POISON_MESSAGE_HANDLING` Reality
+SQL Server Service Broker ships with built-in poison message detection (`CREATE QUEUE [sb].[q_orders] WITH POISON_MESSAGE_HANDLING (STATUS = ON)`):
+- **Mechanism:** Whenever transactions containing a `RECEIVE` statement on a queue roll back **5 consecutive times** (at the queue level—whether caused by the same bad message rolling back 5 times OR 5 different consecutive transactions rolling back), SQL Server **automatically sets `STATUS = OFF` (`is_receive_enabled = 0`) on the entire queue** and raises the `BROKER_QUEUE_DISABLED` event notification (and `Broker:Queue Disabled` trace event).
+- **Why Native Detection Alone Is Insufficient:** Disabling the entire queue stops processing for **all healthy messages** behind the poison message until a DBA investigates, extracts/removes the poison message, and runs `ALTER QUEUE [sb].[q_orders] WITH STATUS = ON`. Relying on `ROLLBACK` for application retries would therefore trip the 5-rollback outage switch on ordinary transient errors!
 
-### 4.2 Layered Poison Defense
-1. **Layer A — Savepoint Isolation (Prevents Rollbacks):** Normal application exceptions never roll back the outer `RECEIVE` transaction; they route via savepoint to retries or DLQ and `COMMIT` (`0` rollbacks counted by SQL Server).
+### 4.2 Side-by-Side: Native `POISON_MESSAGE_HANDLING` vs. Framework Retries & DLQ
+
+| Dimension | Native `POISON_MESSAGE_HANDLING (STATUS = ON)` | ServiceBroker.NET Managed Retries & Native DLQ |
+| :--- | :--- | :--- |
+| **Trigger** | 5 consecutive outer `RECEIVE` transaction rollbacks on the queue | Managed consumer exception, deserialization failure, or `PoisonMessageGuard` rollback count `>= 3` |
+| **Counter Tracking** | Internal SQL Server per-queue consecutive rollback counter (opaque to apps) | Explicit per-message counters: `RetryAttempt` (immediate), `sb-redelivery-count` (envelope header across `DialogTimer`), and `(Handle, Seq)` rollback tracker |
+| **Blast Radius** | **Entire queue disabled** (`is_receive_enabled = 0`); blocks all healthy traffic | **Single message isolated** to `[sb].[q_{endpoint}_dlq]`; queue stays `ON` and healthy messages continue |
+| **Consumer DB Side Effects** | Rolled back via full transaction rollback | Rolled back via `ROLLBACK TRANSACTION sb_msg_i` savepoint while preserving `RECEIVE` |
+| **Crash-Loop Immunity (`SIGKILL`/OOM)** | **Yes** — survives process crashes inside SQL Server engine | No (in-memory guard resets if process crashes before quarantine) |
+| **Role in ServiceBroker.NET** | **Retained (`STATUS = ON`, default) as last-resort crash-loop circuit breaker** (configurable via `EnableNativePoisonMessageHandling`) | **Primary error-handling path** — keeps SQL rollback count at `0` for all normal exceptions |
+
+### 4.3 Layered Poison Defense
+1. **Layer A — Savepoint Isolation (Prevents Rollbacks):** Normal application exceptions never roll back the outer `RECEIVE` transaction; they roll back only to `SAVE TRANSACTION sb_msg_i`, apply framework-managed retry counters (immediate or `DialogTimer` delayed), or route to native DLQ and **`COMMIT`** (`0` rollbacks counted by SQL Server).
 2. **Layer B — In-Process `PoisonMessageGuard` (Catches `XACT_STATE() = -1` Loops):**
    - Tracks consecutive outer rollbacks keyed by `(ConversationHandle, MessageSequenceNumber)` in a bounded in-memory LRU cache (`MaxEntries = 10,000`).
    - If the same `(ConversationHandle, MessageSequenceNumber)` fails with an uncommittable rollback `>= PoisonRollbackThreshold` times (default **`3`**, strictly `< 5` SQL Server threshold!):
-     - On the next `RECEIVE`, BEFORE invoking the user consumer, the worker immediately routes the raw message to the endpoint's native DLQ service (`reason: "PoisonMessageQuarantined"`) and `COMMIT`s!
+     - On the next `RECEIVE`, BEFORE invoking the user consumer, the worker immediately routes the raw message to the endpoint's native DLQ service (`reason: "PoisonMessageQuarantined"`) and `COMMIT`s (resetting SQL Server's consecutive rollback counter to `0`!).
    - **Note on Deadlocks (`1205`):** Transient SQL deadlocks increment a separate deadlock counter (default limit `4` before quarantine) with randomized backoff (`50ms–500ms`) so transient deadlocks don't prematurely dead-letter valid messages.
 3. **Layer C — Native `POISON_MESSAGE_HANDLING (STATUS = ON)` (Hard Crash Circuit Breaker):**
    - If a message causes a native process crash (`StackOverflowException`, OOM kill, native segfault) where in-memory state is lost every time, SQL Server's built-in 5-rollback detector safely disables the queue to stop an infinite crash-restart loop.
-   - Receive workers monitor for SQL error `9617` ("The service queue ... is currently disabled") and `sys.service_queues.is_receive_enabled = 0`:
-     - Log `Critical` alert (`EventId = 5001`, actionable remediation SQL).
+   - Receive workers monitor for SQL error `9617` (`The service queue '<queueName>' is currently disabled`) and `sys.service_queues.is_receive_enabled = 0`:
+     - Log `Critical` alert (`EventId = 5001`, actionable remediation SQL `ALTER QUEUE [sb].[q_<endpoint>] WITH STATUS = ON`).
      - Increment `servicebroker.queue.disabled` gauge/counter.
      - Transition `ServiceBrokerHealthCheck` to **`Unhealthy`**.
+   - DBAs may additionally attach a native SQL Server `CREATE EVENT NOTIFICATION [sb_queue_disabled] ON QUEUE [sb].[q_<endpoint>] FOR BROKER_QUEUE_DISABLED TO SERVICE N'<alertService>', 'CURRENT DATABASE'` for database-level paging independent of application hosts.
+   - Advanced operators who explicitly prefer never auto-disabling queues may configure `QueueOptions.EnableNativePoisonMessageHandling = false` (emits `POISON_MESSAGE_HANDLING (STATUS = OFF)`), though keeping `true` is strongly recommended.
 
 ---
 
@@ -121,7 +136,7 @@ Service Broker itself can emit protocol-level errors on a dialog (`http://schema
 ```xml
 <Error xmlns="http://schemas.microsoft.com/SQL/ServiceBroker/Error">
   <Code>-8490</Code>
-  <Description>Cannot find the remote service '...' because it does not exist.</Description>
+  <Description>Cannot find the remote service '//servicebroker.net/services/billing' because it does not exist.</Description>
 </Error>
 ```
 
@@ -154,7 +169,7 @@ Workers treat the following `SqlException.Number` values (plus `TimeoutException
   1. Safely rollback/dispose the broken connection.
   2. Mark worker state as `Reconnecting` (surfaced in health check).
   3. Wait using exponential backoff with full jitter: `500ms -> 1s -> 2s -> 4s -> 8s -> 16s -> 30s (cap)`.
-  4. Attempt reconnect and resume `WAITFOR (RECEIVE ...)`.
+  4. Attempt reconnect and resume `WAITFOR (RECEIVE)`.
   5. Reset backoff to `0` immediately upon the first successful `RECEIVE` (even if 0 rows returned on timeout).
 
 ### 7.3 Application Crash Recovery

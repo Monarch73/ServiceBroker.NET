@@ -81,7 +81,7 @@ Byte Order Marks (UTF-8 BOM) MUST NOT be written. Encoding is strictly **UTF-8 w
 ## 3. Logical Message Type Identifiers (No CLR Names)
 
 ### 3.1 Prohibition of CLR Assembly-Qualified Names
-The framework **MUST NEVER** use `Type.AssemblyQualifiedName` (e.g., `MyApp.Orders.OrderSubmitted, MyApp.Contracts, Version=1.0.0.0, ...`) on the wire. CLR names tightly couple producers and consumers to assembly names, signing keys, and .NET versions, breaking independent service deployments and cross-language interoperability.
+The framework **MUST NEVER** use `Type.AssemblyQualifiedName` (for example, `MyApp.Orders.OrderSubmitted, MyApp.Contracts, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null`) on the wire. CLR names tightly couple producers and consumers to assembly names, signing keys, and .NET versions, breaking independent service deployments and cross-language interoperability.
 
 ### 3.2 URN Naming Standard
 
@@ -123,7 +123,7 @@ All framework-managed headers use the `sb-` prefix (except W3C standard `tracepa
 | `traceparent` | W3C Trace Context parent span ID | Telemetry send/publish filter |
 | `tracestate` | W3C Trace Context vendor state | Telemetry send/publish filter |
 | `sb-partition-key` | Partition key used for dialog-slot ordering | Sender / Publisher |
-| `sb-redelivery-count` | Integer count of delayed redeliveries attempted (`0`, `1`, `2`, ...) | Delayed retry scheduler |
+| `sb-redelivery-count` | Integer count of delayed redeliveries attempted (`0`, `1`, `2`, and higher) | Delayed retry scheduler |
 | `sb-original-endpoint` | Original receive endpoint name before DLQ routing | DeadLetterRouter |
 | `sb-original-message-id` | Original `messageId` (preserved on replay/DLQ) | DeadLetterRouter |
 | `sb-fault-exception-type` | Full type name of exception (`System.InvalidOperationException`) | DeadLetterRouter / Fault responder |
@@ -159,7 +159,34 @@ When a message fails deserialization or exhausts all retries, it is wrapped in a
     "redeliveryAttempts": 2,
     "hostName": "orders-worker-7f8b"
   },
-  "originalEnvelope": { "...": "present when original JSON was valid" },
+  "originalEnvelope": {
+    "envelopeVersion": "1.0",
+    "messageId": "0195c8f2-7d3a-7b41-a210-9c4f1d2e3a11",
+    "messageType": "urn:message:orders:order-submitted:v1",
+    "messageTypes": [
+      "urn:message:orders:order-submitted:v1"
+    ],
+    "schemaVersion": 1,
+    "correlationId": "0195c8f0-1122-7c00-8000-000000000001",
+    "causationId": null,
+    "conversationId": "a7f2b9e4-3c11-4f88-9e12-55aa66bb77cc",
+    "sentAt": "2026-11-28T01:15:00.123Z",
+    "expiresAt": null,
+    "sourceService": "//servicebroker.net/services/checkout/bus",
+    "destinationService": "//servicebroker.net/services/orders",
+    "responseService": null,
+    "contentType": "application/json; charset=utf-8",
+    "headers": {
+      "sb-redelivery-count": "2",
+      "sb-retry-count": "5"
+    },
+    "payload": {
+      "orderId": "ORD-2026-0042",
+      "customerId": "CUST-99",
+      "totalAmount": 149.95,
+      "currency": "EUR"
+    }
+  },
   "rawBodyBase64": null
 }
 ```

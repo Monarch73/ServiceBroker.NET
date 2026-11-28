@@ -75,7 +75,7 @@ Per official Microsoft SQL Server Service Broker documentation:
   - Default in ServiceBroker.NET for local same-database dialogs: **`WITH ENCRYPTION = OFF`**, avoiding unnecessary `Database Master Key` errors when communicating strictly inside one database.
 - **Cross-Database / Cross-Instance Topologies (Phase 12):**
   - Service Broker provides two independent security layers:
-    1. **Transport Security (Service Broker Endpoint on TCP port `4022`):** Authenticates SQL Server instances via Windows Kerberos or X.509 certificates and encrypts instance-to-instance TCP streams (`CREATE ENDPOINT ... FOR SERVICE_BROKER (AUTHENTICATION = ..., ENCRYPTION = REQUIRED ALGORITHM AES)`).
+    1. **Transport Security (Service Broker Endpoint on TCP port `4022`):** Authenticates SQL Server instances via Windows Kerberos or X.509 certificates and encrypts instance-to-instance TCP streams (`CREATE ENDPOINT [ServiceBrokerEndpoint] STATE = STARTED AS TCP (LISTENER_PORT = 4022) FOR SERVICE_BROKER (AUTHENTICATION = CERTIFICATE [BrokerCert], ENCRYPTION = REQUIRED ALGORITHM AES)`).
     2. **Dialog Security (`ENCRYPTION = ON` + `REMOTE SERVICE BINDING` + Certificates):** End-to-end encryption and authentication between initiating and target database services across untrusted hops.
   - ServiceBroker.NET exposes per-destination routing configuration (`EnableDialogEncryption = true`, `RemoteBrokerInstanceGuid`) to emit `WITH ENCRYPTION = ON` and target remote broker GUIDs. Provisioning SQL Server instance endpoints (`CREATE ENDPOINT`), Database Master Keys, and certificate exchange remains a DBA/infrastructure responsibility documented in the operational guide (never automated blindly by runtime app code).
 
@@ -85,7 +85,7 @@ Per official Microsoft SQL Server Service Broker documentation:
 
 ### 4.1 SQL Injection Prevention (`NFR-010`)
 - **Zero String Interpolation for Values:** All message bodies, handles, service URIs in `WHERE` clauses, timeouts, and timestamps MUST be passed via strongly typed `SqlParameter` (`SqlDbType.VarBinary`, `SqlDbType.UniqueIdentifier`, `SqlDbType.NVarChar`, `SqlDbType.Int`).
-- **Strict Identifier Allowlist:** Because T-SQL does not allow parameters for object names in `CREATE QUEUE`, `RECEIVE ... FROM`, or `SEND ON CONVERSATION ... MESSAGE TYPE`, every schema, queue, service, contract, and message type name is validated at configuration time against strict regexes (see [04 - Service Broker Integration](04-service-broker.md#21-identifier-validation-rules)) and safely bracket-escaped (`]` -> `]]`).
+- **Strict Identifier Allowlist:** Because T-SQL does not allow parameters for object names in `CREATE QUEUE`, `RECEIVE FROM`, or `SEND ON CONVERSATION MESSAGE TYPE`, every schema, queue, service, contract, and message type name is validated at configuration time against strict regexes (see [04 - Service Broker Integration](04-service-broker.md#21-identifier-validation-rules)) and safely bracket-escaped (`]` -> `]]`).
 
 ### 4.2 Safe Deserialization & XML Parsing
 - **`System.Text.Json` Hardening:**

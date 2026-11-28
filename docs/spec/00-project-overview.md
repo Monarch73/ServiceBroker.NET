@@ -21,7 +21,7 @@ ServiceBroker.NET bridges this gap by offering a **developer experience inspired
 
 ## 2. Goals
 
-1. **Native Service Broker Transport:** Use SQL Server Service Broker `MESSAGE TYPE`, `CONTRACT`, `QUEUE`, `SERVICE`, `BEGIN DIALOG CONVERSATION`, `SEND`, `WAITFOR (RECEIVE ...)`, `BEGIN CONVERSATION TIMER`, and `END CONVERSATION` as the exclusive messaging mechanism.
+1. **Native Service Broker Transport:** Use SQL Server Service Broker `MESSAGE TYPE`, `CONTRACT`, `QUEUE`, `SERVICE`, `BEGIN DIALOG CONVERSATION`, `SEND`, `WAITFOR (RECEIVE)`, `BEGIN CONVERSATION TIMER`, and `END CONVERSATION` as the exclusive messaging mechanism.
 2. **Zero Dual-Write Transactional Messaging:** Enable application code to commit domain database changes and send/publish/consume messages within the **same local SQL Server ACID transaction**, eliminating the need for a separate transactional outbox daemon for SQL Server workloads.
 3. **Ergonomic .NET 10 Developer Experience:** Provide clean, idiomatic, MassTransit-inspired APIs (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `ConsumeContext<T>`, `IRequestClient<T>`) integrated natively with `Microsoft.Extensions.DependencyInjection` and `Microsoft.Extensions.Hosting`.
 4. **Safe Service Broker Lifecycle Management:** Automatically prevent classic Service Broker pitfalls—conversation endpoint leaks, fire-and-forget anti-patterns, silent queue disablement from poison messages, and `tempdb` bloat.
@@ -59,16 +59,22 @@ ServiceBroker.NET explicitly does **not** aim to:
 - **Target Framework:** `.NET 10` (`net10.0`), C# 14 (`LangVersion: latest`, nullable reference types enabled).
 - **OS Platforms:** Windows, Linux, and macOS (anywhere `.NET 10` and `Microsoft.Data.SqlClient` are supported).
 
-### 5.2 Database Engines
-| Engine | Support Level | Notes |
-| :--- | :--- | :--- |
-| **SQL Server 2022** (Linux & Windows) | **Primary / Tier 1** | Full feature parity; used in automated CI via Testcontainers. |
-| **SQL Server 2019** | **Supported / Tier 1** | Full feature parity (multicast `SEND`, `POISON_MESSAGE_HANDLING`, etc. available since SQL 2012). |
-| **SQL Server 2016 / 2017** | **Compatible / Tier 2** | Compatible at T-SQL level; not actively tested in primary CI matrix. |
-| **SQL Server 2025** | **Supported / Tier 1** | Forward-compatible; tracked as GA images become available. |
-| **Azure SQL Managed Instance** | **Supported / Tier 1** | Native Service Broker supported (local and cross-MI via port 4022). |
-| **Azure SQL Database (Single DB / Elastic Pool)** | **Unsupported** | Service Broker is not available in Azure SQL Database. |
-| **SQL Server Express / LocalDB** | **Development Only** | Supported for local development; Express supports Service Broker within a single database (cross-instance limited to non-Express hub). |
+### 5.2 Platform Support Boundaries (Database Engines)
+
+SQL Server Service Broker is an instance-level database engine capability—it is **not** available across all Microsoft SQL offerings. ServiceBroker.NET enforces strict platform boundary detection at startup using `SERVERPROPERTY('EngineEdition')` and `sys.databases.is_broker_enabled`:
+
+| Engine / Platform | `EngineEdition` | Support Level | Architectural & Operational Boundaries |
+| :--- | :---: | :--- | :--- |
+| **SQL Server 2022 (Windows & Linux)** | `2` (Std), `3` (Ent/Dev) | **Primary / Tier 1** | Full native Service Broker parity (local and cross-instance via TCP `4022`). Used in automated CI via Linux Testcontainers. Note: Linux lacks MSDTC by default; local single-connection transactions are used. |
+| **SQL Server 2019 (Windows & Linux)** | `2`, `3` | **Supported / Tier 1** | Full feature parity (multicast `SEND`, `POISON_MESSAGE_HANDLING`, `BEGIN CONVERSATION TIMER`). |
+| **SQL Server 2025 (Windows & Linux)** | `2`, `3` | **Supported / Tier 1** | Forward-compatible; tracked as GA images become available. |
+| **Azure SQL Managed Instance** | `8` | **Supported / Tier 1** | Full native Service Broker support (intra-MI, cross-MI, and hybrid on-premises over TCP `4022`). Supports Managed Identity / Entra ID auth via `Microsoft.Data.SqlClient`. |
+| **SQL Server 2016 / 2017** | `2`, `3` | **Compatible / Tier 2** | T-SQL compatible; not actively tested in primary CI matrix. |
+| **SQL Server Express / LocalDB** | `4` | **Development Only** | Supported for local development/testing within a single database. Per SQL Server licensing, Express cannot communicate cross-instance with another Express instance directly (requires a Standard/Enterprise/MI hub). |
+| **Azure SQL Database (Single DB / Elastic Pool)** | `5` | **Unsupported (Fail-Fast)** | **Service Broker is NOT supported** by Microsoft in Azure SQL Database. Startup rejects `EngineEdition = 5` immediately with `ServiceBrokerUnsupportedEngineException`. |
+| **Azure Synapse / Microsoft Fabric / Azure SQL Edge** | `6`, `9`, `11` | **Unsupported (Fail-Fast)** | Service Broker unavailable or unsupported; rejected immediately at startup with `ServiceBrokerUnsupportedEngineException`. |
+
+> **Fail-Fast Guarantee:** ServiceBroker.NET never attempts to emulate queues with SQL tables when pointed at Azure SQL Database (`EngineEdition = 5`). Teams targeting Azure SQL Database should migrate to Azure SQL Managed Instance, SQL Server on VM/Containers, or use an external broker.
 
 ---
 
@@ -116,7 +122,7 @@ ServiceBroker.NET explicitly does **not** aim to:
    - Dialog pool metadata (`[sb].[DialogPool]`).
    - Delayed retry payload state keyed by `conversation_handle` (`[sb].[DelayedRetryState]`), woken exclusively by native `BEGIN CONVERSATION TIMER` (never polled).
 2. **No `END CONVERSATION WITH CLEANUP` in Runtime Code:** Per official Microsoft documentation, `WITH CLEANUP` breaks guaranteed delivery and orphans remote endpoints. It is strictly forbidden in runtime library code and restricted to explicit administrative CLI recovery commands.
-3. **Database Must Have Service Broker Enabled:** The target database MUST have `sys.databases.is_broker_enabled = 1`. Enabling Service Broker (`ALTER DATABASE ... SET ENABLE_BROKER`) requires exclusive database access and is therefore treated as a prerequisite / DBA step (with optional dev-only helper), never silently forced in production.
+3. **Database Must Have Service Broker Enabled:** The target database MUST have `sys.databases.is_broker_enabled = 1`. Enabling Service Broker (`ALTER DATABASE [<DatabaseName>] SET ENABLE_BROKER`) requires exclusive database access and is therefore treated as a prerequisite / DBA step (with optional dev-only helper), never silently forced in production.
 4. **Immutable Service Broker Contracts:** Because SQL Server does not support `ALTER CONTRACT`, the framework uses a fixed versioned transport contract with a generic envelope message type (`VALIDATION = NONE`), routing logical message types inside the envelope metadata (see [ADR-002](adr/ADR-002.md)).
 5. **Conversation Group Exclusivity:** Service Broker locks an entire conversation group during `RECEIVE`. Concurrency design MUST allocate multiple dialogs (conversation groups) per endpoint to allow parallel processing across workers (see [ADR-003](adr/ADR-003.md) and [ADR-004](adr/ADR-004.md)).
 

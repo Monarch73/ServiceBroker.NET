@@ -21,7 +21,7 @@ flowchart LR
         S0["Slot 0 (CG-0)"]
         S1["Slot 1 (CG-1)"]
         S2["Slot 2 (CG-2)"]
-        SN["... Slot 15 (CG-15)"]
+        SN["Slot 15 (CG-15)"]
     end
 
     subgraph Queue["Native Queue [sb].[q_orders]"]
@@ -41,27 +41,26 @@ flowchart LR
     Q --> W1 & W2 & W3 & W4
 ```
 
-### Key Concurrency Rules
-1. **Single-Dialog Bottleneck Prevention:** If all messages used 1 dialog, `ConcurrencyLimit = 8` would result in 1 active worker and 7 blocked workers! Therefore, `DialogPoolSize` defaults to `16` (and MUST be `>= total concurrent workers across all instances` for maximum parallelism).
-2. **Partitioned Ordering vs. Throughput:**
-   - Setting `PartitionKey` hashes to `XxHash32(PartitionKey) % DialogPoolSize`.
-   - High-cardinality partition keys (e.g., `OrderId`, `CustomerId`) spread evenly across all slots while guaranteeing FIFO order per key.
-   - Low-cardinality partition keys (e.g., `"global"`) intentionally serialize onto 1 slot (1 active worker at a time).
+### Key Concurrency & Conversation Group Partitioning Rules
+1. **Avoiding Conversation Group Lock Serialization:** Because SQL Server places an exclusive lock on the entire `conversation_group_id` during `RECEIVE`, routing all messages over 1 dialog (or linking dialogs with `RELATED_CONVERSATION_GROUP`) serializes all workers onto a single active thread—even when `ConcurrencyLimit = 8`! ServiceBroker.NET prevents lock serialization by partitioning every endpoint's `DialogPool` into `N = DialogPoolSize` independent dialogs (each assigned a distinct `conversation_group_id` by SQL Server).
+2. **Unordered vs. Key-Partitioned Concurrency:**
+   - **Unordered (`PartitionKey == null`):** Sends distribute evenly across slots `0 .. DialogPoolSize - 1` (round-robin / thread-local random), unlocking up to `DialogPoolSize` parallel `RECEIVE` consumers with zero lock contention.
+   - **Key-Partitioned (`PartitionKey != null`):** Hashes deterministically via `XxHash32(PartitionKey) % DialogPoolSize`. High-cardinality keys (`OrderId`, `CustomerId`) spread across all conversation groups for high parallelism while preserving strict per-key FIFO ordering. Low-cardinality or hot keys intentionally serialize onto their single assigned conversation group (avoid artificial hot keys like `"default"` on high-throughput endpoints).
 3. **Multiple Worker Instances (Horizontal Scale-Out):**
    - Deploying `K` application pods/instances each with `ConcurrencyLimit = C` creates `K * C` competing workers against the same Service Broker queue.
    - SQL Server's native conversation group lock guarantees **zero double-locking** and **zero polling coordination tables** across instances.
-   - Guidance: Set `DialogPoolSize >= 2 * K * C` (up to `256`) so SQL Server always has unlocked conversation groups available for idle workers.
+   - Guidance: Set `DialogPoolSize >= 2 * K * C` (up to `256`) so SQL Server always has unlocked conversation groups available for idle workers (preventing worker starvation under skewed consumer latencies).
 
 ---
 
 ## 2. `RECEIVE` Batching Strategy
 
 ### 2.1 Single-Message Mode (`ReceiveBatchSize = 1`, Default)
-- Each `WAITFOR (RECEIVE TOP(1) ...)` retrieves 1 message, processes it in a short transaction, and commits.
+- Each `WAITFOR (RECEIVE TOP (1))` retrieves 1 message, processes it in a short transaction, and commits.
 - **Pros:** Simplest error/ordering semantics, shortest transaction duration, ideal for typical business handlers (`5 ms – 500 ms` per message).
 
 ### 2.2 Batched Mode (`ReceiveBatchSize = N`, e.g., `10–50`)
-- Executes `WAITFOR (RECEIVE TOP(@batchSize) ... FROM [sb].[q_endpoint]), TIMEOUT @timeoutMs`.
+- Executes `WAITFOR (RECEIVE TOP (@batchSize) conversation_group_id, conversation_handle, message_sequence_number, message_type_name, message_body FROM [sb].[q_endpoint]), TIMEOUT @timeoutMs`.
 - SQL Server returns **1 to `N` messages belonging to the SAME locked conversation group** in a single network round-trip.
 - **Pros:** Amortizes SQL round-trip and transaction log flush (`WRITELOG`) overhead across `N` messages—delivering `3x–5x` higher throughput for fast handlers (`< 2 ms` per message).
 - **Guardrails:**
@@ -70,14 +69,14 @@ flowchart LR
   - Because all messages in the batch share one outer SQL transaction, avoid large `ReceiveBatchSize` when individual consumer handlers perform slow external HTTP calls.
 
 ### 2.3 Why Not `GET CONVERSATION GROUP` + Inner `WHILE` Loop?
-For external `.NET` workers, using `WAITFOR (RECEIVE TOP(@batchSize) ...)` directly in one SQL command saves an extra network round-trip per batch compared to calling `GET CONVERSATION GROUP` followed by a second `RECEIVE` round-trip, while SQL Server natively guarantees all rows returned by a single `RECEIVE` belong to a single locked conversation group!
+For external `.NET` workers, using `WAITFOR (RECEIVE TOP (@batchSize))` directly in one SQL command saves an extra network round-trip per batch compared to calling `GET CONVERSATION GROUP` followed by a second `RECEIVE` round-trip, while SQL Server natively guarantees all rows returned by a single `RECEIVE` belong to a single locked conversation group!
 
 ---
 
 ## 3. Database Connection Management
 
 ### 3.1 Connection Budget Calculation
-Every active receive worker holds **1 dedicated open `SqlConnection`** for the duration of its `WAITFOR (RECEIVE ...)` and message transaction:
+Every active receive worker holds **1 dedicated open `SqlConnection`** for the duration of its `WAITFOR (RECEIVE)` and message transaction:
 
 ```text
 DedicatedWorkerConnections =
@@ -95,7 +94,7 @@ Producers (`IBus.PublishAsync` / `ISendEndpoint.SendAsync`) borrow pooled connec
   - If `DedicatedWorkerConnections >= MaxPoolSize`: throw `ServiceBrokerConfigurationException` (guaranteed pool starvation!).
   - If `DedicatedWorkerConnections > MaxPoolSize * 0.7`: log a `Warning` recommending increasing `Max Pool Size` in the connection string.
 - Receive worker connections MUST NOT enable `MultipleActiveResultSets=True` (MARS) unless the user explicitly requires it; single-command sequential execution over a non-MARS connection avoids MARS overhead and savepoint restrictions (`SAVE TRANSACTION` has caveats under MARS!).
-  - **Specification Constraint:** Document prominently that consumers executing SQL on `context.Database.Connection` MUST complete/dispose each `SqlDataReader` before issuing another command or calling `context.PublishAsync(...)` on the same connection.
+  - **Specification Constraint:** Document prominently that consumers executing SQL on `context.Database.Connection` MUST complete/dispose each `SqlDataReader` before issuing another command or calling `context.PublishAsync` on the same connection.
 
 ---
 
@@ -107,8 +106,8 @@ Long-running transactions on SQL Server Service Broker queues cause:
 3. Lock memory consumption and potential blocking of DDL/monitoring.
 
 ### Built-In Safeguards:
-- **`ReceiveWaitTimeout` (Default `5,000 ms`):** `WAITFOR (RECEIVE ...)` runs inside `BEGIN TRANSACTION`, so even an idle wait keeps a lightweight open transaction until timeout. Keeping `ReceiveWaitTimeout` between `2,000 ms` and `10,000 ms` ensures idle transactions commit and cycle frequently (zero log pinning, since no log records are written on an empty timeout) while keeping idle round-trips minimal (`<= 0.2/sec/worker`).
-  - *Alternative optimization (implemented in Phase 5):* Only begin the SQL transaction *around* `WAITFOR (RECEIVE ...)`, immediately committing an empty transaction when `0` rows are returned—SQL Server does not allocate a transaction log sequence number (LSN) until a write actually occurs!
+- **`ReceiveWaitTimeout` (Default `5,000 ms`):** `WAITFOR (RECEIVE)` runs inside `BEGIN TRANSACTION`, so even an idle wait keeps a lightweight open transaction until timeout. Keeping `ReceiveWaitTimeout` between `2,000 ms` and `10,000 ms` ensures idle transactions commit and cycle frequently (zero log pinning, since no log records are written on an empty timeout) while keeping idle round-trips minimal (`<= 0.2/sec/worker`).
+  - *Alternative optimization (implemented in Phase 5):* Only begin the SQL transaction *around* `WAITFOR (RECEIVE)`, immediately committing an empty transaction when `0` rows are returned—SQL Server does not allocate a transaction log sequence number (LSN) until a write actually occurs!
 - **`CommandTimeout`:** Set strictly greater than `ReceiveWaitTimeout` (specifically: `CommandTimeout = (ReceiveWaitTimeout / 1000) + 30` seconds) so `SqlCommand` never spuriously times out a valid `WAITFOR` wait!
 - **Slow Consumer Warning (`SlowConsumerWarningThreshold`, default `10 seconds`):** Logs a structured `Warning` when a single message transaction exceeds threshold, alerting developers to move long-running external I/O or excessive immediate retry delays into asynchronous patterns or delayed redelivery.
 
@@ -117,13 +116,13 @@ Long-running transactions on SQL Server Service Broker queues cause:
 ## 5. Queue Activation Strategy
 
 SQL Server Service Broker supports two activation models:
-1. **Internal Activation:** SQL Server automatically spawns T-SQL stored procedures (`CREATE QUEUE ... WITH ACTIVATION (PROCEDURE_NAME = ...)`).
-2. **External Activation / External Workers:** External `.NET` processes execute `WAITFOR (RECEIVE ...)` loops against queues.
+1. **Internal Activation:** SQL Server automatically spawns T-SQL stored procedures (`CREATE QUEUE [sb].[q_orders] WITH ACTIVATION (PROCEDURE_NAME = [sb].[usp_process_orders], MAX_QUEUE_READERS = 4, EXECUTE AS OWNER)`).
+2. **External Activation / External Workers:** External `.NET` processes execute `WAITFOR (RECEIVE)` loops against queues.
 
 **Decision ([ADR-010](adr/ADR-010.md)):** ServiceBroker.NET uses **External `.NET` Workers (`IHostedService`)** exclusively:
 - Full access to `.NET 10`, DI, EF Core, HTTP clients, OpenTelemetry, and cloud-native horizontal autoscaling (Kubernetes HPA / KEDA).
 - Zero SQLCLR or T-SQL business logic lock-in.
-- `WAITFOR (RECEIVE ...), TIMEOUT` provides event-driven push-like wakeup inside SQL Server with zero busy-polling!
+- `WAITFOR (RECEIVE), TIMEOUT` provides event-driven push-like wakeup inside SQL Server with zero busy-polling!
 
 ---
 

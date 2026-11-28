@@ -42,7 +42,7 @@ flowchart LR
 | [01-functional-requirements.md](01-functional-requirements.md) | `SPEC-01` | Normative catalog of 44 Functional Requirements (`FR-001`–`FR-044`) with priorities, acceptance criteria, and phases. |
 | [02-non-functional-requirements.md](02-non-functional-requirements.md) | `SPEC-02` | Measurable catalog of 20 Non-Functional Requirements (`NFR-001`–`NFR-020`) with explicit performance baselines. |
 | [03-architecture.md](03-architecture.md) | `SPEC-03` | System architecture, solution/package boundaries, component map, internal abstractions, hosted runtime lifecycle. |
-| [04-service-broker.md](04-service-broker.md) | `SPEC-04` | Exact SQL Server Service Broker integration: naming, contracts, queues, services, dialog pooling, T-SQL patterns, provisioning, migrations. |
+| [04-service-broker.md](04-service-broker.md) | `SPEC-04` | Exact SQL Server Service Broker integration: five foundational Service Broker architectural realities, naming, contracts, queues, services, dialog pooling, conversation group partitioning, 1-to-many Pub/Sub over 1-to-1 dialogs, T-SQL patterns, provisioning, platform boundaries, permissions, and migrations. |
 | [05-message-protocol.md](05-message-protocol.md) | `SPEC-05` | Wire-level UTF-8 JSON envelope, URN message type IDs (no CLR names), `System.Text.Json`, reserved headers, versioning & compatibility. |
 | [06-public-api.md](06-public-api.md) | `SPEC-06` | Complete `.NET 10` MassTransit-inspired public API, DI lifetimes, fluent configuration, exceptions, and code examples. |
 | [07-transactions.md](07-transactions.md) | `SPEC-07` | Transactional `SEND`/`RECEIVE`, atomic application transaction enlistment, savepoints, crash recovery, EOIO vs. at-least-once semantics. |
