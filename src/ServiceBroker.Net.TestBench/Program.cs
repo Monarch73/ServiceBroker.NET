@@ -1,16 +1,25 @@
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Server;
 
-var builder = Host.CreateApplicationBuilder(args);
+WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
-// Configure all logs to go to stderr (stdout is used for the MCP protocol messages).
-builder.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
-
-// Add the MCP services: the transport to use (stdio) and the tools to register.
+builder.Services.AddOpenApi();
+builder.Services.AddHealthChecks();
 builder.Services
     .AddMcpServer()
-    .WithStdioServerTransport()
-    .WithTools<RandomNumberTools>();
+    .WithHttpTransport();
 
-await builder.Build().RunAsync();
+WebApplication app = builder.Build();
+
+app.MapOpenApi();
+app.MapHealthChecks("/health/live");
+app.MapMcp("/mcp");
+
+app.Run();
+
+namespace ServiceBroker.Net.TestBench
+{
+    /// <summary>
+    /// Assembly marker type for <c>ServiceBroker.Net.TestBench</c>.
+    /// </summary>
+    public sealed class TestBenchAssemblyMarker;
+}

@@ -1,42 +1,42 @@
 # 08 - Error Handling and Reliability
 
 **Document ID:** `SPEC-08`  
-**Status:** Draft (Baseline Specification v1.0)  
-**Scope:** Multi-tier retry policies, native `DialogTimer` delayed redelivery, poison message defense, native DLQ routing, Service Broker conversation error handling, outage/crash recovery, and failure diagnostics.
+**Status:** Draft (Specification v2.0 — Client–Server Architecture)  
+**Scope:** Four-tier reliability architecture spanning `ServiceBroker.Net.Client` and `ServiceBroker.Net.Service`, immediate retries, native `DialogTimer` delayed redelivery, poison message defense, native DLQ routing & replay, Service Broker conversation error handling, SQL & gRPC outage recovery, and diagnostic event IDs.
 
 ---
 
 ## 1. Defense-in-Depth Reliability Model
 
-ServiceBroker.NET structures error handling into **four ordered tiers**, minimizing unnecessary SQL rollbacks while guaranteeing no message is silently dropped and no single bad message stalls an entire queue:
+ServiceBroker.NET structures error handling into **four ordered tiers** coordinated cleanly across `ServiceBroker.Net.Client` and `ServiceBroker.Net.Service` ([ADR-008](adr/ADR-008.md), [ADR-011](adr/ADR-011.md)), keeping SQL Server rollbacks at `0` for all normal application exceptions while guaranteeing zero message loss:
 
 ```mermaid
 flowchart TD
-    Msg["Message Received (RECEIVE tx open)"] --> Deser{"Valid Envelope &amp; Payload?"}
-    Deser -- No --> DLQ["Tier 4: Native DLQ Service<br/>(reason: DeserializationFailed)"]
+    Msg["Service: Message Received (SQL RECEIVE tx + Savepoint open)<br/>Streamed over gRPC to Client"] --> Deser{"Valid Envelope &amp; Payload?"}
+    Deser -- No --> DLQ["Tier 4 (Service): Native DLQ Service<br/>(reason: DeserializationFailed)"]
     Deser -- Yes --> Exp{"Expired (ExpiresAt &lt; Now)?"}
     Exp -- Yes --> ExpPol["ExpiredMessagePolicy<br/>(Discard or DLQ)"]
-    Exp -- No --> T1["Tier 1: Immediate In-Process Retries<br/>(Savepoint rollback between attempts)"]
-    T1 -- Success --> Commit["COMMIT TRANSACTION"]
-    T1 -- "Fatal / Exhausted &amp; Delayed Configured" --> T2["Tier 2: Delayed Redelivery<br/>(Savepoint rollback -> DelayedRetryState + BEGIN CONVERSATION TIMER -> COMMIT)"]
-    T1 -- "Non-Retryable / No Delayed Retries Left" --> DLQ
-    T2 -- "Timer Fires on q_retry" --> Requeue["Re-SEND to Target Service<br/>(sb-redelivery-count++)"]
+    Exp -- No --> T1["Tier 1 (Client): Immediate In-Process Retries<br/>(Discards buffered downstream msgs; heartbeat extends lease)"]
+    T1 -- "Success -> gRPC ACK" --> Commit["Service: Execute Atomic Downstream SENDs + COMMIT"]
+    T1 -- "Exhausted &amp; Delayed Configured -> gRPC NACK(Delayed)" --> T2["Tier 2 (Service): Delayed Redelivery<br/>(Savepoint rollback -> DelayedRetryState + BEGIN CONVERSATION TIMER -> COMMIT)"]
+    T1 -- "Non-Retryable / Exhausted -> gRPC NACK(DLQ)" --> DLQ
+    T2 -- "Timer Fires on [sb].[q_retry]" --> Requeue["Service: Re-SEND to Target Service<br/>(sb-redelivery-count++)"]
     Requeue --> Msg
     DLQ --> Commit
-    T1 -. "Crash / XACT_STATE() = -1" .-> T3["Tier 3: Poison Message Guard<br/>(Full Rollback -> Track by Handle+Seq -> Quarantine before 5th rollback -> Native SQL POISON_MESSAGE_HANDLING safety net)"]
+    T1 -. "Client Crash / gRPC Drop / Lease Expiry / SQL XACT_STATE() = -1" .-> T3["Tier 3 (Service): Poison Message Guard<br/>(Full Rollback -> Track by Handle+Seq -> Quarantine at 3 &lt; 5 -> Native SQL POISON_MESSAGE_HANDLING safety net)"]
 ```
 
 ---
 
-## 2. Tier 1: Immediate (In-Process) Retry Policies
+## 2. Tier 1: Immediate (In-Process) Retry Policies (`ServiceBroker.Net.Client`)
 
-Immediate retries handle brief transient failures (transient HTTP 503, temporary lock contention, brief dependency hiccups) without paying the cost of re-enqueuing a message.
+Immediate retries handle brief transient failures (transient HTTP 503, brief downstream lock contention) inside `ServiceBroker.Net.Client` without paying the round-trip cost of re-enqueuing a message in SQL Server.
 
 ### 2.1 Supported Retry Policies
 - `None()`: Zero retries.
 - `Immediate(int retryLimit)`: Retry immediately with zero delay.
 - `Interval(int retryLimit, TimeSpan interval)`: Fixed delay between attempts.
-- `Intervals(params TimeSpan[] intervals)`: Explicit sequence of delays (e.g., `100ms, 500ms, 2s`).
+- `Intervals(params ReadOnlySpan<TimeSpan> intervals)`: Explicit sequence of delays (e.g., `100ms, 500ms, 2s`).
 - `Exponential(int retryLimit, TimeSpan minInterval, TimeSpan maxInterval, TimeSpan? delta = null, bool useJitter = true)`: Exponential backoff with full jitter to avoid thundering herds.
 
 ### 2.2 Exception Filtering
@@ -44,155 +44,128 @@ Immediate retries handle brief transient failures (transient HTTP 503, temporary
 - `Ignore<TException>(Func<TException, bool>? predicate = null)`: Denylist of terminal exceptions (e.g., `ArgumentException`, `ValidationException`, `JsonException`) that bypass retries immediately.
 - Default behavior when neither is specified: retry all non-fatal exceptions except `MessageSerializationException` and `OperationCanceledException` (when host shutdown token is signaled).
 
-### 2.3 Transaction Duration Guard for Immediate Retries
-Because immediate retries keep the outer SQL `RECEIVE` transaction (and Conversation Group Lock) open:
+### 2.3 Delivery Lease & Transaction Duration Guard
+Because `ServiceBroker.Net.Service` holds the outer SQL `RECEIVE` transaction (and Conversation Group Lock) open while `Client` performs Tier 1 retries:
 - Immediate retry delays SHOULD be short (milliseconds to a few seconds).
-- The configuration validator emits a warning if the sum of immediate retry delays exceeds `30 seconds` (recommending **Delayed Redelivery** for longer waits to avoid long-running SQL transactions and transaction log pinning!).
-- Before each retry attempt, `ROLLBACK TRANSACTION sb_msg_i` reverts partial consumer SQL writes and `SAVE TRANSACTION sb_msg_i` establishes a clean savepoint.
+- Before each retry attempt, `Client` clears any buffered downstream `Send`/`Publish`/`Respond` commands from the failed attempt so partial messaging side effects never leak.
+- `Client` configuration validation emits a startup warning if the sum of immediate retry delays exceeds `30 seconds` (recommending **Tier 2 Delayed Redelivery** for longer waits to avoid holding broker SQL transactions open!).
 
 ---
 
-## 3. Tier 2: Delayed Redelivery (Native `BEGIN CONVERSATION TIMER`)
+## 3. Tier 2: Delayed Redelivery (Native `BEGIN CONVERSATION TIMER` in `ServiceBroker.Net.Service`)
 
 For longer backoff windows (10 seconds, 1 minute, 15 minutes, 1 hour) where holding a SQL transaction open is unacceptable:
 
-1. **Scheduling (inside active receive transaction):**
-   - Roll back consumer savepoint `sb_msg_i`.
-   - Clone the envelope with `headers["sb-redelivery-count"] = (current + 1).ToString()`, update `headers["sb-retry-count"]`.
-   - Open a local self-dialog on `[//servicebroker.net/services/system/retry]` (`ON CONTRACT [//servicebroker.net/v1/contracts/retry]`).
-   - `INSERT` `(ConversationHandle, TargetService, PartitionKey, EnvelopeBody, ScheduledAtUtc, DueAtUtc, AttemptNumber)` into `[sb].[DelayedRetryState]`.
-   - Execute `BEGIN CONVERSATION TIMER (@timerHandle) TIMEOUT = @delaySeconds;` (minimum 1 second; integer seconds per SQL Server syntax).
-   - `COMMIT` the outer receive transaction—immediately releasing the SQL connection, transaction log hold, and conversation group lock!
-2. **Timer Expiration & Forwarding (`DelayedRetryWorker`):**
-   - A dedicated lightweight worker runs `WAITFOR (RECEIVE TOP (10) conversation_group_id, conversation_handle, message_sequence_number, message_type_name, message_body FROM [sb].[q_retry]), TIMEOUT 5000` (zero table polling!).
+1. **Scheduling (Triggered by `Client` `NACK(DelayedRedelivery)`):**
+   - `ServiceBroker.Net.Service` rolls back savepoint `sb_msg_i`.
+   - Clones the envelope with `headers["sb-redelivery-count"] = (current + 1).ToString()`, updates `headers["sb-retry-count"]`.
+   - Opens a local self-dialog on `[//servicebroker.net/services/system/retry]` targeting `'CURRENT DATABASE'` (`ON CONTRACT [//servicebroker.net/v1/contracts/retry]`).
+   - `INSERT`s `(ConversationHandle, TargetService, PartitionKey, EnvelopeBody, ScheduledAtUtc, DueAtUtc, AttemptNumber)` into `[sb].[DelayedRetryState]`.
+   - Executes `BEGIN CONVERSATION TIMER (@timerHandle) TIMEOUT = @delaySeconds;` (minimum 1 second; integer seconds per SQL Server syntax).
+   - Executes `COMMIT` on the outer receive transaction—immediately releasing the SQL connection, transaction log hold, and conversation group lock!
+2. **Timer Expiration & Forwarding (`DelayedRetryWorker` inside `ServiceBroker.Net.Service`):**
+   - Runs `WAITFOR (RECEIVE TOP (10) ... FROM [sb].[q_retry]), TIMEOUT 5000` (zero table polling!).
    - When `http://schemas.microsoft.com/SQL/ServiceBroker/DialogTimer` arrives for `@timerHandle`:
      - Within a single SQL transaction:
        - `DELETE FROM [sb].[DelayedRetryState] OUTPUT DELETED.* WHERE ConversationHandle = @timerHandle`.
-       - Acquire an active dialog handle for `TargetService` (respecting `PartitionKey`).
+       - Acquire an active dialog handle for `TargetService` (preserving `PartitionKey`).
        - `SEND ON CONVERSATION (@targetHandle) MESSAGE TYPE [//servicebroker.net/v1/messages/envelope] (@EnvelopeBody)`.
-       - `END CONVERSATION @timerHandle;` (both sides are local; handle the resulting `EndDialog` cleanly on `[sb].[q_retry]`).
+       - `END CONVERSATION @timerHandle;` (and handle the resulting `EndDialog` cleanly on `[sb].[q_retry]`).
        - `COMMIT TRANSACTION`.
-   - **Crash Safety:** If the application crashes while waiting for a 5-minute retry timer, the timer and `[sb].[DelayedRetryState]` row remain durably persisted in SQL Server. Upon restart, `DialogTimer` fires immediately (if overdue) and redelivers the message!
+   - **Crash Safety:** Scheduled delayed retries survive restarts of BOTH `ServiceBroker.Net.Client` and `ServiceBroker.Net.Service` because timers and state rows reside durably inside SQL Server.
 
 ---
 
-## 4. Tier 3: Native `POISON_MESSAGE_HANDLING` vs. Framework Poison Defense
+## 4. Tier 3: Native `POISON_MESSAGE_HANDLING` vs. `Service` Poison Defense
 
 ### 4.1 Native SQL Server `POISON_MESSAGE_HANDLING` Reality
 SQL Server Service Broker ships with built-in poison message detection (`CREATE QUEUE [sb].[q_orders] WITH POISON_MESSAGE_HANDLING (STATUS = ON)`):
-- **Mechanism:** Whenever transactions containing a `RECEIVE` statement on a queue roll back **5 consecutive times** (at the queue level—whether caused by the same bad message rolling back 5 times OR 5 different consecutive transactions rolling back), SQL Server **automatically sets `STATUS = OFF` (`is_receive_enabled = 0`) on the entire queue** and raises the `BROKER_QUEUE_DISABLED` event notification (and `Broker:Queue Disabled` trace event).
-- **Why Native Detection Alone Is Insufficient:** Disabling the entire queue stops processing for **all healthy messages** behind the poison message until a DBA investigates, extracts/removes the poison message, and runs `ALTER QUEUE [sb].[q_orders] WITH STATUS = ON`. Relying on `ROLLBACK` for application retries would therefore trip the 5-rollback outage switch on ordinary transient errors!
+- Whenever transactions containing `RECEIVE` on a queue roll back **5 consecutive times** at the queue level, SQL Server automatically sets `STATUS = OFF` (`is_receive_enabled = 0`) on the **entire queue**, halting ALL healthy messages until `ALTER QUEUE [sb].[q_orders] WITH STATUS = ON` is run.
 
-### 4.2 Side-by-Side: Native `POISON_MESSAGE_HANDLING` vs. Framework Retries & DLQ
+### 4.2 Side-by-Side: Native `POISON_MESSAGE_HANDLING` vs. ServiceBroker.NET Managed Defense
 
-| Dimension | Native `POISON_MESSAGE_HANDLING (STATUS = ON)` | ServiceBroker.NET Managed Retries & Native DLQ |
+| Dimension | Native `POISON_MESSAGE_HANDLING (STATUS = ON)` | ServiceBroker.NET Managed Retries, Guard & Native DLQ |
 | :--- | :--- | :--- |
-| **Trigger** | 5 consecutive outer `RECEIVE` transaction rollbacks on the queue | Managed consumer exception, deserialization failure, or `PoisonMessageGuard` rollback count `>= 3` |
-| **Counter Tracking** | Internal SQL Server per-queue consecutive rollback counter (opaque to apps) | Explicit per-message counters: `RetryAttempt` (immediate), `sb-redelivery-count` (envelope header across `DialogTimer`), and `(Handle, Seq)` rollback tracker |
-| **Blast Radius** | **Entire queue disabled** (`is_receive_enabled = 0`); blocks all healthy traffic | **Single message isolated** to `[sb].[q_{endpoint}_dlq]`; queue stays `ON` and healthy messages continue |
-| **Consumer DB Side Effects** | Rolled back via full transaction rollback | Rolled back via `ROLLBACK TRANSACTION sb_msg_i` savepoint while preserving `RECEIVE` |
-| **Crash-Loop Immunity (`SIGKILL`/OOM)** | **Yes** — survives process crashes inside SQL Server engine | No (in-memory guard resets if process crashes before quarantine) |
-| **Role in ServiceBroker.NET** | **Retained (`STATUS = ON`, default) as last-resort crash-loop circuit breaker** (configurable via `EnableNativePoisonMessageHandling`) | **Primary error-handling path** — keeps SQL rollback count at `0` for all normal exceptions |
+| **Trigger** | 5 consecutive outer `RECEIVE` SQL rollbacks on the queue | Client `NACK` (retry/DLQ), deserialization failure, or `PoisonMessageGuard` rollback count `>= 3` (covering doomed SQL tx AND repeated client crashes/lease timeouts!) |
+| **Counter Tracking** | Opaque SQL Server per-queue consecutive rollback counter | Explicit per-message counters: `RetryAttempt`, `sb-redelivery-count`, and `(Handle, Seq)` rollback tracker in `Service` |
+| **Blast Radius** | **Entire queue disabled** (`is_receive_enabled = 0`) | **Single message isolated** to `[sb].[q_{endpoint}_dlq]`; queue stays `ON` and healthy messages continue |
+| **Crash-Loop Immunity (`SIGKILL`/OOM)** | **Yes** — survives even `Service` process crashes inside SQL Server | Protects `Service` against repeated `Client` crashes (since `Service` stays alive and tracks `PoisonMessageGuard`!); native SQL safety net covers `Service` crash loops |
+| **Role in ServiceBroker.NET** | **Retained (`STATUS = ON`, default) as last-resort circuit breaker** | **Primary error-handling path** — keeps SQL rollback count at `0` for all normal exceptions |
 
-### 4.3 Layered Poison Defense
-1. **Layer A — Savepoint Isolation (Prevents Rollbacks):** Normal application exceptions never roll back the outer `RECEIVE` transaction; they roll back only to `SAVE TRANSACTION sb_msg_i`, apply framework-managed retry counters (immediate or `DialogTimer` delayed), or route to native DLQ and **`COMMIT`** (`0` rollbacks counted by SQL Server).
-2. **Layer B — In-Process `PoisonMessageGuard` (Catches `XACT_STATE() = -1` Loops):**
-   - Tracks consecutive outer rollbacks keyed by `(ConversationHandle, MessageSequenceNumber)` in a bounded in-memory LRU cache (`MaxEntries = 10,000`).
-   - If the same `(ConversationHandle, MessageSequenceNumber)` fails with an uncommittable rollback `>= PoisonRollbackThreshold` times (default **`3`**, strictly `< 5` SQL Server threshold!):
-     - On the next `RECEIVE`, BEFORE invoking the user consumer, the worker immediately routes the raw message to the endpoint's native DLQ service (`reason: "PoisonMessageQuarantined"`) and `COMMIT`s (resetting SQL Server's consecutive rollback counter to `0`!).
-   - **Note on Deadlocks (`1205`):** Transient SQL deadlocks increment a separate deadlock counter (default limit `4` before quarantine) with randomized backoff (`50ms–500ms`) so transient deadlocks don't prematurely dead-letter valid messages.
-3. **Layer C — Native `POISON_MESSAGE_HANDLING (STATUS = ON)` (Hard Crash Circuit Breaker):**
-   - If a message causes a native process crash (`StackOverflowException`, OOM kill, native segfault) where in-memory state is lost every time, SQL Server's built-in 5-rollback detector safely disables the queue to stop an infinite crash-restart loop.
-   - Receive workers monitor for SQL error `9617` (`The service queue '<queueName>' is currently disabled`) and `sys.service_queues.is_receive_enabled = 0`:
-     - Log `Critical` alert (`EventId = 5001`, actionable remediation SQL `ALTER QUEUE [sb].[q_<endpoint>] WITH STATUS = ON`).
-     - Increment `servicebroker.queue.disabled` gauge/counter.
-     - Transition `ServiceBrokerHealthCheck` to **`Unhealthy`**.
-   - DBAs may additionally attach a native SQL Server `CREATE EVENT NOTIFICATION [sb_queue_disabled] ON QUEUE [sb].[q_<endpoint>] FOR BROKER_QUEUE_DISABLED TO SERVICE N'<alertService>', 'CURRENT DATABASE'` for database-level paging independent of application hosts.
-   - Advanced operators who explicitly prefer never auto-disabling queues may configure `QueueOptions.EnableNativePoisonMessageHandling = false` (emits `POISON_MESSAGE_HANDLING (STATUS = OFF)`), though keeping `true` is strongly recommended.
+### 4.3 Layered Poison Defense (Inside `ServiceBroker.Net.Service`)
+1. **Layer A — Savepoint Isolation & Explicit `NACK`:** Normal consumer exceptions never roll back the outer SQL `RECEIVE` transaction; `Client` sends `NACK(DelayedRedelivery | DeadLetter | Fault)` and `Service` rolls back only `SAVE TRANSACTION sb_msg_i`, routes cleanly, and **`COMMIT`s** (`0` SQL rollbacks).
+2. **Layer B — In-Process `PoisonMessageGuard` (Catches Client Crash-Loops, Lease Timeouts & `XACT_STATE() = -1`):**
+   - Tracks consecutive outer rollbacks keyed by `(ConversationHandle, MessageSequenceNumber)` in a bounded in-memory LRU cache (`MaxEntries = 10,000`) inside `ServiceBroker.Net.Service`.
+   - Crucially, if a poison message causes a **`Client` process to crash (`SIGKILL` / OOM)** repeatedly, `ServiceBroker.Net.Service` remains alive, counts each stream-abort rollback, and at `PoisonRollbackThreshold` (default **`3`**, strictly `< 5` SQL Server threshold!) immediately quarantines the raw message to `[sb].[q_{endpoint}_dlq]` (`reason: "PoisonMessageQuarantined"`) and `COMMIT`s on the next `RECEIVE` **before** dispatching it to any client again—resetting SQL Server's rollback counter to `0`!
+   - **Deadlocks (`1205`):** Transient SQL deadlocks increment a separate deadlock counter (default limit `4` before quarantine) with randomized backoff (`50ms–500ms`) so transient deadlocks don't prematurely dead-letter valid messages.
+3. **Layer C — Native `POISON_MESSAGE_HANDLING (STATUS = ON)` (Hard `Service` Crash Circuit Breaker):**
+   - If a message triggers a catastrophic crash inside `ServiceBroker.Net.Service` itself where in-memory guard state is lost, SQL Server's 5-rollback detector safely disables the queue.
+   - `Service` monitors SQL error `9617` and `sys.service_queues.is_receive_enabled = 0`: logs Critical alert (`EventId = 5001`), increments `servicebroker.queue.disabled`, highlights the disabled queue prominently in the **Monitoring WebUI**, and transitions `/health/ready` to **`Unhealthy`**.
 
 ---
 
 ## 5. Tier 4: Native Dead-Letter Queue (DLQ) Strategy
 
 - Every receive endpoint `{endpoint}` has a paired native Service Broker queue `[sb].[q_{endpoint}_dlq]` and service `//servicebroker.net/services/{endpoint}/dlq`.
-- Messages are routed to DLQ for the following `DeadLetterReason` values:
-  - `RetryExhausted` — All immediate + delayed retries failed.
-  - `NonRetryableException` — Exception matched `Ignore<T>()` or policy was `None`.
-  - `DeserializationFailed` — Malformed UTF-8/JSON or missing required envelope fields.
-  - `UnhandledMessageType` — No consumer registered for `messageType` (when `UnhandledMessagePolicy = MoveToDeadLetter`).
-  - `MessageExpired` — `expiresAt < UtcNow` (when `ExpiredMessagePolicy = MoveToDeadLetter`).
-  - `PoisonMessageQuarantined` — Exceeded uncommittable rollback threshold in `PoisonMessageGuard`.
-- **DLQ Dialog Pool:** Each endpoint maintains a dedicated pooled dialog to its own DLQ service (lazily initialized on autonomous connection so it never conflicts with the receive transaction).
-- **DLQ Consumption & Replay:**
-  - DLQ queues are **not** consumed automatically by default; messages sit durably until operators inspect/replay them using `servicebroker-cli dlq peek` / `servicebroker-cli dlq replay` (Phase 11) or a custom user DLQ consumer.
-  - On replay, the CLI strips fault headers (preserving `sb-original-message-id`), resets `sb-redelivery-count = 0`, adds `sb-replayed-at`, and `SEND`s the original envelope back to the original endpoint service inside a single transaction with `RECEIVE` from the DLQ queue.
+- `DeadLetterReason` values: `RetryExhausted`, `NonRetryableException`, `DeserializationFailed`, `UnhandledMessageType`, `MessageExpired`, `PoisonMessageQuarantined`.
+- **DLQ Dialog Pool:** Maintained per endpoint inside `ServiceBroker.Net.Service` (lazily initialized on an autonomous connection so it never conflicts with the active receive transaction).
+- **DLQ Inspection, Replay & Purge (`ADR-012`):**
+  - DLQ queues are **not** consumed automatically by default.
+  - Operators inspect metadata (or opt-in payloads), replay messages back to their original endpoint, or purge DLQs via **`ServiceBroker.Net.Service`'s Monitoring WebUI** or **Management REST API** (`GET /api/v1/endpoints/{name}/dlq`, `POST .../dlq/replay`, `DELETE .../dlq`)—or via `TestBench` MCP/REST in test environments.
+  - On replay, `Service` strips fault headers (preserving `sb-original-message-id`), resets `sb-redelivery-count = 0`, adds `sb-replayed-at`, and executes `RECEIVE` from `[sb].[q_{endpoint}_dlq]` + `SEND` to the original endpoint service inside **one single SQL transaction**.
 
 ---
 
-## 6. Service Broker Conversation Errors & Dialog Termination
+## 6. Service Broker Conversation Errors & Dialog Termination (`ServiceBroker.Net.Service`)
 
-Service Broker itself can emit protocol-level errors on a dialog (`http://schemas.microsoft.com/SQL/ServiceBroker/Error`) with an XML body:
+Service Broker emits protocol-level errors (`http://schemas.microsoft.com/SQL/ServiceBroker/Error`) with XML payload `<Error><Code>...</Code><Description>...</Description></Error>`:
 
-```xml
-<Error xmlns="http://schemas.microsoft.com/SQL/ServiceBroker/Error">
-  <Code>-8490</Code>
-  <Description>Cannot find the remote service '//servicebroker.net/services/billing' because it does not exist.</Description>
-</Error>
-```
-
-### Handling Rules:
-1. **On Bus Initiator Queue (`[sb].[q_{app}_bus]`):**
-   - Parse `<Code>` and `<Description>` using `XDocument` (with `DtdProcessing.Prohibit` for XXE safety!).
-   - Log a structured `Error` event with `ConversationHandle`, `ErrorCode`, `ErrorDescription`, and `ServiceName`.
-   - Increment `servicebroker.dialog.errors` metric.
-   - Notify `DialogPoolManager.InvalidateHandleAsync(handle)` so no producer attempts to `SEND` on the dead handle.
-   - Execute `END CONVERSATION @handle;` and `COMMIT`.
-2. **On Receive Endpoint Queues (`[sb].[q_{endpoint}]`):**
-   - Parse XML error, log `Error`, emit metric, execute `END CONVERSATION @handle;`, and `COMMIT`.
-3. **On Reply Queue (`[sb].[q_reply_{instanceId}]`):**
-   - Parse XML error, locate pending `TaskCompletionSource` for `@handle`, fail it with `ServiceBrokerException` (or `RequestTimeoutException` if error code `-8494` dialog lifetime exceeded!), execute `END CONVERSATION @handle;`, and `COMMIT`.
-4. **On `EndDialog` (`http://schemas.microsoft.com/SQL/ServiceBroker/EndDialog`):**
-   - On any queue: execute `END CONVERSATION @handle;` and `COMMIT` (and notify `DialogPoolManager` if it belonged to a pooled slot).
+1. **Bus Initiator Queue (`[sb].[q_{service}_bus]`):** Parse XML safely (`DtdProcessing.Prohibit`, `XmlResolver = null`), log `EventId 3002`, increment `servicebroker.dialog.errors`, invalidate the broken slot in `DialogPoolManager`, execute `END CONVERSATION @handle;`, and commit.
+2. **Receive Endpoint Queues (`[sb].[q_{endpoint}]`):** Parse XML safely, log `Error`, emit metric, execute `END CONVERSATION @handle;`, and commit (never forwarded to `Client`).
+3. **Service Replica Reply Queue (`[sb].[q_reply_{instanceId}]`):** Parse XML safely, fail pending `TaskCompletionSource` with `ServiceBrokerException` (or `RequestTimeoutException` for error `-8494`), execute `END CONVERSATION @handle;`, and commit.
+4. **`EndDialog` (`http://schemas.microsoft.com/SQL/ServiceBroker/EndDialog`):** Execute `END CONVERSATION @handle;` and commit on every queue (notifying `DialogPoolManager` if pooled).
 
 ---
 
-## 7. Recovery After Database Outages & Application Crashes
+## 7. Recovery After Database & Broker Outages
 
-### 7.1 Transient SQL Server Error Classification
-Workers treat the following `SqlException.Number` values (plus `TimeoutException` and `InvalidOperationException` on broken connections) as transient outage signals:
-- Connection / network / failover: `-2` (timeout), `-1`, `2`, `53`, `64`, `233`, `10053`, `10054`, `10060`, `40197`, `40501`, `40613`, `49918`, `49919`, `49920`.
-- Availability Group / Read-Only / Recovery: `921`, `924`, `926`, `952`, `3906`, `40540`, `40544`.
-- Deadlock: `1205` (short jittered backoff `50ms–500ms`, not full outage backoff).
+### 7.1 SQL Server Outage Recovery (Inside `ServiceBroker.Net.Service`)
+- Transient `SqlException.Number` classification:
+  - Connection / network / failover: `-2`, `-1`, `2`, `53`, `64`, `233`, `10053`, `10054`, `10060`, `40197`, `40501`, `40613`, `49918`, `49919`, `49920`.
+  - Availability Group / Recovery: `921`, `924`, `926`, `952`, `3906`, `40540`, `40544`.
+  - Deadlock: `1205` (short jittered backoff `50ms–500ms`).
+- Outage Backoff Loop: dispose broken connection -> mark worker `Reconnecting` (surfaced in `/health/ready` and WebUI) -> exponential backoff with full jitter (`500ms -> 1s -> 2s -> 4s -> 8s -> 16s -> 30s cap`) -> reconnect and resume `WAITFOR (RECEIVE)` -> reset backoff to `0` on first successful call (`NFR-003`).
 
-### 7.2 Outage Backoff Loop
-- When a worker encounters a transient outage error:
-  1. Safely rollback/dispose the broken connection.
-  2. Mark worker state as `Reconnecting` (surfaced in health check).
-  3. Wait using exponential backoff with full jitter: `500ms -> 1s -> 2s -> 4s -> 8s -> 16s -> 30s (cap)`.
-  4. Attempt reconnect and resume `WAITFOR (RECEIVE)`.
-  5. Reset backoff to `0` immediately upon the first successful `RECEIVE` (even if 0 rows returned on timeout).
+### 7.2 Broker Service Outage Recovery (Inside `ServiceBroker.Net.Client`)
+- When `ServiceBroker.Net.Service` restarts or a gRPC HTTP/2 stream breaks (`StatusCode.Unavailable`, `Internal`, `Cancelled`, `DeadlineExceeded`):
+  1. `Client` marks stream state `Reconnecting` (surfaced in `ServiceBrokerClientHealthCheck`).
+  2. Waits using jittered exponential backoff (`ReconnectMinDelay = 500ms` to `ReconnectMaxDelay = 30s`).
+  3. Re-invokes `RegisterEndpoint` (idempotently confirming topology & subscriptions) and reopens `ConsumeStream` with fresh credits.
+  4. Resumes consumption automatically within `<= 35 seconds` (`NFR-003`) without restarting the client application.
 
-### 7.3 Application Crash Recovery
-- Because Service Broker queues, `[sb].[DialogPool]`, `[sb].[Subscriptions]`, and `[sb].[DelayedRetryState]` are 100% persisted in SQL Server:
-  - **In-flight receives** automatically roll back on TCP disconnect and are redelivered immediately.
-  - **Pooled dialogs** stored in `[sb].[DialogPool]` are reloaded on restart (after validating their handles remain in `SO`/`CO` state via `sys.conversation_endpoints`).
-  - **Delayed retries** fire automatically via SQL Server's persisted `DialogTimer`s as soon as the retry worker reconnects.
-  - **Orphaned per-instance reply queues** from crashed instances are identifiable by `q_reply_*` naming and stale heartbeat/age, and can be swept on startup (opt-in) or via `servicebroker-cli`.
+### 7.3 Process Crash Recovery
+- Because native Service Broker queues, `[sb].[DialogPool]`, `[sb].[Subscriptions]`, and `[sb].[DelayedRetryState]` reside 100% durably in SQL Server:
+  - Uncommitted `RECEIVE` transactions roll back automatically on either `Client` or `Service` crash.
+  - Pooled dialogs reload cleanly on `Service` restart (after verifying handles against `sys.conversation_endpoints` and `service_broker_guid`).
+  - Delayed retry timers fire automatically once `Service` reconnects.
 
 ---
 
 ## 8. Logging & Diagnostic Events
 
-Every error condition emits a deterministic `EventId` in structured logs (see [10 - Security](10-security.md) for redaction rules):
+Every lifecycle and error condition emits a deterministic `EventId` using compile-time `[LoggerMessage]` (`NFR-015`, redacted per `NFR-011`):
 
-| EventId | Level | Name | Trigger |
-| :--- | :--- | :--- | :--- |
-| `1001` | Information | `BusStarted` | Host started; lists provisioned endpoints and worker counts. |
-| `2001` | Warning | `ImmediateRetryScheduled` | Consumer failed; savepoint rolled back; immediate retry attempt `N`. |
-| `2002` | Warning | `DelayedRedeliveryScheduled` | Message scheduled via `DialogTimer` for delay `D`. |
-| `3001` | Error | `MessageDeadLettered` | Message moved to native DLQ with `DeadLetterReason`. |
-| `3002` | Error | `ServiceBrokerDialogError` | Received `Error` system message with SQL error code & description. |
-| `4001` | Warning | `WorkerTransientOutage` | Worker lost SQL connection; entering exponential backoff. |
-| `4002` | Information | `WorkerRecovered` | Worker reconnected after outage. |
-| `5001` | Critical | `QueueDisabledDetected` | SQL Server disabled queue (`is_receive_enabled = 0` / error `9617`). |
-| `5002` | Critical | `PoisonMessageQuarantined` | `PoisonMessageGuard` quarantined message after repeated rollbacks. |
+| EventId | Level | Component | Name | Trigger |
+| :--- | :--- | :--- | :--- | :--- |
+| `1001` | Information | Service / Client | `BusStarted` | Service or Client host started; lists endpoints and concurrency/worker config. |
+| `1002` | Information | Service | `ClientStreamConnected` | Client connected and registered endpoint stream. |
+| `1003` | Information | Service | `ClientStreamDisconnected` | Client disconnected cleanly or unexpectedly. |
+| `2001` | Warning | Client | `ImmediateRetryScheduled` | Consumer failed; buffered downstream sends cleared; immediate retry attempt `N`. |
+| `2002` | Warning | Service | `DelayedRedeliveryScheduled` | Message scheduled via native `DialogTimer` for delay `D`. |
+| `2003` | Warning | Service | `DeliveryLeaseExpired` | Client failed to settle or heartbeat before lease expiry; SQL tx rolled back. |
+| `3001` | Error | Service | `MessageDeadLettered` | Message moved to native DLQ with `DeadLetterReason`. |
+| `3002` | Error | Service | `ServiceBrokerDialogError` | Received SQL `Error` system message with code & description. |
+| `4001` | Warning | Service / Client | `TransientOutageDetected` | Lost SQL connection (`Service`) or gRPC stream (`Client`); entering backoff. |
+| `4002` | Information | Service / Client | `ConnectivityRecovered` | Reconnected cleanly after outage. |
+| `5001` | Critical | Service | `QueueDisabledDetected` | SQL Server disabled queue (`is_receive_enabled = 0` / error `9617`). |
+| `5002` | Critical | Service | `PoisonMessageQuarantined` | `PoisonMessageGuard` quarantined message after repeated rollbacks/crashes. |

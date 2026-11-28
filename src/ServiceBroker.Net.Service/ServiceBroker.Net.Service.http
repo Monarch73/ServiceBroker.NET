@@ -1,6 +1,0 @@
-@ServiceBroker.Net.Service_HostAddress = http://localhost:5032
-
-GET {{ServiceBroker.Net.Service_HostAddress}}/weatherforecast/
-Accept: application/json
-
-###

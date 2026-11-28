@@ -1,14 +1,22 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net11.0</TargetFramework>
-    <LangVersion>latest</LangVersion>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\ServiceBroker.Net.Abstractions\ServiceBroker.Net.Abstractions.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Service\ServiceBroker.Net.Service.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.TestBench\ServiceBroker.Net.TestBench.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="MSTest" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Testcontainers.MsSql" />
+    <PackageReference Include="coverlet.collector" />
   </ItemGroup>
 
   <ItemGroup>

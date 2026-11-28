@@ -1,62 +1,65 @@
-# 07 - Transaction and Delivery Semantics
+# 07 - Transaction, Acknowledgement & Delivery Semantics
 
 **Document ID:** `SPEC-07`  
-**Status:** Draft (Baseline Specification v1.0)  
-**Scope:** Transactional SEND/RECEIVE mechanics, application transaction integration, acknowledgement semantics, savepoint isolation, failure/crash scenarios, delivery guarantees, and idempotency expectations.
+**Status:** Draft (Specification v2.0 — Client–Server Architecture)  
+**Scope:** Broker-held transactional `SEND`/`RECEIVE` mechanics inside `ServiceBroker.Net.Service`, gRPC streaming explicit `ACK`/`NACK` and delivery leases, atomic consume-and-forward (`FR-047`), batch transactions, savepoint failure isolation, crash recovery, delivery guarantees, and client idempotency expectations.
+
+> **v2.0 Architecture Note ([ADR-011](adr/ADR-011.md)):** Direct client-side SQL transaction sharing (`ITransactionalBus`, `ConsumeContext.Database`, `TransactionScope` enlistment — v1.0 `FR-033`–`FR-035` / `ADR-005`) is **superseded**. All SQL Server transactions execute strictly inside `ServiceBroker.Net.Service`; `ServiceBroker.Net.Client` achieves zero-loss durability through broker-held `RECEIVE` transactions paired with explicit gRPC `ACK`/`NACK` and atomic consume-and-forward (`FR-046`, `FR-047`).
 
 ---
 
-## 1. Fundamental Distinction: Transport Delivery vs. Application Processing
+## 1. Fundamental Distinction: Three Delivery & Atomicity Layers
 
-ServiceBroker.NET explicitly distinguishes two frequently conflated guarantees:
+ServiceBroker.NET v2.0 explicitly distinguishes three guarantee boundaries:
 
-1. **SQL Server Service Broker Transport Delivery (Exactly-Once-In-Order — EOIO):**
-   - At the **database queue transport layer**, SQL Server Service Broker guarantees that every committed `SEND` is delivered **exactly once** and **in exact sequence order** within its dialog/conversation group to the destination queue—even across network interruptions or instance restarts.
-2. **Application-Level Message Processing (At-Least-Once vs. Effectively-Once):**
-   - **Pure SQL Server Same-Database Side Effects (Effectively-Once / Atomic):** When a consumer performs ALL its state mutations inside the **same SQL Server database** using `context.Database.Connection` and `context.Database.Transaction`, the `RECEIVE`, domain table updates, and any downstream `SEND` commit or roll back in a **single local ACID transaction**. Assuming the commit succeeds, business state is updated **exactly once** with zero dual-write window!
-   - **External Side Effects (At-Least-Once):** When a consumer calls external HTTP APIs, sends emails, writes to another database, or triggers non-transactional side effects—OR if the process/network crashes **after** `COMMIT TRANSACTION` succeeds in SQL Server before the `.NET` client receives the TCP commit ACK—processing guarantees are strictly **at-least-once**. Consumers performing non-SQL side effects **MUST be idempotent**.
-
----
-
-## 2. Transactional SEND & PUBLISH
-
-### 2.1 Standalone Mode (`IBus` / `IPublishEndpoint` / `ISendEndpoint`)
-- Opens a pooled `SqlConnection`, starts a local `SqlTransaction` (`ReadCommitted`), acquires dialog handle(s), executes `SEND ON CONVERSATION`, and commits.
-- If the dialog pool needs to lazily create a dialog (`BEGIN DIALOG CONVERSATION` + `INSERT INTO [sb].[DialogPool]`), that creation commits cleanly (see Section 2.3 for application-transaction interaction!).
-- If `CommitAsync` fails or throws, no message is placed in the destination queue.
-
-### 2.2 Application-Enlisted Mode (`ITransactionalBus.UseTransaction(conn, tx)`)
-- Uses the caller's exact open `SqlConnection` and active `SqlTransaction`.
-- **Crucial Design Subtlety — Dialog Pool Creation Inside Caller Transactions:**
-  - Suppose a caller starts a SQL transaction `T1`, calls `txBus.PublishAsync(orderSubmitted, cancellationToken)`, and then **rolls back `T1`**.
-  - If `BEGIN DIALOG CONVERSATION` and `INSERT INTO [sb].[DialogPool]` ran inside `T1`, rolling back `T1` would roll back the newly created dialog, leaving the in-memory `DialogPoolManager` cache holding a **non-existent dialog handle**!
-  - **Specification Rule:** When `DialogPoolManager` must create a brand-new dialog slot (cache miss / rotation), it MUST create and persist the dialog in `[sb].[DialogPool]` on a **separate short-lived autonomous connection/transaction** *before* executing `SEND ON CONVERSATION (@handle)` on the caller's transaction `T1`!
-  - Result: If `T1` rolls back, the `SEND` rolls back cleanly (zero messages sent), while the pooled dialog handle remains valid and reusable for future transactions!
-
-### 2.3 Ambient `TransactionScope` Compatibility
-- When an ambient `System.Transactions.Transaction.Current` exists and the user has NOT explicitly called `UseTransaction(connection, transaction)`:
-  - `Microsoft.Data.SqlClient` automatically enlists the opened connection in the local SQL Server transaction.
-  - **Warning / Limitation:** Opening a *second* simultaneous connection to SQL Server inside the same `TransactionScope` (e.g., if `DialogPoolManager` opens an autonomous connection) can trigger **MSDTC escalation** (which fails on Linux or Azure SQL Managed Instance without DTC!).
-  - Therefore, when `Transaction.Current != null`, autonomous dialog creation MUST run inside `new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled)` so it never promotes the caller's local transaction to a distributed MSDTC transaction!
+1. **SQL Server Service Broker Storage Transport (Exactly-Once-In-Order — EOIO):**
+   - Inside SQL Server, every committed `SEND` is delivered **exactly once** and **in exact sequence order** within its dialog/conversation group to the destination native queue—even across instance restarts.
+2. **Broker Messaging Pipeline Atomicity (Atomic Consume-and-Forward — `FR-047`):**
+   - When a `Client` consumer handles an incoming message and calls `context.SendAsync`, `context.PublishAsync`, or `context.RespondAsync`, those outgoing operations buffer locally on the `ConsumeContext` and transmit inside the gRPC `ACK` frame.
+   - `ServiceBroker.Net.Service` executes the `RECEIVE` commit together with all downstream `SEND`, multicast `PUBLISH`, and `RESPOND` statements inside **one single ACID SQL Server transaction**. Either the incoming message is consumed AND all downstream pipeline messages commit, or neither happens!
+3. **Client Application Side Effects (At-Least-Once):**
+   - Because `ServiceBroker.Net.Client` executes user consumer logic across a gRPC network boundary (and may write to its own database or call external HTTP APIs), application-level processing is strictly **at-least-once**: if a `Client` crashes *after* updating its own database but *before* `ServiceBroker.Net.Service` commits the `ACK`, the message will be redelivered. Consumers performing external or domain-DB side effects **MUST be idempotent**, keyed by immutable `context.MessageId` (UUIDv7).
 
 ---
 
-## 3. Transactional RECEIVE & Acknowledgement Semantics
+## 2. Transactional `SEND`, `PUBLISH` & Atomic Batches (`ServiceBroker.Net.Service`)
 
-Service Broker has **no separate `ACK`/`NACK` RPC** like RabbitMQ or Azure Service Bus. **The SQL Server transaction IS the acknowledgement:**
+### 2.1 Single-Message RPC (`Send` / `Publish`)
+- On receiving a gRPC `Send` or `Publish` request, `ServiceBroker.Net.Service` opens a pooled `SqlConnection`, starts a local `SqlTransaction` (`ReadCommitted`), acquires dialog handle(s) from `DialogPoolManager`, executes single-handle or multicast `SEND ON CONVERSATION`, and executes `CommitAsync`.
+- `Service` returns gRPC `OK` to `Client` **only after** `CommitAsync` succeeds in SQL Server.
+- If `CommitAsync` fails, `Service` returns a retriable/terminal gRPC error and zero messages appear in any queue.
 
-- **Dequeue (`RECEIVE`):** Removes the row(s) logically from the queue *within the active transaction* and acquires an exclusive **Conversation Group Lock**. Other workers cannot see or receive messages from that conversation group while the transaction is open.
-- **Acknowledge (`COMMIT TRANSACTION`):** Permanently removes the message(s) from the queue (when `RETENTION = OFF`) and releases the conversation group lock.
-- **Negative Acknowledge (`ROLLBACK TRANSACTION`):** Restores the message(s) back to the head of the queue in exact order and releases the conversation group lock. **WARNING:** Rolling back counts toward SQL Server's 5-rollback automatic poison message threshold (`POISON_MESSAGE_HANDLING = ON`).
+### 2.2 Atomic Multi-Message Batches (`SendBatchAsync` / `PublishBatchAsync` — `FR-047`)
+- A `Client` calling `ISendEndpoint.SendBatchAsync` or `IPublishEndpoint.PublishBatchAsync` sends all envelopes in one atomic gRPC batch request.
+- `ServiceBroker.Net.Service` executes all `SEND` / multicast `SEND` statements inside **one single SQL Server transaction**: either all messages in the batch commit together, or zero messages commit.
+
+### 2.3 Autonomous Dialog Pool Creation (Rollback Immunity)
+- Whenever `DialogPoolManager` inside `ServiceBroker.Net.Service` must lazily create or rotate a dialog slot (`BEGIN DIALOG CONVERSATION` + `INSERT`/`UPDATE` into `[sb].[DialogPool]`), it MUST execute that creation on a **separate short-lived connection inside `new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled)`** *before* executing `SEND` on the active batch or receive transaction.
+- **Guarantee:** Even if a batch transaction or outer `RECEIVE` transaction rolls back, the newly created pooled dialog handle remains committed, valid, and reusable in `[sb].[DialogPool]`, and zero MSDTC escalation ever occurs on Linux or Azure SQL MI!
 
 ---
 
-## 4. Savepoint-Based Failure Isolation (Consumer Execution)
+## 3. Broker-Held Transactional `RECEIVE`, gRPC `ACK`/`NACK` & Delivery Leases (`FR-046`)
 
-To enable **both** atomic consumer DB updates **and** safe retries / dead-lettering without rolling back the outer `RECEIVE` transaction (and without incrementing SQL Server's 5-rollback poison counter for ordinary business exceptions), ServiceBroker.NET uses **T-SQL Savepoints**:
+Service Broker has **no separate `ACK`/`NACK` SQL command**—the SQL Server transaction *is* the acknowledgement. `ServiceBroker.Net.Service` bridges this to `ServiceBroker.Net.Client` cleanly over bidirectional gRPC `ConsumeStream`:
+
+1. **Credit-Gated Dequeue:** `Service` only executes `WAITFOR (RECEIVE)` when at least one connected `Client` stream has available concurrency credit (`Credits > 0`), preventing messages from being locked in SQL Server without a ready consumer.
+2. **Broker-Held Transaction & Conversation Group Lock:** `Service` executes `BEGIN TRANSACTION`, runs `WAITFOR (RECEIVE TOP(@batch))` (acquiring SQL Server's exclusive Conversation Group Lock), establishes `SAVE TRANSACTION sb_msg_{i}`, and pushes a `DeliveredMessage` frame (`deliveryId`, `envelopeBytes`, `brokerInfo`, `leaseExpiresAt`) to the `Client`.
+3. **Delivery Lease & Automatic Heartbeat:**
+   - Each delivery is bounded by `SqlServerTransportOptions.DeliveryLeaseTimeout` (default `30 seconds`) so a silently frozen client cannot hold a SQL transaction or conversation group lock indefinitely.
+   - While `IConsumer<T>` (or Tier 1 immediate retry) is still actively executing, `ServiceBroker.Net.Client` automatically sends periodic `DeliveryHeartbeat` frames (every `DeliveryLeaseHeartbeatInterval`, default `10s`) to extend the lease up to `MaxDeliveryLeaseDuration` (default `5 minutes`).
+4. **Explicit Client Settlement:**
+   - **`DeliveryAck`:** Carries optional buffered `downstream_sends`, `downstream_publishes`, and `response_envelope_json_utf8`. `Service` executes all downstream SQL `SEND` / multicast `SEND` / `RESPOND` + `END CONVERSATION` statements inside the **exact same `RECEIVE` SQL transaction**, then runs `COMMIT TRANSACTION`.
+   - **`DeliveryNack` (`DelayedRedelivery` / `DeadLetter` / `RequestFault` / `Discard`):** `Service` rolls back to `SAVE TRANSACTION sb_msg_{i}`, writes `[sb].[DelayedRetryState]` + `BEGIN CONVERSATION TIMER` (for delayed retry), sends to `[sb].[q_{endpoint}_dlq]` (for DLQ), sends the fault reply (for Request/Response), or discards (for `ExpiredMessagePolicy.Discard`), and executes `COMMIT TRANSACTION` (**`0` SQL rollbacks counted toward SQL Server's 5-rollback poison threshold**!).
+5. **Unclean Disconnect / Lease Expiration:**
+   - If the `Client` crashes (`SIGKILL`), the gRPC HTTP/2 stream drops, or `DeliveryLeaseTimeout` / `MaxDeliveryLeaseDuration` expires before settlement, `Service` executes a **full `ROLLBACK TRANSACTION`**, records the unacknowledged rollback in `PoisonMessageGuard` keyed by `(ConversationHandle, MessageSequenceNumber)`, and releases the conversation group lock so another consumer can process the message immediately (`NFR-001`).
+
+---
+
+## 4. Savepoint-Based Failure Isolation Inside `ServiceBroker.Net.Service`
 
 ```sql
--- Outer worker transaction:
+-- Executed inside ServiceBroker.Net.Service SQL Receive Worker:
 BEGIN TRANSACTION;
 
 WAITFOR (
@@ -72,48 +75,41 @@ WAITFOR (
     FROM [sb].[q_orders]
 ), TIMEOUT @timeoutMs;
 
--- Before invoking consumer for message i:
+-- For each application message i in the batch:
 SAVE TRANSACTION sb_msg_0;
 
--- User consumer executes SQL updates + downstream SENDs on this same connection/tx.
--- If consumer throws a retryable/terminal exception AND XACT_STATE() = 1:
-ROLLBACK TRANSACTION sb_msg_0;  -- Undoes ONLY consumer writes & downstream SENDs!
-                                -- RECEIVE and Conversation Group Lock remain INTACT!
+-- Stream message i over gRPC to Client and await ACK / NACK / Disconnect / Lease Expiry:
+--   On ACK:  Execute any piggybacked downstream SEND/PUBLISH/RESPOND on this same tx.
+--   On NACK: ROLLBACK TRANSACTION sb_msg_0; (preserves RECEIVE & Conversation Group Lock!)
+--            Then schedule DialogTimer OR SEND to native DLQ OR send RequestFault.
 
--- Now, either retry (re-creating SAVE TRANSACTION sb_msg_0),
--- OR schedule delayed retry (BEGIN CONVERSATION TIMER),
--- OR route to DLQ (SEND ON CONVERSATION @dlqHandle),
--- and finally:
 COMMIT TRANSACTION;
 ```
 
-### 4.1 Handling Doomed Transactions (`XACT_STATE() = -1`)
-In SQL Server, certain errors (deadlock victim error `1205`, severe conversion errors when `SET XACT_ABORT ON`, lock timeouts under `XACT_ABORT ON`, or connection loss) transition the transaction to an **uncommittable (doomed) state** (`XACT_STATE() = -1`).
-- In SQL Server, `ROLLBACK TRANSACTION <savepoint_name>` is **illegal** when `XACT_STATE() = -1` (raises error `3931`).
-- **Mandatory Framework Behavior:**
-  1. Receive connections run with `SET XACT_ABORT OFF` by default so ordinary constraint/data errors keep `XACT_STATE() = 1` and allow savepoint rollback.
-  2. Before attempting savepoint rollback, the worker checks transaction state (either via `SELECT XACT_STATE()` or catching SQL error `3931` / connection closed).
-  3. If `XACT_STATE() = -1` or the connection is broken: the worker executes a **full `ROLLBACK TRANSACTION`**, disposes the broken connection if needed, records the unrecoverable failure in the in-memory `PoisonMessageGuard`, backs off briefly, and lets the message be redelivered cleanly.
+### 4.1 Handling Doomed SQL Transactions (`XACT_STATE() = -1`)
+- Receive worker connections in `ServiceBroker.Net.Service` run with `SET XACT_ABORT OFF` by default so ordinary SQL errors keep `XACT_STATE() = 1` and permit savepoint rollbacks.
+- If a deadlock (`1205`), broken connection, or fatal SQL error transitions the transaction to `XACT_STATE() = -1` (where `ROLLBACK TRANSACTION sb_msg_i` is illegal—SQL error `3931`), `Service` executes a full `ROLLBACK TRANSACTION`, disposes the broken connection if needed, records the failure in `PoisonMessageGuard`, backs off briefly, and notifies/recovers cleanly.
 
 ### 4.2 Batch Receive (`ReceiveBatchSize > 1`) Savepoint Behavior
-- When `ReceiveBatchSize > 1`, messages `0 .. k-1` from the same conversation group are processed sequentially in `message_sequence_number` order inside one outer transaction, each bracketed by its own savepoint `sb_msg_{i}`.
-- If message `i` fails and is moved to DLQ (or scheduled for delayed retry), its savepoint rolls back ONLY message `i`'s consumer work, preserving committed work for messages `0 .. i-1`!
-- **Ordering Caution:** If strict in-order halting is required for a partitioned endpoint (i.e., message `i+1` MUST NOT run if message `i` failed and entered delayed retry), set `ReceiveBatchSize = 1` and avoid delayed retries (or configure `StopOnBatchFailure = true` which rolls back remaining batch messages).
+- Messages `0 .. k-1` from the same locked conversation group are streamed sequentially to the client in exact `message_sequence_number` order, each bracketed by `SAVE TRANSACTION sb_msg_{i}`.
+- If message `i` settles with `NACK` (DLQ or delayed retry), `ROLLBACK TRANSACTION sb_msg_{i}` isolates only message `i`, preserving committed downstream work for messages `0 .. i-1`.
+- If the client disconnects mid-batch, the outer SQL transaction rolls back all messages `0 .. k-1` cleanly (preserving zero message loss; clients must handle redelivery idempotently).
 
 ---
 
 ## 5. Failure Scenarios & Crash Recovery Matrix
 
-| Failure Scenario | What Happens in SQL Server | Framework Recovery | Delivery Outcome |
+| Failure Scenario | What Happens in `Service` & SQL Server | Framework Recovery | Delivery Outcome |
 | :--- | :--- | :--- | :--- |
-| **Consumer throws `InvalidOperationException` (retries remain)** | Savepoint rolls back consumer DB writes; `RECEIVE` stays open. | Immediate retry executes with fresh savepoint. | Processed once on retry success. |
-| **Consumer exhausts immediate retries (delayed retries configured)** | Savepoint rolls back consumer DB writes; `DelayedRetryState` + `DialogTimer` written; outer tx commits. | `DialogTimer` fires later and re-sends message to target queue. | Processed once on delayed retry. |
-| **Consumer exhausts all retries** | Savepoint rolls back consumer DB writes; fault envelope sent to DLQ service; outer tx commits. | Message sits durably in `[sb].[q_{endpoint}_dlq]` for inspection/replay. | Quarantined in DLQ; zero loss. |
-| **Worker process killed (`SIGKILL`) mid-consume** | SQL Server detects closed TCP session and automatically rolls back the uncommitted `RECEIVE` tx. | Another worker (or restarted host) receives the message immediately. | At-least-once (duplicate if external HTTP call already succeeded before crash). |
-| **Network drops after `COMMIT` sent, before ACK received by .NET** | SQL Server committed the transaction (`RECEIVE` + consumer SQL work). | Client sees `SqlException` on `CommitAsync`; does NOT retry `ConsumeAsync`. | SQL work committed once; message removed. |
-| **SQL Server restarts mid-flight** | SQL Server crash recovery rolls back all uncommitted transactions; committed queue messages persist in transaction log/data files. | Workers enter exponential backoff and automatically reconnect when SQL Server comes online. | Zero committed messages lost. |
-| **Deadlock victim (`1205`) during consume** | SQL Server rolls back / dooms transaction (`XACT_STATE() = -1`). | Worker catches `1205`, performs full rollback, applies short jittered backoff, message redelivers. | Processed cleanly on redelivery. |
-| **Database restored with `NEW_BROKER`** | All existing dialogs terminated with error; new `service_broker_guid`. | Startup / pool manager detects GUID change or invalid handle (`8426`), purges `[sb].[DialogPool]`, recreates dialogs. | New traffic resumes automatically; in-flight pre-restore dialogs lost (SQL Server behavior). |
+| **Client consumer throws retryable exception (Tier 1 retries remain)** | `Service` holds open `RECEIVE` tx (refreshed via heartbeat); `Client` discards buffered downstream messages and retries in-process. | Subsequent attempt succeeds -> `Client` sends `ACK` -> `Service` commits atomically. | Processed once; zero leaked downstream messages. |
+| **Client exhausts immediate retries (delayed retries configured)** | `Client` sends `NACK(DelayedRedelivery)`; `Service` rolls back savepoint `sb_msg_i`, writes `DelayedRetryState` + `BEGIN CONVERSATION TIMER`, commits outer tx. | `DialogTimer` fires later on `[sb].[q_retry]` and re-enqueues message to target queue. | Processed on delayed retry; `0` SQL rollbacks. |
+| **Client exhausts all retries or hits `Ignore<T>()`** | `Client` sends `NACK(DeadLetter)`; `Service` rolls back savepoint, sends fault envelope to `[sb].[q_{endpoint}_dlq]`, commits outer tx. | Message sits durably in native DLQ for WebUI / Management API inspection and replay. | Quarantined in DLQ; zero loss; `0` SQL rollbacks. |
+| **Client process killed (`SIGKILL`) or network drops mid-consume** | gRPC stream aborts immediately (or lease expires); `Service` executes full `ROLLBACK TRANSACTION` and increments `PoisonMessageGuard`. | Message stays at head of SQL queue; another healthy `Client` receives it immediately. | At-least-once; zero loss (`NFR-001`). |
+| **`ServiceBroker.Net.Service` killed (`SIGKILL`) mid-consume** | SQL Server detects closed TCP session and rolls back uncommitted `RECEIVE` tx automatically. | Surviving `Service` replica (or restarted `Service`) + reconnected `Client` redeliver message. | At-least-once; zero loss (`NFR-001`). |
+| **Network drops after `Service` executes `COMMIT`, before gRPC `ACK` completion reaches `Client`** | SQL Server committed `RECEIVE` + all downstream `SEND`s atomically. | `Client` logs transport warning and reconnects stream cleanly; message is already committed. | Pipeline committed once; no duplicate downstream sends. |
+| **SQL Server restarts or `KILL <spid>` mid-flight** | SQL Server rolls back uncommitted transactions; committed queue messages persist durably. | `Service` SQL workers enter exponential backoff and reconnect automatically; `Client` streams resume transparently. | Zero committed messages lost (`NFR-001`). |
+| **Deadlock victim (`1205`) inside `Service`** | SQL Server dooms transaction (`XACT_STATE() = -1`). | `Service` catches `1205`, performs full rollback, applies short jittered backoff (`50ms–500ms`), message redelivers. | Processed cleanly on redelivery. |
+| **Database restored with `NEW_BROKER`** | SQL Server terminates existing dialogs and assigns new `service_broker_guid`. | `Service` detects GUID change or invalid handle (`8426`), purges `[sb].[DialogPool]`, recreates pooled dialogs cleanly. | New traffic resumes automatically. |
 
 ---
 
@@ -121,18 +117,18 @@ In SQL Server, certain errors (deadlock victim error `1205`, severe conversion e
 
 1. **Strict FIFO Ordering (`PartitionKey` set):**
    - Guaranteed across all messages routed to the same pooled dialog slot while that dialog is active.
-   - **Limitation 1 (Delayed Retries Break FIFO):** Moving a failed message to a delayed retry timer commits the original `RECEIVE` and releases the conversation group lock, allowing subsequent messages for the same `PartitionKey` to proceed ahead of the retried message. Endpoints requiring strict head-of-line FIFO blocking MUST disable delayed retries (`UseDelayedRedelivery` omitted) and configure immediate retries only.
-   - **Limitation 2 (Dialog Rotation Boundary):** When a dialog slot rotates at `MaxMessagesPerDialog`/`MaxDialogAge`, a brief overlap can occur where the last message on the retiring dialog and the first message on the new dialog reside in two distinct conversation groups. For ultra-strict FIFO endpoints, configure `StrictOrderingMode = true` (waits for `EndDialog` ack before activating the replacement slot, or uses `MaxDialogAge = Timeout.InfiniteTimeSpan` / manual maintenance rotation).
+   - **Limitation 1 (Delayed Retries Break FIFO):** Sending `NACK(DelayedRedelivery)` commits the original `RECEIVE` and releases the conversation group lock, allowing subsequent messages for the same `PartitionKey` to proceed ahead of the retried message. Endpoints requiring strict head-of-line FIFO MUST disable delayed retries and use immediate retries only.
+   - **Limitation 2 (Dialog Rotation Boundary):** Brief overlap can occur at `MaxMessagesPerDialog`/`MaxDialogAge` rotation boundaries unless `StrictOrderingMode = true` is enabled on `ServiceBroker.Net.Service`.
 2. **Unordered High-Concurrency (`PartitionKey == null`):**
    - Messages distribute across `DialogPoolSize` dialogs; global queue arrival order is **not** preserved across concurrent workers (by design, for throughput).
-3. **Cross-Database / Multi-Resource Transactions:**
-   - ServiceBroker.NET does **not** guarantee atomic transactions spanning two separate SQL Server instances or SQL Server + external REST APIs without application-level idempotency / Sagas / Outbox patterns.
+3. **Multi-System / Client Domain-DB Atomicity:**
+   - Because `ServiceBroker.Net.Client` does not share a SQL transaction with `ServiceBroker.Net.Service`, atomic coordination between a client's *own* domain database and the broker requires application-level idempotency or a client-side transactional outbox pattern.
 
 ---
 
-## 7. Idempotency Expectations for Application Developers
+## 7. Idempotency Expectations for Client Application Developers
 
-Because any distributed system with crashes or external side effects can deliver a message more than once:
-- Every message carries a globally unique, immutable `context.MessageId` (UUIDv7) preserved across immediate retries, delayed redeliveries, crash redeliveries, and DLQ replays (`sb-original-message-id`).
-- **Recommendation for External Side Effects:** Consumers calling external APIs (e.g., Stripe, email gateways) SHOULD pass `context.MessageId` as the external idempotency key or record processed `MessageId`s in an application deduplication table within `context.Database.Transaction`.
-- **No Built-In Deduplication Table in v1.0:** ServiceBroker.NET intentionally does not maintain an unbounded global deduplication table in v1.0 (avoiding hidden storage growth); consumers choose the deduplication retention window appropriate to their domain.
+Because any networked client-server messaging system can redeliver a message after a crash or timeout:
+- Every message carries a globally unique, immutable `context.MessageId` (UUIDv7) preserved across immediate retries, delayed redeliveries, crash redeliveries, and WebUI/API DLQ replays (`sb-original-message-id`).
+- **Best Practice:** Consumers writing to their own database or calling external APIs (e.g., Stripe, email gateways) SHOULD record `context.MessageId` in an application inbox/deduplication table (inside their own DB transaction) or pass `context.MessageId` as the external idempotency key.
+- **No Built-In Global Deduplication Table in v2.0:** `ServiceBroker.Net.Service` intentionally avoids maintaining an unbounded global deduplication table in SQL Server; each consuming service chooses the idempotency retention window appropriate to its domain.

@@ -1,8 +1,10 @@
 # 04 - Service Broker Integration
 
 **Document ID:** `SPEC-04`  
-**Status:** Draft (Baseline Specification v1.0)  
-**Scope:** Exact mapping between ServiceBroker.NET concepts and Microsoft SQL Server Service Broker primitives, object naming conventions, T-SQL contracts, lifecycle state machines, provisioning, permissions, and migrations.
+**Status:** Draft (Specification v2.0 — Client–Server Architecture)  
+**Scope:** Exact mapping between ServiceBroker.NET concepts and Microsoft SQL Server Service Broker primitives inside **`ServiceBroker.Net.Service`** (`ADR-011`), object naming conventions, T-SQL contracts, lifecycle state machines, provisioning, permissions, and migrations.
+
+> **Architecture Boundary (`ADR-011`):** All SQL Server Service Broker T-SQL operations, metadata tables, dialog pools, queues, and connections documented in this specification execute **exclusively inside `ServiceBroker.Net.Service`** (with read-only/fault-injection inspection also available to the non-production `ServiceBroker.Net.TestBench` container). `ServiceBroker.Net.Client` connects solely to `ServiceBroker.Net.Service` over gRPC and never touches SQL Server directly.
 
 ---
 
@@ -14,7 +16,7 @@ Service Broker is **not** an AMQP/RabbitMQ broker. It is a transactional, dialog
 
 Every major design choice in ServiceBroker.NET directly addresses five concrete SQL Server Service Broker realities:
 
-1. **Stateful Dialog Lifecycle & Reuse (No Per-Message Dialogs):** Opening a dialog per message (`BEGIN DIALOG` -> `SEND` -> `END CONVERSATION`) creates 2 `sys.conversation_endpoints` rows per message (retained ~30 minutes in `CD` state), doubles queue traffic with `EndDialog` acknowledgements, and causes `DI` leaks / `tempdb` inflation if handshakes are missed. ServiceBroker.NET therefore **reuses pooled dialogs** (`[sb].[DialogPool]`) with periodic graceful rotation while draining `EndDialog` and `Error` system messages on **both** target queues and the initiator bus queue (`[sb].[q_{app}_bus]`)—and strictly forbids `END CONVERSATION WITH CLEANUP` in runtime code (Section 5, [ADR-003](adr/ADR-003.md)).
+1. **Stateful Dialog Lifecycle & Reuse (No Per-Message Dialogs):** Opening a dialog per message (`BEGIN DIALOG` -> `SEND` -> `END CONVERSATION`) creates 2 `sys.conversation_endpoints` rows per message (retained ~30 minutes in `CD` state), doubles queue traffic with `EndDialog` acknowledgements, and causes `DI` leaks / `tempdb` inflation if handshakes are missed. ServiceBroker.NET therefore **reuses pooled dialogs** (`[sb].[DialogPool]`) with periodic graceful rotation while draining `EndDialog` and `Error` system messages on **both** target queues and the initiator bus queue (`[sb].[q_{service}_bus]`)—and strictly forbids `END CONVERSATION WITH CLEANUP` in automated runtime code (Section 5, [ADR-003](adr/ADR-003.md)).
 2. **Conversation Group Lock Partitioning (Preventing `RECEIVE` Serialization):** When `RECEIVE` dequeues a message, SQL Server takes an **exclusive lock on the entire `conversation_group_id`** until `COMMIT`/`ROLLBACK`. If all messages share a single dialog (or dialogs linked via `RELATED_CONVERSATION_GROUP`), all concurrent `RECEIVE` workers serialize onto 1 active thread! ServiceBroker.NET therefore **partitions traffic across `N = DialogPoolSize` independent dialogs** (each getting its own `conversation_group_id`), enabling `N`-way parallel `RECEIVE` consumption while optionally hashing `PartitionKey` onto a deterministic conversation group for strict FIFO ordering (Section 6, [09 - Performance](09-performance.md), [ADR-004](adr/ADR-004.md)).
 3. **Native `POISON_MESSAGE_HANDLING` vs. Framework Retries & DLQ:** SQL Server automatically sets `STATUS = OFF` on an **entire queue** after **5 consecutive rollbacks** of transactions containing `RECEIVE`—halting healthy messages too. ServiceBroker.NET keeps native `POISON_MESSAGE_HANDLING (STATUS = ON)` as a last-resort crash-loop circuit breaker (configurable), while using **T-SQL savepoints**, **framework-managed retry counters** (immediate in-process + native `DialogTimer` delayed redelivery), **in-process `PoisonMessageGuard` (`< 5` threshold)**, and **native Service Broker DLQ queues** so normal exceptions commit cleanly (`0` SQL rollbacks) and never disable the queue (Section 4 & 7.5–7.6, [08 - Reliability](08-reliability.md), [ADR-008](adr/ADR-008.md)).
 4. **1-to-Many Publish/Subscribe Over Strictly 1-to-1 Dialogs:** Every Service Broker dialog is strictly **1-to-1** between one initiating service and one target service; there are no native topics or exchanges. ServiceBroker.NET realizes 1-to-many Pub/Sub by pairing a durable `[sb].[Subscriptions]` registry with independent per-subscriber 1-to-1 dialog pools and issuing a single SQL Server 2012+ **multi-handle multicast `SEND ON CONVERSATION (@h1, @h2, @hN)`**, storing the payload once while isolating each subscriber in its own queue (Section 7.2, [ADR-007](adr/ADR-007.md)).
@@ -64,10 +66,10 @@ All framework-owned SQL Server objects live in a configurable schema (default **
 | **Endpoint Service** | `//servicebroker.net/services/{endpoint}` | `//servicebroker.net/services/orders` |
 | **DLQ Queue** | `[{schema}].[q_{safeEndpoint}_dlq]` | `[sb].[q_orders_dlq]` |
 | **DLQ Service** | `//servicebroker.net/services/{endpoint}/dlq` | `//servicebroker.net/services/orders/dlq` |
-| **Bus Initiator Queue** | `[{schema}].[q_{safeApp}_bus]` | `[sb].[q_checkout_bus]` |
-| **Bus Initiator Service** | `//servicebroker.net/services/{app}/bus` | `//servicebroker.net/services/checkout/bus` |
-| **Reply Queue (per instance)** | `[{schema}].[q_reply_{instanceId}]` | `[sb].[q_reply_a1b2c3d4e5f6]` |
-| **Reply Service (per instance)** | `//servicebroker.net/services/{app}/reply/{instanceId}` | `//servicebroker.net/services/checkout/reply/a1b2c3d4e5f6` |
+| **Bus Initiator Queue** | `[{schema}].[q_{safeService}_bus]` | `[sb].[q_broker_bus]` |
+| **Bus Initiator Service** | `//servicebroker.net/services/{service}/bus` | `//servicebroker.net/services/broker/bus` |
+| **Reply Queue (per service replica)** | `[{schema}].[q_reply_{instanceId}]` | `[sb].[q_reply_a1b2c3d4e5f6]` |
+| **Reply Service (per service replica)** | `//servicebroker.net/services/{service}/reply/{instanceId}` | `//servicebroker.net/services/broker/reply/a1b2c3d4e5f6` |
 | **Delayed Retry Queue** | `[{schema}].[q_retry]` | `[sb].[q_retry]` |
 | **Delayed Retry Service** | `//servicebroker.net/services/system/retry` | `//servicebroker.net/services/system/retry` |
 | **Metadata Tables** | `[{schema}].[SchemaVersions]`, `[Subscriptions]`, `[DialogPool]`, `[DelayedRetryState]` | `[sb].[Subscriptions]` |
@@ -149,7 +151,7 @@ ON QUEUE [sb].[q_orders_dlq]
 - **`RETENTION = OFF` (Default):** Per official Microsoft guidance, `RETENTION = ON` retains every sent/received message in the queue until the conversation ends, significantly degrading performance and bloating storage—especially on pooled long-lived dialogs. Users requiring auditing should use an explicit audit consumer or application audit table.
 - **`ACTIVATION` Omitted:** Internal T-SQL activation is NOT configured; external .NET `IHostedService` workers execute `WAITFOR (RECEIVE)` (see [ADR-010](adr/ADR-010.md)).
 - **`POISON_MESSAGE_HANDLING (STATUS = ON)`:** Retained as an emergency circuit breaker against catastrophic crash loops (5 consecutive rollbacks disable the queue rather than burning 100% CPU forever). Application-level savepoints + DLQ prevent normal exceptions from ever hitting this threshold.
-- **Bus Initiator Service (`q_{app}_bus`):** Every application that sends/publishes messages MUST have an initiator service/queue so SQL Server can deliver `EndDialog` and `Error` system messages back to the initiator. A lightweight background initiator-cleaner loop drains `q_{app}_bus` to complete `END CONVERSATION` handshakes and log dialog errors!
+- **Bus Initiator Service (`q_{service}_bus`):** Every `ServiceBroker.Net.Service` cluster/instance sending or publishing messages MUST have an initiator service/queue so SQL Server can deliver `EndDialog` and `Error` system messages back to the initiator. A lightweight background initiator-cleaner loop inside `ServiceBroker.Net.Service` drains `q_{service}_bus` to complete `END CONVERSATION` handshakes and log dialog errors!
 
 ---
 
@@ -209,12 +211,12 @@ stateDiagram-v2
    - **Target Queue (`[sb].[q_{endpoint}]`):**
      - Receiving `http://schemas.microsoft.com/SQL/ServiceBroker/EndDialog` executes `END CONVERSATION @handle;` and commits, causing SQL Server to send the closure acknowledgement back to the initiator's bus queue and transition both endpoints cleanly to `CD` (`CLOSED`).
      - Receiving `http://schemas.microsoft.com/SQL/ServiceBroker/Error` parses `<Code>` and `<Description>` safely (`DtdProcessing.Prohibit`), logs a structured error (`EventId 3002`), executes `END CONVERSATION @handle;`, and commits.
-   - **Initiator Bus Queue (`[sb].[q_{app}_bus]`):**
-     - A dedicated lightweight background cleaner loop drains `[sb].[q_{app}_bus]` using `WAITFOR (RECEIVE)`.
+   - **Initiator Bus Queue (`[sb].[q_{service}_bus]`):**
+     - A dedicated lightweight background cleaner loop inside `ServiceBroker.Net.Service` drains `[sb].[q_{service}_bus]` using `WAITFOR (RECEIVE)`.
      - Receiving `EndDialog` (e.g., if a target service closed a dialog early) invalidates that handle in `DialogPoolManager` / `[sb].[DialogPool]`, executes `END CONVERSATION @handle;`, and commits.
      - Receiving `Error` (e.g., `-8490` remote service not found, `-8494` dialog lifetime exceeded, contract violation) parses the XML error, logs `EventId 3002`, increments `servicebroker.dialog.errors`, invalidates the broken slot in `DialogPoolManager` / `[sb].[DialogPool]`, executes `END CONVERSATION @handle;`, and commits.
    - **Producer Send-Time Recovery:** If a producer calls `SEND ON CONVERSATION (@handle)` against a cached dialog that transitioned to `ER`/`DI`/`DO`/`CD` before the initiator cleaner invalidated it (SQL errors `8426`, `8429`, `8462`), the transport catches the error, replaces the slot autonomously, and retries `SEND` seamlessly.
-5. **Strict Prohibition:** `END CONVERSATION @handle WITH CLEANUP` MUST NEVER appear in runtime library code.
+5. **Strict Prohibition:** `END CONVERSATION @handle WITH CLEANUP` MUST NEVER appear in automated messaging runtime code paths (`Service` workers/transport, `Client`, `Abstractions`). It is allowed strictly behind the explicitly double-confirmed, opt-in administrative Management API / WebUI endpoint (`POST /api/v1/admin/cleanup-dialogs`, `ADR-012`).
 
 ---
 
@@ -245,7 +247,7 @@ ServiceBroker.NET explicitly partitions conversation groups by creating `N = Dia
 
 ```sql
 -- Acquire or reuse @handle from DialogPool for SlotIndex
--- Inside active transaction (application tx or transport tx):
+-- Inside ServiceBroker.Net.Service active transaction (Send, Batch, or Consume-and-Forward ACK):
 SEND ON CONVERSATION (@handle)
     MESSAGE TYPE [//servicebroker.net/v1/messages/envelope]
     (@envelopeUtf8Bytes);
@@ -257,7 +259,7 @@ SQL Server Service Broker dialogs are **strictly 1-to-1** (`FROM SERVICE` -> sin
 
 ```mermaid
 flowchart LR
-    Pub["Publisher<br/>(//servicebroker.net/services/checkout/bus)"]
+    Pub["ServiceBroker.Net.Service Publisher<br/>(//servicebroker.net/services/broker/bus)"]
     SubTbl["[sb].[Subscriptions]<br/>(OrderSubmitted -> billing, shipping, analytics)"]
 
     Pub -. "1. Resolve subscribers<br/>(cached)" .-> SubTbl
@@ -295,15 +297,15 @@ SEND ON CONVERSATION (@h0, @h1, @h2)
 - **Subscriber Fault Isolation:** Because each subscriber receives its message on an independent 1-to-1 dialog into its own queue, a slow, paused, or disabled subscriber queue (`analytics`) never blocks message consumption on healthy subscribers (`billing`, `shipping`).
 - **Chunking:** If there are more than `MaxMulticastBatchSize` (default `64`) subscribers, split into sequential multicast `SEND` batches within the same transaction.
 - **Atomic Multicast Broken-Handle Recovery:** Because multicast `SEND` fails atomically if *any* listed handle is in `ER`/`DI`/`DO` state (SQL errors `8426` / `8429` / `8462`), the transport catches dialog-state errors, probes/refreshes only the invalid 1-to-1 handle(s) in `[sb].[DialogPool]`, and retries the multicast `SEND` transparently.
-- **Safe Unsubscription Policy:** Removing a consumer during a rolling deployment does **not** automatically delete rows from `[sb].[Subscriptions]` (preventing dropped events while older/newer replicas overlap); retiring an obsolete subscription permanently is an explicit CLI/administrative operation (`servicebroker-cli subscriptions remove`).
+- **Safe Unsubscription Policy:** Removing a consumer during a rolling deployment or disconnecting a `Client` does **not** automatically delete rows from `[sb].[Subscriptions]` (preventing dropped events while older/newer replicas overlap); retiring an obsolete subscription permanently is an explicit Management API / WebUI operation (`DELETE /api/v1/subscriptions/...`, `ADR-012`).
 
 ### 7.3 Request/Response
 
-1. **Requester** opens a dedicated one-shot dialog from its instance reply service to the target service with `LIFETIME = @timeoutSeconds`:
+1. **Requesting `ServiceBroker.Net.Service` Replica** opens a dedicated one-shot dialog from its replica reply service to the target service with `LIFETIME = @timeoutSeconds`:
 ```sql
 DECLARE @handle UNIQUEIDENTIFIER;
 BEGIN DIALOG CONVERSATION @handle
-    FROM SERVICE [//servicebroker.net/services/checkout/reply/a1b2c3d4e5f6]
+    FROM SERVICE [//servicebroker.net/services/broker/reply/a1b2c3d4e5f6]
     TO SERVICE   N'//servicebroker.net/services/inventory'
     ON CONTRACT  [//servicebroker.net/v1/contracts/messaging]
     WITH ENCRYPTION = OFF, -- or ON if configured
@@ -426,11 +428,12 @@ SEND ON CONVERSATION (@dlqDialogHandle)
 
 | Role / Scenario | Minimum Required Permissions |
 | :--- | :--- |
-| **Provisioner / DBA Deployment (`AutoCreate` or CLI script)** | `CREATE SCHEMA` (or pre-created `[sb]` schema), `CREATE TABLE`, `CREATE MESSAGE TYPE`, `CREATE CONTRACT`, `CREATE QUEUE`, `CREATE SERVICE`, `ALTER ON SCHEMA::[sb]` (or `db_ddladmin` during deployment only). |
-| **Runtime Publisher / Sender (`ValidateOnly` / `None`)** | `GRANT SEND ON SERVICE::[//servicebroker.net/services/{target}]` (for each target & initiator), `GRANT RECEIVE ON [sb].[q_{app}_bus]`, `GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DialogPool]`, `GRANT SELECT ON [sb].[Subscriptions]`. |
-| **Runtime Consumer (`ValidateOnly` / `None`)** | `GRANT RECEIVE ON [sb].[q_{endpoint}]`, `GRANT SEND ON SERVICE::[//servicebroker.net/services/{endpoint}/dlq]`, `GRANT SEND ON SERVICE::[//servicebroker.net/services/system/retry]`, `GRANT RECEIVE ON [sb].[q_retry]`, `GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]`, `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`. |
-| **Runtime Request/Response Client** | Same as Publisher + `CREATE QUEUE` & `CREATE SERVICE` (if dynamic per-instance reply queues are used) OR pre-provisioned static reply queue/service per deployment slot (see [10 - Security](10-security.md) and `OQ-03`). |
-| **`ValidateOnly` Catalog Inspection** | `GRANT VIEW DEFINITION` on schema `[sb]` and Service Broker objects (or `VIEW DATABASE STATE` / `VIEW DEFINITION` on database). |
+| **`ServiceBroker.Net.Client` Applications** | **NONE.** Clients connect exclusively to `ServiceBroker.Net.Service` over gRPC (`ADR-011`) and hold zero SQL Server credentials or permissions (`NFR-009`). |
+| **Provisioner / DBA Deployment (`AutoCreate` or Management API script export)** | `CREATE SCHEMA` (or pre-created `[sb]` schema), `CREATE TABLE`, `CREATE MESSAGE TYPE`, `CREATE CONTRACT`, `CREATE QUEUE`, `CREATE SERVICE`, `ALTER ON SCHEMA::[sb]` (or `db_ddladmin` during deployment only). |
+| **`ServiceBroker.Net.Service` Runtime Principal (`ValidateOnly` / `None`)** | **Zero DDL permissions.** `GRANT SEND ON SERVICE::[//servicebroker.net/services/{target}]` (for configured endpoints, DLQs, and retry service), `GRANT RECEIVE ON [sb].[q_{endpoint}]`, `[sb].[q_{service}_bus]`, `[sb].[q_retry]`, `[sb].[q_{endpoint}_dlq]` (if DLQ replay/peek enabled), `GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]`, `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, and `GRANT SELECT ON [sb].[SchemaVersions]`. |
+| **`ServiceBroker.Net.Service` Request/Response Reply Endpoint** | Same as Service Runtime + `CREATE QUEUE` & `CREATE SERVICE` (if dynamic per-replica reply queues are used in `AutoCreate`) OR pre-provisioned static `ReplyEndpointName` per replica (zero DDL permissions; see [10 - Security](10-security.md) and `OQ-03`). |
+| **`ValidateOnly`, HealthCheck & Monitoring WebUI Inspection** | `GRANT VIEW DEFINITION ON SCHEMA::[sb]` (and Service Broker objects) + `GRANT VIEW DATABASE STATE` (opt-in for live `sys.transmission_queue` and `sys.conversation_endpoints` diagnostics in WebUI/HealthCheck; degrades gracefully if denied). |
+| **`ServiceBroker.Net.TestBench` (Non-Production Only)** | Test-environment elevated permissions on test databases (`sb_test_*`) for inside-view DMV queries, test DB seeding, and guarded fault injection (`NFR-022`). |
 
 ---
 

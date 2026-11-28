@@ -1,6 +1,7 @@
 <Solution>
-    <Project Path="src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj" />
-    <Project Path="src/ServiceBroker.Net.TestBench/ServiceBroker.Net.TestBench.csproj" />
-    <Project Path="src/ServiceBroker.Net.Tests/ServiceBroker.Net.Tests.csproj" />
-   <Project Path="src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj" />
+  <Project Path="src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj" />
+  <Project Path="src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj" />
+  <Project Path="src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj" />
+  <Project Path="src/ServiceBroker.Net.TestBench/ServiceBroker.Net.TestBench.csproj" />
+  <Project Path="src/ServiceBroker.Net.Tests/ServiceBroker.Net.Tests.csproj" />
 </Solution>

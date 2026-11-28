@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
+WORKDIR /src
+
+COPY global.json Directory.Build.props Directory.Packages.props ./
+COPY src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj src/ServiceBroker.Net.Abstractions/
+COPY src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj src/ServiceBroker.Net.Service/
+
+RUN dotnet restore src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj
+
+COPY src/ServiceBroker.Net.Abstractions/ src/ServiceBroker.Net.Abstractions/
+COPY src/ServiceBroker.Net.Service/ src/ServiceBroker.Net.Service/
+
+RUN dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj \
+    -c Release \
+    -o /app/publish \
+    --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
+WORKDIR /app
+
+# HTTP control plane (Monitoring WebUI, Management REST/OpenAPI, /health/*) and gRPC HTTP/2 data plane
+ENV ASPNETCORE_URLS="http://+:5000"
+EXPOSE 5000
+EXPOSE 5001
+
+COPY --from=build /app/publish ./
+
+# Non-root execution (NFR-021)
+USER $APP_UID
+
+ENTRYPOINT ["dotnet", "ServiceBroker.Net.Service.dll"]
