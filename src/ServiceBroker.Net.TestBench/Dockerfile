@@ -18,7 +18,8 @@ COPY src/ServiceBroker.Net.TestBench/ src/ServiceBroker.Net.TestBench/
 RUN dotnet publish src/ServiceBroker.Net.TestBench/ServiceBroker.Net.TestBench.csproj \
     -c Release \
     -o /app/publish \
-    --no-restore
+    --no-restore \
+    -p:MinVerSkip=true
 
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app

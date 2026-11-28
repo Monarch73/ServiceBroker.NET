@@ -16,7 +16,8 @@ COPY src/ServiceBroker.Net.Service/ src/ServiceBroker.Net.Service/
 RUN dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj \
     -c Release \
     -o /app/publish \
-    --no-restore
+    --no-restore \
+    -p:MinVerSkip=true
 
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app

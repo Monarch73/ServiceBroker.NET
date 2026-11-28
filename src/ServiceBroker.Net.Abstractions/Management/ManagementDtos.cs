@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace ServiceBroker.Net.Management;
 
@@ -100,7 +101,7 @@ public sealed record DeadLetterSummaryDto(
     string? MessageType,
     Guid? CorrelationId,
     DateTimeOffset DeadLetteredAtUtc,
-    DeadLetterReason Reason,
+    [property: JsonConverter(typeof(JsonStringEnumConverter<DeadLetterReason>))] DeadLetterReason Reason,
     string OriginalEndpoint,
     string ExceptionType,
     string FaultMessage,

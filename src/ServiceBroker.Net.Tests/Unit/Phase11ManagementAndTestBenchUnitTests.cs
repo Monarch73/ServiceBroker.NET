@@ -33,6 +33,8 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
 
+    private static readonly JsonSerializerOptions WebJsonOptions = new(JsonSerializerDefaults.Web);
+
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
@@ -221,6 +223,13 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         Assert.IsNotNull(inspected.Payload);
         Assert.Contains(secretValue, inspected.Payload.Value.GetRawText(), StringComparison.Ordinal);
         Assert.IsNotNull(inspected.RawBodyBase64);
+
+        // Management API DTO serializes DeadLetterReason as string enum name and round-trips cleanly
+        string serializedDto = JsonSerializer.Serialize(redacted, WebJsonOptions);
+        Assert.Contains("\"reason\":\"RetryExhausted\"", serializedDto, StringComparison.Ordinal);
+        DeadLetterSummaryDto? roundTripped = JsonSerializer.Deserialize<DeadLetterSummaryDto>(serializedDto, WebJsonOptions);
+        Assert.IsNotNull(roundTripped);
+        Assert.AreEqual(DeadLetterReason.RetryExhausted, roundTripped.Reason);
     }
 
     private static ServiceBrokerManagementService CreateManagementService(ManagementOptions managementOptions)

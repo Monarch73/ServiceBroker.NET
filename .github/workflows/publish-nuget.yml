@@ -1,0 +1,276 @@
+name: Publish Client NuGet Packages
+
+on:
+  push:
+    tags:
+      - 'client/v*'
+      - 'client/V*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, pack, and verify without pushing to NuGet.org'
+        type: boolean
+        default: true
+      version_override:
+        description: 'Optional SemVer override for dry-run testing (e.g. 2.0.0-preview.1)'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish-nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test, Pack & Verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.semver }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Required for MinVer tag resolution and SourceLink
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Resolve & Validate Version via MinVer
+        id: version
+        shell: bash
+        run: |
+          OVERRIDE="${{ inputs.version_override }}"
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
+          fi
+
+          VER="$(dotnet msbuild src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release "${MINVER_ARGS[@]}" | tr -d '\r\n')"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved MinVer version '$VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On client/v* or client/V* tag pushes, assert MinVer resolved the exact tag version
+          if [[ "${GITHUB_REF}" == refs/tags/client/* && -z "$OVERRIDE" ]]; then
+            TAG_VER="${GITHUB_REF_NAME#client/}"
+            TAG_VER="${TAG_VER#[vV]}"
+            if [[ "$VER" != "$TAG_VER" ]]; then
+              echo "::error::MinVer resolved '$VER' but pushed tag '${GITHUB_REF_NAME}' expects '$TAG_VER'."
+              exit 1
+            fi
+          fi
+
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+
+          echo "semver=$VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Resolved NuGet package version: $VER (prerelease=$IS_PRE)"
+
+      - name: Build (Release)
+        shell: bash
+        run: |
+          OVERRIDE="${{ inputs.version_override }}"
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
+          fi
+          dotnet build --configuration Release --no-restore \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Run Unit Tests
+        run: dotnet test --configuration Release --no-build --filter TestCategory=Unit --verbosity normal
+
+      - name: Pack ServiceBroker.Net.Abstractions & ServiceBroker.Net.Client
+        shell: bash
+        run: |
+          OVERRIDE="${{ inputs.version_override }}"
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
+          fi
+          mkdir -p artifacts/nupkg
+          dotnet pack src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj \
+            --configuration Release --no-build \
+            -o artifacts/nupkg \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+          dotnet pack src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj \
+            --configuration Release --no-build \
+            -o artifacts/nupkg \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Verify Package Contents, Nuspec Dependencies & ADR-011 Boundary
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.semver }}"
+          $absPkg = "artifacts/nupkg/ServiceBroker.Net.Abstractions.$ver.nupkg"
+          $cliPkg = "artifacts/nupkg/ServiceBroker.Net.Client.$ver.nupkg"
+          $absSym = "artifacts/nupkg/ServiceBroker.Net.Abstractions.$ver.snupkg"
+          $cliSym = "artifacts/nupkg/ServiceBroker.Net.Client.$ver.snupkg"
+
+          foreach ($f in @($absPkg, $cliPkg, $absSym, $cliSym)) {
+            if (-not (Test-Path $f)) { throw "Expected package artifact missing: $f" }
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $cliPkg))
+          try {
+            $entry = $zip.Entries | Where-Object { $_.FullName -like "*.nuspec" } | Select-Object -First 1
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            $nuspec = $reader.ReadToEnd()
+            $reader.Dispose()
+
+            if ($nuspec -notmatch "id=""ServiceBroker\.Net\.Abstractions""[^>]*version=""$([regex]::Escape($ver))""") {
+              throw "ServiceBroker.Net.Client.nuspec missing exact dependency on ServiceBroker.Net.Abstractions $ver."
+            }
+            if ($nuspec -match "Microsoft\.Data\.SqlClient") {
+              throw "ADR-011 violation: ServiceBroker.Net.Client.nuspec references Microsoft.Data.SqlClient!"
+            }
+            if ($nuspec -match "ServiceBroker\.Net\.TestBench") {
+              throw "NFR-022 violation: ServiceBroker.Net.Client.nuspec references TestBench!"
+            }
+            if ($nuspec -match "MinVer") {
+              throw "Packaging error: MinVer leaked as a runtime dependency in ServiceBroker.Net.Client.nuspec!"
+            }
+            Write-Host "Verified ServiceBroker.Net.Client.$ver.nupkg nuspec cleanly."
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Consumer Smoke Test (Local NuGet Feed Install & Compile)
+        shell: bash
+        run: |
+          VER="${{ steps.version.outputs.semver }}"
+          SMOKE_DIR="$(mktemp -d)"
+          NUPKG_DIR="$(pwd)/artifacts/nupkg"
+          dotnet new console -o "$SMOKE_DIR" -f net11.0
+          cat > "$SMOKE_DIR/nuget.config" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local-packed" value="$NUPKG_DIR" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+          dotnet add "$SMOKE_DIR" package ServiceBroker.Net.Client --version "$VER" --configfile "$SMOKE_DIR/nuget.config"
+          dotnet add "$SMOKE_DIR" package Microsoft.Extensions.DependencyInjection --configfile "$SMOKE_DIR/nuget.config"
+          cat > "$SMOKE_DIR/Program.cs" <<'EOF'
+          using Microsoft.Extensions.DependencyInjection;
+          using ServiceBroker.Net;
+          using ServiceBroker.Net.Client;
+
+          var services = new ServiceCollection();
+          services.AddServiceBrokerClient(cfg =>
+          {
+              cfg.UseBrokerService(opt =>
+              {
+                  opt.ServiceAddress = new Uri("http://localhost:5001");
+                  opt.ApplicationName = "nuget-smoke-test";
+              });
+          });
+          using var sp = services.BuildServiceProvider();
+          _ = sp.GetRequiredService<IBus>();
+          Console.WriteLine("Smoke test compile & DI wiring OK.");
+          EOF
+          dotnet build "$SMOKE_DIR" --configuration Release
+
+      - name: Upload NuGet Package Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-packages-${{ steps.version.outputs.semver }}
+          path: artifacts/nupkg/*.*nupkg
+          retention-days: 30
+
+  publish-nuget:
+    name: Publish to NuGet.org & GitHub Release
+    needs: build-and-verify
+    if: >-
+      startsWith(github.ref, 'refs/tags/client/') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget-production
+      url: https://www.nuget.org/packages/ServiceBroker.Net.Client/${{ needs.build-and-verify.outputs.version }}
+    permissions:
+      id-token: write
+      contents: write
+      attestations: write
+
+    steps:
+      - name: Download Verified NuGet Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nuget-packages-${{ needs.build-and-verify.outputs.version }}
+          path: artifacts/nupkg
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Validate NUGET_USERNAME Variable Is Configured
+        shell: bash
+        env:
+          NUGET_USERNAME: ${{ vars.NUGET_USERNAME }}
+        run: |
+          if [[ -z "${NUGET_USERNAME}" ]]; then
+            echo "::error::Environment variable NUGET_USERNAME (your nuget.org profile username, not email) is not configured in the 'nuget-production' GitHub Environment."
+            exit 1
+          fi
+
+      - name: Authenticate with NuGet.org via Trusted Publishing (OIDC)
+        id: nuget_login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USERNAME }}
+
+      - name: Push ServiceBroker.Net.Abstractions to NuGet.org
+        run: |
+          VER="${{ needs.build-and-verify.outputs.version }}"
+          dotnet nuget push "artifacts/nupkg/ServiceBroker.Net.Abstractions.${VER}.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "${{ steps.nuget_login.outputs.NUGET_API_KEY }}" \
+            --skip-duplicate
+
+      - name: Push ServiceBroker.Net.Client to NuGet.org
+        run: |
+          VER="${{ needs.build-and-verify.outputs.version }}"
+          dotnet nuget push "artifacts/nupkg/ServiceBroker.Net.Client.${VER}.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "${{ steps.nuget_login.outputs.NUGET_API_KEY }}" \
+            --skip-duplicate
+
+      - name: Attest Build Provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'artifacts/nupkg/*.nupkg'
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ needs.build-and-verify.outputs.version }}"
+          TAG="${GITHUB_REF_NAME}"
+          FLAGS=(--title "Client SDK v${VER}" --generate-notes)
+          if [[ "${{ needs.build-and-verify.outputs.is_prerelease }}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "$TAG" artifacts/nupkg/*.nupkg artifacts/nupkg/*.snupkg "${FLAGS[@]}"

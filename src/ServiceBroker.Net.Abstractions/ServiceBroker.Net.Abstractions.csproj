@@ -4,9 +4,14 @@
     <PackageId>ServiceBroker.Net.Abstractions</PackageId>
     <Description>Shared public messaging contracts, envelope types, attributes, OpenTelemetry diagnostics, management DTOs, and exceptions for ServiceBroker.NET.</Description>
     <IsPackable>true</IsPackable>
+    <EnablePackageValidation>true</EnablePackageValidation>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MinVer" PrivateAssets="All" />
+  </ItemGroup>
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
