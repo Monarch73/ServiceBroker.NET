@@ -1,5 +1,7 @@
 # ServiceBroker.NET
 
+[![NuGet - ServiceBroker.Net.Client](https://img.shields.io/nuget/v/ServiceBroker.Net.Client?label=NuGet%20Client&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Client)
+[![NuGet - ServiceBroker.Net.Abstractions](https://img.shields.io/nuget/v/ServiceBroker.Net.Abstractions?label=NuGet%20Abstractions&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
 [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](#prerequisites)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#supported-sql-server-platforms)
@@ -46,8 +48,8 @@ flowchart LR
 
 | Project | Deliverable | Purpose |
 | :--- | :--- | :--- |
-| `src/ServiceBroker.Net.Abstractions` | NuGet *(planned)* | Public interfaces, message envelopes, `[MessageType]`, OTel diagnostics, Management DTOs, exceptions. Zero SQL/gRPC dependencies. |
-| `src/ServiceBroker.Net.Client` | NuGet *(planned)* | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
+| `src/ServiceBroker.Net.Abstractions` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions) | Public interfaces, message envelopes, `[MessageType]`, OTel diagnostics, Management DTOs, exceptions. Zero SQL/gRPC dependencies. |
+| `src/ServiceBroker.Net.Client` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Client) | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
 | `src/ServiceBroker.Net.Service` | Linux Docker Image | Production broker service (gRPC `:5001` + Monitoring WebUI / Management REST / Health `:5000`). Runs non-root. |
 | `src/ServiceBroker.Net.TestBench` | Linux Docker Image *(non-prod)* | E2E orchestration REST API + **Streamable HTTP MCP server** (`/mcp`) for automated tests & AI agents. |
 | `src/ServiceBroker.Net.Tests` | MSTest 4.x Host | Unified `Unit`, `Integration` (SQL 2019 & 2022), `E2E` (Docker), and `Performance` test suites. |
@@ -150,17 +152,15 @@ Key environment variables for `ServiceBroker.Net.Service`:
 
 ## Developer Quickstart: Using `ServiceBroker.Net.Client`
 
-> **Package Availability Note:** Publishing `ServiceBroker.Net.Abstractions` and `ServiceBroker.Net.Client` to **NuGet.org** is planned. Until published on NuGet.org, you can either pack local `.nupkg` packages directly from this repository into a local feed or reference the `.csproj` projects directly:
->
-> ```bash
-> # Build local NuGet packages (v2.0.0) into ./artifacts/nupkg
-> dotnet pack src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj -c Release -o artifacts/nupkg
-> dotnet pack src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj -c Release -o artifacts/nupkg
->
-> # Once published to NuGet.org (or your internal feed):
-> dotnet add package ServiceBroker.Net.Abstractions
-> dotnet add package ServiceBroker.Net.Client
-> ```
+Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is automatically installed as a transitive dependency):
+
+```bash
+# For publisher, sender, and consumer applications:
+dotnet add package ServiceBroker.Net.Client
+
+# For shared message contract / DTO-only libraries (zero gRPC/Protobuf dependencies):
+dotnet add package ServiceBroker.Net.Abstractions
+```
 
 ### Step 1: Define Shared Message Contracts (`ServiceBroker.Net.Abstractions`)
 
@@ -390,6 +390,7 @@ dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCat
 ## Documentation
 
 - **[DBA & Operations Runbook](docs/operations-runbook.md)** — Least-privilege SQL setup, Kubernetes probes, WebUI security isolation, OpenTelemetry, and incident procedures.
+- **[NuGet Publishing & Release Pipeline](docs/nuget-publishing-spec.md)** — Automated MinVer tag-based releases (`client/vX.Y.Z`) and NuGet.org Trusted Publishing (OIDC).
 - **[Technical Specification (`SPEC-00`–`SPEC-12`) & ADRs (`ADR-001`–`ADR-013`)](docs/spec/README.md)** — Complete architecture, wire protocol, SQL Service Broker mechanics, and roadmap traceability.
 
 ## License
