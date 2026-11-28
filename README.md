@@ -1,73 +1,397 @@
-# ServiceBroker.NET (v2.0)
+# ServiceBroker.NET
 
-A production-grade `.NET 11` **Client–Server Messaging Broker** built exclusively atop **native Microsoft SQL Server Service Broker** (`QUEUE`, `SERVICE`, `CONTRACT`, `WAITFOR (RECEIVE)`, `BEGIN CONVERSATION TIMER`, and native multicast `SEND`).
+[![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](#prerequisites)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#supported-sql-server-platforms)
 
-## Architecture
+**ServiceBroker.NET** is a `.NET 11` **Client–Server Messaging Broker** built natively on top of **Microsoft SQL Server Service Broker**—bringing MassTransit-inspired developer ergonomics (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `IRequestClient<T>`) without introducing a separate messaging infrastructure stack like RabbitMQ or Kafka, and without polluting microservices with SQL credentials or polling tables.
 
-- **`ServiceBroker.Net.Abstractions`** *(NuGet)* — Shared contracts (`IBus`, `IConsumer<T>`, `ConsumeContext<T>`, `IRequestClient<T>`, `MessageEnvelope`, URN `[MessageType]`, OpenTelemetry diagnostics/metrics, Management DTOs, exceptions). Zero SQL or gRPC dependencies.
-- **`ServiceBroker.Net.Client`** *(NuGet)* — Lightweight HTTP/2 gRPC client SDK with MassTransit-inspired ergonomics, scoped DI (`AsyncServiceScope`), FIFO filters, Tier 1 immediate retries, atomic consume-and-forward (`ACK` piggybacking), delivery lease heartbeats, automatic reconnect, OpenTelemetry tracing, and health checks. **Zero SQL Server credentials or `Microsoft.Data.SqlClient` dependency.**
-- **`ServiceBroker.Net.Service`** *(Non-root Linux Docker container)* — The sole runtime SQL Server Service Broker engine exposing:
-  - **gRPC HTTP/2 Data Plane (`:5001`)**: pooled recycled dialogs (`PartitionKey` `XxHash32` affinity), native multicast Pub/Sub, dedicated-dialog Request/Response, credit-gated `WAITFOR (RECEIVE)`, savepoint failure isolation, native `DialogTimer` delayed redelivery, `PoisonMessageGuard`, and native DLQs.
-  - **HTTP Control Plane (`:5000`, internal network)**: Unauthenticated Pipeline Monitoring & Operations WebUI (`/`), OpenAPI Management REST API (`/api/v1/...`), `/health/live`, and `/health/ready`.
-- **`ServiceBroker.Net.TestBench`** *(Non-production Linux Docker container)* — E2E orchestration REST API (`/api/testbench/...`) and **Streamable HTTP MCP Server** (`/mcp`) for AI agents with `NFR-022` test-database safety guards.
-- **`ServiceBroker.Net.Tests`** — Unified MSTest 4.x suite segmented by `[TestCategory("Unit")]`, `[TestCategory("Integration")]`, `[TestCategory("E2E")]`, and `[TestCategory("Performance")]`.
+---
 
-## Client Quickstart
+## Why ServiceBroker.NET? (Technical Overview)
+
+Most teams already operate hardened, backed-up, highly available **Microsoft SQL Server** instances. SQL Server includes a battle-tested, ACID-transactional queuing engine (**Service Broker**), yet using it directly from microservices is notoriously difficult: dialog lifetimes leak into `sys.conversation_endpoints`, conversation-group locks serialize consumers, 5 consecutive rollbacks disable queues, and giving every microservice direct SQL access creates credential sprawl.
+
+**ServiceBroker.NET solves this with a strict Client–Server architecture:**
+
+```mermaid
+flowchart LR
+    Pub["Publisher / API App<br/>(ServiceBroker.Net.Client)"] -->|"gRPC HTTP/2 :5001<br/>(Zero SQL Credentials)"| Svc
+    Cons["Consumer Worker App<br/>(ServiceBroker.Net.Client)"] <-->|"Bi-di gRPC Stream :5001<br/>(Credits + Explicit ACK/NACK)"| Svc
+
+    subgraph Broker["ServiceBroker.Net.Service (Linux Container)"]
+        Svc["gRPC Data Plane (:5001)<br/>+ SQL Service Broker Engine"]
+        Web["Monitoring WebUI &amp; REST API (:5000)<br/>(/, /api/v1/*, /health/*)"]
+    end
+
+    Svc -->|"Sole SqlClient Owner<br/>Native QUEUE / WAITFOR RECEIVE /<br/>Multicast SEND / DialogTimer"| SQL[("Microsoft SQL Server<br/>2019 / 2022 / 2025 / Azure SQL MI")]
+    Ops["DevOps / Engineers"] -->|"Internal Network HTTP :5000"| Web
+```
+
+### Core Technical Capabilities
+
+- **100% Native SQL Server Service Broker (Zero Polling Tables):** Every queue, dead-letter queue (DLQ), reply queue, and delayed retry wakeup uses native `CREATE QUEUE`, `WAITFOR (RECEIVE)`, multi-handle multicast `SEND ON CONVERSATION (@h1, @h2, ...)`, and `BEGIN CONVERSATION TIMER`. Zero table-polling loops.
+- **Zero SQL Credentials on Clients:** `ServiceBroker.Net.Service` is the **sole** runtime component connecting to SQL Server (`Microsoft.Data.SqlClient`). Application services using `ServiceBroker.Net.Client` communicate exclusively over HTTP/2 gRPC with zero SQL dependencies or firewall routes to port `1433`.
+- **Broker-Held Transactional `RECEIVE` & Atomic Consume-and-Forward:** `ServiceBroker.Net.Service` holds the SQL `RECEIVE` transaction open while streaming a message to a connected client. Downstream `context.SendAsync`, `context.PublishAsync`, and `context.RespondAsync` calls inside `IConsumer<T>` buffer on the client and piggyback on the gRPC `ACK` frame—committing incoming `RECEIVE` + all downstream sends in **one single ACID SQL Server transaction**. If the consumer throws, crashes, or exceeds its delivery lease, buffers discard and SQL rolls back cleanly (`0%` committed message loss).
+- **High-Throughput Concurrency & Strict Partition Ordering:** Pooled recycled dialogs create independent Service Broker conversation groups for parallel consumption, while optional `PartitionKey` hashing (`XxHash32`) pins related messages (e.g., `OrderId`) to strict FIFO ordering even across multiple `Service` and `Client` replicas.
+- **Four-Tier Reliability:**
+  1. **Tier 1 (Client):** In-process immediate retries (`Immediate`, `Interval`, `Intervals`, `Exponential` + jitter, `Handle<T>` / `Ignore<T>`) with `0` SQL rollbacks.
+  2. **Tier 2 (Service):** Durable delayed redelivery via native `BEGIN CONVERSATION TIMER` (survives Client & Service restarts and immediately releases conversation-group locks).
+  3. **Tier 3 (Service):** `PoisonMessageGuard` quarantines crash/lease/doomed-tx loops at attempt `3` (strictly below SQL Server's 5-rollback queue shutdown threshold) and raises Critical `EventId 5001` + `/health/ready = 503` if SQL disables a queue (`9617`).
+  4. **Tier 4 (Service):** Per-endpoint native SQL DLQ (`[sb].[q_{endpoint}_dlq]`) with fault headers, metadata-only inspection, and transactional replay/purge.
+- **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded unauthenticated SPA at `/` (metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`).
+- **Wire-Safe Contracts:** Canonical UTF-8 JSON envelopes using logical URN message types (`urn:message:namespace:type:v1`)—never CLR `AssemblyQualifiedName`.
+
+### Repository Projects
+
+| Project | Deliverable | Purpose |
+| :--- | :--- | :--- |
+| `src/ServiceBroker.Net.Abstractions` | NuGet *(planned)* | Public interfaces, message envelopes, `[MessageType]`, OTel diagnostics, Management DTOs, exceptions. Zero SQL/gRPC dependencies. |
+| `src/ServiceBroker.Net.Client` | NuGet *(planned)* | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
+| `src/ServiceBroker.Net.Service` | Linux Docker Image | Production broker service (gRPC `:5001` + Monitoring WebUI / Management REST / Health `:5000`). Runs non-root. |
+| `src/ServiceBroker.Net.TestBench` | Linux Docker Image *(non-prod)* | E2E orchestration REST API + **Streamable HTTP MCP server** (`/mcp`) for automated tests & AI agents. |
+| `src/ServiceBroker.Net.Tests` | MSTest 4.x Host | Unified `Unit`, `Integration` (SQL 2019 & 2022), `E2E` (Docker), and `Performance` test suites. |
+
+### Supported SQL Server Platforms
+
+- **Supported:** SQL Server 2019, SQL Server 2022, SQL Server 2025 (Windows & Linux), and Azure SQL Managed Instance (`EngineEdition` `2`, `3`, `4`, `8`).
+- **Not Supported:** Azure SQL Database Single DB / Elastic Pool (`EngineEdition = 5` lacks native Service Broker and is rejected at startup).
+
+---
+
+## DevOps Quickstart: Running `ServiceBroker.Net.Service`
+
+### Prerequisites
+
+- Docker (with Docker Compose v2)
+- An existing SQL Server 2019+ / Azure SQL Managed Instance **or** use the optional bundled SQL Server 2022 container for local evaluation.
+
+### Option A: Connect to an External SQL Server (Production Default)
+
+**1. Enable Service Broker once on your target database:**
+
+```sql
+CREATE DATABASE [ServiceBroker];
+GO
+ALTER DATABASE [ServiceBroker] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;
+GO
+```
+
+**2. Build and start `ServiceBroker.Net.Service`:**
+
+```bash
+SERVICEBROKER_SQL_CONNECTION="Server=my-sql-host,1433;Database=ServiceBroker;User Id=sb_runtime;Password=YourStrongPassword!;Encrypt=Mandatory;" \
+  docker compose -f deploy/docker-compose.service.yml up -d --build
+```
+
+*(Prefer `docker run` directly? Build with `docker build -f src/ServiceBroker.Net.Service/Dockerfile -t servicebroker-service:latest .` and pass `-e ConnectionStrings__ServiceBroker="..." -p 5000:5000 -p 5001:5001`.)*
+
+**3. Verify service health and open the Monitoring WebUI:**
+
+```bash
+curl http://localhost:5000/health/live   # 200 OK (process liveness)
+curl http://localhost:5000/health/ready  # 200 OK (SQL, is_broker_enabled, queue status)
+```
+
+Open **`http://localhost:5000/`** in your browser to view the live SVG pipeline topology, queue/DLQ depths, connected gRPC clients, and management tools.
+
+---
+
+### Option B: Local Evaluation with Bundled SQL Server 2022 Container
+
+**1. Start the optional local SQL Server 2022 container:**
+
+```bash
+export MSSQL_SA_PASSWORD="ServiceBroker!Dev2026"
+docker compose -f deploy/docker-compose.service.yml --profile local-sql up -d --wait mssql
+```
+
+**2. Create the database with Service Broker enabled:**
+
+```bash
+docker compose -f deploy/docker-compose.service.yml exec -T mssql \
+  /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C \
+  -Q "IF DB_ID(N'ServiceBroker') IS NULL CREATE DATABASE [ServiceBroker]; ALTER DATABASE [ServiceBroker] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;"
+```
+
+**3. Start `ServiceBroker.Net.Service`:**
+
+```bash
+docker compose -f deploy/docker-compose.service.yml --profile local-sql up -d --build servicebroker-service
+```
+
+Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**.
+
+---
+
+### Essential DevOps Configuration & Security Boundaries
+
+`ServiceBroker.Net.Service` listens on **two independent ports** so Kubernetes `NetworkPolicy` or firewalls can isolate them cleanly:
+
+| Port | Protocol | Purpose | Network Exposure |
+| :---: | :--- | :--- | :--- |
+| **`5000`** | HTTP/1.1 | Monitoring WebUI (`/`), Management REST API (`/api/v1/...`), OpenAPI (`/openapi/v1.json`), `/health/live`, `/health/ready` | **Internal trusted network only** (no built-in auth; place behind VPN/ingress auth if exposed) |
+| **`5001`** | HTTP/2 (gRPC) | Client data plane (`servicebroker.v1.BrokerService`) | Application services / cluster network |
+
+Key environment variables for `ServiceBroker.Net.Service`:
+
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ConnectionStrings__ServiceBroker` | *(required)* | SQL Server connection string (`Max Pool Size` should exceed `MaxTotalSqlReceiveWorkers + 3`, e.g. `128`). |
+| `ServiceBroker__ProvisioningMode` | `AutoCreate` | `AutoCreate` (dev/staging), `ValidateOnly` (recommended for production with zero-DDL SQL login), or `None`. |
+| `ServiceBroker__HttpPort` / `ServiceBroker__GrpcPort` | `5000` / `5001` | Independent HTTP control-plane and gRPC HTTP/2 ports. |
+| `ServiceBroker__ReplyEndpointName` | *(null)* | Static pre-provisioned reply queue slug per replica (e.g., StatefulSet pod name) for zero-DDL Request/Response. |
+| `ServiceBroker__Management__ReadOnlyMode` | `false` | Set `true` to disable DLQ replay/purge & subscription deletion while keeping full live monitoring active. |
+| `ServiceBroker__Management__EnablePayloadInspection` | `false` | Keep `false` in production so raw message payloads stay redacted on WebUI/REST API. |
+
+> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
+
+---
+
+## Developer Quickstart: Using `ServiceBroker.Net.Client`
+
+> **Package Availability Note:** Publishing `ServiceBroker.Net.Abstractions` and `ServiceBroker.Net.Client` to **NuGet.org** is planned. Until published on NuGet.org, you can either pack local `.nupkg` packages directly from this repository into a local feed or reference the `.csproj` projects directly:
+>
+> ```bash
+> # Build local NuGet packages (v2.0.0) into ./artifacts/nupkg
+> dotnet pack src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj -c Release -o artifacts/nupkg
+> dotnet pack src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj -c Release -o artifacts/nupkg
+>
+> # Once published to NuGet.org (or your internal feed):
+> dotnet add package ServiceBroker.Net.Abstractions
+> dotnet add package ServiceBroker.Net.Client
+> ```
+
+### Step 1: Define Shared Message Contracts (`ServiceBroker.Net.Abstractions`)
+
+Put message contracts in a shared contracts assembly referencing **only** `ServiceBroker.Net.Abstractions`. Annotate contracts with a stable URN via `[MessageType]` so services can evolve independently without CLR type coupling:
 
 ```csharp
+using ServiceBroker.Net;
+
+namespace MyCompany.Orders.Contracts;
+
+[MessageType("urn:message:orders:submit-order:v1")]
+public sealed record SubmitOrder(string OrderId, string CustomerId, decimal TotalAmount);
+
+[MessageType("urn:message:orders:order-submitted:v1")]
+public sealed record OrderSubmitted(string OrderId, decimal TotalAmount, DateTimeOffset SubmittedAt);
+
+[MessageType("urn:message:orders:get-order-status:v1")]
+public sealed record GetOrderStatus(string OrderId);
+
+[MessageType("urn:message:orders:order-status-reply:v1")]
+public sealed record OrderStatusReply(string OrderId, string Status);
+```
+
+---
+
+### Step 2: Publisher / Sender Application (ASP.NET Core Web API or Producer Service)
+
+Register the client SDK in `Program.cs`—notice there is **no SQL connection string** anywhere in your app:
+
+```csharp
+using ServiceBroker.Net;
+using ServiceBroker.Net.Client;
+
+var builder = WebApplication.CreateBuilder(args);
+
 builder.Services.AddServiceBrokerClient(cfg =>
 {
     cfg.UseBrokerService(opt =>
     {
-        opt.ServiceAddress = new Uri("http://servicebroker-service:5001");
-        opt.ApplicationName = "orders-worker";
-    });
-
-    cfg.ReceiveEndpoint("orders", ep =>
-    {
-        ep.ConcurrencyLimit = 8;
-        ep.ConfigureConsumer<OrderSubmittedConsumer>();
-        ep.UseImmediateRetry(r => r.Exponential(3, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2)));
-        ep.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(1)));
+        opt.ServiceAddress = new Uri(
+            builder.Configuration["ServiceBroker:GrpcAddress"] ?? "http://localhost:5001");
+        opt.ApplicationName = "checkout-api";
     });
 });
 
 builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
+
+var app = builder.Build();
 ```
 
-## Running Container Stacks
+Inject `IBus` (singleton), `IPublishEndpoint` (scoped), `ISendEndpointProvider` (scoped), or `IRequestClient<TRequest>` (scoped) into your endpoints or services:
 
-### Production / External SQL Server (Default)
-```bash
-SERVICEBROKER_SQL_CONNECTION="Server=my-sql,1433;Database=ServiceBroker;User Id=sb_runtime;Password=...;Encrypt=Mandatory;" \
-  docker compose -f deploy/docker-compose.service.yml up -d
+```csharp
+// 1. Point-to-Point Command (with optional PartitionKey for strict per-order FIFO ordering)
+app.MapPost("/orders", async (SubmitOrder cmd, ISendEndpointProvider endpoints, CancellationToken ct) =>
+{
+    ISendEndpoint ordersQueue = await endpoints.GetSendEndpointAsync("orders", ct);
+    await ordersQueue.SendAsync(
+        cmd,
+        ctx =>
+        {
+            ctx.PartitionKey = cmd.OrderId;          // Guarantees strict FIFO for this OrderId
+            ctx.TimeToLive = TimeSpan.FromMinutes(30);
+        },
+        ct);
+
+    return Results.Accepted($"/orders/{cmd.OrderId}");
+});
+
+// 2. Atomic Multi-Message Batch (all messages commit in ONE SQL Server transaction)
+app.MapPost("/orders/batch", async (IReadOnlyList<SubmitOrder> commands, ISendEndpointProvider endpoints, CancellationToken ct) =>
+{
+    ISendEndpoint ordersQueue = await endpoints.GetSendEndpointAsync("orders", ct);
+    await ordersQueue.SendBatchAsync(commands, ctx => ctx.PartitionKey = ctx.Message.OrderId, ct);
+    return Results.Accepted();
+});
+
+// 3. Pub/Sub Event Broadcast (fans out via native SQL multicast to all subscribed endpoints)
+app.MapPost("/orders/{orderId}/notify", async (string orderId, IPublishEndpoint publisher, CancellationToken ct) =>
+{
+    await publisher.PublishAsync(new OrderSubmitted(orderId, 149.95m, DateTimeOffset.UtcNow), ct);
+    return Results.Ok();
+});
+
+// 4. Synchronous-style Asynchronous Request / Response
+app.MapGet("/orders/{orderId}/status", async (string orderId, IBus bus, CancellationToken ct) =>
+{
+    IRequestClient<GetOrderStatus> client = bus.CreateRequestClient<GetOrderStatus>("orders", TimeSpan.FromSeconds(10));
+    Response<OrderStatusReply> reply = await client.GetResponseAsync<OrderStatusReply>(new GetOrderStatus(orderId), ct);
+    return Results.Ok(reply.Message);
+});
+
+app.Run();
 ```
 
-### Local Development with Optional Bundled SQL Server 2022 + TestBench (REST + MCP)
-```bash
-MSSQL_SA_PASSWORD="YourStrong!Passw0rd" \
-  docker compose -f deploy/docker-compose.service.yml -f deploy/docker-compose.testbench.yml --profile local-sql up -d
+---
+
+### Step 3: Consumer Worker Application
+
+Implement `IConsumer<TMessage>`. Each delivered message executes inside a fresh DI `AsyncServiceScope`:
+
+```csharp
+using ServiceBroker.Net;
+
+public sealed class OrderCommandConsumer(ILogger<OrderCommandConsumer> logger)
+    : IConsumer<SubmitOrder>, IConsumer<GetOrderStatus>
+{
+    public async Task ConsumeAsync(ConsumeContext<SubmitOrder> context, CancellationToken cancellationToken = default)
+    {
+        SubmitOrder order = context.Message;
+        logger.LogInformation("Processing order {OrderId} (CorrelationId={CorrelationId})", order.OrderId, context.CorrelationId);
+
+        // Atomic Consume-and-Forward:
+        // This downstream PublishAsync buffers until ConsumeAsync succeeds and commits
+        // atomically in the EXACT same SQL transaction as the incoming RECEIVE!
+        // If this consumer throws or retries, buffered downstream messages are automatically discarded.
+        await context.PublishAsync(
+            new OrderSubmitted(order.OrderId, order.TotalAmount, DateTimeOffset.UtcNow),
+            cancellationToken);
+    }
+
+    public Task ConsumeAsync(ConsumeContext<GetOrderStatus> context, CancellationToken cancellationToken = default) =>
+        context.RespondAsync(new OrderStatusReply(context.Message.OrderId, "Processing"), cancellationToken);
+}
+
+public sealed class BillingEventConsumer(ILogger<BillingEventConsumer> logger) : IConsumer<OrderSubmitted>
+{
+    public Task ConsumeAsync(ConsumeContext<OrderSubmitted> context, CancellationToken cancellationToken = default)
+    {
+        logger.LogInformation("Billing received OrderSubmitted for {OrderId}", context.Message.OrderId);
+        return Task.CompletedTask;
+    }
+}
 ```
-- Monitoring WebUI: `http://localhost:5000/`
-- Service Management OpenAPI: `http://localhost:5000/openapi/v1.json`
-- Service gRPC HTTP/2: `http://localhost:5001`
-- TestBench REST & Streamable HTTP MCP: `http://localhost:5100/mcp`
 
-## Building & Testing
+Register receive endpoints, concurrency, and retry policies in the worker's `Program.cs`:
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using ServiceBroker.Net.Client;
+
+var builder = Host.CreateApplicationBuilder(args);
+
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri(
+            builder.Configuration["ServiceBroker:GrpcAddress"] ?? "http://localhost:5001");
+        opt.ApplicationName = "orders-worker";
+    });
+
+    // Receive endpoint for commands & requests ("orders" -> SQL queue [sb].[q_orders] + [sb].[q_orders_dlq])
+    cfg.ReceiveEndpoint("orders", ep =>
+    {
+        ep.ConcurrencyLimit = 8;        // Parallel gRPC credits / SQL conversation-group workers
+        ep.ReceiveBatchSize = 1;        // Increase (e.g., 10) for ultra-high throughput fast handlers
+        ep.ConfigureConsumer<OrderCommandConsumer>();
+
+        // Tier 1: Fast in-process retries (0 SQL rollbacks; buffered sends cleared between attempts)
+        ep.UseImmediateRetry(r => r
+            .Exponential(retryLimit: 3, minInterval: TimeSpan.FromMilliseconds(100), maxInterval: TimeSpan.FromSeconds(2))
+            .Ignore<ValidationException>());
+
+        // Tier 2: Durable SQL Server BEGIN CONVERSATION TIMER delayed redelivery (releases queue lock immediately)
+        ep.UseDelayedRedelivery(r => r
+            .Intervals(TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)));
+    });
+
+    // Independent Pub/Sub subscriber endpoint ("billing" automatically subscribes to OrderSubmitted in [sb].[Subscriptions])
+    cfg.ReceiveEndpoint("billing", ep =>
+    {
+        ep.ConcurrencyLimit = 4;
+        ep.ConfigureConsumer<BillingEventConsumer>();
+    });
+});
+
+builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
+
+var host = builder.Build();
+await host.RunAsync();
+```
+
+When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
+
+---
+
+## Optional: TestBench Stack (E2E REST API & MCP Server for AI Agents)
+
+For non-production staging, E2E testing, and AI-assisted debugging, the repository includes **`ServiceBroker.Net.TestBench`**—a separate non-production Linux container exposing both an OpenAPI REST API (`/api/testbench/...`) and a **Streamable HTTP MCP server** (`/mcp`):
 
 ```bash
+MSSQL_SA_PASSWORD="ServiceBroker!Dev2026" \
+  docker compose -f deploy/docker-compose.service.yml -f deploy/docker-compose.testbench.yml --profile local-sql up -d --build
+```
+
+- **TestBench MCP Endpoint (Streamable HTTP):** `http://localhost:5100/mcp`
+- **MCP Tools:** `get_pipeline_overview`, `query_sql_broker_dmvs`, `peek_dlq`, `seed_test_messages`, `configure_test_consumer`, `get_captured_deliveries`, `replay_dlq`, `inject_guarded_fault` *(destructive SQL actions are guarded by `TestBench__AllowedTestDatabasePrefix=sb_test_`)*
+
+> Never deploy `ServiceBroker.Net.TestBench` to production environments.
+
+---
+
+## Building & Running Tests from Source
+
+Requires the **`.NET 11` SDK** (and Docker for Integration / E2E / Performance tests):
+
+```bash
+# Build Release (0 warnings, warnings-as-errors enabled)
 dotnet build ServiceBroker.Net.slnx --configuration Release
+
+# Fast zero-dependency Unit tests (< 15s)
 dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=Unit
+
+# Real SQL Server 2019 & 2022 Integration tests (Testcontainers.MsSql)
 dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=Integration
+
+# Full Containerized Docker E2E tests (Service + TestBench + MSSQL + MCP)
 dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=E2E
+
+# Performance & Soak verification suite (latency, throughput, scale-out, soak)
 dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=Performance
 ```
 
+---
+
 ## Documentation
 
-- [Technical Specification Index](docs/spec/README.md) (`SPEC-00`–`SPEC-12`, `ADR-001`–`ADR-013`)
-- [DBA & Operations Runbook](docs/operations-runbook.md)
+- **[DBA & Operations Runbook](docs/operations-runbook.md)** — Least-privilege SQL setup, Kubernetes probes, WebUI security isolation, OpenTelemetry, and incident procedures.
+- **[Technical Specification (`SPEC-00`–`SPEC-12`) & ADRs (`ADR-001`–`ADR-013`)](docs/spec/README.md)** — Complete architecture, wire protocol, SQL Service Broker mechanics, and roadmap traceability.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
