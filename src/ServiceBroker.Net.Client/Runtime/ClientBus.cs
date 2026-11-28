@@ -58,7 +58,15 @@ internal sealed class ClientBus : IBus
         throw new NotSupportedException("PublishBatchAsync is scheduled for Phase 8.");
 
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(string? destinationEndpoint = null, TimeSpan? timeout = null) where TRequest : class =>
-        throw new NotSupportedException("IRequestClient<TRequest> is scheduled for Phase 7.");
+        new ClientRequestClient<TRequest>(
+            destinationEndpoint,
+            timeout,
+            _scopeFactory,
+            _transport,
+            _config,
+            _registry,
+            _serializer,
+            _timeProvider);
 
     private async Task PublishInternalAsync<TMessage>(
         TMessage message,

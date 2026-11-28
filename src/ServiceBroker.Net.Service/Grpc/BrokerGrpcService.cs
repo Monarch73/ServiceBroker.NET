@@ -12,19 +12,23 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 {
     private readonly BrokerEngine _engine;
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
+    private readonly ReplyEndpointManager _replyManager;
     private readonly IMessageSerializer _serializer;
 
     public BrokerGrpcService(
         BrokerEngine engine,
         EndpointReceiveCoordinator receiveCoordinator,
+        ReplyEndpointManager replyManager,
         IMessageSerializer serializer)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
+        ArgumentNullException.ThrowIfNull(replyManager);
         ArgumentNullException.ThrowIfNull(serializer);
 
         _engine = engine;
         _receiveCoordinator = receiveCoordinator;
+        _replyManager = replyManager;
         _serializer = serializer;
     }
 
@@ -161,8 +165,48 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     public override Task<PublishBatchResponse> PublishBatch(PublishBatchRequest request, ServerCallContext context) =>
         throw new RpcException(new Status(StatusCode.Unimplemented, "PublishBatch is scheduled for Phase 8."));
 
-    public override Task<BrokerResponseMessage> Request(BrokerRequestMessage request, ServerCallContext context) =>
-        throw new RpcException(new Status(StatusCode.Unimplemented, "Request/Response is scheduled for Phase 7."));
+    public override async Task<BrokerResponseMessage> Request(BrokerRequestMessage request, ServerCallContext context)
+    {
+        if (request.EnvelopeJsonUtf8.IsEmpty)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "BrokerRequestMessage.EnvelopeJsonUtf8 is required."));
+        }
+
+        TimeSpan timeout = request.TimeoutMs > 0
+            ? TimeSpan.FromMilliseconds(request.TimeoutMs)
+            : TimeSpan.FromSeconds(30);
+
+        try
+        {
+            BrokerRequestResult result = await _replyManager.SendRequestAsync(
+                string.IsNullOrWhiteSpace(request.DestinationEndpoint) ? null : request.DestinationEndpoint,
+                request.EnvelopeJsonUtf8.Memory,
+                timeout,
+                context.CancellationToken).ConfigureAwait(false);
+
+            return new BrokerResponseMessage
+            {
+                IsFault = result.IsFault,
+                EnvelopeJsonUtf8 = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(result.EnvelopeJsonUtf8),
+            };
+        }
+        catch (RequestTimeoutException ex)
+        {
+            throw new RpcException(new Status(StatusCode.DeadlineExceeded, ex.Message));
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageTooLargeException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (MessageSerializationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+    }
 
     public override Task ConsumeStream(
         IAsyncStreamReader<ConsumeClientFrame> requestStream,

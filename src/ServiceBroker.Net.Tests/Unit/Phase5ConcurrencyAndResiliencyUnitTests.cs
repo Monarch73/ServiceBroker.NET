@@ -288,6 +288,14 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
 
         public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.FromResult(0);
 
+        public Task<BrokerRequestTransportResponse> RequestAsync(
+            string? destinationEndpoint,
+            Guid requestMessageId,
+            ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
+            TimeSpan timeout,
+            CancellationToken cancellationToken) =>
+            throw new NotImplementedException();
+
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             var stream = new FakeConsumeStream();

@@ -93,6 +93,7 @@ internal sealed partial class MessageDispatcher
 
         var bufferedSends = new List<OutgoingTransportMessage>();
         var bufferedPublishes = new List<OutgoingTransportMessage>();
+        var responseSlot = new BufferedResponseSlot();
         List<Type> combinedFilters = [.. _config.GlobalConsumeFilterTypes, .. endpoint.EndpointConsumeFilterTypes];
 
         await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
@@ -111,6 +112,8 @@ internal sealed partial class MessageDispatcher
                         combinedFilters,
                         bufferedSends,
                         bufferedPublishes,
+                        responseSlot,
+                        delivery.ExpectsResponse,
                         cancellationToken,
                     ])!;
 
@@ -121,19 +124,34 @@ internal sealed partial class MessageDispatcher
                 delivery.DeliveryId,
                 IsAck: true,
                 DownstreamSends: bufferedSends,
-                DownstreamPublishes: bufferedPublishes);
+                DownstreamPublishes: bufferedPublishes,
+                ResponseEnvelopeBytes: responseSlot.EnvelopeBytes);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Discard buffered sends/publishes and propagate cancellation so Service rolls back cleanly
+            // Discard buffered sends/publishes/response and propagate cancellation so Service rolls back cleanly
             bufferedSends.Clear();
             bufferedPublishes.Clear();
+            responseSlot.Clear();
             throw;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             bufferedSends.Clear();
             bufferedPublishes.Clear();
+            responseSlot.Clear();
+
+            if (delivery.ExpectsResponse)
+            {
+                return new DeliverySettlementRequest(
+                    delivery.DeliveryId,
+                    IsAck: false,
+                    NackAction: ClientNackAction.RequestFault,
+                    ExceptionType: ex.GetType().FullName,
+                    FaultMessage: TruncateMessage(ex.Message),
+                    StackTrace: _config.Options.IncludeExceptionDetailsInFaults ? ex.StackTrace : null);
+            }
+
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: false,
@@ -153,6 +171,8 @@ internal sealed partial class MessageDispatcher
         IReadOnlyList<Type> filterTypes,
         List<OutgoingTransportMessage> bufferedSends,
         List<OutgoingTransportMessage> bufferedPublishes,
+        BufferedResponseSlot responseSlot,
+        bool expectsResponse,
         CancellationToken cancellationToken)
         where TMessage : class
     {
@@ -179,6 +199,8 @@ internal sealed partial class MessageDispatcher
             _timeProvider,
             bufferedSends,
             bufferedPublishes,
+            responseSlot,
+            expectsResponse,
             cancellationToken);
 
         ConsumeContextAccessor accessor = scopedProvider.GetRequiredService<ConsumeContextAccessor>();

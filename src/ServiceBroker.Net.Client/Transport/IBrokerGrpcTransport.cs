@@ -24,15 +24,21 @@ internal sealed record ReceivedClientDelivery(
     bool ExpectsResponse);
 
 /// <summary>
-/// Client-side NACK action mapped to <c>servicebroker.v1.NackAction</c> on the wire.
+/// Client-side NACK action mapped 1-to-1 to <c>servicebroker.v1.NackAction</c> on the wire.
 /// </summary>
 internal enum ClientNackAction
 {
     Unspecified = 0,
-    RollbackRedeliver = 1,
+    DelayedRedelivery = 1,
     DeadLetter = 2,
-    Discard = 3,
+    RequestFault = 3,
+    Discard = 4,
 }
+
+/// <summary>
+/// Raw response returned from a gRPC <c>BrokerService.Request</c> invocation.
+/// </summary>
+internal sealed record BrokerRequestTransportResponse(bool IsFault, ReadOnlyMemory<byte> EnvelopeJsonUtf8);
 
 /// <summary>
 /// Client settlement instruction returned to <c>ServiceBroker.Net.Service</c> for a streamed delivery.
@@ -48,7 +54,8 @@ internal sealed record DeliverySettlementRequest(
     string? ExceptionType = null,
     string? FaultMessage = null,
     string? StackTrace = null,
-    int RetryAttempts = 0);
+    int RetryAttempts = 0,
+    string? FaultErrorCode = null);
 
 /// <summary>
 /// Active bidirectional consume stream abstraction enabling deterministic unit tests without network sockets.
@@ -71,6 +78,12 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
     Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
     Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
     Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
+    Task<BrokerRequestTransportResponse> RequestAsync(
+        string? destinationEndpoint,
+        Guid requestMessageId,
+        ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
+        TimeSpan timeout,
+        CancellationToken cancellationToken);
     Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
 }
 
@@ -166,6 +179,45 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         catch (RpcException ex)
         {
             throw TranslateRpcException(ex, "Failed to publish event to ServiceBroker.Net.Service.");
+        }
+    }
+
+    public async Task<BrokerRequestTransportResponse> RequestAsync(
+        string? destinationEndpoint,
+        Guid requestMessageId,
+        ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var request = new BrokerRequestMessage
+        {
+            DestinationEndpoint = destinationEndpoint ?? string.Empty,
+            EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(requestEnvelopeJsonUtf8),
+            TimeoutMs = Math.Max(1, (int)Math.Ceiling(timeout.TotalMilliseconds)),
+        };
+
+        // Give gRPC slightly more deadline headroom than SQL/Service timeout so Service's exact DeadlineExceeded surfaces cleanly
+        DateTime grpcDeadline = DateTime.UtcNow.Add(timeout).AddSeconds(5);
+
+        try
+        {
+            BrokerResponseMessage response = await _client
+                .RequestAsync(request, deadline: grpcDeadline, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            return new BrokerRequestTransportResponse(response.IsFault, response.EnvelopeJsonUtf8.Memory);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RequestTimeoutException(requestMessageId, timeout);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, $"Request '{requestMessageId}' to '{destinationEndpoint ?? "(auto)"}' failed.");
         }
     }
 
@@ -299,13 +351,21 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
                     Nack = new DeliveryNack
                     {
                         DeliveryId = settlement.DeliveryId,
-                        Action = (NackAction)(int)settlement.NackAction,
+                        Action = settlement.NackAction switch
+                        {
+                            ClientNackAction.DelayedRedelivery => NackAction.DelayedRedelivery,
+                            ClientNackAction.DeadLetter => NackAction.DeadLetter,
+                            ClientNackAction.RequestFault => NackAction.RequestFault,
+                            ClientNackAction.Discard => NackAction.Discard,
+                            _ => NackAction.Unspecified,
+                        },
                         DeadLetterReason = (int)(settlement.DeadLetterReason ?? 0),
                         ExceptionType = settlement.ExceptionType ?? string.Empty,
                         FaultMessage = settlement.FaultMessage ?? string.Empty,
                         StackTrace = settlement.StackTrace ?? string.Empty,
                         RetryAttempts = settlement.RetryAttempts,
                         ClientHostName = Environment.MachineName,
+                        FaultErrorCode = settlement.FaultErrorCode ?? string.Empty,
                     },
                 };
             }

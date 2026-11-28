@@ -387,6 +387,14 @@ public sealed class ClientPipelineAndDiTests
             return Task.FromResult(1);
         }
 
+        public Task<BrokerRequestTransportResponse> RequestAsync(
+            string? destinationEndpoint,
+            Guid requestMessageId,
+            ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
+            TimeSpan timeout,
+            CancellationToken cancellationToken) =>
+            throw new NotImplementedException();
+
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 

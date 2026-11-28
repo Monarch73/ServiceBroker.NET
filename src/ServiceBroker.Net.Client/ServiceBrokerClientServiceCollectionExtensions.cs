@@ -84,6 +84,7 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.AddSingleton<IBus, ClientBus>();
         services.AddScoped<ISendEndpointProvider, ScopedSendEndpointProvider>();
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();
+        services.AddScoped(typeof(IRequestClient<>), typeof(ScopedRequestClient<>));
         services.AddSingleton<MessageDispatcher>();
         services.AddHostedService<ServiceBrokerClientHostedService>();
 

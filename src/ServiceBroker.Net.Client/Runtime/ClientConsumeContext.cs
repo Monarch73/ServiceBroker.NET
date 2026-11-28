@@ -89,8 +89,28 @@ internal static class FilterPipelineExecutor
 }
 
 /// <summary>
-/// Concrete <see cref="ConsumeContext{TMessage}"/> buffering downstream sends/publishes for atomic <c>DeliveryAck</c> commit
-/// and automatically propagating <c>CorrelationId</c> and <c>CausationId</c> (<c>FR-014</c>, <c>FR-047</c>).
+/// Holds a single buffered Request/Response reply envelope for atomic transmission inside <c>DeliveryAck</c>.
+/// </summary>
+internal sealed class BufferedResponseSlot
+{
+    public ReadOnlyMemory<byte>? EnvelopeBytes { get; private set; }
+
+    public void Set(ReadOnlyMemory<byte> bytes)
+    {
+        if (EnvelopeBytes.HasValue)
+        {
+            throw new InvalidOperationException("RespondAsync has already been called for this request delivery.");
+        }
+
+        EnvelopeBytes = bytes;
+    }
+
+    public void Clear() => EnvelopeBytes = null;
+}
+
+/// <summary>
+/// Concrete <see cref="ConsumeContext{TMessage}"/> buffering downstream sends/publishes/responses for atomic <c>DeliveryAck</c> commit
+/// and automatically propagating <c>CorrelationId</c> and <c>CausationId</c> (<c>FR-014</c>, <c>FR-030</c>, <c>FR-047</c>).
 /// </summary>
 internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     where TMessage : class
@@ -103,6 +123,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     private readonly TimeProvider _timeProvider;
     private readonly List<OutgoingTransportMessage> _bufferedSends;
     private readonly List<OutgoingTransportMessage> _bufferedPublishes;
+    private readonly BufferedResponseSlot _responseSlot;
+    private readonly bool _expectsResponse;
 
     public ClientConsumeContext(
         TMessage message,
@@ -115,6 +137,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         TimeProvider timeProvider,
         List<OutgoingTransportMessage> bufferedSends,
         List<OutgoingTransportMessage> bufferedPublishes,
+        BufferedResponseSlot responseSlot,
+        bool expectsResponse,
         CancellationToken cancellationToken)
     {
         Message = message;
@@ -127,6 +151,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         _timeProvider = timeProvider;
         _bufferedSends = bufferedSends;
         _bufferedPublishes = bufferedPublishes;
+        _responseSlot = responseSlot;
+        _expectsResponse = expectsResponse;
         CancellationToken = cancellationToken;
     }
 
@@ -216,10 +242,62 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     }
 
     public Task RespondAsync<TResponse>(TResponse response, CancellationToken cancellationToken = default) where TResponse : class =>
-        throw new NotSupportedException("RespondAsync is scheduled for Phase 7 (Request/Response).");
+        RespondInternalAsync(response, configure: null, cancellationToken);
 
-    public Task RespondAsync<TResponse>(TResponse response, Action<SendContext<TResponse>> configure, CancellationToken cancellationToken = default) where TResponse : class =>
-        throw new NotSupportedException("RespondAsync is scheduled for Phase 7 (Request/Response).");
+    public Task RespondAsync<TResponse>(TResponse response, Action<SendContext<TResponse>> configure, CancellationToken cancellationToken = default) where TResponse : class
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        return RespondInternalAsync(response, configure, cancellationToken);
+    }
+
+    private async Task RespondInternalAsync<TResponse>(
+        TResponse response,
+        Action<SendContext<TResponse>>? configure,
+        CancellationToken cancellationToken) where TResponse : class
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        if (!_expectsResponse)
+        {
+            throw new InvalidOperationException(
+                $"Cannot call RespondAsync for message '{MessageId}': the incoming message is not a Request/Response message expecting a reply.");
+        }
+
+        if (_responseSlot.EnvelopeBytes.HasValue)
+        {
+            throw new InvalidOperationException("RespondAsync has already been called for this request delivery.");
+        }
+
+        var sendContext = new SendContext<TResponse>(response)
+        {
+            CorrelationId = CorrelationId ?? MessageId,
+            CausationId = MessageId,
+            ConversationId = ConversationId,
+        };
+        sendContext.Headers[ServiceBrokerHeaders.MessageKind] = "response";
+        configure?.Invoke(sendContext);
+
+        await FilterPipelineExecutor.ExecuteSendFiltersAsync(
+            _scopedProvider,
+            _config.GlobalSendFilterTypes,
+            sendContext,
+            (ctx, _) =>
+            {
+                MessageEnvelope responseEnvelope = EnvelopeFactory.Create(
+                    response,
+                    _registry,
+                    _serializer,
+                    _config.Options.ApplicationName,
+                    destinationService: ResponseService,
+                    ctx,
+                    _timeProvider);
+
+                ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(responseEnvelope);
+                _responseSlot.Set(bytes);
+                return Task.CompletedTask;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
 
     private sealed class BufferedSendEndpoint(
         string endpointName,

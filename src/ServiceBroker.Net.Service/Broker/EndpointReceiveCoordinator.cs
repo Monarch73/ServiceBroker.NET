@@ -4,6 +4,7 @@ using Grpc.Core;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
@@ -18,6 +19,7 @@ namespace ServiceBroker.Net.Service.Broker;
 public sealed partial class EndpointReceiveCoordinator : IDisposable
 {
     private readonly BrokerEngine _engine;
+    private readonly IMessageSerializer _serializer;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly TimeProvider _timeProvider;
@@ -30,17 +32,20 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     /// </summary>
     public EndpointReceiveCoordinator(
         BrokerEngine engine,
+        IMessageSerializer serializer,
         ServiceBrokerSystemMessageHandler systemHandler,
         IHostApplicationLifetime hostLifetime,
         ILogger<EndpointReceiveCoordinator> logger,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(hostLifetime);
         ArgumentNullException.ThrowIfNull(logger);
 
         _engine = engine;
+        _serializer = serializer;
         _systemHandler = systemHandler;
         _hostLifetime = hostLifetime;
         _logger = logger;
@@ -378,6 +383,12 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         var delivery = new PendingDelivery(initialLeaseExpiry, maxLeaseExpiry);
                         pending[deliveryId] = delivery;
 
+                        MessageEnvelope? parsedEnvelope = TryPeekEnvelope(message.MessageBody);
+                        bool expectsResponse = parsedEnvelope is not null
+                            && (!string.IsNullOrWhiteSpace(parsedEnvelope.ResponseService)
+                                || (parsedEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
+                                    && string.Equals(kind, "request", StringComparison.OrdinalIgnoreCase)));
+
                         try
                         {
                             var frame = new ConsumeServerFrame
@@ -393,7 +404,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     ContractName = message.ContractName,
                                     RedeliveryAttempt = 0,
                                     LeaseExpiresUnixMs = initialLeaseExpiry.ToUnixTimeMilliseconds(),
-                                    ExpectsResponse = false,
+                                    ExpectsResponse = expectsResponse,
                                 },
                             };
 
@@ -433,12 +444,80 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         partitionKey,
                                         abortToken).ConfigureAwait(false);
                                 }
+
+                                // Atomic Request/Response reply + graceful END CONVERSATION (ADR-009, FR-030)
+                                if (settlement.Ack.ResponseEnvelopeJsonUtf8.Length > 0)
+                                {
+                                    try
+                                    {
+                                        await _engine.Transport.SendAsync(
+                                            connection,
+                                            transaction,
+                                            message.ConversationHandle,
+                                            _engine.CurrentModel.EnvelopeMessageTypeUri,
+                                            settlement.Ack.ResponseEnvelopeJsonUtf8.Memory,
+                                            abortToken).ConfigureAwait(false);
+                                    }
+                                    catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+                                    {
+                                        // Caller timed out or cancelled and already closed its side (DI); still close responder side cleanly below.
+                                    }
+
+                                    try
+                                    {
+                                        await _engine.Transport.EndConversationAsync(
+                                            connection,
+                                            transaction,
+                                            message.ConversationHandle,
+                                            cancellationToken: abortToken).ConfigureAwait(false);
+                                    }
+                                    catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+                                    {
+                                        // Already closed.
+                                    }
+                                }
                             }
                             else if (settlement.Kind == SettlementKind.Nack && settlement.Nack is not null)
                             {
                                 if (settlement.Nack.Action == NackAction.Discard)
                                 {
                                     // Cleanly consume and discard (e.g., UnhandledMessagePolicy.Discard)
+                                }
+                                else if (settlement.Nack.Action == NackAction.RequestFault && expectsResponse)
+                                {
+                                    // Fast remote Request/Response fault propagation + clean dialog close (FR-031, ADR-009)
+                                    ReadOnlyMemory<byte> faultBytes = BuildRequestFaultEnvelopeBytes(
+                                        parsedEnvelope,
+                                        endpoint.ServiceUri,
+                                        settlement.Nack);
+
+                                    try
+                                    {
+                                        await _engine.Transport.SendAsync(
+                                            connection,
+                                            transaction,
+                                            message.ConversationHandle,
+                                            _engine.CurrentModel.EnvelopeMessageTypeUri,
+                                            faultBytes,
+                                            abortToken).ConfigureAwait(false);
+                                    }
+                                    catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+                                    {
+                                        // Caller timed out and already closed its side (DI); still close responder side cleanly below.
+                                    }
+
+                                    try
+                                    {
+                                        await _engine.Transport.EndConversationAsync(
+                                            connection,
+                                            transaction,
+                                            message.ConversationHandle,
+                                            cancellationToken: abortToken).ConfigureAwait(false);
+                                    }
+                                    catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+                                    {
+                                        // Already closed.
+                                    }
                                 }
                                 else
                                 {
@@ -531,6 +610,62 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 _globalWorkerSlots.Release();
             }
         }
+    }
+
+    private MessageEnvelope? TryPeekEnvelope(ReadOnlyMemory<byte> messageBody)
+    {
+        try
+        {
+            return _serializer.DeserializeEnvelope(messageBody);
+        }
+        catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
+        {
+            return null;
+        }
+    }
+
+    private ReadOnlyMemory<byte> BuildRequestFaultEnvelopeBytes(
+        MessageEnvelope? requestEnvelope,
+        string responderServiceUri,
+        DeliveryNack nack)
+    {
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        Guid requestMessageId = requestEnvelope?.MessageId ?? Guid.Empty;
+        string exceptionType = string.IsNullOrWhiteSpace(nack.ExceptionType)
+            ? typeof(InvalidOperationException).FullName!
+            : nack.ExceptionType;
+        string faultMessage = string.IsNullOrWhiteSpace(nack.FaultMessage)
+            ? "The remote consumer failed to process the request."
+            : nack.FaultMessage;
+        string? errorCode = string.IsNullOrWhiteSpace(nack.FaultErrorCode) ? null : nack.FaultErrorCode;
+
+        var faultPayload = new RequestFaultPayload(requestMessageId, now, exceptionType, faultMessage, errorCode);
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [ServiceBrokerHeaders.MessageKind] = "fault",
+            [ServiceBrokerHeaders.FaultExceptionType] = exceptionType,
+            [ServiceBrokerHeaders.FaultMessage] = faultMessage,
+        };
+
+        var faultEnvelope = new MessageEnvelope
+        {
+            EnvelopeVersion = "1.0",
+            MessageId = Guid.CreateVersion7(),
+            MessageType = ReplyEndpointManager.RequestFaultMessageTypeUrn,
+            MessageTypes = [ReplyEndpointManager.RequestFaultMessageTypeUrn],
+            SchemaVersion = 1,
+            CorrelationId = requestEnvelope?.CorrelationId ?? requestMessageId,
+            CausationId = requestMessageId,
+            ConversationId = requestEnvelope?.ConversationId,
+            SentAt = now,
+            SourceService = responderServiceUri,
+            DestinationService = requestEnvelope?.ResponseService,
+            ContentType = _serializer.ContentType,
+            Headers = headers,
+            Payload = _serializer.SerializePayload(faultPayload, typeof(RequestFaultPayload)),
+        };
+
+        return _serializer.SerializeEnvelope(faultEnvelope);
     }
 
     private static async Task WriteFrameAsync(

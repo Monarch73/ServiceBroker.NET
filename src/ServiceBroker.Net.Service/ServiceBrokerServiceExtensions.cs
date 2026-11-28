@@ -73,7 +73,9 @@ public static class ServiceBrokerServiceExtensions
             sp.GetService<ILogger<MulticastPublishEndpoint>>()));
         services.AddSingleton<BrokerEngine>();
         services.AddSingleton<EndpointReceiveCoordinator>();
+        services.AddSingleton<ReplyEndpointManager>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
+        services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());
 
         return services;
     }
