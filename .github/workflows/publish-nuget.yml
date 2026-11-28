@@ -201,7 +201,7 @@ jobs:
                   opt.ApplicationName = "nuget-smoke-test";
               });
           });
-          using var sp = services.BuildServiceProvider();
+          await using var sp = services.BuildServiceProvider();
           _ = sp.GetRequiredService<IBus>();
           Console.WriteLine("Smoke test compile & DI wiring OK.");
           EOF
