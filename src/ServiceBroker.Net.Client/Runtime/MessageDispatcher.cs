@@ -80,6 +80,38 @@ internal sealed partial class MessageDispatcher
             delivery.BrokerInfo,
             delivery.EnvelopeJsonUtf8.Length);
 
+        // Enforce per-message TTL expiration before invoking any consumer (FR-044)
+        if (envelope.ExpiresAt is { } expiresAt && expiresAt <= _timeProvider.GetUtcNow())
+        {
+            if (endpoint.ExpiredMessagePolicy == ExpiredMessagePolicy.MoveToDeadLetter)
+            {
+                consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, DeadLetterReason.MessageExpired.ToString());
+                ServiceBrokerMetrics.RecordMessageConsumed(
+                    endpoint.EndpointName,
+                    "expired_dead_letter",
+                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+                return new DeliverySettlementRequest(
+                    delivery.DeliveryId,
+                    IsAck: false,
+                    NackAction: ClientNackAction.DeadLetter,
+                    DeadLetterReason: DeadLetterReason.MessageExpired,
+                    ExceptionType: typeof(TimeoutException).FullName,
+                    FaultMessage: $"Message '{envelope.MessageId}' expired at {expiresAt:O} UTC prior to consumption.");
+            }
+
+            LogExpiredMessageDiscarded(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType, expiresAt);
+            ServiceBrokerMetrics.RecordMessageConsumed(
+                endpoint.EndpointName,
+                "expired_discard",
+                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+            return new DeliverySettlementRequest(
+                delivery.DeliveryId,
+                IsAck: false,
+                NackAction: ClientNackAction.Discard);
+        }
+
         // Resolve matching bindings across envelope.MessageTypes
         List<ConsumerMessageBinding> matchedBindings = endpoint.ConsumerBindings
             .Where(b => envelope.MessageTypes.Contains(b.MessageTypeUrn, StringComparer.Ordinal)
@@ -367,4 +399,11 @@ internal sealed partial class MessageDispatcher
         Level = LogLevel.Warning,
         Message = "No consumer registered on endpoint '{EndpointName}' for message {MessageId} of type '{MessageType}'; discarding per UnhandledMessagePolicy.")]
     private static partial void LogUnhandledMessage(ILogger logger, string endpointName, Guid messageId, string messageType);
+
+    [LoggerMessage(
+        EventId = 2011,
+        EventName = "MessageExpiredDiscarded",
+        Level = LogLevel.Warning,
+        Message = "Message {MessageId} of type '{MessageType}' on endpoint '{EndpointName}' expired at {ExpiresAtUtc:O} and was discarded per ExpiredMessagePolicy.")]
+    private static partial void LogExpiredMessageDiscarded(ILogger logger, string endpointName, Guid messageId, string messageType, DateTimeOffset expiresAtUtc);
 }

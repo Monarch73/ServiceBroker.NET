@@ -2,10 +2,15 @@
 
   <PropertyGroup>
     <PackageId>ServiceBroker.Net.Client</PackageId>
-    <Description>gRPC client SDK for publishing, sending, requesting, and consuming messages via ServiceBroker.Net.Service.</Description>
+    <Description>Zero-SQL gRPC client SDK for publishing, sending, requesting, and consuming durable messages via ServiceBroker.Net.Service.</Description>
     <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\ServiceBroker.Net.Abstractions\ServiceBroker.Net.Abstractions.csproj" />

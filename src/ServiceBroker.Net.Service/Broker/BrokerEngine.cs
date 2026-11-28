@@ -239,7 +239,7 @@ public sealed partial class BrokerEngine : IDisposable
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
         TopologyModel model = _currentModel;
-        int slotIndex = _dialogPool.SelectSlot(partitionKey);
+        int slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
         DialogPoolManager.CachedDialogSlot slot = await _dialogPool
             .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken)
             .ConfigureAwait(false);

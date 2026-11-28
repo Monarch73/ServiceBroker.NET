@@ -78,6 +78,13 @@ public sealed class SqlServerTransportOptions
     public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
 
     /// <summary>
+    /// Gets optional per-destination routing and dialog security overrides keyed by logical endpoint name
+    /// (or target Service Broker URI) (<c>FR-044</c>, <c>SPEC-06</c> Section 4.1).
+    /// </summary>
+    public IDictionary<string, EndpointRoutingOptions> EndpointRoutes { get; } =
+        new Dictionary<string, EndpointRoutingOptions>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Converts these transport options into a <see cref="TopologyOptions"/> instance.
     /// </summary>
     /// <param name="additionalEndpoints">Optional dynamically registered endpoint definitions to include.</param>

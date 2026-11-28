@@ -2,9 +2,14 @@
 
   <PropertyGroup>
     <PackageId>ServiceBroker.Net.Abstractions</PackageId>
-    <Description>Shared public messaging contracts, envelope types, attributes, and exceptions for ServiceBroker.NET.</Description>
+    <Description>Shared public messaging contracts, envelope types, attributes, OpenTelemetry diagnostics, management DTOs, and exceptions for ServiceBroker.NET.</Description>
     <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
 </Project>

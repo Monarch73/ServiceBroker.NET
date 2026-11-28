@@ -99,8 +99,6 @@ public sealed partial class MulticastPublishEndpoint
             return 0;
         }
 
-        // Consistent slot selection across each subscriber's 1-to-1 dialog pool (preserves PartitionKey FIFO per subscriber)
-        int slotIndex = _dialogPool.SelectSlot(partitionKey);
         int chunkSize = Math.Clamp(_options.MaxMulticastBatchSize, 1, 256);
 
         for (int offset = 0; offset < subscribers.Count; offset += chunkSize)
@@ -112,6 +110,7 @@ public sealed partial class MulticastPublishEndpoint
             for (int i = 0; i < count; i++)
             {
                 string targetServiceUri = subscribers[offset + i];
+                int slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
                 DialogPoolManager.CachedDialogSlot slot = await _dialogPool
                     .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken)
                     .ConfigureAwait(false);

@@ -74,12 +74,13 @@ public sealed partial class DialogPoolManager : IDisposable
     }
 
     /// <summary>
-    /// Selects a slot index in <c>[0, DialogPoolSize - 1]</c> using deterministic <c>XxHash32</c> when
+    /// Selects a slot index in <c>[0, effectivePoolSize - 1]</c> using deterministic <c>XxHash32</c> when
     /// <paramref name="partitionKey"/> is supplied, or lock-free round-robin when unordered.
+    /// Honors <see cref="EndpointRoutingOptions.DialogPoolSizeOverride"/> when configured for <paramref name="targetServiceOrEndpoint"/> (<c>FR-044</c>).
     /// </summary>
-    public int SelectSlot(string? partitionKey)
+    public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null)
     {
-        int poolSize = _options.DialogPoolSize;
+        int poolSize = ResolveEffectivePoolSize(targetServiceOrEndpoint);
         if (!string.IsNullOrEmpty(partitionKey))
         {
             return PartitionKeyHasher.ComputeSlot(partitionKey, poolSize);
@@ -87,6 +88,42 @@ public sealed partial class DialogPoolManager : IDisposable
 
         ulong next = unchecked((ulong)Interlocked.Increment(ref _roundRobinCounter));
         return (int)(next % (ulong)poolSize);
+    }
+
+    /// <summary>
+    /// Resolves any configured <see cref="EndpointRoutingOptions"/> matching a logical endpoint name or full Service Broker URI.
+    /// </summary>
+    public EndpointRoutingOptions? ResolveRoutingOptions(string? targetServiceOrEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(targetServiceOrEndpoint) || _options.EndpointRoutes.Count == 0)
+        {
+            return null;
+        }
+
+        if (_options.EndpointRoutes.TryGetValue(targetServiceOrEndpoint, out EndpointRoutingOptions? exact))
+        {
+            return exact;
+        }
+
+        // Extract trailing endpoint slug from "//prefix/services/{endpoint}"
+        int servicesMarker = targetServiceOrEndpoint.LastIndexOf("/services/", StringComparison.OrdinalIgnoreCase);
+        if (servicesMarker >= 0)
+        {
+            string slug = targetServiceOrEndpoint[(servicesMarker + "/services/".Length)..];
+            if (_options.EndpointRoutes.TryGetValue(slug, out EndpointRoutingOptions? bySlug))
+            {
+                return bySlug;
+            }
+        }
+
+        return null;
+    }
+
+    private int ResolveEffectivePoolSize(string? targetServiceOrEndpoint)
+    {
+        EndpointRoutingOptions? route = ResolveRoutingOptions(targetServiceOrEndpoint);
+        int raw = route?.DialogPoolSizeOverride ?? _options.DialogPoolSize;
+        return Math.Clamp(raw, 1, 256);
     }
 
     /// <summary>
@@ -268,13 +305,17 @@ public sealed partial class DialogPoolManager : IDisposable
             return adopted;
         }
 
-        // Create a brand-new independent dialog (no RELATED_CONVERSATION_GROUP => distinct conversation_group_id, ADR-004)
+        // Create a brand-new independent dialog honoring any per-destination FR-044 routing/encryption options
+        EndpointRoutingOptions? route = ResolveRoutingOptions(key.TargetService);
         Guid newHandle = await _transport.BeginDialogAsync(
             conn,
             tx,
             key.InitiatorService,
             key.TargetService,
             model.MessagingContractUri,
+            enableEncryption: route?.EnableDialogEncryption ?? false,
+            brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
+            relatedConversationGroupId: route?.RelatedConversationGroupId,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         DateTimeOffset expiresAt = now.Add(_options.MaxDialogAge);

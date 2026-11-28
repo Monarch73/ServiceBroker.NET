@@ -182,13 +182,17 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
             .ConfigureAwait(false))
         {
+            Configuration.EndpointRoutingOptions? route = _engine.DialogPool.ResolveRoutingOptions(targetServiceUri);
             conversationHandle = await _engine.Transport.BeginDialogAsync(
                 conn,
                 tx,
                 _replyServiceUri!,
                 targetServiceUri,
                 model.MessagingContractUri,
+                enableEncryption: route?.EnableDialogEncryption ?? false,
                 lifetimeSeconds: lifetimeSeconds,
+                brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
+                relatedConversationGroupId: route?.RelatedConversationGroupId,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Register awaiter BEFORE committing SQL transaction so fast responders cannot race
