@@ -282,10 +282,11 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           VER="${{ needs.build-and-verify.outputs.version }}"
           TAG="${GITHUB_REF_NAME}"
-          FLAGS=(--title "Client SDK v${VER}" --generate-notes)
+          FLAGS=(--repo "${{ github.repository }}" --title "Client SDK v${VER}" --generate-notes)
           if [[ "${{ needs.build-and-verify.outputs.is_prerelease }}" == "true" ]]; then
             FLAGS+=(--prerelease)
           fi
