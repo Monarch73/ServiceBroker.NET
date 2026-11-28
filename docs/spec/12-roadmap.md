@@ -332,7 +332,7 @@ The following open decisions are tracked prior to the phase where each applies. 
 | `OQ-01` | Open-source license | `SPEC-00` | MIT vs. Apache-2.0 | **Resolved (Phase 1): MIT** (`LICENSE` added) | Closed |
 | `OQ-02` | NuGet package ID casing | `SPEC-00` | `ServiceBroker.Net.Client` / `.Abstractions` vs. `.NET.*` | **Resolved (Phase 1): `ServiceBroker.Net.Client` & `ServiceBroker.Net.Abstractions`** | Closed |
 | `OQ-03` | `Service` reply queue provisioning in least-privilege mode | `SPEC-04`, `SPEC-10`, `ADR-009` | Dynamic per-replica queue vs. static pre-provisioned `ReplyEndpointName` | **Resolved (Phase 7): Dual-mode supported** (dynamic per-replica queue in `AutoCreate`, pre-provisioned static `ReplyEndpointName` with zero DDL in `ValidateOnly`/`None`) | Closed |
-| `OQ-04` | Local target qualifier for `DelayedRetry` dialogs | `SPEC-04`, `ADR-008` | `'CURRENT DATABASE'` vs. explicit `service_broker_guid` | **`'CURRENT DATABASE'`** | Phase 9 |
+| `OQ-04` | Local target qualifier for `DelayedRetry` dialogs | `SPEC-04`, `ADR-008` | `'CURRENT DATABASE'` vs. explicit `service_broker_guid` | **Resolved (Phase 9): `'CURRENT DATABASE'`** (`DelayedRetryScheduler`) | Closed |
 | `OQ-05` | Default JSON enum serialization | `SPEC-05` | Numeric integers vs. `JsonStringEnumConverter` | **Resolved (Phase 3): `JsonStringEnumConverter` (camelCase)** | Closed |
 | `OQ-06` | Built-in payload compression (GZip/Brotli) | `SPEC-05` | Include in v2.0 vs. defer to v2.1 (`IMessageSerializer` / gRPC gzip) | **Resolved (Phase 3): Deferred to v2.1** | Closed |
 | `OQ-07` | *(Closed)* EF Core SQL enlistment helper package | `ADR-011` | N/A — client-side SQL enlistment superseded in v2.0 | **Closed (Superseded by `ADR-011`)** | Closed |

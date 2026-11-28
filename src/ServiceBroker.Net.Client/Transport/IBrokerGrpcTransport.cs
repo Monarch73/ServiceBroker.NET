@@ -55,7 +55,8 @@ internal sealed record DeliverySettlementRequest(
     string? FaultMessage = null,
     string? StackTrace = null,
     int RetryAttempts = 0,
-    string? FaultErrorCode = null);
+    string? FaultErrorCode = null,
+    int DelaySeconds = 0);
 
 /// <summary>
 /// Active bidirectional consume stream abstraction enabling deterministic unit tests without network sockets.
@@ -414,6 +415,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
                         RetryAttempts = settlement.RetryAttempts,
                         ClientHostName = Environment.MachineName,
                         FaultErrorCode = settlement.FaultErrorCode ?? string.Empty,
+                        DelaySeconds = settlement.DelaySeconds,
                     },
                 };
             }

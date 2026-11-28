@@ -55,6 +55,12 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
         foreach (ClientEndpointRegistration endpoint in _config.Endpoints)
         {
+            TimeSpan maxImmediateDelay = endpoint.ImmediateRetryPolicy.ComputeMaxTotalDelay();
+            if (maxImmediateDelay > TimeSpan.FromSeconds(30))
+            {
+                LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (int)maxImmediateDelay.TotalSeconds);
+            }
+
             await _transport.RegisterEndpointAsync(endpoint, cancellationToken).ConfigureAwait(false);
 
             IBrokerConsumeStream stream = await _transport
@@ -415,6 +421,12 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             // Stream already closed or cancelled.
         }
     }
+
+    [LoggerMessage(
+        EventId = 2005,
+        Level = LogLevel.Warning,
+        Message = "Endpoint '{EndpointName}' immediate retry total max delay ({TotalDelaySeconds}s) exceeds 30s; consider moving longer waits to Tier 2 UseDelayedRedelivery to avoid holding broker SQL transactions open.")]
+    private static partial void LogLongImmediateRetryDelayWarning(ILogger logger, string endpointName, int totalDelaySeconds);
 
     [LoggerMessage(
         EventId = 1001,

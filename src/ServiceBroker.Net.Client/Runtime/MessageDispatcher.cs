@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -8,7 +9,8 @@ namespace ServiceBroker.Net.Client.Runtime;
 
 /// <summary>
 /// Dispatches delivered envelopes to matching <see cref="IConsumer{TMessage}"/> instances inside a fresh
-/// per-message <see cref="AsyncServiceScope"/> with FIFO <see cref="IConsumeFilter"/> execution (<c>FR-015</c>, <c>FR-016</c>, <c>FR-019</c>).
+/// per-attempt <see cref="AsyncServiceScope"/> with FIFO <see cref="IConsumeFilter"/> execution, Tier 1 immediate
+/// in-process retries (<c>FR-036</c>), and Tier 2/4 <c>NACK</c> routing (<c>FR-037</c>, <c>FR-038</c>).
 /// </summary>
 internal sealed partial class MessageDispatcher
 {
@@ -91,75 +93,137 @@ internal sealed partial class MessageDispatcher
                 FaultMessage: $"No consumer registered on endpoint '{endpoint.EndpointName}' for message type '{envelope.MessageType}'.");
         }
 
-        var bufferedSends = new List<OutgoingTransportMessage>();
-        var bufferedPublishes = new List<OutgoingTransportMessage>();
-        var responseSlot = new BufferedResponseSlot();
+        int currentRedeliveryAttempt = ResolveRedeliveryAttempt(envelope, delivery.BrokerInfo);
         List<Type> combinedFilters = [.. _config.GlobalConsumeFilterTypes, .. endpoint.EndpointConsumeFilterTypes];
+        RetryPolicyDefinition immediatePolicy = endpoint.ImmediateRetryPolicy;
+        RetryPolicyDefinition delayedPolicy = endpoint.DelayedRedeliveryPolicy;
 
-        await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
-        try
+        int retryAttempt = 0;
+
+        while (true)
         {
-            foreach (IGrouping<Type, ConsumerMessageBinding> byMessageType in matchedBindings.GroupBy(static b => b.MessageType))
-            {
-                MethodInfo closedMethod = DispatchTypedMethod.MakeGenericMethod(byMessageType.Key);
-                var task = (Task)closedMethod.Invoke(
-                    this,
-                    [
-                        scope.ServiceProvider,
-                        envelope,
-                        delivery.BrokerInfo,
-                        byMessageType.Select(static b => b.ConsumerType).ToArray(),
-                        combinedFilters,
-                        bufferedSends,
-                        bufferedPublishes,
-                        responseSlot,
-                        delivery.ExpectsResponse,
-                        cancellationToken,
-                    ])!;
+            var bufferedSends = new List<OutgoingTransportMessage>();
+            var bufferedPublishes = new List<OutgoingTransportMessage>();
+            var responseSlot = new BufferedResponseSlot();
 
-                await task.ConfigureAwait(false);
+            ServiceBrokerReceiveInfo attemptBrokerInfo = delivery.BrokerInfo with
+            {
+                RetryAttempt = retryAttempt,
+                RedeliveryAttempt = currentRedeliveryAttempt,
+            };
+
+            await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+            try
+            {
+                foreach (IGrouping<Type, ConsumerMessageBinding> byMessageType in matchedBindings.GroupBy(static b => b.MessageType))
+                {
+                    MethodInfo closedMethod = DispatchTypedMethod.MakeGenericMethod(byMessageType.Key);
+                    var task = (Task)closedMethod.Invoke(
+                        this,
+                        [
+                            scope.ServiceProvider,
+                            envelope,
+                            attemptBrokerInfo,
+                            byMessageType.Select(static b => b.ConsumerType).ToArray(),
+                            combinedFilters,
+                            bufferedSends,
+                            bufferedPublishes,
+                            responseSlot,
+                            delivery.ExpectsResponse,
+                            cancellationToken,
+                        ])!;
+
+                    await task.ConfigureAwait(false);
+                }
+
+                return new DeliverySettlementRequest(
+                    delivery.DeliveryId,
+                    IsAck: true,
+                    DownstreamSends: bufferedSends,
+                    DownstreamPublishes: bufferedPublishes,
+                    ResponseEnvelopeBytes: responseSlot.EnvelopeBytes);
             }
-
-            return new DeliverySettlementRequest(
-                delivery.DeliveryId,
-                IsAck: true,
-                DownstreamSends: bufferedSends,
-                DownstreamPublishes: bufferedPublishes,
-                ResponseEnvelopeBytes: responseSlot.EnvelopeBytes);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Discard buffered sends/publishes/response and propagate cancellation so Service rolls back cleanly
-            bufferedSends.Clear();
-            bufferedPublishes.Clear();
-            responseSlot.Clear();
-            throw;
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            bufferedSends.Clear();
-            bufferedPublishes.Clear();
-            responseSlot.Clear();
-
-            if (delivery.ExpectsResponse)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                // Discard buffered messages and propagate cancellation so Service rolls back cleanly
+                bufferedSends.Clear();
+                bufferedPublishes.Clear();
+                responseSlot.Clear();
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Discard all buffered downstream sends/publishes/responses from failed attempt (FR-036)
+                bufferedSends.Clear();
+                bufferedPublishes.Clear();
+                responseSlot.Clear();
+
+                Exception unwrapped = UnwrapInvocationException(ex);
+
+                // Tier 1: Immediate in-process retry within active broker delivery lease
+                if (immediatePolicy.ShouldRetry(unwrapped)
+                    && immediatePolicy.TryGetDelay(retryAttempt, out TimeSpan immediateDelay))
+                {
+                    retryAttempt++;
+                    LogImmediateRetryScheduled(
+                        _logger,
+                        endpoint.EndpointName,
+                        envelope.MessageId,
+                        retryAttempt,
+                        (int)immediateDelay.TotalMilliseconds,
+                        unwrapped.GetType().Name);
+
+                    if (immediateDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(immediateDelay, _timeProvider, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    continue;
+                }
+
+                // Request/Response fault fast-path (FR-031)
+                if (delivery.ExpectsResponse)
+                {
+                    return new DeliverySettlementRequest(
+                        delivery.DeliveryId,
+                        IsAck: false,
+                        NackAction: ClientNackAction.RequestFault,
+                        ExceptionType: unwrapped.GetType().FullName,
+                        FaultMessage: TruncateMessage(unwrapped.Message),
+                        StackTrace: _config.Options.IncludeExceptionDetailsInFaults ? unwrapped.StackTrace : null,
+                        RetryAttempts: retryAttempt);
+                }
+
+                // Tier 2: Native SQL Server BEGIN CONVERSATION TIMER delayed redelivery (FR-037)
+                if (delayedPolicy.ShouldRetry(unwrapped)
+                    && delayedPolicy.TryGetDelay(currentRedeliveryAttempt, out TimeSpan delayedWait))
+                {
+                    int delaySeconds = Math.Max(1, (int)Math.Ceiling(delayedWait.TotalSeconds));
+                    return new DeliverySettlementRequest(
+                        delivery.DeliveryId,
+                        IsAck: false,
+                        NackAction: ClientNackAction.DelayedRedelivery,
+                        ExceptionType: unwrapped.GetType().FullName,
+                        FaultMessage: TruncateMessage(unwrapped.Message),
+                        RetryAttempts: retryAttempt,
+                        DelaySeconds: delaySeconds);
+                }
+
+                // Tier 4: Terminal Dead-Letter Queue routing (FR-038)
+                DeadLetterReason reason = retryAttempt > 0 || currentRedeliveryAttempt > 0
+                    ? DeadLetterReason.RetryExhausted
+                    : DeadLetterReason.NonRetryableException;
+
                 return new DeliverySettlementRequest(
                     delivery.DeliveryId,
                     IsAck: false,
-                    NackAction: ClientNackAction.RequestFault,
-                    ExceptionType: ex.GetType().FullName,
-                    FaultMessage: TruncateMessage(ex.Message),
-                    StackTrace: _config.Options.IncludeExceptionDetailsInFaults ? ex.StackTrace : null);
+                    NackAction: ClientNackAction.DeadLetter,
+                    DeadLetterReason: reason,
+                    ExceptionType: unwrapped.GetType().FullName,
+                    FaultMessage: TruncateMessage(unwrapped.Message),
+                    StackTrace: _config.Options.IncludeStackTraceInDeadLetters ? unwrapped.StackTrace : null,
+                    RetryAttempts: retryAttempt);
             }
-
-            return new DeliverySettlementRequest(
-                delivery.DeliveryId,
-                IsAck: false,
-                NackAction: ClientNackAction.DeadLetter,
-                DeadLetterReason: DeadLetterReason.NonRetryableException,
-                ExceptionType: ex.GetType().FullName,
-                FaultMessage: TruncateMessage(ex.Message),
-                StackTrace: _config.Options.IncludeStackTraceInDeadLetters ? ex.StackTrace : null);
         }
     }
 
@@ -221,8 +285,30 @@ internal sealed partial class MessageDispatcher
             cancellationToken).ConfigureAwait(false);
     }
 
+    private static int ResolveRedeliveryAttempt(MessageEnvelope envelope, ServiceBrokerReceiveInfo brokerInfo)
+    {
+        if (envelope.Headers.TryGetValue(ServiceBrokerHeaders.RedeliveryCount, out string? raw)
+            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int headerCount)
+            && headerCount >= 0)
+        {
+            return Math.Max(headerCount, brokerInfo.RedeliveryAttempt);
+        }
+
+        return brokerInfo.RedeliveryAttempt;
+    }
+
+    private static Exception UnwrapInvocationException(Exception ex) =>
+        ex is TargetInvocationException { InnerException: { } inner } ? inner : ex;
+
     private static string TruncateMessage(string message) =>
         message.Length <= 2_048 ? message : message[..2_048];
+
+    [LoggerMessage(
+        EventId = 2001,
+        EventName = "ImmediateRetryScheduled",
+        Level = LogLevel.Warning,
+        Message = "Consumer on endpoint '{EndpointName}' failed message {MessageId} ({ExceptionType}); scheduling immediate retry attempt {Attempt} in {DelayMs} ms.")]
+    private static partial void LogImmediateRetryScheduled(ILogger logger, string endpointName, Guid messageId, int attempt, int delayMs, string exceptionType);
 
     [LoggerMessage(
         EventId = 2010,

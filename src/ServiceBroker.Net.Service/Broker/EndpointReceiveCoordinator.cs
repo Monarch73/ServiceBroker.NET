@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.Data.SqlClient;
@@ -14,20 +15,29 @@ namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
 /// Manages credit-gated SQL <c>WAITFOR (RECEIVE TOP (@batchSize))</c> loops bound to connected gRPC <c>ConsumeStream</c> sessions,
-/// holding each SQL transaction open until explicit client <c>ACK</c>/<c>NACK</c>, disconnect, or lease expiry (<c>ADR-011</c>, <c>FR-020</c>, <c>FR-021</c>, <c>FR-024</c>, <c>FR-046</c>).
+/// holding each SQL transaction open with per-message savepoints (<c>SAVE TRANSACTION sb_msg_i</c>), Tier 2 <c>DialogTimer</c>
+/// delayed redelivery, Tier 3 <c>PoisonMessageGuard</c> + SQL <c>9617</c> disabled-queue detection, and Tier 4 native DLQ routing
+/// (<c>ADR-008</c>, <c>ADR-011</c>, <c>FR-020</c>, <c>FR-021</c>, <c>FR-024</c>, <c>FR-037</c>–<c>FR-039</c>, <c>FR-046</c>).
 /// </summary>
 public sealed partial class EndpointReceiveCoordinator : IDisposable
 {
     private readonly BrokerEngine _engine;
     private readonly IMessageSerializer _serializer;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
+    private readonly DeadLetterRouter _deadLetterRouter;
+    private readonly DelayedRetryScheduler _delayedRetryScheduler;
+    private readonly PoisonMessageGuard _poisonGuard;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<EndpointReceiveCoordinator> _logger;
     private readonly SemaphoreSlim _globalWorkerSlots;
     private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _poisonThresholds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _disabledQueues = new(StringComparer.OrdinalIgnoreCase);
     private long _leaseExtensionCount;
     private long _leaseExpirationCount;
+    private long _quarantinedPoisonCount;
+    private long _queueDisabledDetectionCount;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
@@ -36,6 +46,9 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         BrokerEngine engine,
         IMessageSerializer serializer,
         ServiceBrokerSystemMessageHandler systemHandler,
+        DeadLetterRouter deadLetterRouter,
+        DelayedRetryScheduler delayedRetryScheduler,
+        PoisonMessageGuard poisonGuard,
         IHostApplicationLifetime hostLifetime,
         ILogger<EndpointReceiveCoordinator> logger,
         TimeProvider? timeProvider = null)
@@ -43,12 +56,18 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(systemHandler);
+        ArgumentNullException.ThrowIfNull(deadLetterRouter);
+        ArgumentNullException.ThrowIfNull(delayedRetryScheduler);
+        ArgumentNullException.ThrowIfNull(poisonGuard);
         ArgumentNullException.ThrowIfNull(hostLifetime);
         ArgumentNullException.ThrowIfNull(logger);
 
         _engine = engine;
         _serializer = serializer;
         _systemHandler = systemHandler;
+        _deadLetterRouter = deadLetterRouter;
+        _delayedRetryScheduler = delayedRetryScheduler;
+        _poisonGuard = poisonGuard;
         _hostLifetime = hostLifetime;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -68,6 +87,24 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
     /// <summary>Gets the cumulative count of delivery leases that expired without settlement, triggering SQL rollback (<c>FR-046</c>).</summary>
     public long LeaseExpirationCount => Volatile.Read(ref _leaseExpirationCount);
+
+    /// <summary>Gets the cumulative count of poison messages quarantined directly to native DLQ (<c>FR-039</c>).</summary>
+    public long QuarantinedPoisonCount => Volatile.Read(ref _quarantinedPoisonCount);
+
+    /// <summary>Gets the cumulative count of SQL error <c>9617</c> disabled-queue detections (<c>FR-039</c>).</summary>
+    public long QueueDisabledDetectionCount => Volatile.Read(ref _queueDisabledDetectionCount);
+
+    /// <summary>Returns <see langword="true"/> if <paramref name="endpointName"/> is currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
+    public bool IsQueueDisabled(string endpointName) => _disabledQueues.ContainsKey(endpointName);
+
+    /// <summary>Records an endpoint's poison rollback quarantine threshold (<c>1..4</c>, strictly below SQL Server's 5-rollback limit).</summary>
+    public void SetPoisonRollbackThreshold(string endpointName, int threshold)
+    {
+        if (!string.IsNullOrWhiteSpace(endpointName) && threshold > 0)
+        {
+            _poisonThresholds[endpointName] = Math.Clamp(threshold, 1, 4);
+        }
+    }
 
     /// <summary>
     /// Runs a single bidirectional gRPC <c>ConsumeStream</c> session for a connected <c>ServiceBroker.Net.Client</c>.
@@ -322,6 +359,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         connection = await _engine.ConnectionFactory
                             .CreateOpenConnectionAsync(stopAcceptingToken)
                             .ConfigureAwait(false);
+                        await SavepointTransactionManager.EnsureXactAbortOffAsync(connection, stopAcceptingToken)
+                            .ConfigureAwait(false);
                     }
 
                     await using var transaction = (SqlTransaction)await connection
@@ -351,6 +390,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         break;
                     }
 
+                    _disabledQueues.TryRemove(endpoint.EndpointName, out _);
                     if (outageAttempt > 0)
                     {
                         outageAttempt = 0;
@@ -365,6 +405,11 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                     bool countedAppBatch = false;
                     bool shouldRollbackOuter = false;
+                    int poisonThreshold = _poisonThresholds.TryGetValue(endpoint.EndpointName, out int configuredThreshold)
+                        ? configuredThreshold
+                        : 3;
+                    var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
+                    int appMessageIndex = 0;
 
                     foreach (ReceivedBrokerMessage message in batch)
                     {
@@ -383,6 +428,47 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             countedAppBatch = true;
                         }
 
+                        MessageEnvelope? parsedEnvelope = TryPeekEnvelope(message.MessageBody);
+                        int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
+
+                        // Tier 3: Pre-dispatch PoisonMessageGuard check (quarantines at threshold 3 < 5 before SQL disables queue; FR-039)
+                        if (_poisonGuard.ShouldQuarantine(
+                                message.ConversationHandle,
+                                message.MessageSequenceNumber,
+                                poisonThreshold,
+                                out int rollbackCount,
+                                out string? poisonReason))
+                        {
+                            var poisonFault = new FaultMetadata(
+                                ExceptionType: typeof(InvalidOperationException).FullName!,
+                                Message: poisonReason ?? $"Message quarantined after {rollbackCount} consecutive outer rollbacks/client aborts.",
+                                StackTrace: null,
+                                RetryAttempts: rollbackCount,
+                                RedeliveryAttempts: redeliveryAttempt,
+                                HostName: Environment.MachineName);
+
+                            await _deadLetterRouter.SendToDeadLetterAsync(
+                                _engine.CurrentModel,
+                                endpoint,
+                                connection,
+                                transaction,
+                                message,
+                                parsedEnvelope,
+                                DeadLetterReason.PoisonMessageQuarantined,
+                                poisonFault,
+                                abortToken).ConfigureAwait(false);
+
+                            Interlocked.Increment(ref _quarantinedPoisonCount);
+                            LogPoisonMessageQuarantined(_logger, endpoint.EndpointName, message.ConversationHandle, message.MessageSequenceNumber, rollbackCount);
+                            committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
+                            continue;
+                        }
+
+                        // Establish per-message savepoint sb_msg_i so NACK routing commits with 0 SQL rollbacks (SPEC-07 §4)
+                        string savepointName = string.Create(CultureInfo.InvariantCulture, $"sb_msg_{appMessageIndex++}");
+                        await SavepointTransactionManager.SaveAsync(connection, transaction, savepointName, abortToken)
+                            .ConfigureAwait(false);
+
                         deliveredAppMessages++;
                         string deliveryId = Guid.CreateVersion7().ToString("N");
                         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -392,7 +478,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         var delivery = new PendingDelivery(initialLeaseExpiry, maxLeaseExpiry);
                         pending[deliveryId] = delivery;
 
-                        MessageEnvelope? parsedEnvelope = TryPeekEnvelope(message.MessageBody);
                         bool expectsResponse = parsedEnvelope is not null
                             && (!string.IsNullOrWhiteSpace(parsedEnvelope.ResponseService)
                                 || (parsedEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
@@ -411,7 +496,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     MessageSequenceNumber = message.MessageSequenceNumber,
                                     ServiceName = message.ServiceName,
                                     ContractName = message.ContractName,
-                                    RedeliveryAttempt = 0,
+                                    RedeliveryAttempt = redeliveryAttempt,
                                     LeaseExpiresUnixMs = initialLeaseExpiry.ToUnixTimeMilliseconds(),
                                     ExpectsResponse = expectsResponse,
                                 },
@@ -485,16 +570,25 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         // Already closed.
                                     }
                                 }
+
+                                committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                             }
                             else if (settlement.Kind == SettlementKind.Nack && settlement.Nack is not null)
                             {
                                 if (settlement.Nack.Action == NackAction.Discard)
                                 {
                                     // Cleanly consume and discard (e.g., UnhandledMessagePolicy.Discard)
+                                    committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                                 }
                                 else if (settlement.Nack.Action == NackAction.RequestFault && expectsResponse)
                                 {
-                                    // Fast remote Request/Response fault propagation + clean dialog close (FR-031, ADR-009)
+                                    if (!await SavepointTransactionManager.TryRollbackToSavepointAsync(connection, transaction, savepointName, abortToken).ConfigureAwait(false))
+                                    {
+                                        _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, "Doomed SQL transaction during RequestFault handling.");
+                                        shouldRollbackOuter = true;
+                                        break;
+                                    }
+
                                     ReadOnlyMemory<byte> faultBytes = BuildRequestFaultEnvelopeBytes(
                                         parsedEnvelope,
                                         endpoint.ServiceUri,
@@ -527,28 +621,106 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     {
                                         // Already closed.
                                     }
+
+                                    committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
+                                }
+                                else if (settlement.Nack.Action == NackAction.DelayedRedelivery && parsedEnvelope is not null)
+                                {
+                                    // Tier 2: Roll back savepoint -> schedule native BEGIN CONVERSATION TIMER -> commit outer tx (0 SQL rollbacks; FR-037)
+                                    if (!await SavepointTransactionManager.TryRollbackToSavepointAsync(connection, transaction, savepointName, abortToken).ConfigureAwait(false))
+                                    {
+                                        _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, "Doomed SQL transaction during DelayedRedelivery scheduling.");
+                                        shouldRollbackOuter = true;
+                                        break;
+                                    }
+
+                                    await _delayedRetryScheduler.ScheduleAsync(
+                                        _engine.CurrentModel,
+                                        endpoint,
+                                        connection,
+                                        transaction,
+                                        parsedEnvelope,
+                                        settlement.Nack.DelaySeconds,
+                                        settlement.Nack.RetryAttempts,
+                                        abortToken).ConfigureAwait(false);
+
+                                    committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                                 }
                                 else
                                 {
-                                    // Phase 9 adds full savepoint DLQ & DialogTimer routing; rollback safely for now
-                                    shouldRollbackOuter = true;
-                                    break;
+                                    // Tier 4: Roll back savepoint -> route structured DeadLetterEnvelope to native DLQ -> commit outer tx (0 SQL rollbacks; FR-038)
+                                    if (!await SavepointTransactionManager.TryRollbackToSavepointAsync(connection, transaction, savepointName, abortToken).ConfigureAwait(false))
+                                    {
+                                        _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, "Doomed SQL transaction during DeadLetter routing.");
+                                        shouldRollbackOuter = true;
+                                        break;
+                                    }
+
+                                    DeadLetterReason dlqReason = settlement.Nack.DeadLetterReason > 0
+                                        ? (DeadLetterReason)settlement.Nack.DeadLetterReason
+                                        : (parsedEnvelope is null ? DeadLetterReason.DeserializationFailed : DeadLetterReason.NonRetryableException);
+
+                                    var fault = new FaultMetadata(
+                                        ExceptionType: string.IsNullOrWhiteSpace(settlement.Nack.ExceptionType)
+                                            ? typeof(InvalidOperationException).FullName!
+                                            : settlement.Nack.ExceptionType,
+                                        Message: string.IsNullOrWhiteSpace(settlement.Nack.FaultMessage)
+                                            ? "Consumer faulted message."
+                                            : settlement.Nack.FaultMessage,
+                                        StackTrace: string.IsNullOrWhiteSpace(settlement.Nack.StackTrace) ? null : settlement.Nack.StackTrace,
+                                        RetryAttempts: settlement.Nack.RetryAttempts,
+                                        RedeliveryAttempts: redeliveryAttempt,
+                                        HostName: string.IsNullOrWhiteSpace(settlement.Nack.ClientHostName)
+                                            ? Environment.MachineName
+                                            : settlement.Nack.ClientHostName);
+
+                                    await _deadLetterRouter.SendToDeadLetterAsync(
+                                        _engine.CurrentModel,
+                                        endpoint,
+                                        connection,
+                                        transaction,
+                                        message,
+                                        parsedEnvelope,
+                                        dlqReason,
+                                        fault,
+                                        abortToken).ConfigureAwait(false);
+
+                                    committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                                 }
                             }
                             else if (settlement.Kind == SettlementKind.LeaseExpired)
                             {
-                                // Lease expired without settlement/heartbeat -> log EventId 2003 and roll back SQL tx cleanly (FR-046, NFR-001)
+                                // Lease expired without settlement/heartbeat -> record poison rollback, log EventId 2003, roll back SQL tx cleanly (FR-046, NFR-001)
                                 Interlocked.Increment(ref _leaseExpirationCount);
+                                _poisonGuard.RecordFailure(
+                                    message.ConversationHandle,
+                                    message.MessageSequenceNumber,
+                                    isDeadlock: false,
+                                    $"Delivery lease expired after {(int)_engine.Options.DeliveryLeaseTimeout.TotalSeconds}s without client settlement.");
                                 LogDeliveryLeaseExpired(_logger, endpoint.EndpointName, deliveryId, (int)_engine.Options.DeliveryLeaseTimeout.TotalSeconds);
                                 shouldRollbackOuter = true;
                                 break;
                             }
                             else
                             {
-                                // Abandoned / client disconnected -> rollback so SQL retains message (NFR-001)
+                                // Abandoned / client crash / gRPC stream drop -> record poison rollback & roll back SQL tx (FR-039, NFR-001)
+                                _poisonGuard.RecordFailure(
+                                    message.ConversationHandle,
+                                    message.MessageSequenceNumber,
+                                    isDeadlock: false,
+                                    "Client disconnected or aborted stream before settling delivery.");
                                 shouldRollbackOuter = true;
                                 break;
                             }
+                        }
+                        catch (SqlException sqlEx)
+                        {
+                            _poisonGuard.RecordFailure(
+                                message.ConversationHandle,
+                                message.MessageSequenceNumber,
+                                isDeadlock: SqlTransientErrorDetector.IsDeadlock(sqlEx),
+                                $"SQL error {sqlEx.Number}: {sqlEx.Message}");
+                            throw;
                         }
                         finally
                         {
@@ -563,6 +735,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     else
                     {
                         await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                        foreach ((Guid handle, long seq) in committedMessageKeys)
+                        {
+                            _poisonGuard.Clear(handle, seq);
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
@@ -571,7 +747,16 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
+                    bool isQueueDisabled = ex is SqlException qdEx && qdEx.Number == SqlTransientErrorDetector.QueueDisabledErrorNumber;
                     bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
+
+                    if (isQueueDisabled)
+                    {
+                        _disabledQueues[endpoint.EndpointName] = _timeProvider.GetUtcNow();
+                        Interlocked.Increment(ref _queueDisabledDetectionCount);
+                        LogQueueDisabledDetected(_logger, endpoint.EndpointName, endpoint.QueueName);
+                    }
+
                     if (connection is not null)
                     {
                         try
@@ -594,7 +779,11 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         isDeadlock);
                     outageAttempt++;
 
-                    LogReceiveWorkerError(_logger, endpoint.EndpointName, (int)delay.TotalMilliseconds, ex);
+                    if (!isQueueDisabled)
+                    {
+                        LogReceiveWorkerError(_logger, endpoint.EndpointName, (int)delay.TotalMilliseconds, ex);
+                    }
+
                     try
                     {
                         await Task.Delay(delay, _timeProvider, stopAcceptingToken).ConfigureAwait(false);
@@ -627,6 +816,19 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 _globalWorkerSlots.Release();
             }
         }
+    }
+
+    private static int ParseRedeliveryAttempt(MessageEnvelope? envelope)
+    {
+        if (envelope is not null
+            && envelope.Headers.TryGetValue(ServiceBrokerHeaders.RedeliveryCount, out string? raw)
+            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int count)
+            && count > 0)
+        {
+            return count;
+        }
+
+        return 0;
     }
 
     private MessageEnvelope? TryPeekEnvelope(ReadOnlyMemory<byte> messageBody)
@@ -770,6 +972,20 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         Level = LogLevel.Warning,
         Message = "Delivery '{DeliveryId}' on endpoint '{EndpointName}' exceeded its delivery lease ({LeaseTimeoutSeconds}s); rolling back SQL transaction for redelivery.")]
     private static partial void LogDeliveryLeaseExpired(ILogger logger, string endpointName, string deliveryId, int leaseTimeoutSeconds);
+
+    [LoggerMessage(
+        EventId = 5001,
+        EventName = "QueueDisabledDetected",
+        Level = LogLevel.Critical,
+        Message = "Service Broker queue '{QueueName}' for endpoint '{EndpointName}' is disabled (SQL error 9617 / is_receive_enabled = 0). Inspect poison messages and re-enable via ALTER QUEUE WITH STATUS = ON.")]
+    private static partial void LogQueueDisabledDetected(ILogger logger, string endpointName, string queueName);
+
+    [LoggerMessage(
+        EventId = 5002,
+        EventName = "PoisonMessageQuarantined",
+        Level = LogLevel.Critical,
+        Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' to native DLQ after {RollbackCount} consecutive rollbacks.")]
+    private static partial void LogPoisonMessageQuarantined(ILogger logger, string endpointName, Guid conversationHandle, long messageSequenceNumber, int rollbackCount);
 
     private enum SettlementKind
     {

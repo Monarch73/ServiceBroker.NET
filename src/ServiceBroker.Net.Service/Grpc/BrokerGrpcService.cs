@@ -43,6 +43,11 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 request.EnableNativePoisonHandling,
                 context.CancellationToken).ConfigureAwait(false);
 
+            if (request.PoisonRollbackThreshold > 0)
+            {
+                _receiveCoordinator.SetPoisonRollbackThreshold(endpoint.EndpointName, request.PoisonRollbackThreshold);
+            }
+
             if (request.SubscribedMessageTypes.Count > 0)
             {
                 await _engine.Subscriptions.UpsertSubscriptionsAsync(

@@ -51,6 +51,12 @@ public interface IServiceBrokerClientConfigurator
 
     /// <summary>Automatically binds any registered consumers not yet assigned to an explicit endpoint using <see cref="IEndpointNameFormatter"/> (<c>FR-017</c>).</summary>
     IServiceBrokerClientConfigurator ConfigureEndpoints();
+
+    /// <summary>Configures the default Tier 1 immediate in-process retry policy applied to all receive endpoints (<c>FR-036</c>).</summary>
+    IServiceBrokerClientConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure);
+
+    /// <summary>Configures the default Tier 2 durable delayed redelivery policy applied to all receive endpoints (<c>FR-037</c>).</summary>
+    IServiceBrokerClientConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
 }
 
 /// <summary>
@@ -82,6 +88,12 @@ public interface IReceiveEndpointConfigurator
     /// <summary>Binds a registered (or newly registered) consumer class to this receive endpoint.</summary>
     IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class;
 
+    /// <summary>Configures an endpoint-specific Tier 1 immediate in-process retry policy overriding the global default (<c>FR-036</c>).</summary>
+    IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure);
+
+    /// <summary>Configures an endpoint-specific Tier 2 durable delayed redelivery policy overriding the global default (<c>FR-037</c>).</summary>
+    IReceiveEndpointConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
+
     /// <summary>Adds an endpoint-scoped consume filter executed after global consume filters.</summary>
     IReceiveEndpointConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter;
 }
@@ -98,7 +110,9 @@ internal sealed record ClientEndpointRegistration(
     UnhandledMessagePolicy UnhandledMessagePolicy,
     ExpiredMessagePolicy ExpiredMessagePolicy,
     IReadOnlyList<ConsumerMessageBinding> ConsumerBindings,
-    IReadOnlyList<Type> EndpointConsumeFilterTypes);
+    IReadOnlyList<Type> EndpointConsumeFilterTypes,
+    RetryPolicyDefinition ImmediateRetryPolicy,
+    RetryPolicyDefinition DelayedRedeliveryPolicy);
 
 internal sealed record ClientConfigurationSnapshot(
     ServiceBrokerClientOptions Options,
@@ -122,6 +136,8 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     private readonly List<Type> _globalPublishFilters = [];
     private readonly Dictionary<string, ReceiveEndpointConfiguratorImpl> _endpoints = new(StringComparer.OrdinalIgnoreCase);
     private bool _configureEndpointsInvoked;
+    private RetryPolicyDefinition _globalImmediateRetry = RetryPolicyDefinition.Disabled;
+    private RetryPolicyDefinition _globalDelayedRedelivery = RetryPolicyDefinition.Disabled;
 
     public Type? CustomSerializerType { get; private set; }
     public Type? CustomEndpointNameFormatterType { get; private set; }
@@ -246,6 +262,24 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         return this;
     }
 
+    public IServiceBrokerClientConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new RetryConfiguratorImpl();
+        configure(impl);
+        _globalImmediateRetry = impl.Build();
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new DelayedRedeliveryConfiguratorImpl();
+        configure(impl);
+        _globalDelayedRedelivery = impl.Build();
+        return this;
+    }
+
     public IEnumerable<Type> GetAllFilterTypes() =>
         _globalConsumeFilters
             .Concat(_globalSendFilters)
@@ -344,7 +378,9 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
                 ep.UnhandledMessagePolicy,
                 ep.ExpiredMessagePolicy,
                 bindings,
-                ep.ConsumeFilterTypes.ToArray()));
+                ep.ConsumeFilterTypes.ToArray(),
+                ep.ImmediateRetryPolicy ?? _globalImmediateRetry,
+                ep.DelayedRedeliveryPolicy ?? _globalDelayedRedelivery));
         }
 
         return new ClientConfigurationSnapshot(
@@ -400,11 +436,31 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         public ExpiredMessagePolicy ExpiredMessagePolicy { get; set; } = ExpiredMessagePolicy.Discard;
         public IReadOnlyList<Type> ConsumerTypes => _consumerTypes;
         public IReadOnlyList<Type> ConsumeFilterTypes => _consumeFilterTypes;
+        public RetryPolicyDefinition? ImmediateRetryPolicy { get; private set; }
+        public RetryPolicyDefinition? DelayedRedeliveryPolicy { get; private set; }
 
         public IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class
         {
             registerConsumer(typeof(TConsumer));
             AddConsumerType(typeof(TConsumer));
+            return this;
+        }
+
+        public IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure)
+        {
+            ArgumentNullException.ThrowIfNull(configure);
+            var impl = new RetryConfiguratorImpl();
+            configure(impl);
+            ImmediateRetryPolicy = impl.Build();
+            return this;
+        }
+
+        public IReceiveEndpointConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+        {
+            ArgumentNullException.ThrowIfNull(configure);
+            var impl = new DelayedRedeliveryConfiguratorImpl();
+            configure(impl);
+            DelayedRedeliveryPolicy = impl.Build();
             return this;
         }
 

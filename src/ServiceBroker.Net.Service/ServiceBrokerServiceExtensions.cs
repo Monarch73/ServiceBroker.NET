@@ -72,9 +72,22 @@ public static class ServiceBrokerServiceExtensions
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<ILogger<MulticastPublishEndpoint>>()));
         services.AddSingleton<BrokerEngine>();
+        services.AddSingleton<DeadLetterRouter>(sp => new DeadLetterRouter(
+            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<IServiceBrokerTransport>(),
+            sp.GetService<ILogger<DeadLetterRouter>>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<DelayedRetryScheduler>(sp => new DelayedRetryScheduler(
+            sp.GetRequiredService<IServiceBrokerTransport>(),
+            sp.GetRequiredService<IMessageSerializer>(),
+            sp.GetService<ILogger<DelayedRetryScheduler>>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<PoisonMessageGuard>();
         services.AddSingleton<EndpointReceiveCoordinator>();
         services.AddSingleton<ReplyEndpointManager>();
+        services.AddSingleton<DelayedRetryWorker>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
+        services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());
 
         return services;
