@@ -52,7 +52,7 @@ flowchart TD
 ### Phase 1: Solution Foundation & Infrastructure
 - **Objectives:** Establish clean multi-project solution structure, shared build/analyzer rules, exception hierarchy, core abstractions, and SQL Server Testcontainers harness.
 - **Scope:**
-  - `Directory.Build.props` (`net10.0`, `Nullable=enable`, `TreatWarningsAsErrors=true`, `AnalysisLevel=latest-recommended`, XML docs).
+  - `Directory.Build.props` (`net10.0`, `Nullable=enable`, `TreatWarningsAsErrors=true`, `AnalysisLevel=latest-recommended`, XML docs) and `Directory.Packages.props` (Central Package Management).
   - Create `ServiceBroker.Net.Abstractions`, refine `ServiceBroker.Net`, `ServiceBroker.Net.Tests`, and add `ServiceBroker.Net.IntegrationTests` to `ServiceBroker.Net.slnx`.
   - Define base public exception hierarchy, identifier validator (`SqlIdentifierValidator`), `ISqlConnectionFactory`, and SQL Server Testcontainers test fixture.
 - **Requirements Covered:** `NFR-010` (identifier validator), `NFR-012`, `NFR-013`.
