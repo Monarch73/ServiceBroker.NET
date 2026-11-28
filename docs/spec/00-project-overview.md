@@ -3,13 +3,13 @@
 **Document ID:** `SPEC-00`  
 **Status:** Draft (Baseline Specification v1.0)  
 **Project:** ServiceBroker.NET  
-**Target Platform:** .NET 10 / Microsoft SQL Server (Service Broker)
+**Target Platform:** .NET 11 / Microsoft SQL Server (Service Broker)
 
 ---
 
 ## 1. Project Vision
 
-**ServiceBroker.NET** is an open-source, modern .NET 10 messaging framework built directly on **Microsoft SQL Server Service Broker** as its native messaging transport.
+**ServiceBroker.NET** is an open-source, modern .NET 11 messaging framework built directly on **Microsoft SQL Server Service Broker** as its native messaging transport.
 
 Many .NET teams already rely on Microsoft SQL Server as their primary transactional datastore and want reliable asynchronous messaging, background job processing, event-driven architecture, and transactional outbox guarantees without introducing, operating, and securing an additional message broker cluster (such as RabbitMQ, Azure Service Bus, or Kafka). Existing SQL-based messaging solutions typically emulate queues using ordinary relational tables, which suffer from table polling overhead, lock escalation, deadlocks under high concurrency, and manual garbage collection.
 
@@ -23,7 +23,7 @@ ServiceBroker.NET bridges this gap by offering a **developer experience inspired
 
 1. **Native Service Broker Transport:** Use SQL Server Service Broker `MESSAGE TYPE`, `CONTRACT`, `QUEUE`, `SERVICE`, `BEGIN DIALOG CONVERSATION`, `SEND`, `WAITFOR (RECEIVE)`, `BEGIN CONVERSATION TIMER`, and `END CONVERSATION` as the exclusive messaging mechanism.
 2. **Zero Dual-Write Transactional Messaging:** Enable application code to commit domain database changes and send/publish/consume messages within the **same local SQL Server ACID transaction**, eliminating the need for a separate transactional outbox daemon for SQL Server workloads.
-3. **Ergonomic .NET 10 Developer Experience:** Provide clean, idiomatic, MassTransit-inspired APIs (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `ConsumeContext<T>`, `IRequestClient<T>`) integrated natively with `Microsoft.Extensions.DependencyInjection` and `Microsoft.Extensions.Hosting`.
+3. **Ergonomic .NET 11 Developer Experience:** Provide clean, idiomatic, MassTransit-inspired APIs (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `ConsumeContext<T>`, `IRequestClient<T>`) integrated natively with `Microsoft.Extensions.DependencyInjection` and `Microsoft.Extensions.Hosting`.
 4. **Safe Service Broker Lifecycle Management:** Automatically prevent classic Service Broker pitfalls—conversation endpoint leaks, fire-and-forget anti-patterns, silent queue disablement from poison messages, and `tempdb` bloat.
 5. **Automatic & DBA-Friendly Provisioning:** Support automatic idempotent topology provisioning for rapid development and CI/CD, alongside deterministic T-SQL script generation for DBA-governed production environments.
 6. **Production Observability & Operability:** Emit OpenTelemetry traces and metrics, structured logs, ASP.NET Core health checks, and provide a CLI tool for queue/DLQ inspection and replay.
@@ -40,7 +40,7 @@ ServiceBroker.NET explicitly does **not** aim to:
 3. **Support Azure SQL Database (Single Database / Elastic Pool):** Single-database Azure SQL Database does not support SQL Server Service Broker. Only SQL Server engines with native Service Broker support are targeted.
 4. **Replace Distributed Event Streaming Platforms:** ServiceBroker.NET is a transactional message broker, not an append-only log/stream processor (like Apache Kafka) supporting arbitrary historical offset replay.
 5. **Provide Full Saga / Workflow Orchestration Engine in v1.0:** Complex state-machine sagas (e.g., MassTransit Automatonymous) and distributed routing slips are out of scope for v1.0, though the underlying correlation and conversation primitives leave room for a future extension package.
-6. **Support .NET Framework or Legacy .NET Versions:** Target framework is strictly `.NET 10` (`net10.0`) to leverage modern C# language features, `System.Text.Json`, `System.Diagnostics.Metrics`, and `Microsoft.Data.SqlClient`.
+6. **Support .NET Framework or Legacy .NET Versions:** Target framework is strictly `.NET 11` (`net11.0`) to leverage modern C# language features, `System.Text.Json`, `System.Diagnostics.Metrics`, and `Microsoft.Data.SqlClient`.
 7. **Use SQL Server Internal Activation (Stored Procedures) for .NET Consumers:** Consumer logic runs in external .NET worker processes (`IHostedService`) rather than SQLCLR or T-SQL stored procedures (see [ADR-010](adr/ADR-010.md)).
 
 ---
@@ -56,8 +56,8 @@ ServiceBroker.NET explicitly does **not** aim to:
 ## 5. Supported Environments
 
 ### 5.1 .NET Runtime & SDK
-- **Target Framework:** `.NET 10` (`net10.0`), C# 14 (`LangVersion: latest`, nullable reference types enabled).
-- **OS Platforms:** Windows, Linux, and macOS (anywhere `.NET 10` and `Microsoft.Data.SqlClient` are supported).
+- **Target Framework:** `.NET 11` (`net11.0`), C# 15 (`LangVersion: latest`, nullable reference types enabled).
+- **OS Platforms:** Windows, Linux, and macOS (anywhere `.NET 11` and `Microsoft.Data.SqlClient` are supported).
 
 ### 5.2 Platform Support Boundaries (Database Engines)
 
@@ -94,7 +94,7 @@ SQL Server Service Broker is an instance-level database engine capability—it i
 
 | Concern | Choice | Rationale |
 | :--- | :--- | :--- |
-| **Runtime** | `.NET 10` (`net10.0`) | Latest LTS platform, modern async/memory APIs, `TimeProvider`, `Meter`. |
+| **Runtime** | `.NET 11` (`net11.0`) | Current .NET platform, modern async/memory APIs, `TimeProvider`, `Meter`. |
 | **SQL Driver** | `Microsoft.Data.SqlClient` (v6.x+) | Official actively maintained Microsoft SQL Server ADO.NET driver. |
 | **Serialization** | `System.Text.Json` | Built into .NET, high-performance, AOT-friendly, zero extra dependencies. |
 | **DI & Hosting** | `Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Hosting.Abstractions`, `Microsoft.Extensions.Options` | Standard .NET generic host ecosystem. |

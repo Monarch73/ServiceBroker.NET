@@ -36,7 +36,7 @@
 
 > **Baseline Assumptions for NFR-004 through NFR-006:**
 > - Single SQL Server 2022 Developer/Standard instance on local NVMe SSD (4+ vCPU, 8+ GB RAM), database in `SIMPLE` or `FULL` recovery with fast local transaction log.
-> - .NET 10 worker host on the same low-latency LAN (`< 1 ms` RTT to SQL Server).
+> - .NET 11 worker host on the same low-latency LAN (`< 1 ms` RTT to SQL Server).
 > - Payload size: `1 KB` UTF-8 JSON envelope; consumer performs lightweight in-memory or single-row indexed SQL work (`< 1 ms` handler time).
 > - `RETENTION = OFF` on receive queues; pooled dialogs (`DialogPoolSize = 16`); `ConcurrencyLimit = 8`.
 

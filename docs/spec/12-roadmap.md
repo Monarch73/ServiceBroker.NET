@@ -52,7 +52,7 @@ flowchart TD
 ### Phase 1: Solution Foundation & Infrastructure
 - **Objectives:** Establish clean multi-project solution structure, shared build/analyzer rules, exception hierarchy, core abstractions, and SQL Server Testcontainers harness.
 - **Scope:**
-  - `Directory.Build.props` (`net10.0`, `Nullable=enable`, `TreatWarningsAsErrors=true`, `AnalysisLevel=latest-recommended`, XML docs) and `Directory.Packages.props` (Central Package Management).
+  - `Directory.Build.props` (`net11.0`, `Nullable=enable`, `TreatWarningsAsErrors=true`, `AnalysisLevel=latest-recommended`, XML docs) and `Directory.Packages.props` (Central Package Management).
   - Create `ServiceBroker.Net.Abstractions`, refine `ServiceBroker.Net`, `ServiceBroker.Net.Tests`, and add `ServiceBroker.Net.IntegrationTests` to `ServiceBroker.Net.slnx`.
   - Define base public exception hierarchy, identifier validator (`SqlIdentifierValidator`), `ISqlConnectionFactory`, and SQL Server Testcontainers test fixture.
 - **Requirements Covered:** `NFR-010` (identifier validator), `NFR-012`, `NFR-013`.
@@ -106,7 +106,7 @@ flowchart TD
   - Automatic `CorrelationId` / `CausationId` propagation on downstream sends from `ConsumeContext`.
 - **Requirements Covered:** `FR-014` (propagation), `FR-015`, `FR-016`, `FR-017`, `FR-018`, `FR-019`, `FR-032` (consumer tx), `NFR-019`.
 - **Dependencies:** Phase 1, Phase 3.
-- **Deliverables:** Full DI-integrated consumer host runnable in any `.NET 10` Generic Host / ASP.NET Core app.
+- **Deliverables:** Full DI-integrated consumer host runnable in any `.NET 11` Generic Host / ASP.NET Core app.
 - **Acceptance Criteria:** Consumers resolve scoped dependencies per message; filters execute in order; host shutdown drains in-flight messages cleanly within `ShutdownTimeout` and cancels idle `WAITFOR` within 2s.
 - **Automated Tests:** `UT-05`, `IT-MSG-01`, `IT-MSG-06`.
 - **Definition of Done:** End-to-end sample flow (Send -> Hosted Consumer -> Downstream Send) verified via automated integration tests.

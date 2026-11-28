@@ -12,7 +12,7 @@ ServiceBroker.NET is structured as a layered .NET messaging runtime sitting dire
 
 ```mermaid
 flowchart TB
-    subgraph App["Application Host (.NET 10)"]
+    subgraph App["Application Host (.NET 11)"]
         direction TB
         API["Public API Layer<br/>(IBus, IPublishEndpoint, ISendEndpoint, IRequestClient, IConsumer&lt;T&gt;)"]
         Pipe["Middleware &amp; Dispatch Pipeline<br/>(Send/Publish/Consume Filters, Retries, Telemetry, Scoping)"]
@@ -89,7 +89,7 @@ flowchart LR
 
 ### 2.1 `src/ServiceBroker.Net.Abstractions`
 - **Purpose:** Lightweight contracts package for shared message libraries and domain projects without taking a dependency on the transport runtime.
-- **Dependencies:** Strictly `Microsoft.Data.SqlClient` (for strongly typed `SqlConnection`/`SqlTransaction` enlistment in `ITransactionalBus` and `IServiceBrokerDatabaseContext`) and the .NET 10 Base Class Library (`System.Text.Json`). Zero third-party dependencies.
+- **Dependencies:** Strictly `Microsoft.Data.SqlClient` (for strongly typed `SqlConnection`/`SqlTransaction` enlistment in `ITransactionalBus` and `IServiceBrokerDatabaseContext`) and the .NET 11 Base Class Library (`System.Text.Json`). Zero third-party dependencies.
 - **Contains:**
   - `IBus`, `IPublishEndpoint`, `ISendEndpoint`, `ISendEndpointProvider`, `ITransactionalBus`, `ITransactionalBusScope`
   - `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `ConsumeContext`, `IServiceBrokerDatabaseContext`, `ServiceBrokerReceiveInfo`

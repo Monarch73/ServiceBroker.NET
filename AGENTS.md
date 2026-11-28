@@ -33,7 +33,7 @@ Never violate these core constraints (see [`ADR-001`](docs/spec/adr/ADR-001.md)â
 3. **No CLR Assembly-Qualified Names on the Wire:** Never emit `Type.AssemblyQualifiedName` in serialized message envelopes. Always use URN logical message type identifiers (`SPEC-05`).
 4. **No String-Interpolated SQL Values:** Always use typed `SqlParameter` bindings for values, and strict allowlist validation + bracket escaping for SQL identifiers (`NFR-010`).
 5. **No Payload or Credential Logging by Default:** Never log raw connection strings, SQL passwords, or message bodies unless explicit debug opt-in is configured (`NFR-011`).
-6. **Target Framework & Hygiene:** Strictly `.NET 10` (`net10.0`), `Nullable=enable`, `TreatWarningsAsErrors=true`, `Microsoft.Data.SqlClient`, `System.Text.Json`, and MSTest 4.x (`NFR-012`).
+6. **Target Framework & Hygiene:** Strictly `.NET 11` (`net11.0`), `Nullable=enable`, `TreatWarningsAsErrors=true`, `Microsoft.Data.SqlClient`, `System.Text.Json`, and MSTest 4.x (`NFR-012`).
 
 ---
 

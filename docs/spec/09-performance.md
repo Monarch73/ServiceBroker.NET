@@ -120,7 +120,7 @@ SQL Server Service Broker supports two activation models:
 2. **External Activation / External Workers:** External `.NET` processes execute `WAITFOR (RECEIVE)` loops against queues.
 
 **Decision ([ADR-010](adr/ADR-010.md)):** ServiceBroker.NET uses **External `.NET` Workers (`IHostedService`)** exclusively:
-- Full access to `.NET 10`, DI, EF Core, HTTP clients, OpenTelemetry, and cloud-native horizontal autoscaling (Kubernetes HPA / KEDA).
+- Full access to `.NET 11`, DI, EF Core, HTTP clients, OpenTelemetry, and cloud-native horizontal autoscaling (Kubernetes HPA / KEDA).
 - Zero SQLCLR or T-SQL business logic lock-in.
 - `WAITFOR (RECEIVE), TIMEOUT` provides event-driven push-like wakeup inside SQL Server with zero busy-polling!
 

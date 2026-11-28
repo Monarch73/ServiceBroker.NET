@@ -2,7 +2,7 @@
 
 **Document ID:** `SPEC-06`  
 **Status:** Draft (Baseline Specification v1.0)  
-**Scope:** Complete public programming model, .NET 10 / C# 14 interfaces, record/class definitions, generic constraints, fluent configuration DSL, DI lifetimes, health check extensions, exception hierarchy, and idiomatic usage examples.
+**Scope:** Complete public programming model, .NET 11 / C# 15 interfaces, record/class definitions, generic constraints, fluent configuration DSL, DI lifetimes, health check extensions, exception hierarchy, and idiomatic usage examples.
 
 ---
 
@@ -10,11 +10,11 @@
 
 - **Familiar to MassTransit Developers:** Core concepts (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `AddServiceBroker`) follow intuitive naming and ergonomics.
 - **Honest to SQL Server Service Broker:** Rather than pretending endpoints are RabbitMQ exchanges or AMQP channels, APIs expose Service Broker's native strengths directly—specifically **first-class `SqlConnection` / `SqlTransaction` enlistment**, **`PartitionKey` conversation-group affinity**, **Service Broker endpoint names**, and **explicit provisioning modes**.
-- **.NET 10 & C# 14 Idioms:**
+- **.NET 11 & C# 15 Idioms:**
   - `#nullable enable` across every public signature and type.
   - Primary constructors, `sealed record` types, `init` / `required` properties, `Guid.CreateVersion7()`, `TimeProvider`, `IReadOnlyDictionary<string, string>`, `ReadOnlyMemory<byte>`, and `params ReadOnlySpan<T>` overloads where appropriate.
   - Explicit `CancellationToken cancellationToken = default` parameter on **every** asynchronous method (`Task` and `ValueTask`).
-- **Strict Dependency Boundary:** All public APIs depend **exclusively** on the .NET 10 Base Class Library (`System.*`), `Microsoft.Data.SqlClient`, and `Microsoft.Extensions.*` abstractions (`Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions`, `Microsoft.Extensions.Hosting.Abstractions`, `Microsoft.Extensions.Logging.Abstractions`, `Microsoft.Extensions.Options`). No third-party serialization, ORM, or DI container abstractions appear in public signatures.
+- **Strict Dependency Boundary:** All public APIs depend **exclusively** on the .NET 11 Base Class Library (`System.*`), `Microsoft.Data.SqlClient`, and `Microsoft.Extensions.*` abstractions (`Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions`, `Microsoft.Extensions.Hosting.Abstractions`, `Microsoft.Extensions.Logging.Abstractions`, `Microsoft.Extensions.Options`). No third-party serialization, ORM, or DI container abstractions appear in public signatures.
 
 ---
 

@@ -1,7 +1,7 @@
 # ServiceBroker.NET Technical Specification Index
 
 **Project:** ServiceBroker.NET  
-**Target Framework:** `.NET 10` (`net10.0`)  
+**Target Framework:** `.NET 11` (`net11.0`)  
 **Transport:** Native Microsoft SQL Server Service Broker (`Microsoft.Data.SqlClient`)  
 **Specification Version:** `1.0 (Baseline Draft)`
 
@@ -44,7 +44,7 @@ flowchart LR
 | [03-architecture.md](03-architecture.md) | `SPEC-03` | System architecture, solution/package boundaries, component map, internal abstractions, hosted runtime lifecycle. |
 | [04-service-broker.md](04-service-broker.md) | `SPEC-04` | Exact SQL Server Service Broker integration: five foundational Service Broker architectural realities, naming, contracts, queues, services, dialog pooling, conversation group partitioning, 1-to-many Pub/Sub over 1-to-1 dialogs, T-SQL patterns, provisioning, platform boundaries, permissions, and migrations. |
 | [05-message-protocol.md](05-message-protocol.md) | `SPEC-05` | Wire-level UTF-8 JSON envelope, URN message type IDs (no CLR names), `System.Text.Json`, reserved headers, versioning & compatibility. |
-| [06-public-api.md](06-public-api.md) | `SPEC-06` | Complete `.NET 10` MassTransit-inspired public API, DI lifetimes, fluent configuration, exceptions, and code examples. |
+| [06-public-api.md](06-public-api.md) | `SPEC-06` | Complete `.NET 11` MassTransit-inspired public API, DI lifetimes, fluent configuration, exceptions, and code examples. |
 | [07-transactions.md](07-transactions.md) | `SPEC-07` | Transactional `SEND`/`RECEIVE`, atomic application transaction enlistment, savepoints, crash recovery, EOIO vs. at-least-once semantics. |
 | [08-reliability.md](08-reliability.md) | `SPEC-08` | Four-tier reliability: savepoint immediate retries, `DialogTimer` delayed redelivery, `PoisonMessageGuard`, native DLQ, outage recovery. |
 | [09-performance.md](09-performance.md) | `SPEC-09` | Conversation-group concurrency, multi-instance scale-out, `RECEIVE` batching, connection pooling, backpressure, benchmark methodology. |
