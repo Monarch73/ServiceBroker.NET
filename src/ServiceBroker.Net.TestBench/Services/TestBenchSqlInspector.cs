@@ -191,20 +191,20 @@ public sealed class TestBenchSqlInspector
         {
             case "disable-queue":
             case "enable-queue":
-            {
-                string queueName = ResolveTargetQueueName(request);
-                string escapedQueue = TestBenchSafetyGuard.EscapeBracket(queueName);
-                string status = normalizedAction == "enable-queue" ? "ON" : "OFF";
-                await using var cmd = new SqlCommand($"ALTER QUEUE {escapedSchema}.{escapedQueue} WITH STATUS = {status};", conn);
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Set {schema}.{queueName} STATUS = {status}.");
-            }
+                {
+                    string queueName = ResolveTargetQueueName(request);
+                    string escapedQueue = TestBenchSafetyGuard.EscapeBracket(queueName);
+                    string status = normalizedAction == "enable-queue" ? "ON" : "OFF";
+                    await using var cmd = new SqlCommand($"ALTER QUEUE {escapedSchema}.{escapedQueue} WITH STATUS = {status};", conn);
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Set {schema}.{queueName} STATUS = {status}.");
+                }
 
             case "kill-worker-spids":
-            {
-                var spids = new List<short>();
-                await using (var findCmd = new SqlCommand(
-                    """
+                {
+                    var spids = new List<short>();
+                    await using (var findCmd = new SqlCommand(
+                        """
                     SELECT DISTINCT r.session_id
                     FROM sys.dm_exec_requests AS r
                     INNER JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
@@ -214,90 +214,90 @@ public sealed class TestBenchSqlInspector
                       AND s.is_user_process = 1
                       AND (t.text LIKE N'%WAITFOR%' OR t.text LIKE N'%RECEIVE%');
                     """,
-                    conn))
-                await using (SqlDataReader r = await findCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    while (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
+                        conn))
+                    await using (SqlDataReader r = await findCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        spids.Add(r.GetInt16(0));
+                        while (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
+                        {
+                            spids.Add(r.GetInt16(0));
+                        }
                     }
-                }
 
-                int killed = 0;
-                foreach (short spid in spids)
-                {
-                    try
+                    int killed = 0;
+                    foreach (short spid in spids)
                     {
-                        await using var killCmd = new SqlCommand($"KILL {spid};", conn);
-                        await killCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                        killed++;
+                        try
+                        {
+                            await using var killCmd = new SqlCommand($"KILL {spid};", conn);
+                            await killCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                            killed++;
+                        }
+                        catch (SqlException)
+                        {
+                            // Session already exited cleanly.
+                        }
                     }
-                    catch (SqlException)
-                    {
-                        // Session already exited cleanly.
-                    }
-                }
 
-                return new FaultInjectionResponse(normalizedAction, dbName, killed, $"Terminated {killed} active SQL receive worker SPID(s).");
-            }
+                    return new FaultInjectionResponse(normalizedAction, dbName, killed, $"Terminated {killed} active SQL receive worker SPID(s).");
+                }
 
             case "new-broker":
-            {
-                string escapedDb = TestBenchSafetyGuard.EscapeBracket(dbName);
-                await using var cmd = new SqlCommand(
-                    $"ALTER DATABASE {escapedDb} SET NEW_BROKER WITH ROLLBACK IMMEDIATE;",
-                    conn);
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Executed SET NEW_BROKER on database '{dbName}'.");
-            }
+                {
+                    string escapedDb = TestBenchSafetyGuard.EscapeBracket(dbName);
+                    await using var cmd = new SqlCommand(
+                        $"ALTER DATABASE {escapedDb} SET NEW_BROKER WITH ROLLBACK IMMEDIATE;",
+                        conn);
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Executed SET NEW_BROKER on database '{dbName}'.");
+                }
 
             case "break-dialog":
-            {
-                string poolTable = $"{escapedSchema}.{TestBenchSafetyGuard.EscapeBracket("DialogPool")}";
-                Guid? handle = null;
-                await using (var findCmd = new SqlCommand($"SELECT TOP (1) [ConversationHandle] FROM {poolTable};", conn))
                 {
-                    object? val = await findCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                    if (val is Guid g)
+                    string poolTable = $"{escapedSchema}.{TestBenchSafetyGuard.EscapeBracket("DialogPool")}";
+                    Guid? handle = null;
+                    await using (var findCmd = new SqlCommand($"SELECT TOP (1) [ConversationHandle] FROM {poolTable};", conn))
                     {
-                        handle = g;
+                        object? val = await findCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                        if (val is Guid g)
+                        {
+                            handle = g;
+                        }
                     }
-                }
 
-                if (!handle.HasValue)
-                {
-                    return new FaultInjectionResponse(normalizedAction, dbName, 0, "No pooled dialogs found to break.");
-                }
+                    if (!handle.HasValue)
+                    {
+                        return new FaultInjectionResponse(normalizedAction, dbName, 0, "No pooled dialogs found to break.");
+                    }
 
-                await using (var errCmd = new SqlCommand(
-                    "END CONVERSATION @h WITH ERROR = 9001 DESCRIPTION = N'TestBench simulated dialog failure';",
-                    conn))
-                {
-                    errCmd.Parameters.Add(new SqlParameter("@h", SqlDbType.UniqueIdentifier) { Value = handle.Value });
-                    await errCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                }
+                    await using (var errCmd = new SqlCommand(
+                        "END CONVERSATION @h WITH ERROR = 9001 DESCRIPTION = N'TestBench simulated dialog failure';",
+                        conn))
+                    {
+                        errCmd.Parameters.Add(new SqlParameter("@h", SqlDbType.UniqueIdentifier) { Value = handle.Value });
+                        await errCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    }
 
-                return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Ended pooled dialog '{handle.Value:D}' with error 9001.");
-            }
+                    return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Ended pooled dialog '{handle.Value:D}' with error 9001.");
+                }
 
             case "reset-test-db":
-            {
-                int cleared = 0;
-                foreach (string tbl in new[] { "Subscriptions", "DialogPool", "DelayedRetryState" })
                 {
-                    try
+                    int cleared = 0;
+                    foreach (string tbl in new[] { "Subscriptions", "DialogPool", "DelayedRetryState" })
                     {
-                        await using var delCmd = new SqlCommand($"DELETE FROM {escapedSchema}.{TestBenchSafetyGuard.EscapeBracket(tbl)};", conn);
-                        cleared += await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            await using var delCmd = new SqlCommand($"DELETE FROM {escapedSchema}.{TestBenchSafetyGuard.EscapeBracket(tbl)};", conn);
+                            cleared += await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (SqlException ex) when (ex.Number == 208)
+                        {
+                            // Table does not exist yet.
+                        }
                     }
-                    catch (SqlException ex) when (ex.Number == 208)
-                    {
-                        // Table does not exist yet.
-                    }
-                }
 
-                return new FaultInjectionResponse(normalizedAction, dbName, cleared, $"Reset TestBench metadata tables ({cleared} row(s) removed).");
-            }
+                    return new FaultInjectionResponse(normalizedAction, dbName, cleared, $"Reset TestBench metadata tables ({cleared} row(s) removed).");
+                }
 
             default:
                 throw new ServiceBrokerConfigurationException(

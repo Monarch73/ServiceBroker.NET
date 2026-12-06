@@ -49,6 +49,7 @@ public interface IConsumer<in TMessage>
 /// Untyped metadata and downstream messaging entry point for a received Service Broker message (<c>SPEC-06</c>).
 /// </summary>
 [SuppressMessage("Naming", "CA1715:Identifiers should have correct prefix", Justification = "MassTransit-inspired public interface name mandated by SPEC-06.")]
+[SuppressMessage("Style", "IDE1006:Naming Styles", Justification = "MassTransit-inspired public interface name mandated by SPEC-06.")]
 public interface ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 {
     /// <summary>Gets the unique message identifier.</summary>
@@ -119,6 +120,7 @@ public interface ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 /// </summary>
 /// <typeparam name="TMessage">The deserialized payload contract type.</typeparam>
 [SuppressMessage("Naming", "CA1715:Identifiers should have correct prefix", Justification = "MassTransit-inspired public interface name mandated by SPEC-06.")]
+[SuppressMessage("Style", "IDE1006:Naming Styles", Justification = "MassTransit-inspired public interface name mandated by SPEC-06.")]
 public interface ConsumeContext<out TMessage> : ConsumeContext
     where TMessage : class
 {

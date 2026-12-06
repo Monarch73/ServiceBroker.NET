@@ -122,55 +122,37 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         switch (mode)
         {
             case "send":
-            {
-                string ep = RequireEndpointName(request.EndpointName, mode);
-                ISendEndpoint sendEndpoint = await bus.GetSendEndpointAsync(ep, cancellationToken).ConfigureAwait(false);
-                for (int i = 1; i <= count; i++)
                 {
-                    var msg = new TestBenchCommand($"{request.KeyPrefix}-{i}", request.Payload, i);
-                    await sendEndpoint.SendAsync(
-                        msg,
-                        ctx =>
-                        {
-                            if (!string.IsNullOrWhiteSpace(request.PartitionKey))
+                    string ep = RequireEndpointName(request.EndpointName, mode);
+                    ISendEndpoint sendEndpoint = await bus.GetSendEndpointAsync(ep, cancellationToken).ConfigureAwait(false);
+                    for (int i = 1; i <= count; i++)
+                    {
+                        var msg = new TestBenchCommand($"{request.KeyPrefix}-{i}", request.Payload, i);
+                        await sendEndpoint.SendAsync(
+                            msg,
+                            ctx =>
                             {
-                                ctx.PartitionKey = request.PartitionKey;
-                            }
-                        },
-                        cancellationToken).ConfigureAwait(false);
-                }
+                                if (!string.IsNullOrWhiteSpace(request.PartitionKey))
+                                {
+                                    ctx.PartitionKey = request.PartitionKey;
+                                }
+                            },
+                            cancellationToken).ConfigureAwait(false);
+                    }
 
-                return new SeedMessagesResponse(mode, count, ep, null, null);
-            }
+                    return new SeedMessagesResponse(mode, count, ep, null, null);
+                }
 
             case "send-batch":
-            {
-                string ep = RequireEndpointName(request.EndpointName, mode);
-                ISendEndpoint sendEndpoint = await bus.GetSendEndpointAsync(ep, cancellationToken).ConfigureAwait(false);
-                TestBenchCommand[] batch = Enumerable.Range(1, count)
-                    .Select(i => new TestBenchCommand($"{request.KeyPrefix}-{i}", request.Payload, i))
-                    .ToArray();
-
-                await sendEndpoint.SendBatchAsync(
-                    batch,
-                    ctx =>
-                    {
-                        if (!string.IsNullOrWhiteSpace(request.PartitionKey))
-                        {
-                            ctx.PartitionKey = request.PartitionKey;
-                        }
-                    },
-                    cancellationToken).ConfigureAwait(false);
-                return new SeedMessagesResponse(mode, count, ep, null, null);
-            }
-
-            case "publish":
-            {
-                for (int i = 1; i <= count; i++)
                 {
-                    var evt = new TestBenchEvent($"{request.KeyPrefix}-{i}", request.Payload, i);
-                    await bus.PublishAsync(
-                        evt,
+                    string ep = RequireEndpointName(request.EndpointName, mode);
+                    ISendEndpoint sendEndpoint = await bus.GetSendEndpointAsync(ep, cancellationToken).ConfigureAwait(false);
+                    TestBenchCommand[] batch = Enumerable.Range(1, count)
+                        .Select(i => new TestBenchCommand($"{request.KeyPrefix}-{i}", request.Payload, i))
+                        .ToArray();
+
+                    await sendEndpoint.SendBatchAsync(
+                        batch,
                         ctx =>
                         {
                             if (!string.IsNullOrWhiteSpace(request.PartitionKey))
@@ -179,46 +161,64 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                             }
                         },
                         cancellationToken).ConfigureAwait(false);
+                    return new SeedMessagesResponse(mode, count, ep, null, null);
                 }
 
-                return new SeedMessagesResponse(mode, count, null, null, null);
-            }
+            case "publish":
+                {
+                    for (int i = 1; i <= count; i++)
+                    {
+                        var evt = new TestBenchEvent($"{request.KeyPrefix}-{i}", request.Payload, i);
+                        await bus.PublishAsync(
+                            evt,
+                            ctx =>
+                            {
+                                if (!string.IsNullOrWhiteSpace(request.PartitionKey))
+                                {
+                                    ctx.PartitionKey = request.PartitionKey;
+                                }
+                            },
+                            cancellationToken).ConfigureAwait(false);
+                    }
+
+                    return new SeedMessagesResponse(mode, count, null, null, null);
+                }
 
             case "publish-batch":
-            {
-                TestBenchEvent[] batch = Enumerable.Range(1, count)
-                    .Select(i => new TestBenchEvent($"{request.KeyPrefix}-{i}", request.Payload, i))
-                    .ToArray();
-                await bus.PublishBatchAsync(
-                    batch,
-                    ctx =>
-                    {
-                        if (!string.IsNullOrWhiteSpace(request.PartitionKey))
+                {
+                    TestBenchEvent[] batch = Enumerable.Range(1, count)
+                        .Select(i => new TestBenchEvent($"{request.KeyPrefix}-{i}", request.Payload, i))
+                        .ToArray();
+                    await bus.PublishBatchAsync(
+                        batch,
+                        ctx =>
                         {
-                            ctx.PartitionKey = request.PartitionKey;
-                        }
-                    },
-                    cancellationToken).ConfigureAwait(false);
-                return new SeedMessagesResponse(mode, count, null, null, null);
-            }
+                            if (!string.IsNullOrWhiteSpace(request.PartitionKey))
+                            {
+                                ctx.PartitionKey = request.PartitionKey;
+                            }
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                    return new SeedMessagesResponse(mode, count, null, null, null);
+                }
 
             case "request":
-            {
-                string ep = RequireEndpointName(request.EndpointName, mode);
-                TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, 120));
-                IRequestClient<TestBenchRequest> client = bus.CreateRequestClient<TestBenchRequest>(ep, timeout);
-                try
                 {
-                    Response<TestBenchResponse> response = await client
-                        .GetResponseAsync<TestBenchResponse>(new TestBenchRequest($"{request.KeyPrefix}-1", request.Payload), cancellationToken, timeout)
-                        .ConfigureAwait(false);
-                    return new SeedMessagesResponse(mode, 1, ep, response.Message, null);
+                    string ep = RequireEndpointName(request.EndpointName, mode);
+                    TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 1, 120));
+                    IRequestClient<TestBenchRequest> client = bus.CreateRequestClient<TestBenchRequest>(ep, timeout);
+                    try
+                    {
+                        Response<TestBenchResponse> response = await client
+                            .GetResponseAsync<TestBenchResponse>(new TestBenchRequest($"{request.KeyPrefix}-1", request.Payload), cancellationToken, timeout)
+                            .ConfigureAwait(false);
+                        return new SeedMessagesResponse(mode, 1, ep, response.Message, null);
+                    }
+                    catch (RequestFaultException faultEx)
+                    {
+                        return new SeedMessagesResponse(mode, 1, ep, null, $"{faultEx.RemoteExceptionType}: {faultEx.RemoteMessage}");
+                    }
                 }
-                catch (RequestFaultException faultEx)
-                {
-                    return new SeedMessagesResponse(mode, 1, ep, null, $"{faultEx.RemoteExceptionType}: {faultEx.RemoteMessage}");
-                }
-            }
 
             default:
                 throw new ServiceBrokerConfigurationException(

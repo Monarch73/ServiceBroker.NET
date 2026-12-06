@@ -58,14 +58,10 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
     /// <inheritdoc />
     public async ValueTask<SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default)
     {
-        SqlConnection connection = _customFactory is not null
+        SqlConnection connection = (_customFactory is not null
             ? await _customFactory(cancellationToken).ConfigureAwait(false)
-            : new SqlConnection(_connectionString);
-
-        if (connection is null)
-        {
-            throw new ServiceBrokerConfigurationException("Configured SQL connection factory returned null.");
-        }
+            : new SqlConnection(_connectionString))
+            ?? throw new ServiceBrokerConfigurationException("Configured SQL connection factory returned null.");
 
         if (connection.State != ConnectionState.Open)
         {

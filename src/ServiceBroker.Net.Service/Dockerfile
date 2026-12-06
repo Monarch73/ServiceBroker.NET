@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
 COPY global.json Directory.Build.props Directory.Packages.props ./
@@ -19,7 +19,7 @@ RUN dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.cspro
     --no-restore \
     -p:MinVerSkip=true
 
-FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
 
 # Separate HTTP control plane (:5000 WebUI, Management REST/OpenAPI, /health/*) and gRPC HTTP/2 data plane (:5001) (NFR-021)

@@ -71,11 +71,7 @@ public static class ServiceBrokerErrorXmlParser
         try
         {
             XDocument doc = XDocument.Load(reader, LoadOptions.None);
-            XElement? root = doc.Root;
-            if (root is null)
-            {
-                throw new MessageSerializationException("Service Broker Error XML contained no root element.");
-            }
+            XElement root = doc.Root ?? throw new MessageSerializationException("Service Broker Error XML contained no root element.");
 
             XElement? codeElement = root.Elements().FirstOrDefault(
                 static e => string.Equals(e.Name.LocalName, "Code", StringComparison.OrdinalIgnoreCase));

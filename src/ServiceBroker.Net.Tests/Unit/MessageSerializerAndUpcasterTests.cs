@@ -198,7 +198,8 @@ public sealed class MessageSerializerAndUpcasterTests
         MessageEnvelope headerFlood = serializer.CreateEnvelope(
             new OrderSubmittedV1("1", "c", 1m, OrderPriority.Normal),
             registry,
-            "app") with { Headers = manyHeaders };
+            "app") with
+        { Headers = manyHeaders };
         Assert.ThrowsExactly<MessageSerializationException>(() => serializer.SerializeEnvelope(headerFlood));
 
         // Single header value length limit (> 4096)
