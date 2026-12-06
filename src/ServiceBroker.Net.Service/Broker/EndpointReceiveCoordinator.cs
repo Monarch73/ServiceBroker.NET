@@ -182,9 +182,12 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         var pending = new ConcurrentDictionary<string, PendingDelivery>(StringComparer.Ordinal);
 
         // Notify client gracefully if server host begins shutting down
-        using CancellationTokenRegistration shutdownReg = _hostLifetime.ApplicationStopping.Register(() =>
+        Task drainingNotifyTask = Task.CompletedTask;
+        CancellationTokenRegistration shutdownReg = _hostLifetime.ApplicationStopping.Register(() =>
         {
-            _ = TrySendDrainingAsync(responseStream, writeLock, "Server shutting down", callCancellationToken);
+            Volatile.Write(
+                ref drainingNotifyTask,
+                TrySendDrainingAsync(responseStream, writeLock, "Server shutting down", callCancellationToken));
         });
 
         // Start reader task processing client ACK / NACK / GrantCredits / Heartbeat / Drain frames
@@ -263,13 +266,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             {
                 // Stream closed by client -> stop accepting and abort any unsettled deliveries so SQL rolls back cleanly
                 await stopAcceptingCts.CancelAsync().ConfigureAwait(false);
-                foreach (KeyValuePair<string, PendingDelivery> kvp in pending)
-                {
-                    if (pending.TryRemove(kvp.Key, out PendingDelivery? abandoned))
-                    {
-                        abandoned.TrySetAbandoned();
-                    }
-                }
+                AbandonAllPending(pending);
             }
         }, CancellationToken.None);
 
@@ -286,9 +283,9 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 abortCts.Token))
             .ToArray();
 
+        Task allWorkers = Task.WhenAll(workerTasks);
         try
         {
-            Task allWorkers = Task.WhenAll(workerTasks);
             Task completed = await Task.WhenAny(allWorkers, readerTask).ConfigureAwait(false);
 
             if (completed == readerTask && !allWorkers.IsCompleted)
@@ -298,22 +295,14 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
             if (!allWorkers.IsCompleted)
             {
-                using var drainTimer = new CancellationTokenSource(_engine.Options.ShutdownTimeout);
                 try
                 {
-                    await allWorkers.WaitAsync(drainTimer.Token).ConfigureAwait(false);
+                    await allWorkers.WaitAsync(_engine.Options.ShutdownTimeout, _timeProvider, callCancellationToken).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
                     await abortCts.CancelAsync().ConfigureAwait(false);
-                    foreach (KeyValuePair<string, PendingDelivery> kvp in pending)
-                    {
-                        if (pending.TryRemove(kvp.Key, out PendingDelivery? expired))
-                        {
-                            expired.TrySetAbandoned();
-                        }
-                    }
-
+                    AbandonAllPending(pending);
                     await allWorkers.ConfigureAwait(false);
                 }
             }
@@ -322,6 +311,20 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         {
             await stopAcceptingCts.CancelAsync().ConfigureAwait(false);
             await readerCts.CancelAsync().ConfigureAwait(false);
+            if (!allWorkers.IsCompleted)
+            {
+                await abortCts.CancelAsync().ConfigureAwait(false);
+                AbandonAllPending(pending);
+                try
+                {
+                    await allWorkers.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected on stream abort.
+                }
+            }
+
             try
             {
                 await readerTask.ConfigureAwait(false);
@@ -330,6 +333,9 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             {
                 // Normal termination.
             }
+
+            await shutdownReg.DisposeAsync().ConfigureAwait(false);
+            await Volatile.Read(ref drainingNotifyTask).ConfigureAwait(false);
 
             _connectedStreams.TryRemove(streamId, out _);
             Interlocked.Decrement(ref _activeStreamCount);
@@ -974,9 +980,20 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 new ConsumeServerFrame { Draining = new ServerDraining { Reason = reason } },
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException or RpcException)
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException or RpcException or ObjectDisposedException)
         {
             // Stream already closed.
+        }
+    }
+
+    private static void AbandonAllPending(ConcurrentDictionary<string, PendingDelivery> pending)
+    {
+        foreach (KeyValuePair<string, PendingDelivery> kvp in pending)
+        {
+            if (pending.TryRemove(kvp.Key, out PendingDelivery? expired))
+            {
+                expired.TrySetAbandoned();
+            }
         }
     }
 

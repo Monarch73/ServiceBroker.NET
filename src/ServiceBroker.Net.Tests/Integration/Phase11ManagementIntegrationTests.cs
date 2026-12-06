@@ -19,6 +19,8 @@ using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
 using ServiceBroker.Net.Tests.Fixtures;
 
 namespace ServiceBroker.Net.Tests.Integration;
@@ -250,6 +252,177 @@ public sealed partial class Phase11ManagementIntegrationTests
         finally
         {
             await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReplayDeadLettersPreservesRawCorruptBytesDeserializationFailedAndUnselectedEntriesVerbatim()
+    {
+        // Blocker #3 regression: unparseable raw DLQ bytes, DeserializationFailed (OriginalEnvelope == null),
+        // and unselected filtered entries must remain intact in the DLQ without re-wrapping or counter inflation.
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
+        await using ManagementTestServerHost server = await ManagementTestServerHost.StartAsync(
+            testDb.ConnectionString,
+            _ => { },
+            mgmt => mgmt.EnablePayloadInspection = true,
+            TestContext.CancellationToken);
+
+        BrokerEngine engine = server.Services.GetRequiredService<BrokerEngine>();
+        DeadLetterRouter dlqRouter = server.Services.GetRequiredService<DeadLetterRouter>();
+        IMessageSerializer serializer = server.Services.GetRequiredService<IMessageSerializer>();
+
+        EndpointTopologyModel endpoint = await engine.RegisterEndpointAsync(
+            "dlq-preserve",
+            cancellationToken: TestContext.CancellationToken);
+
+        var dlqJsonOptions = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        };
+
+        byte[] rawCorruptDlqBytes = Encoding.UTF8.GetBytes("<<<RAW-NON-JSON-DLQ>>>");
+        var deserializationFailedEntry = new DeadLetterEnvelope(
+            DlqVersion: "1.0",
+            DeadLetteredAt: new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero),
+            Reason: DeadLetterReason.DeserializationFailed,
+            OriginalEndpoint: "dlq-preserve",
+            OriginalService: endpoint.ServiceUri,
+            OriginalConversationHandle: Guid.NewGuid(),
+            OriginalMessageSequenceNumber: 1,
+            Fault: new FaultMetadata("JsonException", "Invalid JSON", null, 0, 0, "test-host"),
+            OriginalEnvelope: null,
+            RawBodyBase64: "PGJhZD4=");
+
+        Guid unselectedId = Guid.CreateVersion7();
+        Guid selectedId = Guid.CreateVersion7();
+
+        using JsonDocument unselectedPayloadDoc = JsonDocument.Parse("""{"orderId":"ORD-KEEP","secretToken":"x"}""");
+        using JsonDocument selectedPayloadDoc = JsonDocument.Parse("""{"orderId":"ORD-REPLAY","secretToken":"y"}""");
+
+        byte[] unselectedBytes = JsonSerializer.SerializeToUtf8Bytes(
+            new DeadLetterEnvelope(
+                DlqVersion: "1.0",
+                DeadLetteredAt: new DateTimeOffset(2026, 12, 1, 0, 1, 0, TimeSpan.Zero),
+                Reason: DeadLetterReason.RetryExhausted,
+                OriginalEndpoint: "dlq-preserve",
+                OriginalService: endpoint.ServiceUri,
+                OriginalConversationHandle: Guid.NewGuid(),
+                OriginalMessageSequenceNumber: 2,
+                Fault: new FaultMetadata("InvalidOperationException", "Keep me", null, 3, 0, "test-host"),
+                OriginalEnvelope: new MessageEnvelope
+                {
+                    MessageId = unselectedId,
+                    MessageType = "urn:message:it11:mgmt-order-command:v1",
+                    MessageTypes = ["urn:message:it11:mgmt-order-command:v1"],
+                    SentAt = DateTimeOffset.UtcNow,
+                    SourceService = "test",
+                    Payload = unselectedPayloadDoc.RootElement.Clone(),
+                },
+                RawBodyBase64: null),
+            dlqJsonOptions);
+
+        byte[] selectedBytes = JsonSerializer.SerializeToUtf8Bytes(
+            new DeadLetterEnvelope(
+                DlqVersion: "1.0",
+                DeadLetteredAt: new DateTimeOffset(2026, 12, 1, 0, 2, 0, TimeSpan.Zero),
+                Reason: DeadLetterReason.RetryExhausted,
+                OriginalEndpoint: "dlq-preserve",
+                OriginalService: endpoint.ServiceUri,
+                OriginalConversationHandle: Guid.NewGuid(),
+                OriginalMessageSequenceNumber: 3,
+                Fault: new FaultMetadata("InvalidOperationException", "Replay me", null, 3, 0, "test-host"),
+                OriginalEnvelope: new MessageEnvelope
+                {
+                    MessageId = selectedId,
+                    MessageType = "urn:message:it11:mgmt-order-command:v1",
+                    MessageTypes = ["urn:message:it11:mgmt-order-command:v1"],
+                    SentAt = DateTimeOffset.UtcNow,
+                    SourceService = "test",
+                    Payload = selectedPayloadDoc.RootElement.Clone(),
+                },
+                RawBodyBase64: null),
+            dlqJsonOptions);
+
+        byte[] deserFailedBytes = JsonSerializer.SerializeToUtf8Bytes(deserializationFailedEntry, dlqJsonOptions);
+
+        await using (var conn = new SqlConnection(testDb.ConnectionString))
+        {
+            await conn.OpenAsync(TestContext.CancellationToken);
+            await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken);
+
+            foreach (byte[] body in new[] { rawCorruptDlqBytes, deserFailedBytes, unselectedBytes, selectedBytes })
+            {
+                await dlqRouter.RequeueRawDeadLetterAsync(
+                    engine.CurrentModel,
+                    endpoint,
+                    conn,
+                    tx,
+                    body,
+                    TestContext.CancellationToken);
+            }
+
+            await tx.CommitAsync(TestContext.CancellationToken);
+        }
+
+        long deadLetteredBefore = dlqRouter.DeadLetteredCount;
+
+        using var http = new HttpClient { BaseAddress = server.HttpAddress };
+        using HttpResponseMessage replayResp = await http.PostAsJsonAsync(
+            "/api/v1/endpoints/dlq-preserve/dlq/replay",
+            new DeadLetterReplayRequest(MaxCount: 10, MessageIds: [selectedId]),
+            JsonOptions,
+            TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.OK, replayResp.StatusCode);
+
+        DeadLetterReplayResponse? replay = await replayResp.Content.ReadFromJsonAsync<DeadLetterReplayResponse>(
+            JsonOptions,
+            TestContext.CancellationToken);
+        Assert.IsNotNull(replay);
+        Assert.AreEqual(1, replay.ReplayedCount);
+        Assert.AreEqual(2, replay.SkippedUnparseableCount);
+        Assert.AreEqual(1, replay.ReplayedMessageIds.Count);
+        Assert.AreEqual(selectedId, replay.ReplayedMessageIds[0]);
+        Assert.AreEqual(deadLetteredBefore, dlqRouter.DeadLetteredCount, "Preserving DLQ entries must not increment DeadLetteredCount.");
+
+        // Verify all 3 non-replayed entries remain verbatim in [sb].[q_dlq_preserve_dlq]
+        var remainingBodies = new List<byte[]>();
+        await using (var conn = new SqlConnection(testDb.ConnectionString))
+        {
+            await conn.OpenAsync(TestContext.CancellationToken);
+            await using var cmd = new SqlCommand(
+                "SELECT CAST(message_body AS VARBINARY(MAX)) FROM [sb].[q_dlq_preserve_dlq] WHERE message_type_name = @mt ORDER BY message_sequence_number;",
+                conn);
+            cmd.Parameters.AddWithValue("@mt", engine.CurrentModel.DlqMessageTypeUri);
+            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(TestContext.CancellationToken);
+            while (await reader.ReadAsync(TestContext.CancellationToken))
+            {
+                remainingBodies.Add((byte[])reader[0]);
+            }
+        }
+
+        Assert.AreEqual(3, remainingBodies.Count, "Raw corrupt, DeserializationFailed, and unselected DLQ entries must all remain.");
+        Assert.IsTrue(remainingBodies.Any(b => b.AsSpan().SequenceEqual(rawCorruptDlqBytes)), "Raw non-JSON DLQ bytes must be preserved verbatim.");
+        Assert.IsTrue(remainingBodies.Any(b => b.AsSpan().SequenceEqual(deserFailedBytes)), "DeserializationFailed envelope must be preserved verbatim without re-wrapping.");
+        Assert.IsTrue(remainingBodies.Any(b => b.AsSpan().SequenceEqual(unselectedBytes)), "Unselected valid DLQ entry must be preserved verbatim.");
+
+        // Also confirm the selected message arrived on the target queue cleanly
+        await using (var conn = new SqlConnection(testDb.ConnectionString))
+        {
+            await conn.OpenAsync(TestContext.CancellationToken);
+            await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken);
+            IReadOnlyList<ReceivedBrokerMessage> replayedMsgs = await engine.Transport.ReceiveBatchAsync(
+                conn,
+                tx,
+                engine.CurrentModel.SchemaName,
+                endpoint.QueueName,
+                batchSize: 5,
+                waitTimeoutMs: 0,
+                cancellationToken: TestContext.CancellationToken);
+            Assert.AreEqual(1, replayedMsgs.Count);
+            MessageEnvelope replayedEnv = serializer.DeserializeEnvelope(replayedMsgs[0].MessageBody);
+            Assert.AreEqual(selectedId, replayedEnv.MessageId);
+            await tx.CommitAsync(TestContext.CancellationToken);
         }
     }
 

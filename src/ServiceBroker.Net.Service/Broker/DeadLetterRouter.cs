@@ -104,6 +104,47 @@ public sealed partial class DeadLetterRouter : IDisposable
 
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnvelope, DlqJsonOptions);
 
+        await SendRawToDlqDialogAsync(model, endpoint, connection, transaction, dlqBytes, cancellationToken)
+            .ConfigureAwait(false);
+
+        Interlocked.Increment(ref _deadLetteredCount);
+        ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.EndpointName, reason);
+        if (_logger is not null)
+        {
+            LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, parsedEnvelope?.MessageId ?? Guid.Empty, fault.ExceptionType);
+        }
+    }
+
+    /// <summary>
+    /// Requeues a previously dead-lettered raw payload verbatim back onto <paramref name="endpoint"/>'s native
+    /// Dead-Letter Service on the caller's active <paramref name="transaction"/> without re-wrapping or incrementing
+    /// DLQ fault counters.
+    /// </summary>
+    public async Task RequeueRawDeadLetterAsync(
+        TopologyModel model,
+        EndpointTopologyModel endpoint,
+        SqlConnection connection,
+        SqlTransaction transaction,
+        ReadOnlyMemory<byte> rawDlqBody,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+
+        await SendRawToDlqDialogAsync(model, endpoint, connection, transaction, rawDlqBody, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task SendRawToDlqDialogAsync(
+        TopologyModel model,
+        EndpointTopologyModel endpoint,
+        SqlConnection connection,
+        SqlTransaction transaction,
+        ReadOnlyMemory<byte> dlqBytes,
+        CancellationToken cancellationToken)
+    {
         Guid dlqHandle = await GetOrCreateDlqDialogAsync(model, endpoint.DeadLetterServiceUri, cancellationToken)
             .ConfigureAwait(false);
 
@@ -129,13 +170,6 @@ public sealed partial class DeadLetterRouter : IDisposable
                 model.DlqMessageTypeUri,
                 dlqBytes,
                 cancellationToken).ConfigureAwait(false);
-        }
-
-        Interlocked.Increment(ref _deadLetteredCount);
-        ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.EndpointName, reason);
-        if (_logger is not null)
-        {
-            LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, parsedEnvelope?.MessageId ?? Guid.Empty, fault.ExceptionType);
         }
     }
 

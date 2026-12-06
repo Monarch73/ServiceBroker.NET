@@ -19,7 +19,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
     private readonly ILogger<ServiceBrokerClientHostedService> _logger;
     private readonly TimeProvider _timeProvider;
 
-    private readonly List<EndpointStreamSession> _sessions = [];
+    private readonly ConcurrentDictionary<string, EndpointStreamSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _stopAcceptingCts;
     private CancellationTokenSource? _abortExecutionCts;
 
@@ -37,17 +37,15 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    public EndpointStreamState GetEndpointState(string endpointName)
-    {
-        EndpointStreamSession? session = _sessions.FirstOrDefault(
-            s => string.Equals(s.Endpoint.EndpointName, endpointName, StringComparison.OrdinalIgnoreCase));
-        return session?.State ?? EndpointStreamState.Stopped;
-    }
+    public EndpointStreamState GetEndpointState(string endpointName) =>
+        _sessions.TryGetValue(endpointName, out EndpointStreamSession? session)
+            ? session.State
+            : EndpointStreamState.Stopped;
 
     public IReadOnlyDictionary<string, EndpointStreamState> GetEndpointStates()
     {
         var result = new Dictionary<string, EndpointStreamState>(StringComparer.OrdinalIgnoreCase);
-        foreach (EndpointStreamSession session in _sessions)
+        foreach (EndpointStreamSession session in _sessions.Values)
         {
             result[session.Endpoint.EndpointName] = session.State;
         }
@@ -71,27 +69,46 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         _stopAcceptingCts = new CancellationTokenSource();
         _abortExecutionCts = new CancellationTokenSource();
 
-        foreach (ClientEndpointRegistration endpoint in _config.Endpoints)
+        try
         {
-            TimeSpan maxImmediateDelay = endpoint.ImmediateRetryPolicy.ComputeMaxTotalDelay();
-            if (maxImmediateDelay > TimeSpan.FromSeconds(30))
+            foreach (ClientEndpointRegistration endpoint in _config.Endpoints)
             {
-                LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (int)maxImmediateDelay.TotalSeconds);
+                TimeSpan maxImmediateDelay = endpoint.ImmediateRetryPolicy.ComputeMaxTotalDelay();
+                if (maxImmediateDelay > TimeSpan.FromSeconds(30))
+                {
+                    LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (int)maxImmediateDelay.TotalSeconds);
+                }
+
+                IBrokerConsumeStream? initialStream = null;
+                try
+                {
+                    await _transport.RegisterEndpointAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                    initialStream = await _transport
+                        .OpenConsumeStreamAsync(endpoint, _abortExecutionCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException and not ServiceBrokerConfigurationException)
+                {
+                    LogStreamError(_logger, endpoint.EndpointName, ex);
+                }
+
+                EndpointStreamState initialState = initialStream is not null
+                    ? EndpointStreamState.Connected
+                    : EndpointStreamState.Reconnecting;
+                var session = new EndpointStreamSession(endpoint, initialStream, initialState);
+                if (initialState == EndpointStreamState.Connected)
+                {
+                    ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "client", +1);
+                }
+
+                _sessions[endpoint.EndpointName] = session;
+                session.PumpTask = RunEndpointSupervisorAsync(session, _stopAcceptingCts.Token, _abortExecutionCts.Token);
             }
-
-            await _transport.RegisterEndpointAsync(endpoint, cancellationToken).ConfigureAwait(false);
-
-            IBrokerConsumeStream stream = await _transport
-                .OpenConsumeStreamAsync(endpoint, _abortExecutionCts.Token)
-                .ConfigureAwait(false);
-
-            var session = new EndpointStreamSession(endpoint, stream)
-            {
-                State = EndpointStreamState.Connected,
-            };
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "client", +1);
-            session.PumpTask = RunEndpointSupervisorAsync(session, _stopAcceptingCts.Token, _abortExecutionCts.Token);
-            _sessions.Add(session);
+        }
+        catch
+        {
+            await CleanupStartupFailureAsync().ConfigureAwait(false);
+            throw;
         }
 
         LogClientStarted(_logger, _config.Options.ApplicationName, _config.Endpoints.Count);
@@ -99,8 +116,10 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        if (_sessions.Count == 0)
+        EndpointStreamSession[] sessions = [.. _sessions.Values];
+        if (sessions.Length == 0)
         {
+            Dispose();
             return;
         }
 
@@ -110,39 +129,26 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             await _stopAcceptingCts.CancelAsync().ConfigureAwait(false);
         }
 
-        await Task.WhenAll(_sessions.Select(static s => SafeSendDrainAsync(s.CurrentStream))).ConfigureAwait(false);
+        await Task.WhenAll(sessions.Select(static s => SafeSendDrainAsync(s.CurrentStream))).ConfigureAwait(false);
 
-        // 2. Allow in-flight consumer executions to finish and transmit their ACK up to ShutdownTimeout (FR-018)
-        Task[] inFlightSnapshots = _sessions.SelectMany(static s => s.InFlightTasks.Values).ToArray();
-        if (inFlightSnapshots.Length > 0)
-        {
-            using var drainTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            drainTimeoutCts.CancelAfter(_config.Options.ShutdownTimeout);
-            try
-            {
-                await Task.WhenAll(inFlightSnapshots).WaitAsync(drainTimeoutCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                if (_abortExecutionCts is not null)
-                {
-                    await _abortExecutionCts.CancelAsync().ConfigureAwait(false);
-                }
-            }
-        }
+        // 2. Allow in-flight consumer executions (including late deliveries before Drain takes effect)
+        //    to finish and transmit their ACK up to ShutdownTimeout (FR-018)
+        using var drainTimerCts = new CancellationTokenSource(_config.Options.ShutdownTimeout, _timeProvider);
+        using var drainTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, drainTimerCts.Token);
+        await DrainInFlightTasksAsync(sessions, drainTimeoutCts.Token).ConfigureAwait(false);
 
         // 3. Half-close client request streams cleanly so Service processes all queued ACKs & commits SQL txs before closing
-        await Task.WhenAll(_sessions.Select(static s => SafeCompleteRequestsAsync(s.CurrentStream))).ConfigureAwait(false);
+        await Task.WhenAll(sessions.Select(static s => SafeCompleteRequestsAsync(s.CurrentStream))).ConfigureAwait(false);
 
-        Task[] pumpTasks = _sessions
+        Task[] pumpTasks = sessions
             .Where(static s => s.PumpTask is not null)
             .Select(static s => s.PumpTask!)
             .ToArray();
 
         if (pumpTasks.Length > 0)
         {
-            using var closeGraceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            closeGraceCts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var closeTimerCts = new CancellationTokenSource(TimeSpan.FromSeconds(5), _timeProvider);
+            using var closeGraceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeTimerCts.Token);
             try
             {
                 await Task.WhenAll(pumpTasks).WaitAsync(closeGraceCts.Token).ConfigureAwait(false);
@@ -156,26 +162,53 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             }
         }
 
+        await FinalizeSessionsAsync(sessions).ConfigureAwait(false);
+    }
+
+    private async Task DrainInFlightTasksAsync(EndpointStreamSession[] sessions, CancellationToken drainToken)
+    {
+        try
+        {
+            while (true)
+            {
+                Task[] inFlight = sessions.SelectMany(static s => s.InFlightTasks.Values).ToArray();
+                if (inFlight.Length == 0)
+                {
+                    break;
+                }
+
+                await Task.WhenAll(inFlight).WaitAsync(drainToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_abortExecutionCts is not null)
+            {
+                await _abortExecutionCts.CancelAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task CleanupStartupFailureAsync()
+    {
+        if (_stopAcceptingCts is not null)
+        {
+            await _stopAcceptingCts.CancelAsync().ConfigureAwait(false);
+        }
+
+        EndpointStreamSession[] sessions = [.. _sessions.Values];
+        await FinalizeSessionsAsync(sessions).ConfigureAwait(false);
+    }
+
+    private async Task FinalizeSessionsAsync(EndpointStreamSession[] sessions)
+    {
         if (_abortExecutionCts is not null)
         {
             await _abortExecutionCts.CancelAsync().ConfigureAwait(false);
         }
 
-        foreach (EndpointStreamSession session in _sessions)
+        foreach (EndpointStreamSession session in sessions)
         {
-            bool wasConnected = session.State == EndpointStreamState.Connected;
-            session.State = EndpointStreamState.Stopped;
-            if (wasConnected)
-            {
-                ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", -1);
-            }
-
-            IBrokerConsumeStream? stream = session.SwapStream(null);
-            if (stream is not null)
-            {
-                await stream.DisposeAsync().ConfigureAwait(false);
-            }
-
             if (session.PumpTask is not null)
             {
                 try
@@ -186,6 +219,30 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 {
                     // Expected on shutdown.
                 }
+            }
+        }
+
+        Task[] remaining = sessions.SelectMany(static s => s.InFlightTasks.Values).ToArray();
+        if (remaining.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(remaining).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when aborted.
+            }
+        }
+
+        foreach (EndpointStreamSession session in sessions)
+        {
+            TransitionAndUpdateMetrics(session, EndpointStreamState.Stopped);
+
+            IBrokerConsumeStream? stream = session.SwapStream(null);
+            if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
             }
         }
 
@@ -213,7 +270,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             IBrokerConsumeStream? stream = session.CurrentStream;
             if (stream is null)
             {
-                session.State = EndpointStreamState.Reconnecting;
+                TransitionAndUpdateMetrics(session, EndpointStreamState.Reconnecting);
                 TimeSpan delay = ClientReconnectBackoff.ComputeDelay(
                     reconnectAttempt,
                     _config.Options.ReconnectMinDelay,
@@ -231,8 +288,14 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                         .OpenConsumeStreamAsync(session.Endpoint, abortExecutionToken)
                         .ConfigureAwait(false);
 
+                    if (stopAcceptingToken.IsCancellationRequested ||
+                        !session.TryTransitionState(EndpointStreamState.Reconnecting, EndpointStreamState.Connected))
+                    {
+                        await reconnected.DisposeAsync().ConfigureAwait(false);
+                        break;
+                    }
+
                     session.SwapStream(reconnected);
-                    session.State = EndpointStreamState.Connected;
                     ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", +1);
                     reconnectAttempt = 0;
                     LogConnectivityRecovered(_logger, session.Endpoint.EndpointName);
@@ -283,12 +346,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             }
 
             // Dispose broken/closed stream and transition to Reconnecting on next iteration
-            bool wasConnected = session.State == EndpointStreamState.Connected;
-            session.State = EndpointStreamState.Reconnecting;
-            if (wasConnected)
-            {
-                ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", -1);
-            }
+            TransitionAndUpdateMetrics(session, EndpointStreamState.Reconnecting);
 
             IBrokerConsumeStream? broken = session.SwapStream(null);
             if (broken is not null)
@@ -506,15 +564,34 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         Message = "Failed to settle delivery '{DeliveryId}' on endpoint '{EndpointName}'.")]
     private static partial void LogDeliveryProcessingError(ILogger logger, string endpointName, string deliveryId, Exception exception);
 
-    private sealed class EndpointStreamSession(ClientEndpointRegistration endpoint, IBrokerConsumeStream? initialStream)
+    private static void TransitionAndUpdateMetrics(EndpointStreamSession session, EndpointStreamState next)
+    {
+        EndpointStreamState previous = session.TransitionState(next);
+        if (previous == EndpointStreamState.Connected && next != EndpointStreamState.Connected)
+        {
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", -1);
+        }
+    }
+
+    private sealed class EndpointStreamSession(
+        ClientEndpointRegistration endpoint,
+        IBrokerConsumeStream? initialStream,
+        EndpointStreamState initialState)
     {
         private IBrokerConsumeStream? _currentStream = initialStream;
+        private int _state = (int)initialState;
 
         public ClientEndpointRegistration Endpoint { get; } = endpoint;
         public IBrokerConsumeStream? CurrentStream => Volatile.Read(ref _currentStream);
-        public EndpointStreamState State { get; set; }
+        public EndpointStreamState State => (EndpointStreamState)Volatile.Read(ref _state);
         public ConcurrentDictionary<string, Task> InFlightTasks { get; } = new(StringComparer.Ordinal);
         public Task? PumpTask { get; set; }
+
+        public EndpointStreamState TransitionState(EndpointStreamState next) =>
+            (EndpointStreamState)Interlocked.Exchange(ref _state, (int)next);
+
+        public bool TryTransitionState(EndpointStreamState expected, EndpointStreamState next) =>
+            Interlocked.CompareExchange(ref _state, (int)next, (int)expected) == (int)expected;
 
         public IBrokerConsumeStream? SwapStream(IBrokerConsumeStream? replacement) =>
             Interlocked.Exchange(ref _currentStream, replacement);

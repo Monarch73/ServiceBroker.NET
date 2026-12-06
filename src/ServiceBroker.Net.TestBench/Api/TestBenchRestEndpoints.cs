@@ -58,6 +58,10 @@ public static class TestBenchRestEndpoints
                 SeedMessagesResponse result = await orchestrator.SeedMessagesAsync(request, ct).ConfigureAwait(false);
                 return Results.Ok(result);
             }
+            catch (TestBenchSafetyException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
+            }
             catch (ServiceBrokerConfigurationException ex)
             {
                 return Results.BadRequest(new { error = ex.Message });
@@ -65,7 +69,8 @@ public static class TestBenchRestEndpoints
         })
         .WithName("SeedTestMessages")
         .Produces<SeedMessagesResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest);
+        .Produces(StatusCodes.Status400BadRequest)
+        .Produces(StatusCodes.Status403Forbidden);
 
         group.MapPost("/consumers/configure", async (
             [FromBody] ConfigureConsumerRequest request,

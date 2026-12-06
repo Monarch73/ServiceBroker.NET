@@ -368,7 +368,7 @@ public sealed partial class ServiceBrokerManagementService
 
         var replayedIds = new List<Guid>();
         int skippedUnparseable = 0;
-        var preservedDlqEntries = new List<(DeadLetterEnvelope Envelope, ReceivedBrokerMessage Raw)>();
+        var preservedRawBodies = new List<ReadOnlyMemory<byte>>();
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
         await using SqlConnection connection = await _engine.ConnectionFactory
@@ -410,17 +410,13 @@ public sealed partial class ServiceBrokerManagementService
             if (dlqEnvelope?.OriginalEnvelope is null)
             {
                 skippedUnparseable++;
-                if (dlqEnvelope is not null)
-                {
-                    preservedDlqEntries.Add((dlqEnvelope, raw));
-                }
-
+                preservedRawBodies.Add(raw.MessageBody);
                 continue;
             }
 
             if (filterIds is not null && !filterIds.Contains(dlqEnvelope.OriginalEnvelope.MessageId))
             {
-                preservedDlqEntries.Add((dlqEnvelope, raw));
+                preservedRawBodies.Add(raw.MessageBody);
                 continue;
             }
 
@@ -439,18 +435,15 @@ public sealed partial class ServiceBrokerManagementService
             replayedIds.Add(cleanEnvelope.MessageId);
         }
 
-        // Preserve any corrupt or non-selected entries back onto the DLQ atomically on the same transaction
-        foreach ((DeadLetterEnvelope env, ReceivedBrokerMessage raw) in preservedDlqEntries)
+        // Preserve any corrupt or non-selected entries verbatim back onto the DLQ atomically on the same transaction
+        foreach (ReadOnlyMemory<byte> rawBody in preservedRawBodies)
         {
-            await _deadLetterRouter.SendToDeadLetterAsync(
+            await _deadLetterRouter.RequeueRawDeadLetterAsync(
                 model,
                 endpointModel,
                 connection,
                 transaction,
-                raw,
-                env.OriginalEnvelope,
-                env.Reason,
-                env.Fault,
+                rawBody,
                 cancellationToken).ConfigureAwait(false);
         }
 

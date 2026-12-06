@@ -140,6 +140,7 @@ public sealed class TestBenchSqlInspector
     public async Task SeedCorruptRawBytesAsync(string endpointName, string rawText, CancellationToken cancellationToken = default)
     {
         EnsureSqlConfigured();
+        _ = TestBenchSafetyGuard.EnsureDestructiveAllowed("raw-corrupt", _options.SqlConnectionString, _options);
         string safeEndpoint = endpointName.Trim().ToLowerInvariant();
         _ = TestBenchSafetyGuard.EndpointToQueueName(safeEndpoint);
         string targetService = $"//servicebroker.net/services/{safeEndpoint}";

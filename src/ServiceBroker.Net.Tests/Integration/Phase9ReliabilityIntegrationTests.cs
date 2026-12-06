@@ -17,6 +17,7 @@ using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Tests.Fixtures;
 
 namespace ServiceBroker.Net.Tests.Integration;
@@ -467,6 +468,170 @@ public sealed class Phase9ReliabilityIntegrationTests
             });
         });
         return builder.Build();
+    }
+
+    [TestMethod]
+    public async Task EndpointReceiveCoordinatorDrainTimeoutAbortsWorkersAndAwaitsDrainingFrameBeforeDisposal()
+    {
+        // Blocker #2 regression: ShutdownTimeout expiration must catch TimeoutException (not miss TaskCanceledException)
+        // and await worker + TrySendDrainingAsync completion before disposing synchronization primitives.
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
+
+        var workerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blockingFactory = new BlockingAfterInitSqlConnectionFactory(
+            new SqlConnectionFactory(testDb.ConnectionString),
+            workerStarted,
+            workerRelease,
+            workerFinished);
+        using var logCapture = new ExceptionCaptureLoggerProvider();
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Logging.AddProvider(logCapture);
+
+        builder.WebHost.ConfigureKestrel(kestrel =>
+            kestrel.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2));
+
+        builder.Services.AddServiceBrokerService(opt =>
+        {
+            opt.ConnectionString = testDb.ConnectionString;
+            opt.ProvisioningMode = ProvisioningMode.AutoCreate;
+            opt.ShutdownTimeout = TimeSpan.FromMilliseconds(50);
+        });
+
+        ServiceDescriptor[] hostedDescriptors = builder.Services
+            .Where(static d => d.ServiceType == typeof(IHostedService))
+            .ToArray();
+        foreach (ServiceDescriptor d in hostedDescriptors)
+        {
+            builder.Services.Remove(d);
+        }
+
+        builder.Services.AddSingleton<ISqlConnectionFactory>(blockingFactory);
+
+        await using WebApplication app = builder.Build();
+        app.MapServiceBrokerGrpc();
+        await app.StartAsync(TestContext.CancellationToken);
+
+        try
+        {
+            IServer server = app.Services.GetRequiredService<IServer>();
+            Uri grpcUri = new(server.Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+            EndpointReceiveCoordinator coordinator = app.Services.GetRequiredService<EndpointReceiveCoordinator>();
+
+            await using var transport = new GrpcBrokerTransport(new ServiceBrokerClientOptions
+            {
+                ServiceAddress = grpcUri,
+                ApplicationName = "blocker2-integration",
+            });
+
+            var reg = new ClientEndpointRegistration(
+                "rel-drain-orders",
+                ConcurrencyLimit: 1,
+                ReceiveBatchSize: 1,
+                ReceiveWaitTimeout: TimeSpan.FromSeconds(5),
+                EnableNativePoisonMessageHandling: true,
+                PoisonRollbackThreshold: 3,
+                UnhandledMessagePolicy.MoveToDeadLetter,
+                ExpiredMessagePolicy.Discard,
+                ConsumerBindings: [],
+                EndpointConsumeFilterTypes: [],
+                RetryPolicyDefinition.Disabled,
+                RetryPolicyDefinition.Disabled);
+
+            await transport.RegisterEndpointAsync(reg, TestContext.CancellationToken);
+            blockingFactory.Arm();
+
+            await using IBrokerConsumeStream stream = await transport.OpenConsumeStreamAsync(reg, TestContext.CancellationToken);
+            await workerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            Assert.AreEqual(1L, coordinator.ActiveStreamCount);
+
+            app.Lifetime.StopApplication();
+            await stream.CompleteRequestsAsync(TestContext.CancellationToken);
+
+            // Wait past ShutdownTimeout (50ms): coordinator must catch TimeoutException and STILL await workerRelease
+            await Task.Delay(TimeSpan.FromMilliseconds(120), TestContext.CancellationToken);
+            Assert.AreEqual(1L, coordinator.ActiveStreamCount, "Coordinator must wait for blocked worker after ShutdownTimeout expires.");
+            Assert.AreEqual(1L, coordinator.ActiveSqlWorkerCount);
+
+            workerRelease.TrySetException(new OperationCanceledException("Simulated worker abort."));
+            await workerFinished.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (coordinator.ActiveStreamCount > 0 && DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(10, TestContext.CancellationToken);
+            }
+
+            Assert.AreEqual(0L, coordinator.ActiveStreamCount);
+            Assert.AreEqual(0L, coordinator.ActiveSqlWorkerCount);
+            Assert.IsFalse(
+                logCapture.Entries.Any(static e => e.Exception is TaskCanceledException or ObjectDisposedException),
+                "Coordinator shutdown must not fault with TaskCanceledException or ObjectDisposedException.");
+        }
+        finally
+        {
+            await app.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private sealed class BlockingAfterInitSqlConnectionFactory(
+        ISqlConnectionFactory inner,
+        TaskCompletionSource workerStarted,
+        TaskCompletionSource workerRelease,
+        TaskCompletionSource workerFinished) : ISqlConnectionFactory
+    {
+        private int _armed;
+
+        public void Arm() => Volatile.Write(ref _armed, 1);
+
+        public async ValueTask<SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _armed) == 0)
+            {
+                return await inner.CreateOpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            workerStarted.TrySetResult();
+            try
+            {
+                await workerRelease.Task.ConfigureAwait(false);
+                throw new OperationCanceledException("Unreachable");
+            }
+            finally
+            {
+                workerFinished.TrySetResult();
+            }
+        }
+
+        public string DescribeTarget() => inner.DescribeTarget();
+    }
+
+    private sealed class ExceptionCaptureLoggerProvider : ILoggerProvider
+    {
+        public ConcurrentQueue<(LogLevel Level, Exception? Exception)> Entries { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new CaptureLogger(Entries);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CaptureLogger(ConcurrentQueue<(LogLevel Level, Exception? Exception)> entries) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (IsEnabled(logLevel))
+                {
+                    entries.Enqueue((logLevel, exception));
+                }
+            }
+        }
     }
 
     private sealed class LogCaptureProvider : ILoggerProvider

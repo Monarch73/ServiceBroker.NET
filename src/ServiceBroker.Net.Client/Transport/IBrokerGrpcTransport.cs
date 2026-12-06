@@ -356,6 +356,8 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         : IBrokerConsumeStream
     {
         private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private int _disposed;
+        private bool _requestsCompleted;
 
         public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
@@ -461,12 +463,31 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 
         public async Task CompleteRequestsAsync(CancellationToken cancellationToken)
         {
-            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             try
             {
-                await call.RequestStream.CompleteAsync().ConfigureAwait(false);
+                await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException)
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _requestsCompleted)
+                {
+                    return;
+                }
+
+                await call.RequestStream.CompleteAsync().ConfigureAwait(false);
+                _requestsCompleted = true;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException or ObjectDisposedException)
             {
                 // Stream already closed.
             }
@@ -478,32 +499,38 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
             try
             {
                 await _writeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
+                if (!_requestsCompleted)
                 {
                     await call.RequestStream.CompleteAsync().ConfigureAwait(false);
-                }
-                finally
-                {
-                    _writeLock.Release();
+                    _requestsCompleted = true;
                 }
             }
-            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException)
+            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException or ObjectDisposedException)
             {
                 // Stream already closed.
             }
-
-            call.Dispose();
-            _writeLock.Dispose();
+            finally
+            {
+                call.Dispose();
+                _writeLock.Dispose();
+            }
         }
 
         private async Task WriteFrameAsync(ConsumeClientFrame frame, CancellationToken cancellationToken)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
                 await call.RequestStream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
             }
             finally
