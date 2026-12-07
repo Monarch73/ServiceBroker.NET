@@ -19,7 +19,8 @@ internal sealed class ClientRequestClient<TRequest>(
     MessageTypeRegistry registry,
     IMessageSerializer serializer,
     TimeProvider timeProvider,
-    ConsumeContextAccessor? ambientConsumeAccessor = null) : IRequestClient<TRequest>
+    ConsumeContextAccessor? ambientConsumeAccessor = null,
+    MessageUpcasterPipeline? upcasterPipeline = null) : IRequestClient<TRequest>
     where TRequest : class
 {
     private const string RequestFaultMessageTypeUrn = "urn:message:servicebroker.net:request-fault:v1";
@@ -209,6 +210,11 @@ internal sealed class ClientRequestClient<TRequest>(
                 fault.ErrorCode);
         }
 
+        if (upcasterPipeline is not null)
+        {
+            responseEnvelope = upcasterPipeline.UpcastIfNeeded(responseEnvelope);
+        }
+
         return responseEnvelope;
     }
 
@@ -244,19 +250,43 @@ internal sealed class ScopedRequestClient<TRequest>(
     MessageTypeRegistry registry,
     IMessageSerializer serializer,
     ConsumeContextAccessor accessor,
-    TimeProvider? timeProvider = null) : IRequestClient<TRequest>
+    TimeProvider? timeProvider = null,
+    MessageUpcasterPipeline? upcasterPipeline = null) : IRequestClient<TRequest>
     where TRequest : class
 {
-    private readonly ClientRequestClient<TRequest> _inner = new(
-        destinationEndpoint: null,
-        defaultTimeout: null,
+    private readonly ClientRequestClient<TRequest> _inner = CreateInner(
         scopeFactory,
         transport,
         config,
         registry,
         serializer,
-        timeProvider ?? TimeProvider.System,
-        accessor);
+        accessor,
+        timeProvider,
+        upcasterPipeline);
+
+    private static ClientRequestClient<TRequest> CreateInner(
+        IServiceScopeFactory scopeFactory,
+        IBrokerGrpcTransport transport,
+        ClientConfigurationSnapshot config,
+        MessageTypeRegistry registry,
+        IMessageSerializer serializer,
+        ConsumeContextAccessor accessor,
+        TimeProvider? timeProvider,
+        MessageUpcasterPipeline? upcasterPipeline)
+    {
+        config.RequestClients.TryGetValue(typeof(TRequest), out RequestClientRegistration? registration);
+        return new ClientRequestClient<TRequest>(
+            destinationEndpoint: registration?.DestinationEndpoint,
+            defaultTimeout: registration?.DefaultTimeout,
+            scopeFactory,
+            transport,
+            config,
+            registry,
+            serializer,
+            timeProvider ?? TimeProvider.System,
+            accessor,
+            upcasterPipeline);
+    }
 
     public Task<Response<TResponse>> GetResponseAsync<TResponse>(TRequest request, CancellationToken cancellationToken = default, TimeSpan? timeout = null) where TResponse : class =>
         _inner.GetResponseAsync<TResponse>(request, cancellationToken, timeout);

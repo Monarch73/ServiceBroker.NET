@@ -61,11 +61,41 @@ internal sealed record DeliverySettlementRequest(
     int DelaySeconds = 0);
 
 /// <summary>
+/// Kind of frame surfaced by <see cref="IBrokerConsumeStream.ReadEventsAsync"/>.
+/// </summary>
+internal enum ConsumeServerEventKind
+{
+    Delivery = 0,
+    ServerDraining = 1,
+    LeaseExtended = 2,
+}
+
+/// <summary>
+/// Server frame event yielded from the bidirectional gRPC <c>ConsumeStream</c>.
+/// </summary>
+internal sealed record ConsumeServerEvent(
+    ConsumeServerEventKind Kind,
+    ReceivedClientDelivery? Delivery = null,
+    string? DrainingReason = null,
+    string? DeliveryId = null,
+    DateTimeOffset? NewLeaseExpiresAt = null);
+
+/// <summary>
 /// Active bidirectional consume stream abstraction enabling deterministic unit tests without network sockets.
 /// </summary>
 internal interface IBrokerConsumeStream : IAsyncDisposable
 {
     IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(CancellationToken cancellationToken);
+
+    async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (ReceivedClientDelivery delivery in ReadDeliveriesAsync(cancellationToken).ConfigureAwait(false))
+        {
+            yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
+        }
+    }
+
     Task SendSettlementAsync(DeliverySettlementRequest settlement, CancellationToken cancellationToken);
     Task GrantCreditsAsync(int additionalCredits, CancellationToken cancellationToken);
     Task SendHeartbeatAsync(string deliveryId, CancellationToken cancellationToken);
@@ -98,29 +128,35 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
 internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
 {
     private readonly ServiceBrokerClientOptions _options;
+    private readonly TimeProvider _timeProvider;
     private readonly GrpcChannel _channel;
     private readonly BrokerService.BrokerServiceClient _client;
 
-    public GrpcBrokerTransport(ServiceBrokerClientOptions options)
+    public GrpcBrokerTransport(ServiceBrokerClientOptions options, TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         _options = options;
+        _timeProvider = timeProvider ?? TimeProvider.System;
 
         int maxGrpcSize = Math.Max(options.MaxMessageSizeBytes, options.MaxBatchPayloadBytes) + (256 * 1024);
         var channelOptions = new GrpcChannelOptions
         {
             MaxReceiveMessageSize = maxGrpcSize,
             MaxSendMessageSize = maxGrpcSize,
-            HttpHandler = new SocketsHttpHandler
+        };
+        options.ConfigureGrpcChannel?.Invoke(channelOptions);
+
+        if (channelOptions.HttpHandler is null && channelOptions.HttpClient is null)
+        {
+            channelOptions.HttpHandler = new SocketsHttpHandler
             {
                 EnableMultipleHttp2Connections = true,
                 PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
                 KeepAlivePingDelay = TimeSpan.FromSeconds(60),
                 KeepAlivePingTimeout = TimeSpan.FromSeconds(30),
-            },
-            DisposeHttpClient = true,
-        };
-        options.ConfigureGrpcChannel?.Invoke(channelOptions);
+            };
+            channelOptions.DisposeHttpClient = true;
+        }
 
         _channel = GrpcChannel.ForAddress(options.ServiceAddress, channelOptions);
         _client = new BrokerService.BrokerServiceClient(_channel);
@@ -135,7 +171,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
             EndpointName = endpoint.EndpointName,
             ConcurrencyLimit = endpoint.ConcurrencyLimit,
             ReceiveBatchSize = endpoint.ReceiveBatchSize,
-            ReceiveWaitTimeoutMs = (int)endpoint.ReceiveWaitTimeout.TotalMilliseconds,
+            ReceiveWaitTimeoutMs = ComputeTimeoutMs(endpoint.ReceiveWaitTimeout),
             EnableNativePoisonHandling = endpoint.EnableNativePoisonMessageHandling,
             PoisonRollbackThreshold = endpoint.PoisonRollbackThreshold,
         };
@@ -244,11 +280,11 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         {
             DestinationEndpoint = destinationEndpoint ?? string.Empty,
             EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(requestEnvelopeJsonUtf8),
-            TimeoutMs = Math.Max(1, (int)Math.Ceiling(timeout.TotalMilliseconds)),
+            TimeoutMs = ComputeTimeoutMs(timeout),
         };
 
         // Give gRPC slightly more deadline headroom than SQL/Service timeout so Service's exact DeadlineExceeded surfaces cleanly
-        DateTime grpcDeadline = DateTime.UtcNow.Add(timeout).AddSeconds(5);
+        DateTime grpcDeadline = ComputeGrpcDeadline(_timeProvider, timeout);
 
         try
         {
@@ -276,10 +312,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         ClientEndpointRegistration endpoint,
         CancellationToken cancellationToken)
     {
+        AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame>? call = null;
         try
         {
-            AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call =
-                _client.ConsumeStream(cancellationToken: cancellationToken);
+            call = _client.ConsumeStream(cancellationToken: cancellationToken);
 
             await call.RequestStream.WriteAsync(
                 new ConsumeClientFrame
@@ -299,8 +335,39 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         }
         catch (RpcException ex)
         {
+            call?.Dispose();
             throw TranslateRpcException(ex, $"Failed to open ConsumeStream for endpoint '{endpoint.EndpointName}'.");
         }
+        catch
+        {
+            call?.Dispose();
+            throw;
+        }
+    }
+
+    internal static int ComputeTimeoutMs(TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            return 1;
+        }
+
+        double totalMs = Math.Ceiling(timeout.TotalMilliseconds);
+        return totalMs >= int.MaxValue ? int.MaxValue : Math.Max(1, (int)totalMs);
+    }
+
+    internal static DateTime ComputeGrpcDeadline(TimeProvider timeProvider, TimeSpan timeout)
+    {
+        DateTime utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        TimeSpan effective = timeout > TimeSpan.Zero ? timeout : TimeSpan.FromMilliseconds(1);
+        TimeSpan headroom = TimeSpan.FromSeconds(5);
+        TimeSpan maxRemaining = DateTime.MaxValue - utcNow;
+        if (effective >= maxRemaining || maxRemaining - effective <= headroom)
+        {
+            return DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
+        }
+
+        return utcNow.Add(effective).Add(headroom);
     }
 
     public ValueTask DisposeAsync()
@@ -362,30 +429,59 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
         {
+            await foreach (ConsumeServerEvent serverEvent in ReadEventsAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (serverEvent.Kind == ConsumeServerEventKind.Delivery && serverEvent.Delivery is not null)
+                {
+                    yield return serverEvent.Delivery;
+                }
+            }
+        }
+
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
             await foreach (ConsumeServerFrame frame in call.ResponseStream.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (frame.FrameCase != ConsumeServerFrame.FrameOneofCase.Delivery || frame.Delivery is null)
+                switch (frame.FrameCase)
                 {
-                    continue;
+                    case ConsumeServerFrame.FrameOneofCase.Delivery when frame.Delivery is not null:
+                        {
+                            DeliveredMessage d = frame.Delivery;
+                            var info = new ServiceBrokerReceiveInfo(
+                                DeliveryId: d.DeliveryId,
+                                ConversationGroupId: Guid.TryParse(d.ConversationGroupId, out Guid cg) ? cg : Guid.Empty,
+                                ConversationHandle: Guid.TryParse(d.ConversationHandle, out Guid ch) ? ch : Guid.Empty,
+                                MessageSequenceNumber: d.MessageSequenceNumber,
+                                ServiceName: d.ServiceName,
+                                ContractName: d.ContractName,
+                                RetryAttempt: 0,
+                                RedeliveryAttempt: d.RedeliveryAttempt,
+                                LeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(d.LeaseExpiresUnixMs));
+
+                            yield return new ConsumeServerEvent(
+                                ConsumeServerEventKind.Delivery,
+                                Delivery: new ReceivedClientDelivery(
+                                    d.DeliveryId,
+                                    d.EnvelopeJsonUtf8.Memory,
+                                    info,
+                                    d.ExpectsResponse));
+                            break;
+                        }
+
+                    case ConsumeServerFrame.FrameOneofCase.Draining when frame.Draining is not null:
+                        yield return new ConsumeServerEvent(
+                            ConsumeServerEventKind.ServerDraining,
+                            DrainingReason: frame.Draining.Reason);
+                        break;
+
+                    case ConsumeServerFrame.FrameOneofCase.LeaseExtended when frame.LeaseExtended is not null:
+                        yield return new ConsumeServerEvent(
+                            ConsumeServerEventKind.LeaseExtended,
+                            DeliveryId: frame.LeaseExtended.DeliveryId,
+                            NewLeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(frame.LeaseExtended.NewLeaseExpiresUnixMs));
+                        break;
                 }
-
-                DeliveredMessage d = frame.Delivery;
-                var info = new ServiceBrokerReceiveInfo(
-                    DeliveryId: d.DeliveryId,
-                    ConversationGroupId: Guid.TryParse(d.ConversationGroupId, out Guid cg) ? cg : Guid.Empty,
-                    ConversationHandle: Guid.TryParse(d.ConversationHandle, out Guid ch) ? ch : Guid.Empty,
-                    MessageSequenceNumber: d.MessageSequenceNumber,
-                    ServiceName: d.ServiceName,
-                    ContractName: d.ContractName,
-                    RetryAttempt: 0,
-                    RedeliveryAttempt: d.RedeliveryAttempt,
-                    LeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(d.LeaseExpiresUnixMs));
-
-                yield return new ReceivedClientDelivery(
-                    d.DeliveryId,
-                    d.EnvelopeJsonUtf8.Memory,
-                    info,
-                    d.ExpectsResponse);
             }
         }
 

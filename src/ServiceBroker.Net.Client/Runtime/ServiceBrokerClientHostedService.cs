@@ -312,20 +312,48 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 }
             }
 
+            bool streamFailed = false;
+            var streamState = new StreamRuntimeState();
+            using var streamAbortCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
+
             try
             {
-                await foreach (ReceivedClientDelivery delivery in stream
-                    .ReadDeliveriesAsync(abortExecutionToken)
+                await foreach (ConsumeServerEvent serverEvent in stream
+                    .ReadEventsAsync(abortExecutionToken)
                     .ConfigureAwait(false))
                 {
-                    var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    session.InFlightTasks[delivery.DeliveryId] = completion.Task;
-                    _ = ProcessDeliveryTrackedAsync(session, stream, delivery, completion, stopAcceptingToken, abortExecutionToken);
+                    switch (serverEvent.Kind)
+                    {
+                        case ConsumeServerEventKind.ServerDraining:
+                            streamState.MarkDraining();
+                            LogServerDrainingReceived(_logger, session.Endpoint.EndpointName, serverEvent.DrainingReason ?? string.Empty);
+                            break;
+
+                        case ConsumeServerEventKind.LeaseExtended when serverEvent.DeliveryId is not null && serverEvent.NewLeaseExpiresAt is { } extendedAt:
+                            streamState.UpdateLeaseExpiry(serverEvent.DeliveryId, extendedAt);
+                            LogDeliveryLeaseExtended(_logger, session.Endpoint.EndpointName, serverEvent.DeliveryId, extendedAt);
+                            break;
+
+                        case ConsumeServerEventKind.Delivery when serverEvent.Delivery is { } delivery:
+                            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            session.InFlightTasks[delivery.DeliveryId] = completion.Task;
+                            streamState.InFlightTasks[delivery.DeliveryId] = completion.Task;
+                            _ = ProcessDeliveryTrackedAsync(
+                                session,
+                                stream,
+                                streamState,
+                                delivery,
+                                completion,
+                                stopAcceptingToken,
+                                streamAbortCts.Token);
+                            break;
+                    }
                 }
 
                 // Stream ended cleanly (e.g., server draining/restarting); reconnect unless client is stopping
                 if (stopAcceptingToken.IsCancellationRequested)
                 {
+                    await WaitForStreamInFlightTasksAsync(streamState, abortExecutionToken).ConfigureAwait(false);
                     break;
                 }
 
@@ -333,16 +361,26 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             }
             catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || abortExecutionToken.IsCancellationRequested)
             {
+                await WaitForStreamInFlightTasksAsync(streamState, CancellationToken.None).ConfigureAwait(false);
                 break;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                streamFailed = true;
                 if (stopAcceptingToken.IsCancellationRequested)
                 {
+                    await streamAbortCts.CancelAsync().ConfigureAwait(false);
+                    await WaitForStreamInFlightTasksAsync(streamState, CancellationToken.None).ConfigureAwait(false);
                     break;
                 }
 
                 LogStreamError(_logger, session.Endpoint.EndpointName, ex);
+            }
+
+            if (!stopAcceptingToken.IsCancellationRequested || streamFailed)
+            {
+                await streamAbortCts.CancelAsync().ConfigureAwait(false);
+                await WaitForStreamInFlightTasksAsync(streamState, abortExecutionToken).ConfigureAwait(false);
             }
 
             // Dispose broken/closed stream and transition to Reconnecting on next iteration
@@ -356,21 +394,44 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         }
     }
 
+    private async Task WaitForStreamInFlightTasksAsync(StreamRuntimeState streamState, CancellationToken cancellationToken)
+    {
+        Task[] inFlight = [.. streamState.InFlightTasks.Values];
+        if (inFlight.Length == 0)
+        {
+            return;
+        }
+
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5), _timeProvider);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        try
+        {
+            await Task.WhenAll(inFlight).WaitAsync(linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Bounded cleanup wait elapsed or host aborted.
+        }
+    }
+
     private async Task ProcessDeliveryTrackedAsync(
         EndpointStreamSession session,
         IBrokerConsumeStream stream,
+        StreamRuntimeState streamState,
         ReceivedClientDelivery delivery,
         TaskCompletionSource completion,
         CancellationToken stopAcceptingToken,
-        CancellationToken abortExecutionToken)
+        CancellationToken streamAbortToken)
     {
         try
         {
-            await ProcessDeliveryAsync(session, stream, delivery, stopAcceptingToken, abortExecutionToken).ConfigureAwait(false);
+            await ProcessDeliveryAsync(session, stream, streamState, delivery, stopAcceptingToken, streamAbortToken)
+                .ConfigureAwait(false);
         }
         finally
         {
             session.InFlightTasks.TryRemove(delivery.DeliveryId, out _);
+            streamState.InFlightTasks.TryRemove(delivery.DeliveryId, out _);
             completion.TrySetResult();
         }
     }
@@ -378,19 +439,21 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
     private async Task ProcessDeliveryAsync(
         EndpointStreamSession session,
         IBrokerConsumeStream stream,
+        StreamRuntimeState streamState,
         ReceivedClientDelivery delivery,
         CancellationToken stopAcceptingToken,
-        CancellationToken abortExecutionToken)
+        CancellationToken streamAbortToken)
     {
+        streamState.RegisterDelivery(delivery.DeliveryId, delivery.BrokerInfo.LeaseExpiresAt);
         try
         {
             DeliverySettlementRequest settlement;
-            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
-            Task? heartbeatTask = StartDeliveryHeartbeatLoopIfEnabled(stream, delivery, heartbeatCts.Token);
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(streamAbortToken);
+            Task? heartbeatTask = StartDeliveryHeartbeatLoopIfEnabled(stream, streamState, delivery, heartbeatCts.Token);
             try
             {
                 settlement = await _dispatcher
-                    .DispatchAsync(session.Endpoint, delivery, abortExecutionToken)
+                    .DispatchAsync(session.Endpoint, delivery, streamAbortToken)
                     .ConfigureAwait(false);
             }
             finally
@@ -409,26 +472,55 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 }
             }
 
-            await stream.SendSettlementAsync(settlement, abortExecutionToken).ConfigureAwait(false);
+            await stream.SendSettlementAsync(settlement, streamAbortToken).ConfigureAwait(false);
 
-            // Only replenish flow-control credit if not shutting down
-            if (!stopAcceptingToken.IsCancellationRequested)
+            if (settlement.IsAck)
+            {
+                if (settlement.DownstreamSends is not null)
+                {
+                    foreach (OutgoingTransportMessage send in settlement.DownstreamSends)
+                    {
+                        ServiceBrokerMetrics.RecordMessageSent(send.EndpointName, "client");
+                    }
+                }
+
+                if (settlement.DownstreamPublishes is not null)
+                {
+                    foreach (OutgoingTransportMessage pub in settlement.DownstreamPublishes)
+                    {
+                        if (pub.MessageTypes.Count > 0)
+                        {
+                            ServiceBrokerMetrics.RecordMessagePublished(pub.MessageTypes[0], "client");
+                        }
+                    }
+                }
+            }
+
+            // Only replenish flow-control credit if not shutting down, draining, or dropped
+            if (!stopAcceptingToken.IsCancellationRequested
+                && !streamState.IsDraining
+                && !streamAbortToken.IsCancellationRequested)
             {
                 await stream.GrantCreditsAsync(1, stopAcceptingToken).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (abortExecutionToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (streamAbortToken.IsCancellationRequested)
         {
-            // Aborted after ShutdownTimeout; Service rolls back SQL tx cleanly.
+            // Aborted after ShutdownTimeout or stream drop; Service rolls back SQL tx cleanly.
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LogDeliveryProcessingError(_logger, session.Endpoint.EndpointName, delivery.DeliveryId, ex);
         }
+        finally
+        {
+            streamState.UnregisterDelivery(delivery.DeliveryId);
+        }
     }
 
     private Task? StartDeliveryHeartbeatLoopIfEnabled(
         IBrokerConsumeStream stream,
+        StreamRuntimeState streamState,
         ReceivedClientDelivery delivery,
         CancellationToken cancellationToken)
     {
@@ -438,31 +530,28 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             return null;
         }
 
-        // Auto-clamp heartbeat cadence to 1/3 of server's granted lease if the server lease is shorter than 2 * configured
-        TimeSpan effectiveInterval = configured;
-        TimeSpan leaseDuration = delivery.BrokerInfo.LeaseExpiresAt - _timeProvider.GetUtcNow();
-        if (leaseDuration > TimeSpan.Zero && leaseDuration < configured * 2)
-        {
-            TimeSpan clamped = TimeSpan.FromMilliseconds(Math.Max(100, leaseDuration.TotalMilliseconds / 3.0));
-            if (clamped < effectiveInterval)
-            {
-                effectiveInterval = clamped;
-            }
-        }
-
-        return RunDeliveryHeartbeatLoopAsync(stream, delivery.DeliveryId, effectiveInterval, cancellationToken);
+        return RunDeliveryHeartbeatLoopAsync(
+            stream,
+            streamState,
+            delivery.DeliveryId,
+            delivery.BrokerInfo.LeaseExpiresAt,
+            configured,
+            cancellationToken);
     }
 
     private async Task RunDeliveryHeartbeatLoopAsync(
         IBrokerConsumeStream stream,
+        StreamRuntimeState streamState,
         string deliveryId,
-        TimeSpan interval,
+        DateTimeOffset initialLeaseExpiresAt,
+        TimeSpan configuredInterval,
         CancellationToken cancellationToken)
     {
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
+                TimeSpan interval = ComputeHeartbeatInterval(streamState, deliveryId, initialLeaseExpiresAt, configuredInterval);
                 await Task.Delay(interval, _timeProvider, cancellationToken).ConfigureAwait(false);
                 await stream.SendHeartbeatAsync(deliveryId, cancellationToken).ConfigureAwait(false);
             }
@@ -476,6 +565,23 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             // Stream dropped; supervisor loop handles reconnect and Service rolls back unsettled SQL tx.
             _ = ex;
         }
+    }
+
+    private TimeSpan ComputeHeartbeatInterval(
+        StreamRuntimeState streamState,
+        string deliveryId,
+        DateTimeOffset fallbackLeaseExpiresAt,
+        TimeSpan configured)
+    {
+        DateTimeOffset leaseExpiresAt = streamState.TryGetLeaseExpiry(deliveryId) ?? fallbackLeaseExpiresAt;
+        TimeSpan remaining = leaseExpiresAt - _timeProvider.GetUtcNow();
+        if (remaining > TimeSpan.Zero && remaining < configured * 2)
+        {
+            TimeSpan clamped = TimeSpan.FromMilliseconds(Math.Max(100, remaining.TotalMilliseconds / 3.0));
+            return clamped < configured ? clamped : configured;
+        }
+
+        return configured;
     }
 
     private static async Task SafeSendDrainAsync(IBrokerConsumeStream? stream)
@@ -564,6 +670,20 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         Message = "Failed to settle delivery '{DeliveryId}' on endpoint '{EndpointName}'.")]
     private static partial void LogDeliveryProcessingError(ILogger logger, string endpointName, string deliveryId, Exception exception);
 
+    [LoggerMessage(
+        EventId = 4005,
+        EventName = "ServerDrainingReceived",
+        Level = LogLevel.Warning,
+        Message = "Server signalled draining on endpoint '{EndpointName}' ({Reason}); pausing credit replenishment.")]
+    private static partial void LogServerDrainingReceived(ILogger logger, string endpointName, string reason);
+
+    [LoggerMessage(
+        EventId = 2006,
+        EventName = "DeliveryLeaseExtended",
+        Level = LogLevel.Debug,
+        Message = "Extended delivery lease for '{DeliveryId}' on endpoint '{EndpointName}' until {NewLeaseExpiresAt:O}.")]
+    private static partial void LogDeliveryLeaseExtended(ILogger logger, string endpointName, string deliveryId, DateTimeOffset newLeaseExpiresAt);
+
     private static void TransitionAndUpdateMetrics(EndpointStreamSession session, EndpointStreamState next)
     {
         EndpointStreamState previous = session.TransitionState(next);
@@ -595,5 +715,34 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
         public IBrokerConsumeStream? SwapStream(IBrokerConsumeStream? replacement) =>
             Interlocked.Exchange(ref _currentStream, replacement);
+    }
+
+    private sealed class StreamRuntimeState
+    {
+        private int _draining;
+
+        public bool IsDraining => Volatile.Read(ref _draining) != 0;
+        public ConcurrentDictionary<string, Task> InFlightTasks { get; } = new(StringComparer.Ordinal);
+        private ConcurrentDictionary<string, long> DeliveryLeaseExpiryTicks { get; } = new(StringComparer.Ordinal);
+
+        public void MarkDraining() => Interlocked.Exchange(ref _draining, 1);
+
+        public void RegisterDelivery(string deliveryId, DateTimeOffset leaseExpiresAt) =>
+            DeliveryLeaseExpiryTicks[deliveryId] = leaseExpiresAt.UtcTicks;
+
+        public void UpdateLeaseExpiry(string deliveryId, DateTimeOffset newLeaseExpiresAt) =>
+            DeliveryLeaseExpiryTicks.AddOrUpdate(
+                deliveryId,
+                static (_, ticks) => ticks,
+                static (_, current, ticks) => Math.Max(current, ticks),
+                newLeaseExpiresAt.UtcTicks);
+
+        public DateTimeOffset? TryGetLeaseExpiry(string deliveryId) =>
+            DeliveryLeaseExpiryTicks.TryGetValue(deliveryId, out long ticks)
+                ? new DateTimeOffset(ticks, TimeSpan.Zero)
+                : null;
+
+        public void UnregisterDelivery(string deliveryId) =>
+            DeliveryLeaseExpiryTicks.TryRemove(deliveryId, out _);
     }
 }

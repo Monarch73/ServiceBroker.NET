@@ -186,7 +186,9 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             _registry,
             _serializer,
             _timeProvider,
-            _bufferedSends));
+            _bufferedSends,
+            _bufferedPublishes,
+            _responseSlot));
     }
 
     public Task PublishAsync<TEvent>(TEvent message, CancellationToken cancellationToken = default) where TEvent : class =>
@@ -252,7 +254,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 
                 ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
                 activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "client");
+                EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
                 _bufferedPublishes.Add(new OutgoingTransportMessage(
                     string.Empty,
                     ctx.PartitionKey,
@@ -315,10 +317,42 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                     messageKind: "response");
 
                 ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(responseEnvelope);
+                EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
                 _responseSlot.Set(bytes);
                 return Task.CompletedTask;
             },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static void EnforceBufferedBatchLimit(
+        List<OutgoingTransportMessage> bufferedSends,
+        List<OutgoingTransportMessage> bufferedPublishes,
+        BufferedResponseSlot responseSlot,
+        int additionalBytes,
+        int maxBatchPayloadBytes)
+    {
+        long total = additionalBytes;
+        foreach (OutgoingTransportMessage send in bufferedSends)
+        {
+            total += send.EnvelopeJsonUtf8.Length;
+        }
+
+        foreach (OutgoingTransportMessage publish in bufferedPublishes)
+        {
+            total += publish.EnvelopeJsonUtf8.Length;
+        }
+
+        if (responseSlot.EnvelopeBytes is { } responseBytes)
+        {
+            total += responseBytes.Length;
+        }
+
+        if (total > maxBatchPayloadBytes)
+        {
+            throw new MessageTooLargeException(
+                total > int.MaxValue ? int.MaxValue : (int)total,
+                maxBatchPayloadBytes);
+        }
     }
 
     private sealed class BufferedSendEndpoint(
@@ -329,7 +363,9 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         MessageTypeRegistry registry,
         IMessageSerializer serializer,
         TimeProvider timeProvider,
-        List<OutgoingTransportMessage> bufferedSends) : ISendEndpoint
+        List<OutgoingTransportMessage> bufferedSends,
+        List<OutgoingTransportMessage> bufferedPublishes,
+        BufferedResponseSlot responseSlot) : ISendEndpoint
     {
         public string EndpointName => endpointName;
 
@@ -396,7 +432,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 
                     ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
                     activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                    ServiceBrokerMetrics.RecordMessageSent(endpointName, "client");
+                    EnforceBufferedBatchLimit(bufferedSends, bufferedPublishes, responseSlot, bytes.Length, config.Options.MaxBatchPayloadBytes);
                     bufferedSends.Add(new OutgoingTransportMessage(
                         endpointName,
                         ctx.PartitionKey,

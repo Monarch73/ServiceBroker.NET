@@ -19,6 +19,10 @@ public sealed class MessageTypeAttribute : Attribute
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(urn);
         _explicitUrn = urn;
+        if (Protocol.DefaultMessageTypeNameFormatter.TryParseVersionFromUrn(urn, out int parsedVersion))
+        {
+            _version = parsedVersion;
+        }
     }
 
     /// <summary>

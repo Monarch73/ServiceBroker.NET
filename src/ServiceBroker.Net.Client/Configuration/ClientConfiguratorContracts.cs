@@ -57,6 +57,15 @@ public interface IServiceBrokerClientConfigurator
 
     /// <summary>Configures the default Tier 2 durable delayed redelivery policy applied to all receive endpoints (<c>FR-037</c>).</summary>
     IServiceBrokerClientConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
+
+    /// <summary>Registers default destination endpoint routing and timeout for strongly typed <see cref="IRequestClient{TRequest}"/> resolution (<c>SPEC-06</c> §3.2).</summary>
+    /// <typeparam name="TRequest">The request message contract type.</typeparam>
+    /// <param name="destinationEndpoint">Optional explicit destination receive endpoint name.</param>
+    /// <param name="timeout">Optional default request timeout.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddRequestClient<TRequest>(
+        string? destinationEndpoint = null,
+        TimeSpan? timeout = null) where TRequest : class;
 }
 
 /// <summary>
@@ -114,12 +123,19 @@ internal sealed record ClientEndpointRegistration(
     RetryPolicyDefinition ImmediateRetryPolicy,
     RetryPolicyDefinition DelayedRedeliveryPolicy);
 
+internal sealed record RequestClientRegistration(string? DestinationEndpoint, TimeSpan? DefaultTimeout);
+
 internal sealed record ClientConfigurationSnapshot(
     ServiceBrokerClientOptions Options,
     IReadOnlyList<ClientEndpointRegistration> Endpoints,
     IReadOnlyList<Type> GlobalConsumeFilterTypes,
     IReadOnlyList<Type> GlobalSendFilterTypes,
-    IReadOnlyList<Type> GlobalPublishFilterTypes);
+    IReadOnlyList<Type> GlobalPublishFilterTypes,
+    IReadOnlyDictionary<Type, RequestClientRegistration>? RequestClients = null)
+{
+    public IReadOnlyDictionary<Type, RequestClientRegistration> RequestClients { get; } =
+        RequestClients ?? new Dictionary<Type, RequestClientRegistration>();
+}
 
 internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerClientConfigurator
 {
@@ -135,6 +151,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     private readonly List<Type> _globalSendFilters = [];
     private readonly List<Type> _globalPublishFilters = [];
     private readonly Dictionary<string, ReceiveEndpointConfiguratorImpl> _endpoints = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<Type, RequestClientRegistration> _requestClients = [];
     private bool _configureEndpointsInvoked;
     private RetryPolicyDefinition _globalImmediateRetry = RetryPolicyDefinition.Disabled;
     private RetryPolicyDefinition _globalDelayedRedelivery = RetryPolicyDefinition.Disabled;
@@ -280,6 +297,25 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         return this;
     }
 
+    public IServiceBrokerClientConfigurator AddRequestClient<TRequest>(
+        string? destinationEndpoint = null,
+        TimeSpan? timeout = null) where TRequest : class
+    {
+        if (destinationEndpoint is not null)
+        {
+            ValidateEndpointName(destinationEndpoint);
+        }
+
+        if (timeout is { } t && t <= TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException("Request client timeout must be greater than zero.");
+        }
+
+        _requestClients[typeof(TRequest)] = new RequestClientRegistration(destinationEndpoint, timeout);
+        AddMessageType<TRequest>();
+        return this;
+    }
+
     public IEnumerable<Type> GetAllFilterTypes() =>
         _globalConsumeFilters
             .Concat(_globalSendFilters)
@@ -388,7 +424,8 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
             builtEndpoints,
             _globalConsumeFilters.ToArray(),
             _globalSendFilters.ToArray(),
-            _globalPublishFilters.ToArray());
+            _globalPublishFilters.ToArray(),
+            new Dictionary<Type, RequestClientRegistration>(_requestClients));
     }
 
     private void RegisterConsumerType(Type consumerType)

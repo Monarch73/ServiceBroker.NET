@@ -421,11 +421,15 @@ public sealed class MessageUpcasterPipeline
             }
         }
 
+        int targetSchemaVersion = DefaultMessageTypeNameFormatter.TryParseVersionFromUrn(currentType, out int parsedVersion)
+            ? parsedVersion
+            : envelope.SchemaVersion + hops;
+
         return envelope with
         {
             MessageType = currentType,
             MessageTypes = updatedTypes,
-            SchemaVersion = envelope.SchemaVersion + hops,
+            SchemaVersion = targetSchemaVersion,
             Payload = upcastPayload,
         };
     }

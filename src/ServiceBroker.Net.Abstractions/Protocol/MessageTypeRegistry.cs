@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -16,6 +17,29 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
 
     [GeneratedRegex("^urn:message:[a-z0-9._\\-]+:[a-z0-9._\\-]+:v[1-9][0-9]*$", RegexOptions.CultureInvariant)]
     private static partial Regex CanonicalMessageUrnRegex();
+
+    [GeneratedRegex(":v([1-9][0-9]*)$", RegexOptions.CultureInvariant)]
+    private static partial Regex UrnVersionSuffixRegex();
+
+    /// <summary>
+    /// Attempts to parse a trailing positive integer schema version (<c>:vN</c>) from <paramref name="urn"/>.
+    /// </summary>
+    /// <param name="urn">The logical URN string.</param>
+    /// <param name="version">When this method returns <see langword="true"/>, receives the parsed schema version.</param>
+    /// <returns><see langword="true"/> if a valid <c>:vN</c> suffix was found; otherwise <see langword="false"/>.</returns>
+    public static bool TryParseVersionFromUrn(string? urn, out int version)
+    {
+        version = 1;
+        if (string.IsNullOrWhiteSpace(urn))
+        {
+            return false;
+        }
+
+        Match match = UrnVersionSuffixRegex().Match(urn);
+        return match.Success
+            && int.TryParse(match.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out version)
+            && version >= 1;
+    }
 
     /// <summary>
     /// Maximum allowed logical URN length matching <c>[sb].[Subscriptions].[MessageType]</c> (<c>NVARCHAR(256)</c>).
@@ -203,40 +227,50 @@ public sealed class MessageTypeRegistry
             throw new DuplicateMessageTypeException(primaryUrn, boundType, messageType);
         }
 
-        int schemaVersion = messageType.GetCustomAttribute<MessageTypeAttribute>(inherit: false)?.Version ?? 1;
-        List<string> hierarchy = [primaryUrn];
-
-        // Opt-in polymorphic base types & interfaces (annotated with [MessageType], avoiding framework interfaces like IEquatable<T>)
-        Type? baseType = messageType.BaseType;
-        while (baseType is not null && baseType != typeof(object))
+        try
         {
-            if (baseType.GetCustomAttribute<MessageTypeAttribute>(inherit: false) is not null)
+            MessageTypeAttribute? attr = messageType.GetCustomAttribute<MessageTypeAttribute>(inherit: false);
+            int schemaVersion = attr?.Version
+                ?? (DefaultMessageTypeNameFormatter.TryParseVersionFromUrn(primaryUrn, out int parsed) ? parsed : 1);
+            List<string> hierarchy = [primaryUrn];
+
+            // Opt-in polymorphic base types & interfaces (annotated with [MessageType], avoiding framework interfaces like IEquatable<T>)
+            Type? baseType = messageType.BaseType;
+            while (baseType is not null && baseType != typeof(object))
             {
-                string baseUrn = Register(baseType).PrimaryUrn;
-                if (!hierarchy.Contains(baseUrn, StringComparer.Ordinal))
+                if (baseType.GetCustomAttribute<MessageTypeAttribute>(inherit: false) is not null)
                 {
-                    hierarchy.Add(baseUrn);
+                    string baseUrn = Register(baseType).PrimaryUrn;
+                    if (!hierarchy.Contains(baseUrn, StringComparer.Ordinal))
+                    {
+                        hierarchy.Add(baseUrn);
+                    }
+                }
+
+                baseType = baseType.BaseType;
+            }
+
+            foreach (Type iface in messageType.GetInterfaces())
+            {
+                if (iface.GetCustomAttribute<MessageTypeAttribute>(inherit: false) is not null)
+                {
+                    string ifaceUrn = Register(iface).PrimaryUrn;
+                    if (!hierarchy.Contains(ifaceUrn, StringComparer.Ordinal))
+                    {
+                        hierarchy.Add(ifaceUrn);
+                    }
                 }
             }
 
-            baseType = baseType.BaseType;
+            var registration = new RegisteredMessageType(messageType, primaryUrn, hierarchy, schemaVersion);
+            _byType[messageType] = registration;
+            return registration;
         }
-
-        foreach (Type iface in messageType.GetInterfaces())
+        catch
         {
-            if (iface.GetCustomAttribute<MessageTypeAttribute>(inherit: false) is not null)
-            {
-                string ifaceUrn = Register(iface).PrimaryUrn;
-                if (!hierarchy.Contains(ifaceUrn, StringComparer.Ordinal))
-                {
-                    hierarchy.Add(ifaceUrn);
-                }
-            }
+            _byUrn.TryRemove(new KeyValuePair<string, Type>(primaryUrn, messageType));
+            throw;
         }
-
-        var registration = new RegisteredMessageType(messageType, primaryUrn, hierarchy, schemaVersion);
-        _byType[messageType] = registration;
-        return registration;
     }
 
     /// <summary>

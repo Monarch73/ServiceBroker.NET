@@ -79,7 +79,9 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             services.TryAddScoped(filterType);
         }
 
-        services.TryAddSingleton<IBrokerGrpcTransport>(sp => new GrpcBrokerTransport(sp.GetRequiredService<ServiceBrokerClientOptions>()));
+        services.TryAddSingleton<IBrokerGrpcTransport>(sp => new GrpcBrokerTransport(
+            sp.GetRequiredService<ServiceBrokerClientOptions>(),
+            sp.GetService<TimeProvider>()));
         services.AddScoped<ConsumeContextAccessor>();
         services.AddSingleton<IBus, ClientBus>();
         services.AddScoped<ISendEndpointProvider, ScopedSendEndpointProvider>();

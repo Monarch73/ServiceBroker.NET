@@ -322,19 +322,22 @@ public sealed class RequestFaultException : ServiceBrokerException
     /// <param name="errorCode">An optional domain error code.</param>
     public RequestFaultException(
         Guid requestMessageId,
-        string remoteExceptionType,
-        string remoteMessage,
+        string? remoteExceptionType,
+        string? remoteMessage,
         string? errorCode = null)
-        : base($"Remote consumer faulted request '{requestMessageId}' ({remoteExceptionType}): {remoteMessage}")
+        : base($"Remote consumer faulted request '{requestMessageId}' ({NormalizeRemoteExceptionType(remoteExceptionType)}): {NormalizeRemoteMessage(remoteMessage)}")
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(remoteExceptionType);
-        ArgumentException.ThrowIfNullOrWhiteSpace(remoteMessage);
-
         RequestMessageId = requestMessageId;
-        RemoteExceptionType = remoteExceptionType;
-        RemoteMessage = remoteMessage;
-        ErrorCode = errorCode;
+        RemoteExceptionType = NormalizeRemoteExceptionType(remoteExceptionType);
+        RemoteMessage = NormalizeRemoteMessage(remoteMessage);
+        ErrorCode = string.IsNullOrWhiteSpace(errorCode) ? null : errorCode;
     }
+
+    private static string NormalizeRemoteExceptionType(string? remoteExceptionType) =>
+        string.IsNullOrWhiteSpace(remoteExceptionType) ? "UnknownException" : remoteExceptionType;
+
+    private static string NormalizeRemoteMessage(string? remoteMessage) =>
+        string.IsNullOrWhiteSpace(remoteMessage) ? "Remote consumer faulted without an error message." : remoteMessage;
 
     /// <summary>
     /// Gets the unique identifier of the faulted request message.

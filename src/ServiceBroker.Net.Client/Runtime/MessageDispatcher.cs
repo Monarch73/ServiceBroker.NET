@@ -290,7 +290,8 @@ internal sealed partial class MessageDispatcher
                 }
 
                 // Tier 4: Terminal Dead-Letter Queue routing (FR-038)
-                DeadLetterReason reason = retryAttempt > 0 || currentRedeliveryAttempt > 0
+                bool isRetryableByAnyPolicy = immediatePolicy.ShouldRetry(unwrapped) || delayedPolicy.ShouldRetry(unwrapped);
+                DeadLetterReason reason = isRetryableByAnyPolicy && (retryAttempt > 0 || currentRedeliveryAttempt > 0)
                     ? DeadLetterReason.RetryExhausted
                     : DeadLetterReason.NonRetryableException;
 

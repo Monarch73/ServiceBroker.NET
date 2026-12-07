@@ -200,7 +200,7 @@ internal sealed class RetryPolicyDefinition
                 double ceilingMs = Math.Min(maxMs, minMs + (stepMs * (Math.Pow(2.0, Math.Min(attemptIndex, 20)) - 1.0)));
                 if (attemptIndex > 0 && Delta <= TimeSpan.Zero)
                 {
-                    ceilingMs = Math.Min(maxMs, minMs * Math.Pow(2.0, Math.Min(attemptIndex, 20)));
+                    ceilingMs = Math.Min(maxMs, stepMs * Math.Pow(2.0, Math.Min(attemptIndex, 20)));
                 }
 
                 if (!UseJitter)
