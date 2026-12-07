@@ -2,7 +2,7 @@
 
 [![NuGet - ServiceBroker.Net.Client](https://img.shields.io/nuget/v/ServiceBroker.Net.Client?label=NuGet%20Client&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Client)
 [![NuGet - ServiceBroker.Net.Abstractions](https://img.shields.io/nuget/v/ServiceBroker.Net.Abstractions?label=NuGet%20Abstractions&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
-[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](#prerequisites)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](#building--running-tests-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#supported-sql-server-platforms)
 
@@ -128,7 +128,7 @@ Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**
 
 ### Essential DevOps Configuration & Security Boundaries
 
-`ServiceBroker.Net.Service` listens on **two independent ports** so Kubernetes `NetworkPolicy` or firewalls can isolate them cleanly:
+`ServiceBroker.Net.Service` listens on **two independent ports** with built-in Kestrel port isolation so Kubernetes `NetworkPolicy` or firewalls can isolate them cleanly (requests for WebUI/Management/OpenAPI/Health on `:5001` return `404`, and gRPC requests on `:5000` return `404`):
 
 | Port | Protocol | Purpose | Network Exposure |
 | :---: | :--- | :--- | :--- |
@@ -139,12 +139,13 @@ Key environment variables for `ServiceBroker.Net.Service`:
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `ConnectionStrings__ServiceBroker` | *(required)* | SQL Server connection string (`Max Pool Size` should exceed `MaxTotalSqlReceiveWorkers + 3`, e.g. `128`). |
+| `ConnectionStrings__ServiceBroker` | *(required)* | SQL Server connection string (`Max Pool Size` must exceed `MaxTotalSqlReceiveWorkers + 3`, e.g. `128`; `MultipleActiveResultSets=True` is rejected at startup). |
 | `ServiceBroker__ProvisioningMode` | `AutoCreate` | `AutoCreate` (dev/staging), `ValidateOnly` (recommended for production with zero-DDL SQL login), or `None`. |
 | `ServiceBroker__HttpPort` / `ServiceBroker__GrpcPort` | `5000` / `5001` | Independent HTTP control-plane and gRPC HTTP/2 ports. |
 | `ServiceBroker__ReplyEndpointName` | *(null)* | Static pre-provisioned reply queue slug per replica (e.g., StatefulSet pod name) for zero-DDL Request/Response. |
 | `ServiceBroker__Management__ReadOnlyMode` | `false` | Set `true` to disable DLQ replay/purge & subscription deletion while keeping full live monitoring active. |
 | `ServiceBroker__Management__EnablePayloadInspection` | `false` | Keep `false` in production so raw message payloads stay redacted on WebUI/REST API. |
+| `ServiceBroker__Management__AllowAdministrativeDialogCleanup` | `false` | Set `true` to allow administrative SQL dialog cleanup endpoints in Management API. |
 
 > **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
 
@@ -153,6 +154,19 @@ Key environment variables for `ServiceBroker.Net.Service`:
 ## Developer Quickstart: Using `ServiceBroker.Net.Client`
 
 Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is automatically installed as a transitive dependency):
+
+### Namespace Quick Reference
+
+| Package | Namespace | Purpose |
+| :--- | :--- | :--- |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `[MessageType]`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics instrumentation |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTO contracts |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBroker(...)` DI registration & client runtime |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, and receive endpoint configurators |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
 
 ```bash
 # For publisher, sender, and consumer applications:
@@ -355,7 +369,17 @@ When the worker starts, `ServiceBroker.Net.Client` automatically registers its e
 For non-production staging, E2E testing, and AI-assisted debugging, the repository includes **`ServiceBroker.Net.TestBench`**—a separate non-production Linux container exposing both an OpenAPI REST API (`/api/testbench/...`) and a **Streamable HTTP MCP server** (`/mcp`):
 
 ```bash
+# 1. Start SQL Server and create the guarded TestBench database (sb_test_e2e) with Service Broker enabled
 MSSQL_SA_PASSWORD="ServiceBroker!Dev2026" \
+  docker compose -f deploy/docker-compose.service.yml --profile local-sql up -d mssql
+
+docker compose -f deploy/docker-compose.service.yml exec -T mssql \
+  /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "ServiceBroker!Dev2026" -C \
+  -Q "IF DB_ID('sb_test_e2e') IS NULL BEGIN CREATE DATABASE [sb_test_e2e]; ALTER DATABASE [sb_test_e2e] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE; END"
+
+# 2. Point ServiceBroker.Net.Service at the same sb_test_e2e database and start the full TestBench stack
+MSSQL_SA_PASSWORD="ServiceBroker!Dev2026" \
+SERVICEBROKER_SQL_CONNECTION="Server=mssql,1433;Database=sb_test_e2e;User Id=sa;Password=ServiceBroker!Dev2026;Encrypt=True;TrustServerCertificate=True;Max Pool Size=128;" \
   docker compose -f deploy/docker-compose.service.yml -f deploy/docker-compose.testbench.yml --profile local-sql up -d --build
 ```
 
@@ -371,6 +395,9 @@ MSSQL_SA_PASSWORD="ServiceBroker!Dev2026" \
 Requires the **`.NET 10` SDK** (and Docker for Integration / E2E / Performance tests):
 
 ```bash
+# Verify formatting (matches CI & .editorconfig)
+dotnet format ServiceBroker.Net.slnx --verify-no-changes
+
 # Build Release (0 warnings, warnings-as-errors enabled)
 dotnet build ServiceBroker.Net.slnx --configuration Release
 

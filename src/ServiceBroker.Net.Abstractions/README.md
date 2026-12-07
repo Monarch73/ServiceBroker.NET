@@ -16,12 +16,13 @@ dotnet add package ServiceBroker.Net.Client
 
 ## What's Included
 
-- **Messaging Contracts:** `IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `ISendEndpoint`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`.
-- **URN Message Identity:** `[MessageType("urn:message:...")]` attribute for versioned, CLR-decoupled wire routing.
-- **Canonical Wire & DLQ Models:** `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, and `ServiceBrokerHeaders`.
-- **Observability:** OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) and `System.Diagnostics.Metrics` instrument definitions.
-- **Management & Diagnostics DTOs:** Typed contracts for the `ServiceBroker.Net.Service` Management REST API.
-- **Exceptions:** `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`.
+Types are organized into focused, folder-aligned domain namespaces:
+
+- **`ServiceBroker.Net.Messaging`:** Messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `ISendEndpoint`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) and URN message identity (`[MessageType("urn:message:...")]`).
+- **`ServiceBroker.Net.Protocol`:** Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`).
+- **`ServiceBroker.Net.Diagnostics`:** OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) and `System.Diagnostics.Metrics` instrument definitions.
+- **`ServiceBroker.Net.Management`:** Typed Management REST API & diagnostics DTOs for `ServiceBroker.Net.Service`.
+- **`ServiceBroker.Net.Exceptions`:** Domain exceptions (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`).
 
 ## Defining Message Contracts
 

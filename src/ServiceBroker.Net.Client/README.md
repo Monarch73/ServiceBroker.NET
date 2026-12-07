@@ -26,6 +26,19 @@ dotnet add package ServiceBroker.Net.Client
 - **`.NET 10`** (`net10.0`)
 - A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2019 / 2022 / 2025 or Azure SQL Managed Instance.
 
+### Namespace Quick Reference
+
+| Package | Namespace | Purpose |
+| :--- | :--- | :--- |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBroker(...)` DI extensions & client runtime |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, and receive endpoint configurators |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `[MessageType]` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTOs |
+
 ## Quickstart
 
 ### 1. Define Message Contracts
