@@ -114,7 +114,7 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
-                if (connection is not null)
+                if (connection is not null && SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
                 {
                     try
                     {

@@ -170,10 +170,18 @@ public sealed partial class BrokerEngine : IDisposable
                 return existing;
             }
 
-            _registeredEndpoints[validEndpoint] = new EndpointTopologyDefinition(validEndpoint, enableNativePoisonHandling);
-            TopologyOptions topoOptions = _options.ToTopologyOptions(_registeredEndpoints.Values);
+            var candidateDef = new EndpointTopologyDefinition(validEndpoint, enableNativePoisonHandling);
+            var candidateEndpoints = new List<EndpointTopologyDefinition>(_registeredEndpoints.Count + 1);
+            foreach (EndpointTopologyDefinition def in _registeredEndpoints.Values)
+            {
+                candidateEndpoints.Add(def);
+            }
+
+            candidateEndpoints.Add(candidateDef);
+            TopologyOptions topoOptions = _options.ToTopologyOptions(candidateEndpoints);
             TopologyModel updatedModel = TopologyModel.Build(topoOptions);
             await _provisioner.ProvisionAsync(updatedModel, topoOptions, cancellationToken).ConfigureAwait(false);
+            _registeredEndpoints[validEndpoint] = candidateDef;
             _currentModel = updatedModel;
 
             return FindEndpoint(updatedModel, validEndpoint)

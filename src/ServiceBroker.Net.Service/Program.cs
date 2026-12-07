@@ -1,5 +1,6 @@
 using System.Net;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Configuration;
@@ -57,7 +58,13 @@ if (!string.IsNullOrWhiteSpace(sqlConnection))
 else
 {
     builder.Services.AddGrpc();
-    builder.Services.Configure<ManagementOptions>(builder.Configuration.GetSection("ServiceBroker:Management"));
+    builder.Services.AddOptions<ManagementOptions>()
+        .Bind(builder.Configuration.GetSection("ServiceBroker:Management"))
+        .ValidateOnStart();
+    healthChecks.AddCheck(
+        "servicebroker-configuration",
+        static () => HealthCheckResult.Unhealthy("ConnectionStrings:ServiceBroker is not configured."),
+        tags: ["ready"]);
 }
 
 WebApplication app = builder.Build();
@@ -76,7 +83,7 @@ if (!string.IsNullOrWhiteSpace(sqlConnection))
     app.MapServiceBrokerManagementApi();
 }
 
-if (managementOptions.EnableWebUi)
+if (!string.IsNullOrWhiteSpace(sqlConnection) && managementOptions.EnableWebUi)
 {
     app.MapServiceBrokerWebUi();
 }

@@ -39,10 +39,10 @@ public static partial class TestBenchSafetyGuard
         {
             builder = new SqlConnectionStringBuilder(sqlConnectionString);
         }
-        catch (ArgumentException ex)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException)
         {
             throw new TestBenchSafetyException(
-                $"Cannot execute destructive action '{actionName}': SQL connection string is invalid ({ex.Message}).");
+                $"Cannot execute destructive action '{actionName}': SQL Server connection string is invalid. (Connection details redacted.)");
         }
 
         string databaseName = builder.InitialCatalog;

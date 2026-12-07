@@ -106,6 +106,18 @@ public static class SqlTransientErrorDetector
     }
 
     /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="exception"/> indicates a broken or transient SQL transport failure
+    /// (not a deadlock) where clearing the <see cref="SqlConnection"/> pool prevents recycling poisoned connections.
+    /// </summary>
+    /// <param name="exception">The exception observed during SQL execution.</param>
+    /// <returns><see langword="true"/> if the connection pool should be cleared; otherwise <see langword="false"/>.</returns>
+    public static bool ShouldClearConnectionPool(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        return exception is SqlException sqlEx && IsTransient(sqlEx) && !IsDeadlock(sqlEx);
+    }
+
+    /// <summary>
     /// Computes an exponential backoff delay with jitter bounded within <paramref name="minDelay"/> .. <paramref name="maxDelay"/>
     /// (or short <c>50ms..500ms</c> backoff for SQL deadlocks per <c>SPEC-08</c> Section 7.1).
     /// </summary>

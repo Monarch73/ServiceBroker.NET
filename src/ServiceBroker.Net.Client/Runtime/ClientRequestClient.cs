@@ -137,7 +137,6 @@ internal sealed class ClientRequestClient<TRequest>(
             sendContext.ConversationId = ambient.ConversationId;
         }
 
-        sendContext.Headers[ServiceBrokerHeaders.MessageKind] = "request";
         configure?.Invoke(sendContext);
 
         BrokerRequestTransportResponse? rawResponse = null;
@@ -167,7 +166,8 @@ internal sealed class ClientRequestClient<TRequest>(
                         config.Options.ApplicationName,
                         destinationService: null,
                         ctx,
-                        timeProvider);
+                        timeProvider,
+                        messageKind: "request");
 
                     ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(requestEnvelope);
                     activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);

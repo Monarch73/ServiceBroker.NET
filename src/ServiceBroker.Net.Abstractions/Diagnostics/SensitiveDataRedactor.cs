@@ -24,7 +24,8 @@ public static partial class SensitiveDataRedactor
         }
 
         string scrubbed = KeyValueSecretRegex().Replace(input, $"$1={RedactedPlaceholder}");
-        scrubbed = BearerTokenRegex().Replace(scrubbed, $"Bearer {RedactedPlaceholder}");
+        scrubbed = JsonSecretRegex().Replace(scrubbed, $"\"$1\":\"{RedactedPlaceholder}\"");
+        scrubbed = AuthSchemeTokenRegex().Replace(scrubbed, $"$1 {RedactedPlaceholder}");
         scrubbed = UriCredentialsRegex().Replace(scrubbed, $"$1{RedactedPlaceholder}@");
         return scrubbed;
     }
@@ -56,11 +57,14 @@ public static partial class SensitiveDataRedactor
         return builder.Uri.GetLeftPart(UriPartial.Path);
     }
 
-    [GeneratedRegex(@"(?i)\b(Password|Pwd|ClientSecret|AccessToken|SharedAccessKey|ApiKey)\s*=\s*([^;,\s""']+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)\b(Password|Pwd|ClientSecret|AccessToken|SharedAccessKey|ApiKey)\s*=\s*(?:""[^""]*""|'[^']*'|[^;,\s""']+)", RegexOptions.CultureInvariant)]
     private static partial Regex KeyValueSecretRegex();
 
-    [GeneratedRegex(@"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*", RegexOptions.CultureInvariant)]
-    private static partial Regex BearerTokenRegex();
+    [GeneratedRegex(@"(?i)""(Password|Pwd|ClientSecret|AccessToken|SharedAccessKey|ApiKey)""\s*:\s*""(?:\\.|[^""\\])*""", RegexOptions.CultureInvariant)]
+    private static partial Regex JsonSecretRegex();
+
+    [GeneratedRegex(@"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*", RegexOptions.CultureInvariant)]
+    private static partial Regex AuthSchemeTokenRegex();
 
     [GeneratedRegex(@"(?i)(\b[a-z][a-z0-9+.\-]*://)[^/\s@]+@", RegexOptions.CultureInvariant)]
     private static partial Regex UriCredentialsRegex();

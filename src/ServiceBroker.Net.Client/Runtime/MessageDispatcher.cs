@@ -71,7 +71,7 @@ internal sealed partial class MessageDispatcher
                 NackAction: ClientNackAction.DeadLetter,
                 DeadLetterReason: DeadLetterReason.DeserializationFailed,
                 ExceptionType: ex.GetType().FullName,
-                FaultMessage: TruncateMessage(ex.Message));
+                FaultMessage: TruncateMessage(SensitiveDataRedactor.ScrubSecrets(ex.Message)));
         }
 
         using Activity? consumeActivity = ServiceBrokerDiagnostics.StartClientConsumeActivity(
@@ -263,7 +263,9 @@ internal sealed partial class MessageDispatcher
                         NackAction: ClientNackAction.RequestFault,
                         ExceptionType: unwrapped.GetType().FullName,
                         FaultMessage: TruncateMessage(SensitiveDataRedactor.ScrubSecrets(unwrapped.Message)),
-                        StackTrace: _config.Options.IncludeExceptionDetailsInFaults ? unwrapped.StackTrace : null,
+                        StackTrace: _config.Options.IncludeExceptionDetailsInFaults && unwrapped.StackTrace is not null
+                            ? SensitiveDataRedactor.ScrubSecrets(unwrapped.StackTrace)
+                            : null,
                         RetryAttempts: retryAttempt);
                 }
 
@@ -305,7 +307,9 @@ internal sealed partial class MessageDispatcher
                     DeadLetterReason: reason,
                     ExceptionType: unwrapped.GetType().FullName,
                     FaultMessage: TruncateMessage(SensitiveDataRedactor.ScrubSecrets(unwrapped.Message)),
-                    StackTrace: _config.Options.IncludeStackTraceInDeadLetters ? unwrapped.StackTrace : null,
+                    StackTrace: _config.Options.IncludeStackTraceInDeadLetters && unwrapped.StackTrace is not null
+                        ? SensitiveDataRedactor.ScrubSecrets(unwrapped.StackTrace)
+                        : null,
                     RetryAttempts: retryAttempt);
             }
         }

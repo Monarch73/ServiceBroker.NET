@@ -15,4 +15,8 @@
     <PackageReference Include="ModelContextProtocol.AspNetCore" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="ServiceBroker.Net.Tests" />
+  </ItemGroup>
+
 </Project>

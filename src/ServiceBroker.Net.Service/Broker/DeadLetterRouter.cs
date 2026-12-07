@@ -20,6 +20,8 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class DeadLetterRouter : IDisposable
 {
+    private const int MaxFaultMessageLength = 2_048;
+
     private static readonly JsonSerializerOptions DlqJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -82,9 +84,10 @@ public sealed partial class DeadLetterRouter : IDisposable
         ArgumentNullException.ThrowIfNull(fault);
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
+        FaultMetadata sanitizedFault = SanitizeFaultMetadata(fault);
         MessageEnvelope? enrichedEnvelope = parsedEnvelope is null
             ? null
-            : EnrichEnvelopeWithFaultHeaders(parsedEnvelope, endpoint.EndpointName, fault, now);
+            : EnrichEnvelopeWithFaultHeaders(parsedEnvelope, endpoint.EndpointName, sanitizedFault, now);
 
         string? rawBodyBase64 = parsedEnvelope is null && !receivedMessage.MessageBody.IsEmpty
             ? Convert.ToBase64String(receivedMessage.MessageBody.Span)
@@ -98,7 +101,7 @@ public sealed partial class DeadLetterRouter : IDisposable
             OriginalService: endpoint.ServiceUri,
             OriginalConversationHandle: receivedMessage.ConversationHandle,
             OriginalMessageSequenceNumber: receivedMessage.MessageSequenceNumber,
-            Fault: fault,
+            Fault: sanitizedFault,
             OriginalEnvelope: enrichedEnvelope,
             RawBodyBase64: rawBodyBase64);
 
@@ -228,7 +231,28 @@ public sealed partial class DeadLetterRouter : IDisposable
         }
     }
 
-    private static MessageEnvelope EnrichEnvelopeWithFaultHeaders(
+    internal static FaultMetadata SanitizeFaultMetadata(FaultMetadata fault)
+    {
+        ArgumentNullException.ThrowIfNull(fault);
+
+        string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(fault.Message);
+        if (scrubbedMessage.Length > MaxFaultMessageLength)
+        {
+            scrubbedMessage = scrubbedMessage[..MaxFaultMessageLength];
+        }
+
+        string? scrubbedStackTrace = string.IsNullOrWhiteSpace(fault.StackTrace)
+            ? null
+            : SensitiveDataRedactor.ScrubSecrets(fault.StackTrace);
+
+        return fault with
+        {
+            Message = scrubbedMessage,
+            StackTrace = scrubbedStackTrace,
+        };
+    }
+
+    internal static MessageEnvelope EnrichEnvelopeWithFaultHeaders(
         MessageEnvelope envelope,
         string endpointName,
         FaultMetadata fault,

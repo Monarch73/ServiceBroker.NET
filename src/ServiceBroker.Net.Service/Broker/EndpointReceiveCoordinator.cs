@@ -174,7 +174,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", +1);
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
 
-        using var credits = new SemaphoreSlim(initialCredits, int.MaxValue);
+        using var creditWindow = new CreditWindow(initialCredits);
         using var writeLock = new SemaphoreSlim(1, 1);
         using var stopAcceptingCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken, _hostLifetime.ApplicationStopping);
         using var readerCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken);
@@ -203,7 +203,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         case ConsumeClientFrame.FrameOneofCase.Credits:
                             if (frame.Credits.AdditionalCredits > 0)
                             {
-                                credits.Release(frame.Credits.AdditionalCredits);
+                                creditWindow.GrantFromClient(frame.Credits.AdditionalCredits);
                             }
 
                             break;
@@ -275,7 +275,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             .Select(_ => RunReceiveWorkerLoopAsync(
                 endpoint,
                 effectiveBatchSize,
-                credits,
+                creditWindow,
                 writeLock,
                 responseStream,
                 pending,
@@ -347,7 +347,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private async Task RunReceiveWorkerLoopAsync(
         EndpointTopologyModel endpoint,
         int maxBatchSize,
-        SemaphoreSlim credits,
+        CreditWindow creditWindow,
         SemaphoreSlim writeLock,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
         ConcurrentDictionary<string, PendingDelivery> pending,
@@ -379,11 +379,11 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 int acquiredCredits = 0;
                 try
                 {
-                    await credits.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
+                    await creditWindow.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
                     acquiredCredits = 1;
 
                     // Greedily acquire up to maxBatchSize credits without blocking so RECEIVE TOP (@N) never exceeds client credit window
-                    while (acquiredCredits < maxBatchSize && credits.Wait(0))
+                    while (acquiredCredits < maxBatchSize && creditWindow.TryWaitZero())
                     {
                         acquiredCredits++;
                     }
@@ -521,6 +521,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             .ConfigureAwait(false);
 
                         deliveredAppMessages++;
+                        creditWindow.MarkDelivered();
                         ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, "service");
                         using Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
                             endpoint.EndpointName,
@@ -541,6 +542,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 || (parsedEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
                                     && string.Equals(kind, "request", StringComparison.OrdinalIgnoreCase)));
 
+                        bool deliverySent = false;
                         try
                         {
                             var frame = new ConsumeServerFrame
@@ -560,11 +562,32 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 },
                             };
 
-                            await WriteFrameAsync(responseStream, writeLock, frame, abortToken).ConfigureAwait(false);
+                            long deliveryStartedTimestamp = _timeProvider.GetTimestamp();
+                            try
+                            {
+                                await WriteFrameAsync(responseStream, writeLock, frame, abortToken).ConfigureAwait(false);
+                                deliverySent = true;
+                            }
+                            catch
+                            {
+                                creditWindow.TryReclaimOne();
+                                throw;
+                            }
 
                             DeliverySettlement settlement = await delivery
                                 .WaitForSettlementAsync(_timeProvider, abortToken)
                                 .ConfigureAwait(false);
+
+                            TimeSpan slowThreshold = _engine.Options.SlowConsumerWarningThreshold;
+                            if (slowThreshold > TimeSpan.Zero
+                                && (settlement.Kind == SettlementKind.Ack || settlement.Kind == SettlementKind.Nack))
+                            {
+                                TimeSpan elapsed = _timeProvider.GetElapsedTime(deliveryStartedTimestamp);
+                                if (elapsed >= slowThreshold)
+                                {
+                                    LogSlowConsumerDetected(_logger, endpoint.EndpointName, deliveryId, (long)elapsed.TotalMilliseconds, (long)slowThreshold.TotalMilliseconds);
+                                }
+                            }
 
                             if (settlement.Kind == SettlementKind.Ack && settlement.Ack is not null)
                             {
@@ -650,7 +673,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     ReadOnlyMemory<byte> faultBytes = BuildRequestFaultEnvelopeBytes(
                                         parsedEnvelope,
                                         endpoint.ServiceUri,
-                                        settlement.Nack);
+                                        (DeliveryNack)settlement.Nack);
 
                                     try
                                     {
@@ -748,7 +771,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             }
                             else if (settlement.Kind == SettlementKind.LeaseExpired)
                             {
-                                // Lease expired without settlement/heartbeat -> record poison rollback, log EventId 2003, roll back SQL tx cleanly (FR-046, NFR-001)
+                                // Lease expired without settlement/heartbeat -> reclaim credit, record poison rollback, log EventId 2003, roll back SQL tx cleanly (FR-046, NFR-001)
+                                creditWindow.TryReclaimOne();
                                 Interlocked.Increment(ref _leaseExpirationCount);
                                 ServiceBrokerMetrics.RecordLeaseExpired(endpoint.EndpointName);
                                 _poisonGuard.RecordFailure(
@@ -762,7 +786,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             }
                             else
                             {
-                                // Abandoned / client crash / gRPC stream drop -> record poison rollback & roll back SQL tx (FR-039, NFR-001)
+                                // Abandoned / client crash / gRPC stream drop -> reclaim credit, record poison rollback & roll back SQL tx (FR-039, NFR-001)
+                                creditWindow.TryReclaimOne();
                                 _poisonGuard.RecordFailure(
                                     message.ConversationHandle,
                                     message.MessageSequenceNumber,
@@ -779,6 +804,15 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 message.MessageSequenceNumber,
                                 isDeadlock: SqlTransientErrorDetector.IsDeadlock(sqlEx),
                                 $"SQL error {sqlEx.Number}: {sqlEx.Message}");
+                            throw;
+                        }
+                        catch (Exception ex) when (deliverySent && ex is not OutOfMemoryException and not OperationCanceledException)
+                        {
+                            _poisonGuard.RecordFailure(
+                                message.ConversationHandle,
+                                message.MessageSequenceNumber,
+                                isDeadlock: false,
+                                $"{ex.GetType().Name}: {ex.Message}");
                             throw;
                         }
                         finally
@@ -819,13 +853,16 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                     if (connection is not null)
                     {
-                        try
+                        if (SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
                         {
-                            SqlConnection.ClearPool(connection);
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            // Best-effort pool scrub on broken socket.
+                            try
+                            {
+                                SqlConnection.ClearPool(connection);
+                            }
+                            catch (InvalidOperationException)
+                            {
+                                // Best-effort pool scrub on broken socket.
+                            }
                         }
 
                         await connection.DisposeAsync().ConfigureAwait(false);
@@ -859,7 +896,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     int unusedCredits = acquiredCredits - deliveredAppMessages;
                     if (unusedCredits > 0)
                     {
-                        credits.Release(unusedCredits);
+                        creditWindow.ReturnUnused(unusedCredits);
                     }
                 }
             }
@@ -1051,6 +1088,13 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private static partial void LogDeliveryLeaseExpired(ILogger logger, string endpointName, string deliveryId, int leaseTimeoutSeconds);
 
     [LoggerMessage(
+        EventId = 2004,
+        EventName = "SlowConsumerDetected",
+        Level = LogLevel.Warning,
+        Message = "Consumer for endpoint '{EndpointName}' took {ElapsedMs} ms to settle delivery '{DeliveryId}' (threshold: {ThresholdMs} ms).")]
+    private static partial void LogSlowConsumerDetected(ILogger logger, string endpointName, string deliveryId, long elapsedMs, long thresholdMs);
+
+    [LoggerMessage(
         EventId = 5001,
         EventName = "QueueDisabledDetected",
         Level = LogLevel.Critical,
@@ -1064,7 +1108,98 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' to native DLQ after {RollbackCount} consecutive rollbacks.")]
     private static partial void LogPoisonMessageQuarantined(ILogger logger, string endpointName, Guid conversationHandle, long messageSequenceNumber, int rollbackCount);
 
-    private enum SettlementKind
+    internal sealed class CreditWindow : IDisposable
+    {
+        private readonly Lock _gate = new();
+        private readonly SemaphoreSlim _semaphore;
+        private int _outstanding;
+
+        public CreditWindow(int initialCredits)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(initialCredits);
+            _semaphore = new SemaphoreSlim(initialCredits, int.MaxValue);
+        }
+
+        public int CurrentAvailable => _semaphore.CurrentCount;
+
+        public int OutstandingCount
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _outstanding;
+                }
+            }
+        }
+
+        public Task WaitAsync(CancellationToken cancellationToken) => _semaphore.WaitAsync(cancellationToken);
+
+        public bool TryWaitZero() => _semaphore.Wait(0);
+
+        public void MarkDelivered()
+        {
+            lock (_gate)
+            {
+                _outstanding++;
+            }
+        }
+
+        public int GrantFromClient(int additionalCredits)
+        {
+            if (additionalCredits <= 0)
+            {
+                return 0;
+            }
+
+            int granted;
+            lock (_gate)
+            {
+                if (_outstanding <= 0)
+                {
+                    return 0;
+                }
+
+                granted = Math.Min(additionalCredits, _outstanding);
+                _outstanding -= granted;
+            }
+
+            if (granted > 0)
+            {
+                _semaphore.Release(granted);
+            }
+
+            return granted;
+        }
+
+        public bool TryReclaimOne()
+        {
+            lock (_gate)
+            {
+                if (_outstanding <= 0)
+                {
+                    return false;
+                }
+
+                _outstanding--;
+            }
+
+            _semaphore.Release(1);
+            return true;
+        }
+
+        public void ReturnUnused(int unusedCredits)
+        {
+            if (unusedCredits > 0)
+            {
+                _semaphore.Release(unusedCredits);
+            }
+        }
+
+        public void Dispose() => _semaphore.Dispose();
+    }
+
+    internal enum SettlementKind
     {
         Ack,
         Nack,
@@ -1072,9 +1207,9 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         LeaseExpired,
     }
 
-    private sealed record DeliverySettlement(SettlementKind Kind, DeliveryAck? Ack = null, DeliveryNack? Nack = null);
+    internal sealed record DeliverySettlement(SettlementKind Kind, DeliveryAck? Ack = null, DeliveryNack? Nack = null);
 
-    private sealed class PendingDelivery(DateTimeOffset leaseExpiresAt, DateTimeOffset maxLeaseExpiry)
+    internal sealed class PendingDelivery(DateTimeOffset leaseExpiresAt, DateTimeOffset maxLeaseExpiry)
     {
         private readonly Lock _leaseLock = new();
         private readonly TaskCompletionSource<DeliverySettlement> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1090,7 +1225,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         {
             lock (_leaseLock)
             {
-                if (_tcs.Task.IsCompleted || utcNow >= maxLeaseExpiry)
+                if (_tcs.Task.IsCompleted || utcNow >= maxLeaseExpiry || utcNow >= _leaseExpiresAt)
                 {
                     return null;
                 }
@@ -1105,16 +1240,52 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         {
             while (true)
             {
-                DateTimeOffset currentExpiry;
+                if (_tcs.Task.IsCompleted)
+                {
+                    return await _tcs.Task.ConfigureAwait(false);
+                }
+
+                DateTimeOffset currentExpiry = default;
+                bool expiredImmediately = false;
                 lock (_leaseLock)
                 {
-                    currentExpiry = _leaseExpiresAt;
+                    if (_tcs.Task.IsCompleted)
+                    {
+                        expiredImmediately = true;
+                    }
+                    else
+                    {
+                        currentExpiry = _leaseExpiresAt;
+                        if (timeProvider.GetUtcNow() >= currentExpiry)
+                        {
+                            _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
+                            expiredImmediately = true;
+                        }
+                    }
+                }
+
+                if (expiredImmediately)
+                {
+                    return await _tcs.Task.ConfigureAwait(false);
                 }
 
                 TimeSpan remaining = currentExpiry - timeProvider.GetUtcNow();
                 if (remaining <= TimeSpan.Zero)
                 {
-                    return new DeliverySettlement(SettlementKind.LeaseExpired);
+                    lock (_leaseLock)
+                    {
+                        if (!_tcs.Task.IsCompleted && timeProvider.GetUtcNow() >= _leaseExpiresAt)
+                        {
+                            _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
+                        }
+                    }
+
+                    if (_tcs.Task.IsCompleted)
+                    {
+                        return await _tcs.Task.ConfigureAwait(false);
+                    }
+
+                    continue;
                 }
 
                 try
@@ -1123,19 +1294,29 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 }
                 catch (TimeoutException)
                 {
+                    bool shouldReturn = false;
                     lock (_leaseLock)
                     {
-                        if (timeProvider.GetUtcNow() < _leaseExpiresAt)
+                        if (_tcs.Task.IsCompleted)
                         {
-                            continue;
+                            shouldReturn = true;
+                        }
+                        else if (timeProvider.GetUtcNow() >= _leaseExpiresAt)
+                        {
+                            _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
+                            shouldReturn = true;
                         }
                     }
 
-                    return new DeliverySettlement(SettlementKind.LeaseExpired);
+                    if (shouldReturn)
+                    {
+                        return await _tcs.Task.ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
-                    return new DeliverySettlement(SettlementKind.Abandoned);
+                    _tcs.TrySetResult(new DeliverySettlement(SettlementKind.Abandoned));
+                    return await _tcs.Task.ConfigureAwait(false);
                 }
             }
         }

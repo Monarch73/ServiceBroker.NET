@@ -31,6 +31,8 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
     /// </summary>
     public const int DefaultMaxHeaderValueLength = 4_096;
 
+    private const int MaxHeaderKeyLength = 256;
+
     private readonly JsonSerializerOptions _options;
     private readonly int _maxMessageSizeBytes;
     private readonly int _maxHeaderCount;
@@ -233,6 +235,17 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
         {
             foreach (KeyValuePair<string, string> kvp in context.Headers)
             {
+                if (string.IsNullOrWhiteSpace(kvp.Key))
+                {
+                    throw new ServiceBrokerConfigurationException("Message header keys must be non-empty.");
+                }
+
+                if (kvp.Key.StartsWith("sb-", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ServiceBrokerConfigurationException(
+                        $"Header '{kvp.Key}' uses the reserved 'sb-' prefix and cannot be set by user code (SPEC-05 Section 4).");
+                }
+
                 headers[kvp.Key] = kvp.Value;
             }
 
@@ -301,6 +314,17 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
 
             foreach (KeyValuePair<string, string> kvp in envelope.Headers)
             {
+                if (string.IsNullOrWhiteSpace(kvp.Key))
+                {
+                    throw new MessageSerializationException("MessageEnvelope header keys must be non-empty.");
+                }
+
+                if (kvp.Key.Length > MaxHeaderKeyLength)
+                {
+                    throw new MessageSerializationException(
+                        $"Header key length ({kvp.Key.Length}) exceeds maximum allowed {MaxHeaderKeyLength} characters.");
+                }
+
                 if (kvp.Value is not null && kvp.Value.Length > _maxHeaderValueLength)
                 {
                     throw new MessageSerializationException(

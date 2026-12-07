@@ -20,7 +20,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
 
     private readonly TestBenchOptions _options;
     private readonly TestBenchSqlInspector _sqlInspector;
-    private readonly HttpClient _managementHttp;
+    private readonly IHttpClientFactory _httpClientFactory;
     private readonly SemaphoreSlim _producerGate = new(1, 1);
     private readonly SemaphoreSlim _consumerGate = new(1, 1);
     private readonly ConcurrentDictionary<string, DynamicConsumerSlot> _consumers = new(StringComparer.OrdinalIgnoreCase);
@@ -39,14 +39,14 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
 
         _options = options.Value;
         _sqlInspector = sqlInspector;
-        _managementHttp = httpClientFactory.CreateClient("ServiceManagement");
-        _managementHttp.BaseAddress = new Uri(_options.ServiceHttpUrl);
+        _httpClientFactory = httpClientFactory;
     }
 
     /// <summary>Fetches live pipeline overview from <c>ServiceBroker.Net.Service</c>'s Management API.</summary>
     public async Task<PipelineOverviewDto> GetPipelineOverviewAsync(CancellationToken cancellationToken = default)
     {
-        PipelineOverviewDto? overview = await _managementHttp
+        using HttpClient managementHttp = CreateManagementClient();
+        PipelineOverviewDto? overview = await managementHttp
             .GetFromJsonAsync<PipelineOverviewDto>("/api/v1/diagnostics/overview", JsonOptions, cancellationToken)
             .ConfigureAwait(false);
 
@@ -60,7 +60,8 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         _ = TestBenchSafetyGuard.EndpointToQueueName(endpointName);
-        DeadLetterPeekResponse? peek = await _managementHttp
+        using HttpClient managementHttp = CreateManagementClient();
+        DeadLetterPeekResponse? peek = await managementHttp
             .GetFromJsonAsync<DeadLetterPeekResponse>(
                 $"/api/v1/endpoints/{Uri.EscapeDataString(endpointName)}/dlq?maxCount={Math.Clamp(maxCount, 1, 500)}",
                 JsonOptions,
@@ -77,7 +78,8 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         _ = TestBenchSafetyGuard.EndpointToQueueName(endpointName);
-        using HttpResponseMessage response = await _managementHttp
+        using HttpClient managementHttp = CreateManagementClient();
+        using HttpResponseMessage response = await managementHttp
             .PostAsJsonAsync(
                 $"/api/v1/endpoints/{Uri.EscapeDataString(endpointName)}/dlq/replay",
                 new DeadLetterReplayRequest(Math.Clamp(maxCount, 1, 500)),
@@ -288,7 +290,15 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
             });
 
             IHost host = builder.Build();
-            await host.StartAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await host.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                host.Dispose();
+                throw;
+            }
 
             var slot = new DynamicConsumerSlot(host, behavior);
             _consumers[ep] = slot;
@@ -360,7 +370,17 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
 
         _producerGate.Dispose();
         _consumerGate.Dispose();
-        _managementHttp.Dispose();
+    }
+
+    private HttpClient CreateManagementClient()
+    {
+        HttpClient client = _httpClientFactory.CreateClient("ServiceManagement");
+        if (client.BaseAddress is null)
+        {
+            client.BaseAddress = new Uri(_options.ServiceHttpUrl.TrimEnd('/') + "/");
+        }
+
+        return client;
     }
 
     private async Task<IBus> GetOrCreateProducerBusAsync(CancellationToken ct)
@@ -391,7 +411,16 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
             });
 
             IHost host = builder.Build();
-            await host.StartAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await host.StartAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                host.Dispose();
+                throw;
+            }
+
             _producerHost = host;
             return host.Services.GetRequiredService<IBus>();
         }
@@ -417,6 +446,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     {
         private readonly ConcurrentQueue<CapturedDeliveryDto> _captured = new();
         private readonly ConcurrentDictionary<Guid, int> _perMessageFailureCount = new();
+        private BehaviorConfig _config = new("succeed", 0, 0, "ok:");
 
         public DynamicConsumerBehavior(string endpointName, ConfigureConsumerRequest initial)
         {
@@ -425,17 +455,18 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         }
 
         public string EndpointName { get; }
-        public string Mode { get; private set; } = "succeed";
-        public int FailCount { get; private set; }
-        public int DelayMs { get; private set; }
-        public string ResponsePrefix { get; private set; } = "ok:";
+        public string Mode => Volatile.Read(ref _config).Mode;
+        public int FailCount => Volatile.Read(ref _config).FailCount;
+        public int DelayMs => Volatile.Read(ref _config).DelayMs;
+        public string ResponsePrefix => Volatile.Read(ref _config).ResponsePrefix;
 
         public void Update(ConfigureConsumerRequest request)
         {
-            Mode = string.IsNullOrWhiteSpace(request.Behavior) ? "succeed" : request.Behavior.Trim().ToLowerInvariant();
-            FailCount = Math.Max(0, request.FailCount);
-            DelayMs = Math.Max(0, request.DelayMs);
-            ResponsePrefix = request.ResponsePrefix ?? "ok:";
+            string mode = string.IsNullOrWhiteSpace(request.Behavior) ? "succeed" : request.Behavior.Trim().ToLowerInvariant();
+            int failCount = Math.Max(0, request.FailCount);
+            int delayMs = Math.Max(0, request.DelayMs);
+            string responsePrefix = request.ResponsePrefix ?? "ok:";
+            Volatile.Write(ref _config, new BehaviorConfig(mode, failCount, delayMs, responsePrefix));
         }
 
         public void ClearCaptured()
@@ -457,17 +488,18 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
             Func<CancellationToken, Task>? onRespond,
             CancellationToken ct)
         {
-            if (DelayMs > 0)
+            BehaviorConfig config = Volatile.Read(ref _config);
+            if (config.DelayMs > 0)
             {
-                await Task.Delay(DelayMs, ct).ConfigureAwait(false);
+                await Task.Delay(config.DelayMs, ct).ConfigureAwait(false);
             }
 
             context.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
 
-            bool shouldFail = Mode switch
+            bool shouldFail = config.Mode switch
             {
                 "fail-always" or "fault" => true,
-                "fail-n-times" => _perMessageFailureCount.AddOrUpdate(context.MessageId, 1, static (_, c) => c + 1) <= FailCount,
+                "fail-n-times" => _perMessageFailureCount.AddOrUpdate(context.MessageId, 1, static (_, c) => c + 1) <= config.FailCount,
                 _ => false,
             };
 
@@ -486,7 +518,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                     context.CorrelationId,
                     DateTimeOffset.UtcNow,
                     "failed"));
-                throw new InvalidOperationException($"TestBench simulated failure ({Mode}) on endpoint '{EndpointName}'.");
+                throw new InvalidOperationException($"TestBench simulated failure ({config.Mode}) on endpoint '{EndpointName}'.");
             }
 
             if (onRespond is not null)
@@ -509,6 +541,8 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                 "succeeded"));
         }
     }
+
+    private sealed record BehaviorConfig(string Mode, int FailCount, int DelayMs, string ResponsePrefix);
 
     private sealed class DynamicTestCommandConsumer(DynamicConsumerBehavior behavior) : IConsumer<TestBenchCommand>
     {

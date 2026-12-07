@@ -296,7 +296,6 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             CausationId = MessageId,
             ConversationId = ConversationId,
         };
-        sendContext.Headers[ServiceBrokerHeaders.MessageKind] = "response";
         configure?.Invoke(sendContext);
 
         await FilterPipelineExecutor.ExecuteSendFiltersAsync(
@@ -312,7 +311,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                     _config.Options.ApplicationName,
                     destinationService: ResponseService,
                     ctx,
-                    _timeProvider);
+                    _timeProvider,
+                    messageKind: "response");
 
                 ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(responseEnvelope);
                 _responseSlot.Set(bytes);
@@ -418,7 +418,8 @@ internal static class EnvelopeFactory
         string sourceService,
         string? destinationService,
         SendContext context,
-        TimeProvider timeProvider) where TMessage : class
+        TimeProvider timeProvider,
+        string? messageKind = null) where TMessage : class
     {
         RegisteredMessageType reg = registry.Register(message.GetType());
         DateTimeOffset now = timeProvider.GetUtcNow();
@@ -427,7 +428,23 @@ internal static class EnvelopeFactory
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, string> kvp in context.Headers)
         {
+            if (string.IsNullOrWhiteSpace(kvp.Key))
+            {
+                throw new ServiceBrokerConfigurationException("Message header keys must be non-empty.");
+            }
+
+            if (kvp.Key.StartsWith("sb-", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Header '{kvp.Key}' uses the reserved 'sb-' prefix and cannot be set by user code (SPEC-05 Section 4).");
+            }
+
             headers[kvp.Key] = kvp.Value;
+        }
+
+        if (!string.IsNullOrWhiteSpace(messageKind))
+        {
+            headers[ServiceBrokerHeaders.MessageKind] = messageKind;
         }
 
         if (!string.IsNullOrWhiteSpace(context.PartitionKey))

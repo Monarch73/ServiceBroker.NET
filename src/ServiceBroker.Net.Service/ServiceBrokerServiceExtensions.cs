@@ -1,3 +1,4 @@
+using Grpc.AspNetCore.Server;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
@@ -30,21 +31,28 @@ public static class ServiceBrokerServiceExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
 
-        services.Configure(configure);
+        services.AddOptions<SqlServerTransportOptions>()
+            .Configure(configure);
+        services.AddSingleton<IValidateOptions<SqlServerTransportOptions>, SqlServerTransportOptionsValidator>();
+        services.AddOptions<SqlServerTransportOptions>().ValidateOnStart();
+
+        services.AddOptions<ManagementOptions>();
         if (configureManagement is not null)
         {
             services.Configure(configureManagement);
         }
 
-        var tempOptions = new SqlServerTransportOptions();
-        configure(tempOptions);
+        services.AddOptions<ManagementOptions>().ValidateOnStart();
 
-        int maxGrpcMessageSize = Math.Max(tempOptions.MaxMessageSizeBytes, tempOptions.MaxBatchPayloadBytes) + (256 * 1024);
-        services.AddGrpc(grpc =>
-        {
-            grpc.MaxReceiveMessageSize = maxGrpcMessageSize;
-            grpc.MaxSendMessageSize = maxGrpcMessageSize;
-        });
+        services.AddGrpc();
+        services.AddOptions<GrpcServiceOptions>()
+            .Configure<IOptions<SqlServerTransportOptions>>((grpc, transportOptions) =>
+            {
+                SqlServerTransportOptions opts = transportOptions.Value;
+                int maxGrpcMessageSize = Math.Max(opts.MaxMessageSizeBytes, opts.MaxBatchPayloadBytes) + (256 * 1024);
+                grpc.MaxReceiveMessageSize = maxGrpcMessageSize;
+                grpc.MaxSendMessageSize = maxGrpcMessageSize;
+            });
 
         services.AddSingleton<ISqlConnectionFactory>(sp =>
         {

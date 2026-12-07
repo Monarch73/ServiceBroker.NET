@@ -17,13 +17,19 @@ public static class MonitoringWebUiEndpoints
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        endpoints.MapGet("/", (IOptions<ManagementOptions>? options) =>
+        endpoints.MapGet("/", (HttpContext httpContext, IOptions<ManagementOptions>? options) =>
         {
             ManagementOptions opts = options?.Value ?? new ManagementOptions();
             if (!opts.EnableWebUi)
             {
                 return Results.NotFound();
             }
+
+            httpContext.Response.Headers["X-Frame-Options"] = "DENY";
+            httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
+            httpContext.Response.Headers["Content-Security-Policy"] =
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
             return Results.Content(WebUiHtml, "text/html; charset=utf-8");
         })
@@ -477,7 +483,12 @@ public static class MonitoringWebUiEndpoints
     async function deleteSub(mt, svc) {
       if (!confirm(`Retire subscription ${mt} -> ${svc}?`)) return;
       try {
-        await fetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ messageType: mt, subscriberService: svc }) });
+        const res = await fetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ messageType: mt, subscriberService: svc }) });
+        if (!res.ok) {
+          const d = await readJsonSafe(res);
+          alert('Retire subscription failed: ' + (d.error || d.detail || ('HTTP ' + res.status)));
+          return;
+        }
         await refreshAll();
       } catch (e) {
         alert('Retire subscription failed: ' + e.message);
@@ -498,6 +509,10 @@ public static class MonitoringWebUiEndpoints
       try {
         const res = await fetch('/api/v1/topology/validate', { method: 'POST' });
         const d = await readJsonSafe(res);
+        if (!res.ok) {
+          document.getElementById('validateOutput').textContent = 'Validation error: ' + (d.error || d.detail || ('HTTP ' + res.status));
+          return;
+        }
         document.getElementById('validateOutput').textContent = d.isValid
           ? `VALID (DB: ${d.databaseName}, Schema v${d.schemaVersion})`
           : `INVALID — Missing: ${(d.missingObjects || []).join(', ')} | Errors: ${(d.errors || []).join('; ')}`;

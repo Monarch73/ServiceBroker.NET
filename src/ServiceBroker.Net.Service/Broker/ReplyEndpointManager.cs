@@ -44,6 +44,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     private string? _replyServiceUri;
     private bool _isDynamicReplyEndpoint;
     private volatile bool _initialized;
+    private int _stopping;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ReplyEndpointManager"/> class.
@@ -90,6 +91,28 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     /// <inheritdoc />
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        Interlocked.Exchange(ref _stopping, 1);
+
+        // Wait for any in-flight lazy initialization to finish or observe _stopping before tearing down.
+        await _initGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        CancellationTokenSource? workerCts;
+        Task? workerTask;
+        bool isDynamic;
+        string? replyQueueName;
+        string? replyServiceUri;
+        try
+        {
+            workerCts = _workerCts;
+            workerTask = _workerTask;
+            isDynamic = _isDynamicReplyEndpoint;
+            replyQueueName = _replyQueueName;
+            replyServiceUri = _replyServiceUri;
+        }
+        finally
+        {
+            _initGate.Release();
+        }
+
         // Fail any still-awaiting requests cleanly
         foreach (KeyValuePair<Guid, PendingRequest> kvp in _pending)
         {
@@ -99,16 +122,16 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             }
         }
 
-        if (_workerCts is not null)
+        if (workerCts is not null)
         {
-            await _workerCts.CancelAsync().ConfigureAwait(false);
+            await workerCts.CancelAsync().ConfigureAwait(false);
         }
 
-        if (_workerTask is not null)
+        if (workerTask is not null)
         {
             try
             {
-                await _workerTask.ConfigureAwait(false);
+                await workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -116,9 +139,9 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             }
         }
 
-        if (_isDynamicReplyEndpoint && _replyQueueName is not null && _replyServiceUri is not null)
+        if (isDynamic && replyQueueName is not null && replyServiceUri is not null)
         {
-            await TryDropDynamicReplyEndpointAsync(_engine.CurrentModel.SchemaName, _replyQueueName, _replyServiceUri)
+            await TryDropDynamicReplyEndpointAsync(_engine.CurrentModel.SchemaName, replyQueueName, replyServiceUri, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
@@ -239,6 +262,11 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
+        if (Volatile.Read(ref _stopping) != 0)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
         if (_initialized)
         {
             return;
@@ -247,6 +275,11 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
         await _initGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (Volatile.Read(ref _stopping) != 0)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
             if (_initialized)
             {
                 return;
@@ -362,7 +395,11 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
         suppress.Complete();
     }
 
-    private async Task TryDropDynamicReplyEndpointAsync(string schemaName, string queueName, string serviceUri)
+    private async Task TryDropDynamicReplyEndpointAsync(
+        string schemaName,
+        string queueName,
+        string serviceUri,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -374,7 +411,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
             using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
             await using SqlConnection conn = await _engine.ConnectionFactory
-                .CreateOpenConnectionAsync(CancellationToken.None)
+                .CreateOpenConnectionAsync(cancellationToken)
                 .ConfigureAwait(false);
 
             await using var cmd = new SqlCommand(
@@ -385,10 +422,10 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                      DROP QUEUE {qualifiedQueue};
                  """,
                 conn);
-            await cmd.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             suppress.Complete();
         }
-        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException or OperationCanceledException)
         {
             // Best-effort cleanup on host shutdown.
         }
@@ -430,6 +467,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                     }
 
                     var endedHandles = new HashSet<Guid>();
+                    var postCommitActions = new List<Action>();
 
                     foreach (ReceivedBrokerMessage message in batch)
                     {
@@ -445,29 +483,35 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                                 message,
                                 onEndDialog: (handle, _) =>
                                 {
-                                    if (_pending.TryRemove(handle, out PendingRequest? abandoned))
+                                    postCommitActions.Add(() =>
                                     {
-                                        abandoned.Tcs.TrySetException(new RequestFaultException(
-                                            abandoned.RequestMessageId,
-                                            typeof(InvalidOperationException).FullName!,
-                                            "Responder closed the request conversation without sending a response."));
-                                    }
+                                        if (_pending.TryRemove(handle, out PendingRequest? abandoned))
+                                        {
+                                            abandoned.Tcs.TrySetException(new RequestFaultException(
+                                                abandoned.RequestMessageId,
+                                                typeof(InvalidOperationException).FullName!,
+                                                "Responder closed the request conversation without sending a response."));
+                                        }
+                                    });
 
                                     return Task.CompletedTask;
                                 },
                                 onDialogError: (handle, error, _) =>
                                 {
-                                    if (_pending.TryRemove(handle, out PendingRequest? failed))
+                                    postCommitActions.Add(() =>
                                     {
-                                        Exception ex = error.Code == -8494
-                                            ? new RequestTimeoutException(failed.RequestMessageId, failed.Timeout)
-                                            : new RequestFaultException(
-                                                failed.RequestMessageId,
-                                                "SqlServer.ServiceBroker.Error",
-                                                string.Create(CultureInfo.InvariantCulture, $"Service Broker dialog error {error.Code}: {error.Description}"),
-                                                error.Code?.ToString(CultureInfo.InvariantCulture));
-                                        failed.Tcs.TrySetException(ex);
-                                    }
+                                        if (_pending.TryRemove(handle, out PendingRequest? failed))
+                                        {
+                                            Exception ex = error.Code == -8494
+                                                ? new RequestTimeoutException(failed.RequestMessageId, failed.Timeout)
+                                                : new RequestFaultException(
+                                                    failed.RequestMessageId,
+                                                    "SqlServer.ServiceBroker.Error",
+                                                    string.Create(CultureInfo.InvariantCulture, $"Service Broker dialog error {error.Code}: {error.Description}"),
+                                                    error.Code?.ToString(CultureInfo.InvariantCulture));
+                                            failed.Tcs.TrySetException(ex);
+                                        }
+                                    });
 
                                     return Task.CompletedTask;
                                 },
@@ -477,12 +521,17 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                             continue;
                         }
 
-                        // Application reply or fault envelope received -> complete pending awaiter and close dialog cleanly!
+                        // Application reply or fault envelope received -> complete pending awaiter after SQL commit and close dialog cleanly!
                         bool isFault = DetectFaultEnvelope(message.MessageBody);
-                        if (_pending.TryRemove(message.ConversationHandle, out PendingRequest? pending))
+                        Guid replyHandle = message.ConversationHandle;
+                        ReadOnlyMemory<byte> replyBody = message.MessageBody;
+                        postCommitActions.Add(() =>
                         {
-                            pending.Tcs.TrySetResult(new BrokerRequestResult(isFault, message.MessageBody));
-                        }
+                            if (_pending.TryRemove(replyHandle, out PendingRequest? pending))
+                            {
+                                pending.Tcs.TrySetResult(new BrokerRequestResult(isFault, replyBody));
+                            }
+                        });
 
                         try
                         {
@@ -501,6 +550,11 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                     }
 
                     await transaction.CommitAsync(stoppingToken).ConfigureAwait(false);
+
+                    foreach (Action complete in postCommitActions)
+                    {
+                        complete();
+                    }
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -514,7 +568,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
-                if (connection is not null)
+                if (connection is not null && SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
                 {
                     try
                     {

@@ -140,12 +140,23 @@ public sealed partial class Phase11ManagementIntegrationTests
         await clientHost.StartAsync(TestContext.CancellationToken);
         try
         {
-            // 1. Unauthenticated Monitoring WebUI renders HTML cleanly at GET / (FR-048, ADR-012)
+            // 1. Unauthenticated Monitoring WebUI renders HTML cleanly at GET / with security headers (FR-048, ADR-012)
             using HttpResponseMessage uiResp = await http.GetAsync("/", TestContext.CancellationToken);
             Assert.AreEqual(HttpStatusCode.OK, uiResp.StatusCode);
+            Assert.IsTrue(uiResp.Headers.TryGetValues("X-Frame-Options", out IEnumerable<string>? xfo) && xfo.Contains("DENY"));
+            Assert.IsTrue(uiResp.Headers.TryGetValues("X-Content-Type-Options", out IEnumerable<string>? xcto) && xcto.Contains("nosniff"));
+            Assert.IsTrue(uiResp.Headers.TryGetValues("Referrer-Policy", out IEnumerable<string>? rp) && rp.Contains("no-referrer"));
+            Assert.IsTrue(
+                uiResp.Headers.TryGetValues("Content-Security-Policy", out IEnumerable<string>? csp)
+                && csp.Any(static v => v.Contains("frame-ancestors 'none'", StringComparison.Ordinal)));
+
             string uiHtml = await uiResp.Content.ReadAsStringAsync(TestContext.CancellationToken);
             Assert.Contains("ServiceBroker.NET", uiHtml, StringComparison.Ordinal);
             Assert.Contains("/api/v1/diagnostics/overview", uiHtml, StringComparison.Ordinal);
+
+            // Missing DLQ queue returns 404 NotFound cleanly instead of unhandled 500
+            using HttpResponseMessage missingDlqResp = await http.GetAsync("/api/v1/endpoints/nonexistent-ep/dlq", TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.NotFound, missingDlqResp.StatusCode);
 
             // 2. Send a valid command that fails to DLQ + inject corrupt raw bytes directly
             IBus bus = clientHost.Services.GetRequiredService<IBus>();

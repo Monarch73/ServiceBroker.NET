@@ -28,6 +28,7 @@ public sealed partial class DialogPoolManager : IDisposable
     private readonly ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> _slots = new();
     private readonly ConcurrentDictionary<DialogSlotKey, SemaphoreSlim> _slotLocks = new();
     private readonly SemaphoreSlim _purgeGate = new(1, 1);
+    private readonly Lock _brokerGuidLock = new();
 
     private long _roundRobinCounter;
     private long _rotationCount;
@@ -69,7 +70,7 @@ public sealed partial class DialogPoolManager : IDisposable
         Guid guid = await QueryServiceBrokerGuidAsync(cancellationToken).ConfigureAwait(false);
         if (guid != Guid.Empty)
         {
-            _knownBrokerGuid = guid;
+            SetKnownBrokerGuid(guid);
         }
     }
 
@@ -384,13 +385,14 @@ public sealed partial class DialogPoolManager : IDisposable
             return false;
         }
 
-        if (_knownBrokerGuid == Guid.Empty)
+        Guid knownGuid = GetKnownBrokerGuid();
+        if (knownGuid == Guid.Empty)
         {
-            _knownBrokerGuid = currentGuid;
+            SetKnownBrokerGuid(currentGuid);
             return false;
         }
 
-        if (currentGuid == _knownBrokerGuid)
+        if (currentGuid == knownGuid)
         {
             return false;
         }
@@ -398,13 +400,11 @@ public sealed partial class DialogPoolManager : IDisposable
         await _purgeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (currentGuid == _knownBrokerGuid)
+            Guid previousGuid = GetKnownBrokerGuid();
+            if (currentGuid == previousGuid)
             {
                 return false;
             }
-
-            Guid previousGuid = _knownBrokerGuid;
-            _slots.Clear();
 
             using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
             await using SqlConnection conn = await _connectionFactory
@@ -425,7 +425,8 @@ public sealed partial class DialogPoolManager : IDisposable
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
             suppress.Complete();
 
-            _knownBrokerGuid = currentGuid;
+            _slots.Clear();
+            SetKnownBrokerGuid(currentGuid);
             Interlocked.Increment(ref _newBrokerRecoveryCount);
 
             if (_logger is not null)
@@ -488,6 +489,22 @@ public sealed partial class DialogPoolManager : IDisposable
         object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         suppress.Complete();
         return result is Guid guid ? guid : Guid.Empty;
+    }
+
+    private Guid GetKnownBrokerGuid()
+    {
+        lock (_brokerGuidLock)
+        {
+            return _knownBrokerGuid;
+        }
+    }
+
+    private void SetKnownBrokerGuid(Guid guid)
+    {
+        lock (_brokerGuidLock)
+        {
+            _knownBrokerGuid = guid;
+        }
     }
 
     /// <inheritdoc />

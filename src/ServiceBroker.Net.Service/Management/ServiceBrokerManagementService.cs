@@ -573,7 +573,7 @@ public sealed partial class ServiceBrokerManagementService
         }
 
         int maxDialogs = Math.Clamp(request.MaxDialogs, 1, 500);
-        string servicePrefixPattern = $"{_engine.CurrentModel.ServicePrefix}/%";
+        string servicePrefix = $"{_engine.CurrentModel.ServicePrefix}/";
         var staleHandles = new List<Guid>();
 
         await using SqlConnection connection = await _engine.ConnectionFactory
@@ -587,7 +587,7 @@ public sealed partial class ServiceBrokerManagementService
             """
             SELECT TOP (@maxDialogs) conversation_handle
             FROM sys.conversation_endpoints
-            WHERE far_service LIKE @servicePrefix
+            WHERE LEFT(far_service, LEN(@servicePrefix)) = @servicePrefix
               AND state IN ('ER', 'DI', 'DO', 'CD')
               AND security_timestamp < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME());
             """,
@@ -595,7 +595,7 @@ public sealed partial class ServiceBrokerManagementService
             transaction))
         {
             selectCmd.Parameters.Add(new SqlParameter("@maxDialogs", SqlDbType.Int) { Value = maxDialogs });
-            selectCmd.Parameters.Add(new SqlParameter("@servicePrefix", SqlDbType.NVarChar, 256) { Value = servicePrefixPattern });
+            selectCmd.Parameters.Add(new SqlParameter("@servicePrefix", SqlDbType.NVarChar, 256) { Value = servicePrefix });
             selectCmd.Parameters.Add(new SqlParameter("@olderThanMinutes", SqlDbType.Int) { Value = request.OlderThanMinutes });
 
             await using SqlDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -606,16 +606,32 @@ public sealed partial class ServiceBrokerManagementService
         }
 
         int cleaned = 0;
+        var cleanedHandles = new List<Guid>(staleHandles.Count);
         foreach (Guid handle in staleHandles)
         {
             // Explicitly gated administrative recovery ONLY (ADR-003, ADR-012; never called from automated messaging runtime)
-            await using var cleanupCmd = new SqlCommand("END CONVERSATION @handle WITH CLEANUP;", connection, transaction);
-            cleanupCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = handle });
-            await cleanupCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            cleaned++;
+            try
+            {
+                await using var cleanupCmd = new SqlCommand("END CONVERSATION @handle WITH CLEANUP;", connection, transaction);
+                cleanupCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = handle });
+                await cleanupCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                cleanedHandles.Add(handle);
+                cleaned++;
+            }
+            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            {
+                // Dialog already closed/cleaned concurrently before cleanup executed.
+            }
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (Guid handle in cleanedHandles)
+        {
+            await _engine.DialogPool
+                .InvalidateHandleAsync(_engine.CurrentModel.SchemaName, handle, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         if (_logger is not null && cleaned > 0)
         {
@@ -673,11 +689,45 @@ public sealed partial class ServiceBrokerManagementService
             RetryAttempts: parsed.Fault.RetryAttempts,
             RedeliveryAttempts: parsed.Fault.RedeliveryAttempts,
             HostName: parsed.Fault.HostName,
-            Headers: parsed.OriginalEnvelope?.Headers,
+            Headers: SanitizeHeadersForDto(parsed.OriginalEnvelope?.Headers, includePayload),
             Payload: includePayload ? parsed.OriginalEnvelope?.Payload : null,
             RawBodyBase64: includePayload ? parsed.RawBodyBase64 : null,
             PayloadRedacted: !includePayload);
     }
+
+    private static IReadOnlyDictionary<string, string>? SanitizeHeadersForDto(
+        IReadOnlyDictionary<string, string>? headers,
+        bool includePayload)
+    {
+        if (headers is null || headers.Count == 0)
+        {
+            return headers;
+        }
+
+        var sanitized = new Dictionary<string, string>(headers.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string> kvp in headers)
+        {
+            sanitized[kvp.Key] = !includePayload && IsSensitiveHeaderKey(kvp.Key)
+                ? "[REDACTED]"
+                : SensitiveDataRedactor.ScrubSecrets(kvp.Value);
+        }
+
+        return sanitized;
+    }
+
+    private static bool IsSensitiveHeaderKey(string key) =>
+        string.Equals(key, "authorization", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "proxy-authorization", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "cookie", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "set-cookie", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "x-api-key", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "api-key", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "x-auth-token", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, "x-access-token", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(key, ServiceBrokerHeaders.FaultStackTrace, StringComparison.OrdinalIgnoreCase)
+        || key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("password", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("token", StringComparison.OrdinalIgnoreCase);
 
     private static MessageEnvelope PrepareReplayedEnvelope(MessageEnvelope original, DateTimeOffset replayedAtUtc)
     {
