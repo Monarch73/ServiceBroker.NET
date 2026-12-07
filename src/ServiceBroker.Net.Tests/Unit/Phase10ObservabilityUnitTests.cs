@@ -323,8 +323,8 @@ public sealed class Phase10ObservabilityUnitTests
         });
         var transport = new NoOpSqlTransport();
         var provisioner = new TopologyProvisioner(failingFactory);
-        var dialogPool = new DialogPoolManager(failingFactory, transport, opts.Value);
-        var subscriptions = new SubscriptionRegistry(failingFactory, opts.Value);
+        using var dialogPool = new DialogPoolManager(failingFactory, transport, opts.Value);
+        using var subscriptions = new SubscriptionRegistry(failingFactory, opts.Value);
         var multicast = new MulticastPublishEndpoint(failingFactory, transport, subscriptions, dialogPool, opts.Value);
         using var engine = new BrokerEngine(failingFactory, transport, provisioner, dialogPool, subscriptions, multicast, opts);
         var serializer = new SystemTextJsonMessageSerializer();

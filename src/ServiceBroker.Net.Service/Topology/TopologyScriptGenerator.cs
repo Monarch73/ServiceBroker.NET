@@ -163,8 +163,9 @@ public static class TopologyScriptGenerator
         {
             string uriLiteral = EscapeSqlStringLiteral(messageType.Uri);
             string escapedUri = SqlIdentifierValidator.EscapeBracketIdentifier(messageType.Uri);
+            string validation = ValidateMessageTypeValidation(messageType.Validation);
             statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_message_types WHERE name = N'{uriLiteral}')\n    CREATE MESSAGE TYPE {escapedUri} VALIDATION = {messageType.Validation};");
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_message_types WHERE name = N'{uriLiteral}')\n    CREATE MESSAGE TYPE {escapedUri} VALIDATION = {validation};");
         }
 
         // 3. Immutable v1 Contracts (ADR-002)
@@ -175,7 +176,7 @@ public static class TopologyScriptGenerator
             string bindings = string.Join(
                 ",\n        ",
                 contract.MessageBindings.Select(static b =>
-                    $"{SqlIdentifierValidator.EscapeBracketIdentifier(b.MessageTypeUri)} SENT BY {b.SentBy}"));
+                    $"{SqlIdentifierValidator.EscapeBracketIdentifier(b.MessageTypeUri)} SENT BY {ValidateContractSentBy(b.SentBy)}"));
 
             statements.Add(
                 $"IF NOT EXISTS (SELECT 1 FROM sys.service_contracts WHERE name = N'{uriLiteral}')\n    CREATE CONTRACT {escapedUri} (\n        {bindings}\n    );");
@@ -190,12 +191,13 @@ public static class TopologyScriptGenerator
         // 5. Native Service Broker Queues (STATUS = ON, RETENTION = OFF, NO ACTIVATION per ADR-010)
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
         {
+            string queueSchemaLiteral = EscapeSqlStringLiteral(queue.SchemaName);
             string queueNameLiteral = EscapeSqlStringLiteral(queue.QueueName);
             string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(queue.SchemaName, queue.QueueName);
             string poisonStatus = queue.EnableNativePoisonMessageHandling ? "ON" : "OFF";
 
             statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});");
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});");
         }
 
         // 6. Native Service Broker Services
@@ -294,6 +296,38 @@ public static class TopologyScriptGenerator
                 CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([ConversationHandle])
             );
             """;
+    }
+
+    private static string ValidateMessageTypeValidation(string validation)
+    {
+        if (string.IsNullOrWhiteSpace(validation))
+        {
+            throw new ServiceBrokerConfigurationException("MessageType Validation mode cannot be empty.");
+        }
+
+        string normalized = validation.Trim().ToUpperInvariant();
+        return normalized switch
+        {
+            "NONE" or "EMPTY" or "WELL_FORMED_XML" => normalized,
+            _ => throw new ServiceBrokerConfigurationException(
+                $"Unsupported Service Broker MESSAGE TYPE VALIDATION mode '{validation}'. Allowed values: NONE, EMPTY, WELL_FORMED_XML."),
+        };
+    }
+
+    private static string ValidateContractSentBy(string sentBy)
+    {
+        if (string.IsNullOrWhiteSpace(sentBy))
+        {
+            throw new ServiceBrokerConfigurationException("Contract binding SENT BY clause cannot be empty.");
+        }
+
+        string normalized = sentBy.Trim().ToUpperInvariant();
+        return normalized switch
+        {
+            "INITIATOR" or "TARGET" or "ANY" => normalized,
+            _ => throw new ServiceBrokerConfigurationException(
+                $"Unsupported Service Broker CONTRACT SENT BY role '{sentBy}'. Allowed values: INITIATOR, TARGET, ANY."),
+        };
     }
 
     private static string EscapeSqlStringLiteral(string value) =>

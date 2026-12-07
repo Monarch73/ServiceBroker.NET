@@ -114,11 +114,12 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
     public async Task ManagementReadOnlyModeBlocksAllMutatingOperations()
     {
         // UT-11: FR-049, ADR-012
-        ServiceBrokerManagementService mgmt = CreateManagementService(new ManagementOptions
+        using DisposableManagementHarness harness = CreateManagementService(new ManagementOptions
         {
             ReadOnlyMode = true,
             AllowAdministrativeDialogCleanup = true,
         });
+        ServiceBrokerManagementService mgmt = harness.Service;
 
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
             await mgmt.ReplayDeadLettersAsync("orders", new DeadLetterReplayRequest(10), TestContext.CancellationToken));
@@ -147,7 +148,8 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
     {
         // UT-11: FR-049, ADR-003, ADR-012
         // 1. Disabled by default -> 403 Forbidden
-        ServiceBrokerManagementService defaultMgmt = CreateManagementService(new ManagementOptions());
+        using DisposableManagementHarness defaultHarness = CreateManagementService(new ManagementOptions());
+        ServiceBrokerManagementService defaultMgmt = defaultHarness.Service;
         Assert.IsFalse(defaultMgmt.Options.AllowAdministrativeDialogCleanup);
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
             await defaultMgmt.CleanupOrphanedDialogsAsync(
@@ -155,10 +157,11 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
                 TestContext.CancellationToken));
 
         // 2. Enabled in options, but ConfirmForce = false -> 400 Validation error
-        ServiceBrokerManagementService optedInMgmt = CreateManagementService(new ManagementOptions
+        using DisposableManagementHarness optedInHarness = CreateManagementService(new ManagementOptions
         {
             AllowAdministrativeDialogCleanup = true,
         });
+        ServiceBrokerManagementService optedInMgmt = optedInHarness.Service;
 
         await Assert.ThrowsExactlyAsync<ManagementOperationValidationException>(async () =>
             await optedInMgmt.CleanupOrphanedDialogsAsync(
@@ -232,7 +235,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         Assert.AreEqual(DeadLetterReason.RetryExhausted, roundTripped.Reason);
     }
 
-    private static ServiceBrokerManagementService CreateManagementService(ManagementOptions managementOptions)
+    private static DisposableManagementHarness CreateManagementService(ManagementOptions managementOptions)
     {
         var factory = new DummySqlFactory();
         var transport = new DummySqlTransport();
@@ -262,7 +265,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
             lifetime,
             NullLogger<EndpointReceiveCoordinator>.Instance);
 
-        return new ServiceBrokerManagementService(
+        var service = new ServiceBrokerManagementService(
             engine,
             coordinator,
             provisioner,
@@ -270,6 +273,23 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
             dlqRouter,
             serializer,
             Options.Create(managementOptions));
+
+        return new DisposableManagementHarness(service, coordinator, dlqRouter, engine, subscriptions, dialogPool);
+    }
+
+    private sealed class DisposableManagementHarness(
+        ServiceBrokerManagementService service,
+        params IDisposable[] disposables) : IDisposable
+    {
+        public ServiceBrokerManagementService Service { get; } = service;
+
+        public void Dispose()
+        {
+            foreach (IDisposable disposable in disposables)
+            {
+                disposable.Dispose();
+            }
+        }
     }
 
     private sealed class DummySqlFactory : ISqlConnectionFactory

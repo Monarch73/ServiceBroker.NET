@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Protocol;
@@ -44,6 +45,7 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.AddSingleton(registry);
         services.AddSingleton(snapshot);
         services.AddSingleton(snapshot.Options);
+        services.TryAddSingleton<IOptions<ServiceBrokerClientOptions>>(_ => Options.Create(snapshot.Options));
 
         if (configurator.CustomSerializerType is not null)
         {

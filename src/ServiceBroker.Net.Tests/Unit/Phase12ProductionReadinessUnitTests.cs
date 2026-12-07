@@ -163,32 +163,6 @@ public sealed class Phase12ProductionReadinessUnitTests
         TimeProvider timeProvider,
         InvocationCounter counter)
     {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton(counter);
-        services.AddSingleton(timeProvider);
-        services.AddServiceBrokerClient(cfg =>
-        {
-            cfg.UseBrokerService(opt => opt.ApplicationName = "ut12-ttl");
-            cfg.ReceiveEndpoint("ttl-orders", ep =>
-            {
-                ep.ExpiredMessagePolicy = policy;
-                ep.ConfigureConsumer<TtlTestConsumer>();
-            });
-        });
-
-        ServiceProvider sp = services.BuildServiceProvider();
-        var dispatcher = new MessageDispatcher(
-            sp.GetRequiredService<IServiceScopeFactory>(),
-            sp.GetRequiredService<ClientConfigurationSnapshot>(),
-            sp.GetRequiredService<MessageTypeRegistry>(),
-            sp.GetRequiredService<IMessageSerializer>(),
-            sp.GetRequiredService<MessageUpcasterPipeline>(),
-            NullLogger<MessageDispatcher>.Instance,
-            timeProvider);
-        _ = dispatcher;
-
-        // Re-register MessageDispatcher with the fake TimeProvider explicitly
         var servicesWithFake = new ServiceCollection();
         servicesWithFake.AddLogging();
         servicesWithFake.AddSingleton(counter);
@@ -210,7 +184,6 @@ public sealed class Phase12ProductionReadinessUnitTests
             sp2.GetRequiredService<MessageUpcasterPipeline>(),
             NullLogger<MessageDispatcher>.Instance,
             timeProvider));
-        sp.Dispose();
 
         ServiceProvider finalSp = servicesWithFake.BuildServiceProvider();
         ClientEndpointRegistration epReg = finalSp.GetRequiredService<ClientConfigurationSnapshot>().Endpoints[0];

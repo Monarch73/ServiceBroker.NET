@@ -178,6 +178,8 @@ public sealed partial class ServiceBrokerManagementService
         bool isBrokerEnabled = await QueryIsBrokerEnabledAsync(connection, cancellationToken).ConfigureAwait(false);
         Dictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats =
             await QueryQueueStatsAsync(connection, model.SchemaName, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, string> queueServiceUris =
+            await QueryQueueServiceUrisAsync(connection, model.SchemaName, cancellationToken).ConfigureAwait(false);
 
         List<ConversationStateCountDto> conversationStates =
             await TryQueryConversationStatesAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -233,13 +235,14 @@ public sealed partial class ServiceBrokerManagementService
                 continue;
             }
 
-            string inferredSlug = qName[2..].Replace('_', '-');
+            queueServiceUris.TryGetValue(qName, out string? discoveredServiceUri);
+            string inferredSlug = ExtractEndpointNameFromServiceOrQueue(qName, discoveredServiceUri, model.ServicePrefix);
             string dlqQueueName = $"{qName}_dlq";
             bool hasDlq = queueStats.TryGetValue(dlqQueueName, out (bool IsReceiveEnabled, long RowCount) dlqStat);
             endpointList.Add(new EndpointDiagnosticsDto(
                 EndpointName: inferredSlug,
                 QueueName: qName,
-                ServiceUri: $"{model.ServicePrefix}/services/{inferredSlug}",
+                ServiceUri: discoveredServiceUri ?? $"{model.ServicePrefix}/services/{inferredSlug}",
                 DeadLetterQueueName: dlqQueueName,
                 DeadLetterServiceUri: $"{model.ServicePrefix}/services/{inferredSlug}/dlq",
                 IsReceiveEnabled: kvp.Value.IsReceiveEnabled,
@@ -327,7 +330,7 @@ public sealed partial class ServiceBrokerManagementService
                 continue;
             }
 
-            items.Add(MapDeadLetterToSummaryDto(handle, seq, body, _options.EnablePayloadInspection, validEndpoint));
+            items.Add(MapDeadLetterToSummaryDto(handle, seq, body, _options.EnablePayloadInspection, validEndpoint, _timeProvider));
         }
 
         return new DeadLetterPeekResponse(
@@ -650,7 +653,8 @@ public sealed partial class ServiceBrokerManagementService
         long sequenceNumber,
         byte[] body,
         bool includePayload,
-        string fallbackEndpoint)
+        string fallbackEndpoint,
+        TimeProvider? timeProvider = null)
     {
         DeadLetterEnvelope? parsed = TryDeserializeDlq(body);
         if (parsed is null)
@@ -661,7 +665,7 @@ public sealed partial class ServiceBrokerManagementService
                 MessageId: null,
                 MessageType: null,
                 CorrelationId: null,
-                DeadLetteredAtUtc: DateTimeOffset.UtcNow,
+                DeadLetteredAtUtc: (timeProvider ?? TimeProvider.System).GetUtcNow(),
                 Reason: DeadLetterReason.DeserializationFailed,
                 OriginalEndpoint: fallbackEndpoint,
                 ExceptionType: typeof(MessageSerializationException).FullName!,
@@ -842,6 +846,64 @@ public sealed partial class ServiceBrokerManagementService
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
                 result[reader.GetString(0)] = (reader.GetBoolean(1), 0L);
+            }
+        }
+
+        return result;
+    }
+
+    internal static string ExtractEndpointNameFromServiceOrQueue(
+        string queueName,
+        string? serviceUri,
+        string servicePrefix)
+    {
+        string servicesPrefix = $"{servicePrefix.TrimEnd('/')}/services/";
+        if (!string.IsNullOrWhiteSpace(serviceUri)
+            && serviceUri.StartsWith(servicesPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string segment = serviceUri[servicesPrefix.Length..];
+            if (segment.EndsWith("/dlq", StringComparison.OrdinalIgnoreCase))
+            {
+                segment = segment[..^4];
+            }
+
+            if (!string.IsNullOrWhiteSpace(segment))
+            {
+                return segment;
+            }
+        }
+
+        return queueName.StartsWith("q_", StringComparison.OrdinalIgnoreCase)
+            ? queueName[2..]
+            : queueName;
+    }
+
+    private static async Task<Dictionary<string, string>> QueryQueueServiceUrisAsync(
+        SqlConnection connection,
+        string schemaName,
+        CancellationToken ct)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        await using var cmd = new SqlCommand(
+            """
+            SELECT q.name, svc.name
+            FROM sys.service_queues AS q
+            INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
+            INNER JOIN sys.services AS svc ON svc.service_queue_id = q.object_id
+            WHERE s.name = @schemaName
+              AND q.is_ms_shipped = 0;
+            """,
+            connection);
+        cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = schemaName });
+
+        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            string queueName = reader.GetString(0);
+            string serviceName = reader.GetString(1);
+            if (!serviceName.EndsWith("/dlq", StringComparison.OrdinalIgnoreCase) || !result.ContainsKey(queueName))
+            {
+                result[queueName] = serviceName;
             }
         }
 

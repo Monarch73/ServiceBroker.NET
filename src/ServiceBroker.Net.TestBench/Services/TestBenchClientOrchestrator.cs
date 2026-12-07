@@ -21,6 +21,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     private readonly TestBenchOptions _options;
     private readonly TestBenchSqlInspector _sqlInspector;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _producerGate = new(1, 1);
     private readonly SemaphoreSlim _consumerGate = new(1, 1);
     private readonly ConcurrentDictionary<string, DynamicConsumerSlot> _consumers = new(StringComparer.OrdinalIgnoreCase);
@@ -31,7 +32,8 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     public TestBenchClientOrchestrator(
         IOptions<TestBenchOptions> options,
         TestBenchSqlInspector sqlInspector,
-        IHttpClientFactory httpClientFactory)
+        IHttpClientFactory httpClientFactory,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(sqlInspector);
@@ -40,6 +42,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         _options = options.Value;
         _sqlInspector = sqlInspector;
         _httpClientFactory = httpClientFactory;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>Fetches live pipeline overview from <c>ServiceBroker.Net.Service</c>'s Management API.</summary>
@@ -253,7 +256,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                 return new ConfigureConsumerResponse(ep, existing.Behavior.Mode, true);
             }
 
-            var behavior = new DynamicConsumerBehavior(ep, request);
+            var behavior = new DynamicConsumerBehavior(ep, request, _timeProvider);
             HostApplicationBuilder builder = Host.CreateApplicationBuilder();
             builder.Logging.SetMinimumLevel(LogLevel.Warning);
             builder.Services.AddSingleton(behavior);
@@ -446,11 +449,16 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     {
         private readonly ConcurrentQueue<CapturedDeliveryDto> _captured = new();
         private readonly ConcurrentDictionary<Guid, int> _perMessageFailureCount = new();
+        private readonly TimeProvider _timeProvider;
         private BehaviorConfig _config = new("succeed", 0, 0, "ok:");
 
-        public DynamicConsumerBehavior(string endpointName, ConfigureConsumerRequest initial)
+        public DynamicConsumerBehavior(
+            string endpointName,
+            ConfigureConsumerRequest initial,
+            TimeProvider? timeProvider = null)
         {
             EndpointName = endpointName;
+            _timeProvider = timeProvider ?? TimeProvider.System;
             Update(initial);
         }
 
@@ -491,7 +499,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
             BehaviorConfig config = Volatile.Read(ref _config);
             if (config.DelayMs > 0)
             {
-                await Task.Delay(config.DelayMs, ct).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(config.DelayMs), _timeProvider, ct).ConfigureAwait(false);
             }
 
             context.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
@@ -516,7 +524,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                     context.BrokerInfo.RetryAttempt,
                     context.BrokerInfo.RedeliveryAttempt,
                     context.CorrelationId,
-                    DateTimeOffset.UtcNow,
+                    _timeProvider.GetUtcNow(),
                     "failed"));
                 throw new InvalidOperationException($"TestBench simulated failure ({config.Mode}) on endpoint '{EndpointName}'.");
             }
@@ -537,7 +545,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                 context.BrokerInfo.RetryAttempt,
                 context.BrokerInfo.RedeliveryAttempt,
                 context.CorrelationId,
-                DateTimeOffset.UtcNow,
+                _timeProvider.GetUtcNow(),
                 "succeeded"));
         }
     }

@@ -66,7 +66,8 @@ public sealed class ClientPipelineAndDiTests
             });
         });
 
-        await using ServiceProvider provider = services.BuildServiceProvider();
+        await using ServiceProvider provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
 
         // 1. Outgoing Send filters execute FIFO and transmit envelope to transport
         IBus bus = provider.GetRequiredService<IBus>();
@@ -141,7 +142,8 @@ public sealed class ClientPipelineAndDiTests
             cfg.ReceiveEndpoint("orders", ep => ep.ConfigureConsumer<FailingAfterSendConsumer>());
         });
 
-        await using ServiceProvider provider = services.BuildServiceProvider();
+        await using ServiceProvider provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         MessageDispatcher dispatcher = provider.GetRequiredService<MessageDispatcher>();
         ClientConfigurationSnapshot config = provider.GetRequiredService<ClientConfigurationSnapshot>();
         IMessageSerializer serializer = provider.GetRequiredService<IMessageSerializer>();
@@ -170,6 +172,7 @@ public sealed class ClientPipelineAndDiTests
     public void ConventionConfigureEndpointsDuplicateRejectionAndValidationWork()
     {
         var services = new ServiceCollection();
+        services.AddLogging();
         services.AddServiceBrokerClient(cfg =>
         {
             cfg.UseBrokerService(o => o.ApplicationName = "conv-app");
@@ -177,7 +180,8 @@ public sealed class ClientPipelineAndDiTests
             cfg.ConfigureEndpoints();
         });
 
-        using ServiceProvider provider = services.BuildServiceProvider();
+        using ServiceProvider provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         ClientConfigurationSnapshot snapshot = provider.GetRequiredService<ClientConfigurationSnapshot>();
         Assert.AreEqual(1, snapshot.Endpoints.Count);
         Assert.AreEqual("sample-convention", snapshot.Endpoints[0].EndpointName);
@@ -214,7 +218,8 @@ public sealed class ClientPipelineAndDiTests
             cfg.ReceiveEndpoint("dlq-ep", ep => ep.UnhandledMessagePolicy = UnhandledMessagePolicy.MoveToDeadLetter);
         });
 
-        await using ServiceProvider provider = services.BuildServiceProvider();
+        await using ServiceProvider provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true });
         MessageDispatcher dispatcher = provider.GetRequiredService<MessageDispatcher>();
         ClientConfigurationSnapshot config = provider.GetRequiredService<ClientConfigurationSnapshot>();
         IMessageSerializer serializer = provider.GetRequiredService<IMessageSerializer>();

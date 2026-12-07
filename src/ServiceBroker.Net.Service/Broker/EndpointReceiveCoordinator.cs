@@ -737,9 +737,9 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         break;
                                     }
 
-                                    DeadLetterReason dlqReason = settlement.Nack.DeadLetterReason > 0
-                                        ? (DeadLetterReason)settlement.Nack.DeadLetterReason
-                                        : (parsedEnvelope is null ? DeadLetterReason.DeserializationFailed : DeadLetterReason.NonRetryableException);
+                                    DeadLetterReason dlqReason = ResolveDeadLetterReason(
+                                        settlement.Nack.DeadLetterReason,
+                                        parsedEnvelope is not null);
 
                                     var fault = new FaultMetadata(
                                         ExceptionType: string.IsNullOrWhiteSpace(settlement.Nack.ExceptionType)
@@ -1032,6 +1032,16 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 expired.TrySetAbandoned();
             }
         }
+    }
+
+    internal static DeadLetterReason ResolveDeadLetterReason(int rawReason, bool hasParsedEnvelope)
+    {
+        if (rawReason > 0 && Enum.IsDefined(typeof(DeadLetterReason), rawReason))
+        {
+            return (DeadLetterReason)rawReason;
+        }
+
+        return hasParsedEnvelope ? DeadLetterReason.NonRetryableException : DeadLetterReason.DeserializationFailed;
     }
 
     private static async Task SafeRollbackAsync(SqlTransaction transaction)

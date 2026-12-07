@@ -279,6 +279,14 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
 
     private void ValidateEnvelope(MessageEnvelope envelope)
     {
+        if (string.IsNullOrWhiteSpace(envelope.EnvelopeVersion)
+            || envelope.EnvelopeVersion.Length > 32
+            || !envelope.EnvelopeVersion.StartsWith("1.", StringComparison.Ordinal))
+        {
+            throw new MessageSerializationException(
+                $"Unsupported MessageEnvelope.EnvelopeVersion '{envelope.EnvelopeVersion}'.");
+        }
+
         if (envelope.MessageId == Guid.Empty)
         {
             throw new MessageSerializationException("MessageEnvelope.MessageId is required and cannot be Guid.Empty.");
@@ -287,6 +295,15 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
         if (string.IsNullOrWhiteSpace(envelope.MessageType))
         {
             throw new MessageSerializationException("MessageEnvelope.MessageType is required.");
+        }
+
+        try
+        {
+            DefaultMessageTypeNameFormatter.ValidateUrn(envelope.MessageType, requireCanonicalMessageFormat: false);
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new MessageSerializationException(ex.Message, ex);
         }
 
         if (string.IsNullOrWhiteSpace(envelope.SourceService))

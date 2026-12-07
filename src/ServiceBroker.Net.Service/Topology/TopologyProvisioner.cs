@@ -328,7 +328,13 @@ public sealed class TopologyProvisioner
                 string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
                     model.SchemaName,
                     TopologyModel.DialogPoolTableName);
-                await using var purgeCommand = new SqlCommand($"DELETE FROM {dialogPoolTable};", connection, transaction);
+                string delayedRetryTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+                    model.SchemaName,
+                    TopologyModel.DelayedRetryStateTableName);
+                await using var purgeCommand = new SqlCommand(
+                    $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};",
+                    connection,
+                    transaction);
                 await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 

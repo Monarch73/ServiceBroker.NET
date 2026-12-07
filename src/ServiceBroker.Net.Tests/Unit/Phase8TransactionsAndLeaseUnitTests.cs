@@ -100,10 +100,12 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
     [TestMethod]
     public async Task DeliveryHeartbeatLoopSendsPeriodicHeartbeatsWhileConsumerRunsAndStopsOnSettle()
     {
-        var transport = new HeartbeatTestTransport();
+        var heartbeatGate = new HeartbeatGate();
+        var transport = new HeartbeatTestTransport(heartbeatGate);
         var services = new ServiceCollection();
         services.AddSingleton<ILoggerFactory>(NullLoggerFactory.Instance);
         services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        services.AddSingleton(heartbeatGate);
         services.AddSingleton<IBrokerGrpcTransport>(transport);
 
         services.AddServiceBrokerClient(cfg =>
@@ -111,9 +113,9 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
             cfg.UseBrokerService(opt =>
             {
                 opt.ApplicationName = "hb-unit";
-                opt.DeliveryLeaseHeartbeatInterval = TimeSpan.FromMilliseconds(40);
+                opt.DeliveryLeaseHeartbeatInterval = TimeSpan.FromMilliseconds(20);
             });
-            cfg.ReceiveEndpoint("slow-ep", ep => ep.ConfigureConsumer<Sleep250MsConsumer>());
+            cfg.ReceiveEndpoint("slow-ep", ep => ep.ConfigureConsumer<HeartbeatGatedConsumer>());
         });
 
         await using ServiceProvider provider = services.BuildServiceProvider();
@@ -141,7 +143,7 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
             Assert.IsGreaterThanOrEqualTo(
                 2,
                 transport.Stream.Heartbeats.Count,
-                $"Expected >= 2 heartbeats during 250ms consumer with 40ms interval (actual: {transport.Stream.Heartbeats.Count}).");
+                $"Expected >= 2 heartbeats before consumer released (actual: {transport.Stream.Heartbeats.Count}).");
             Assert.IsTrue(transport.Stream.Heartbeats.All(static id => id == "del-hb-1"));
         }
         finally
@@ -163,10 +165,25 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         }
     }
 
-    private sealed class Sleep250MsConsumer : IConsumer<BatchItem>
+    private sealed class HeartbeatGate
+    {
+        private readonly TaskCompletionSource _twoHeartbeatsObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task TwoHeartbeatsObserved => _twoHeartbeatsObserved.Task;
+
+        public void ReleaseIfReady(int count)
+        {
+            if (count >= 2)
+            {
+                _twoHeartbeatsObserved.TrySetResult();
+            }
+        }
+    }
+
+    private sealed class HeartbeatGatedConsumer(HeartbeatGate gate) : IConsumer<BatchItem>
     {
         public Task ConsumeAsync(ConsumeContext<BatchItem> context, CancellationToken cancellationToken = default) =>
-            Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+            gate.TwoHeartbeatsObserved.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
     }
 
     private sealed class BatchRecordingTransport : IBrokerGrpcTransport
@@ -200,7 +217,7 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class HeartbeatTestTransport : IBrokerGrpcTransport
+    private sealed class HeartbeatTestTransport(HeartbeatGate gate) : IBrokerGrpcTransport
     {
         public HeartbeatConsumeStream? Stream { get; private set; }
 
@@ -214,14 +231,14 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
 
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
-            Stream = new HeartbeatConsumeStream();
+            Stream = new HeartbeatConsumeStream(gate);
             return Task.FromResult<IBrokerConsumeStream>(Stream);
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class HeartbeatConsumeStream : IBrokerConsumeStream
+    private sealed class HeartbeatConsumeStream(HeartbeatGate gate) : IBrokerConsumeStream
     {
         private readonly Channel<ReceivedClientDelivery> _deliveries = Channel.CreateUnbounded<ReceivedClientDelivery>();
         private readonly Channel<DeliverySettlementRequest> _settlements = Channel.CreateUnbounded<DeliverySettlementRequest>();
@@ -253,6 +270,7 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public Task SendHeartbeatAsync(string deliveryId, CancellationToken cancellationToken)
         {
             Heartbeats.Enqueue(deliveryId);
+            gate.ReleaseIfReady(Heartbeats.Count);
             return Task.CompletedTask;
         }
 

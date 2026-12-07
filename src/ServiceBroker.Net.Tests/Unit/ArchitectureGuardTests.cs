@@ -72,6 +72,21 @@ public sealed class ArchitectureGuardTests
     {
         Assembly testBenchAssembly = typeof(TestBenchAssemblyMarker).Assembly;
         Assert.AreEqual("ServiceBroker.Net.TestBench", testBenchAssembly.GetName().Name);
+
+        string[] referencedNames = testBenchAssembly
+            .GetReferencedAssemblies()
+            .Select(static a => a.Name ?? string.Empty)
+            .ToArray();
+
+        Assert.IsTrue(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Client", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.TestBench must reference ServiceBroker.Net.Client.");
+        Assert.IsTrue(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Abstractions", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.TestBench must reference ServiceBroker.Net.Abstractions.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.TestBench must remain isolated from ServiceBroker.Net.Service internals.");
     }
 
     [TestMethod]

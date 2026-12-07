@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -16,6 +17,21 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// </summary>
 internal sealed partial class MessageDispatcher
 {
+    private delegate Task DispatchTypedDelegate(
+        MessageDispatcher dispatcher,
+        IServiceProvider scopedProvider,
+        MessageEnvelope envelope,
+        ServiceBrokerReceiveInfo brokerInfo,
+        IReadOnlyList<Type> consumerTypes,
+        IReadOnlyList<Type> filterTypes,
+        List<OutgoingTransportMessage> bufferedSends,
+        List<OutgoingTransportMessage> bufferedPublishes,
+        BufferedResponseSlot responseSlot,
+        bool expectsResponse,
+        CancellationToken cancellationToken);
+
+    private static readonly ConcurrentDictionary<Type, DispatchTypedDelegate> DispatchDelegateCache = new();
+
     private static readonly MethodInfo DispatchTypedMethod =
         typeof(MessageDispatcher).GetMethod(nameof(DispatchTypedAsync), BindingFlags.Instance | BindingFlags.NonPublic)!;
 
@@ -50,7 +66,7 @@ internal sealed partial class MessageDispatcher
         ReceivedClientDelivery delivery,
         CancellationToken cancellationToken)
     {
-        long startTimestamp = Stopwatch.GetTimestamp();
+        long startTimestamp = _timeProvider.GetTimestamp();
         ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, "client");
 
         MessageEnvelope envelope;
@@ -64,7 +80,7 @@ internal sealed partial class MessageDispatcher
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
                 "dead_letter",
-                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: false,
@@ -89,7 +105,7 @@ internal sealed partial class MessageDispatcher
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
                     "expired_dead_letter",
-                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 return new DeliverySettlementRequest(
                     delivery.DeliveryId,
@@ -104,7 +120,7 @@ internal sealed partial class MessageDispatcher
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
                 "expired_discard",
-                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
@@ -126,7 +142,7 @@ internal sealed partial class MessageDispatcher
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
                     "discard",
-                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
             }
 
@@ -135,14 +151,14 @@ internal sealed partial class MessageDispatcher
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
                     "discard",
-                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
             }
 
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
                 "dead_letter",
-                Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
                 IsAck: false,
@@ -176,29 +192,28 @@ internal sealed partial class MessageDispatcher
             {
                 foreach (IGrouping<Type, ConsumerMessageBinding> byMessageType in matchedBindings.GroupBy(static b => b.MessageType))
                 {
-                    MethodInfo closedMethod = DispatchTypedMethod.MakeGenericMethod(byMessageType.Key);
-                    var task = (Task)closedMethod.Invoke(
-                        this,
-                        [
-                            scope.ServiceProvider,
-                            envelope,
-                            attemptBrokerInfo,
-                            byMessageType.Select(static b => b.ConsumerType).ToArray(),
-                            combinedFilters,
-                            bufferedSends,
-                            bufferedPublishes,
-                            responseSlot,
-                            delivery.ExpectsResponse,
-                            cancellationToken,
-                        ])!;
+                    DispatchTypedDelegate dispatch = DispatchDelegateCache.GetOrAdd(
+                        byMessageType.Key,
+                        static messageType => DispatchTypedMethod.MakeGenericMethod(messageType).CreateDelegate<DispatchTypedDelegate>());
 
-                    await task.ConfigureAwait(false);
+                    await dispatch(
+                        this,
+                        scope.ServiceProvider,
+                        envelope,
+                        attemptBrokerInfo,
+                        byMessageType.Select(static b => b.ConsumerType).ToArray(),
+                        combinedFilters,
+                        bufferedSends,
+                        bufferedPublishes,
+                        responseSlot,
+                        delivery.ExpectsResponse,
+                        cancellationToken).ConfigureAwait(false);
                 }
 
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
                     "ack",
-                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 return new DeliverySettlementRequest(
                     delivery.DeliveryId,
@@ -255,7 +270,7 @@ internal sealed partial class MessageDispatcher
                     ServiceBrokerMetrics.RecordMessageConsumed(
                         endpoint.EndpointName,
                         "fault",
-                        Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                        _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                     return new DeliverySettlementRequest(
                         delivery.DeliveryId,
@@ -277,7 +292,7 @@ internal sealed partial class MessageDispatcher
                     ServiceBrokerMetrics.RecordMessageConsumed(
                         endpoint.EndpointName,
                         "delayed_redelivery",
-                        Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                        _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                     return new DeliverySettlementRequest(
                         delivery.DeliveryId,
@@ -299,7 +314,7 @@ internal sealed partial class MessageDispatcher
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
                     "dead_letter",
-                    Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 return new DeliverySettlementRequest(
                     delivery.DeliveryId,

@@ -1,9 +1,12 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using Grpc.Core;
+using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
+using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Grpc;
 
@@ -66,21 +69,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ServiceInstanceId = _engine.ServiceInstanceId,
             };
         }
-        catch (ServiceBrokerConfigurationException ex)
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (TopologyValidationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
-        }
-        catch (ServiceBrokerNotEnabledException ex)
-        {
-            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
-        }
-        catch (ServiceBrokerUnsupportedEngineException ex)
-        {
-            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
+            throw rpcEx;
         }
     }
 
@@ -116,17 +107,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             ServiceBrokerMetrics.RecordMessageSent(request.Message.EndpointName, "service");
             return new SendResponse { MessageId = envelope.MessageId.ToString("D") };
         }
-        catch (ServiceBrokerConfigurationException ex)
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageTooLargeException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageSerializationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            throw rpcEx;
         }
     }
 
@@ -154,17 +137,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
             return response;
         }
-        catch (ServiceBrokerConfigurationException ex)
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageTooLargeException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageSerializationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            throw rpcEx;
         }
     }
 
@@ -207,17 +182,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 SubscriberCount = subscriberCount,
             };
         }
-        catch (ServiceBrokerConfigurationException ex)
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageTooLargeException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageSerializationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            throw rpcEx;
         }
     }
 
@@ -247,17 +214,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
             return response;
         }
-        catch (ServiceBrokerConfigurationException ex)
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageTooLargeException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageSerializationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            throw rpcEx;
         }
     }
 
@@ -299,21 +258,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 EnvelopeJsonUtf8 = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(result.EnvelopeJsonUtf8),
             };
         }
-        catch (RequestTimeoutException ex)
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
-            throw new RpcException(new Status(StatusCode.DeadlineExceeded, ex.Message));
-        }
-        catch (ServiceBrokerConfigurationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageTooLargeException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
-        }
-        catch (MessageSerializationException ex)
-        {
-            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            throw rpcEx;
         }
     }
 
@@ -322,6 +269,24 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IServerStreamWriter<ConsumeServerFrame> responseStream,
         ServerCallContext context) =>
         _receiveCoordinator.RunStreamSessionAsync(requestStream, responseStream, context.CancellationToken);
+
+    internal static RpcException? MapToRpcException(Exception exception) => exception switch
+    {
+        RequestTimeoutException => new RpcException(new Status(StatusCode.DeadlineExceeded, exception.Message)),
+        ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException =>
+            new RpcException(new Status(StatusCode.InvalidArgument, exception.Message)),
+        TopologyValidationException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
+            new RpcException(new Status(StatusCode.FailedPrecondition, exception.Message)),
+        SqlException sqlEx when SqlTransientErrorDetector.IsTransient(sqlEx) =>
+            new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(sqlEx.Message))),
+        _ => null,
+    };
+
+    private static bool TryMapToRpcException(Exception exception, [NotNullWhen(true)] out RpcException? rpcException)
+    {
+        rpcException = MapToRpcException(exception);
+        return rpcException is not null;
+    }
 
     private static ActivityContext? ExtractGrpcTraceContext(Metadata? headers)
     {
