@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.TestBench;
@@ -94,5 +95,173 @@ public sealed class ArchitectureGuardTests
     {
         Assert.AreEqual(new Uri("http://localhost:5001"), ServiceBrokerClientDefaults.DefaultServiceAddress);
         Assert.AreEqual(4 * 1024 * 1024, ServiceBrokerClientDefaults.DefaultMaxMessageSizeBytes);
+    }
+
+    [TestMethod]
+    public void RuntimeMessagingPathsContainZeroWithCleanupOutsideAdministrativeCleanup()
+    {
+        // SPEC-11 §5 item 5 & ADR-003: WITH CLEANUP must NEVER appear in Client or Service messaging runtime paths;
+        // the sole permitted SQL execution is ServiceBrokerManagementService.CleanupOrphanedDialogsAsync.
+        string repoRoot = FindRepositoryRoot();
+        string[] scanRoots =
+        [
+            Path.Combine(repoRoot, "src", "ServiceBroker.Net.Client"),
+            Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service"),
+        ];
+
+        var violations = new List<string>();
+        foreach (string root in scanRoots)
+        {
+            foreach (string filePath in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
+            {
+                if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                    || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string fileName = Path.GetFileName(filePath);
+                string source = File.ReadAllText(filePath);
+                string stripped = StripComments(source);
+
+                if (stripped.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(fileName, "ServiceBrokerManagementService.cs", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    // MonitoringWebUiEndpoints only renders static explanatory HTML prose stating runtime never invokes WITH CLEANUP.
+                    if (string.Equals(fileName, "MonitoringWebUiEndpoints.cs", StringComparison.Ordinal)
+                        && !stripped.Contains("SqlCommand", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    violations.Add(Path.GetRelativePath(repoRoot, filePath));
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found prohibited non-comment 'WITH CLEANUP' outside ServiceBrokerManagementService.cs: {string.Join(", ", violations)}");
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "ServiceBroker.Net.slnx")))
+            {
+                return dir.FullName;
+            }
+
+            dir = dir.Parent;
+        }
+
+        throw new InvalidOperationException("Could not locate ServiceBroker.Net.slnx repository root.");
+    }
+
+    private static string StripComments(string source)
+    {
+        var sb = new StringBuilder(source.Length);
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        bool inString = false;
+        bool inVerbatimString = false;
+
+        for (int i = 0; i < source.Length; i++)
+        {
+            char c = source[i];
+            char next = i + 1 < source.Length ? source[i + 1] : '\0';
+
+            if (inLineComment)
+            {
+                if (c is '\r' or '\n')
+                {
+                    inLineComment = false;
+                    sb.Append(c);
+                }
+
+                continue;
+            }
+
+            if (inBlockComment)
+            {
+                if (c == '*' && next == '/')
+                {
+                    inBlockComment = false;
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (inVerbatimString)
+            {
+                sb.Append(c);
+                if (c == '"' && next == '"')
+                {
+                    sb.Append(next);
+                    i++;
+                }
+                else if (c == '"')
+                {
+                    inVerbatimString = false;
+                }
+
+                continue;
+            }
+
+            if (inString)
+            {
+                sb.Append(c);
+                if (c == '\\' && next != '\0')
+                {
+                    sb.Append(next);
+                    i++;
+                }
+                else if (c == '"')
+                {
+                    inString = false;
+                }
+
+                continue;
+            }
+
+            if (c == '/' && next == '/')
+            {
+                inLineComment = true;
+                i++;
+                continue;
+            }
+
+            if (c == '/' && next == '*')
+            {
+                inBlockComment = true;
+                i++;
+                continue;
+            }
+
+            if (c == '@' && next == '"')
+            {
+                inVerbatimString = true;
+                sb.Append(c).Append(next);
+                i++;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                inString = true;
+            }
+
+            sb.Append(c);
+        }
+
+        return sb.ToString();
     }
 }

@@ -33,7 +33,14 @@ public sealed class ClientServiceMessagingIntegrationTests
     {
         // IT-MSG-01: 100 typed commands -> "orders" consumer -> downstream "billing" consumer with headers & CorrelationId/CausationId
         await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
-        await using RunningBrokerServer server = await RunningBrokerServer.StartAsync(testDb.ConnectionString, TestContext.CancellationToken);
+        await using RunningBrokerServer server = await RunningBrokerServer.StartAsync(
+            testDb.ConnectionString,
+            TestContext.CancellationToken,
+            opt =>
+            {
+                opt.DialogPoolSize = 8;
+                opt.ShutdownTimeout = TimeSpan.FromSeconds(15);
+            });
 
         const int messageCount = 100;
         var collector = new IntegrationDeliveryCollector(messageCount);
@@ -116,7 +123,14 @@ public sealed class ClientServiceMessagingIntegrationTests
     {
         // IT-MSG-06: (1) idle stop <= 2s (NFR-019), (2) 4 slow in-flight consumers finish & commit within ShutdownTimeout (FR-018)
         await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
-        await using RunningBrokerServer server = await RunningBrokerServer.StartAsync(testDb.ConnectionString, TestContext.CancellationToken);
+        await using RunningBrokerServer server = await RunningBrokerServer.StartAsync(
+            testDb.ConnectionString,
+            TestContext.CancellationToken,
+            opt =>
+            {
+                opt.DialogPoolSize = 8;
+                opt.ShutdownTimeout = TimeSpan.FromSeconds(15);
+            });
 
         // Part 1: Idle client stops cleanly in <= 2s despite 5s SQL ReceiveWaitTimeout
         HostApplicationBuilder idleBuilder = Host.CreateApplicationBuilder();
@@ -148,7 +162,7 @@ public sealed class ClientServiceMessagingIntegrationTests
             Assert.IsLessThan(2_000, sw.ElapsedMilliseconds, $"Idle client shutdown took {sw.ElapsedMilliseconds} ms (SLA <= 2000 ms, NFR-019).");
         }
 
-        // Part 2: 4 slow in-flight consumers drain & commit cleanly within ShutdownTimeout
+        // Part 2: 4 concurrent slow in-flight consumers drain & commit cleanly within Client.StopAsync ShutdownTimeout
         var slowTracker = new SlowConsumerTracker(expectedStarted: 4);
         HostApplicationBuilder slowBuilder = Host.CreateApplicationBuilder();
         slowBuilder.Logging.SetMinimumLevel(LogLevel.Warning);
@@ -174,30 +188,90 @@ public sealed class ClientServiceMessagingIntegrationTests
         IBus bus = slowHost.Services.GetRequiredService<IBus>();
         ISendEndpoint slowEndpoint = await bus.GetSendEndpointAsync("slow-orders", TestContext.CancellationToken);
 
-        // Note: Single dialog slot in Phase 4 serializes conversation group unless 4 messages are processed;
-        // send 1 slow message to verify active in-flight drain deterministically (4-way concurrent conversation groups are Phase 5 DialogPool!).
-        var singleSlowTracker = slowTracker;
-        singleSlowTracker.SetTargetCount(1);
-        await slowEndpoint.SendAsync(new SubmitOrderCommand(1, "SLOW-1", 50m), TestContext.CancellationToken);
+        slowTracker.SetTargetCount(4);
+        for (int i = 1; i <= 4; i++)
+        {
+            await slowEndpoint.SendAsync(new SubmitOrderCommand(i, $"SLOW-{i}", 50m), TestContext.CancellationToken);
+        }
 
-        // Wait until consumer is actively mid-work inside ConsumeAsync
-        await singleSlowTracker.AllStarted.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken);
+        // Wait until all 4 consumers are actively mid-work inside ConsumeAsync
+        await slowTracker.AllStarted.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken);
 
-        // Trigger StopAsync mid-flight: must allow in-flight work (1.2s) to finish and commit ACK!
+        // Trigger Client StopAsync mid-flight: must allow all 4 in-flight consumers (1.2s) to finish and commit ACKs!
         await slowHost.StopAsync(TestContext.CancellationToken);
 
-        Assert.AreEqual(1, singleSlowTracker.CompletedCount, "In-flight consumer MUST complete and commit within ShutdownTimeout.");
+        Assert.AreEqual(4, slowTracker.CompletedCount, "All 4 in-flight consumers MUST complete and commit within Client ShutdownTimeout.");
 
-        // Confirm message was permanently committed and removed from SQL Server queue
-        await using SqlConnection verifyConn = await testDb.CreateConnectionFactory().CreateOpenConnectionAsync(TestContext.CancellationToken);
-        await using var countCmd = new SqlCommand("SELECT COUNT(*) FROM [sb].[q_slow_orders];", verifyConn);
-        int remaining = Convert.ToInt32(await countCmd.ExecuteScalarAsync(TestContext.CancellationToken), System.Globalization.CultureInfo.InvariantCulture);
-        Assert.AreEqual(0, remaining, "Committed message should not remain in SQL queue after graceful drain.");
+        // Confirm all 4 messages were permanently committed and removed from SQL Server queue
+        await using (SqlConnection verifyConn = await testDb.CreateConnectionFactory().CreateOpenConnectionAsync(TestContext.CancellationToken))
+        {
+            await using var countCmd = new SqlCommand("SELECT COUNT(*) FROM [sb].[q_slow_orders];", verifyConn);
+            int remaining = Convert.ToInt32(await countCmd.ExecuteScalarAsync(TestContext.CancellationToken), System.Globalization.CultureInfo.InvariantCulture);
+            Assert.AreEqual(0, remaining, "Committed messages should not remain in SQL queue after graceful Client drain.");
+        }
+
+        // Part 3: 4 concurrent slow in-flight consumers drain & commit cleanly during Service host shutdown (app.StopAsync)
+        await using RunningBrokerServer serviceDrainServer = await RunningBrokerServer.StartAsync(
+            testDb.ConnectionString,
+            TestContext.CancellationToken,
+            opt =>
+            {
+                opt.DialogPoolSize = 8;
+                opt.ShutdownTimeout = TimeSpan.FromSeconds(15);
+            },
+            hostShutdownTimeout: TimeSpan.FromSeconds(15));
+
+        var serviceSlowTracker = new SlowConsumerTracker(expectedStarted: 4);
+        HostApplicationBuilder serviceSlowBuilder = Host.CreateApplicationBuilder();
+        serviceSlowBuilder.Logging.SetMinimumLevel(LogLevel.Warning);
+        serviceSlowBuilder.Services.AddSingleton(serviceSlowTracker);
+        serviceSlowBuilder.Services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(opt =>
+            {
+                opt.ServiceAddress = serviceDrainServer.GrpcAddress;
+                opt.ApplicationName = "slow-drain-svc-client";
+                opt.ShutdownTimeout = TimeSpan.FromSeconds(15);
+            });
+            cfg.ReceiveEndpoint("slow-orders-svc", ep =>
+            {
+                ep.ConcurrencyLimit = 4;
+                ep.ConfigureConsumer<SlowDrainingConsumer>();
+            });
+        });
+
+        using IHost serviceSlowClient = serviceSlowBuilder.Build();
+        await serviceSlowClient.StartAsync(TestContext.CancellationToken);
+        try
+        {
+            ISendEndpoint svcSlowEp = await serviceSlowClient.Services.GetRequiredService<IBus>()
+                .GetSendEndpointAsync("slow-orders-svc", TestContext.CancellationToken);
+            for (int i = 1; i <= 4; i++)
+            {
+                await svcSlowEp.SendAsync(new SubmitOrderCommand(10 + i, $"SVC-SLOW-{i}", 75m), TestContext.CancellationToken);
+            }
+
+            await serviceSlowTracker.AllStarted.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken);
+
+            // Trigger Service shutdown (app.StopAsync) mid-flight: Service must wait for in-flight workers & commit ACKs!
+            await serviceDrainServer.StopAsync(TestContext.CancellationToken);
+            Assert.AreEqual(4, serviceSlowTracker.CompletedCount, "All 4 in-flight consumers MUST complete and commit during Service shutdown.");
+
+            await using SqlConnection verifySvcConn = await testDb.CreateConnectionFactory().CreateOpenConnectionAsync(TestContext.CancellationToken);
+            await using var svcCountCmd = new SqlCommand("SELECT COUNT(*) FROM [sb].[q_slow_orders_svc];", verifySvcConn);
+            int remainingSvc = Convert.ToInt32(await svcCountCmd.ExecuteScalarAsync(TestContext.CancellationToken), System.Globalization.CultureInfo.InvariantCulture);
+            Assert.AreEqual(0, remainingSvc, "Committed messages should not remain in SQL queue after graceful Service drain.");
+        }
+        finally
+        {
+            await serviceSlowClient.StopAsync(CancellationToken.None);
+        }
     }
 
     private sealed class RunningBrokerServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
+        private int _stopped;
 
         private RunningBrokerServer(WebApplication app, Uri grpcAddress)
         {
@@ -207,10 +281,19 @@ public sealed class ClientServiceMessagingIntegrationTests
 
         public Uri GrpcAddress { get; }
 
-        public static async Task<RunningBrokerServer> StartAsync(string sqlConnectionString, CancellationToken cancellationToken)
+        public static async Task<RunningBrokerServer> StartAsync(
+            string sqlConnectionString,
+            CancellationToken cancellationToken,
+            Action<SqlServerTransportOptions>? configure = null,
+            TimeSpan? hostShutdownTimeout = null)
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.Logging.SetMinimumLevel(LogLevel.Warning);
+            if (hostShutdownTimeout.HasValue)
+            {
+                builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = hostShutdownTimeout.Value);
+            }
+
             builder.WebHost.ConfigureKestrel(kestrel =>
             {
                 kestrel.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2);
@@ -221,6 +304,7 @@ public sealed class ClientServiceMessagingIntegrationTests
                 opt.ConnectionString = sqlConnectionString;
                 opt.ProvisioningMode = ProvisioningMode.AutoCreate;
                 opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(5);
+                configure?.Invoke(opt);
             });
 
             WebApplication app = builder.Build();
@@ -233,9 +317,17 @@ public sealed class ClientServiceMessagingIntegrationTests
             return new RunningBrokerServer(app, new Uri(address));
         }
 
+        public async Task StopAsync(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _stopped, 1) == 0)
+            {
+                await _app.StopAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         public async ValueTask DisposeAsync()
         {
-            await _app.StopAsync(CancellationToken.None).ConfigureAwait(false);
+            await StopAsync(CancellationToken.None).ConfigureAwait(false);
             await _app.DisposeAsync().ConfigureAwait(false);
         }
     }

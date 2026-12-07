@@ -91,7 +91,8 @@ public static class ServiceBrokerServiceExtensions
             sp.GetRequiredService<ISqlConnectionFactory>(),
             sp.GetRequiredService<IServiceBrokerTransport>(),
             sp.GetService<ILogger<DeadLetterRouter>>(),
-            sp.GetService<TimeProvider>()));
+            sp.GetService<TimeProvider>(),
+            sp.GetRequiredService<DialogPoolManager>()));
         services.AddSingleton<DelayedRetryScheduler>(sp => new DelayedRetryScheduler(
             sp.GetRequiredService<IServiceBrokerTransport>(),
             sp.GetRequiredService<IMessageSerializer>(),
@@ -107,6 +108,48 @@ public static class ServiceBrokerServiceExtensions
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());
 
         return services;
+    }
+
+    /// <summary>
+    /// Enforces strict listener-port isolation between the HTTP control plane (<paramref name="httpPort"/>)
+    /// and the gRPC data plane (<paramref name="grpcPort"/>) (<c>SPEC-10</c> §3, <c>ADR-012</c>, <c>NFR-021</c>).
+    /// </summary>
+    /// <param name="app">The application pipeline builder.</param>
+    /// <param name="httpPort">The HTTP control-plane port serving WebUI, Management API, OpenAPI, and health checks.</param>
+    /// <param name="grpcPort">The gRPC data-plane port serving <c>servicebroker.v1.BrokerService</c>.</param>
+    /// <returns>The updated <see cref="IApplicationBuilder"/>.</returns>
+    public static IApplicationBuilder UseServiceBrokerPortIsolation(
+        this IApplicationBuilder app,
+        int httpPort,
+        int grpcPort)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        if (httpPort == grpcPort)
+        {
+            return app;
+        }
+
+        return app.Use(async (context, next) =>
+        {
+            int localPort = context.Connection.LocalPort;
+            if (localPort <= 0)
+            {
+                await next(context).ConfigureAwait(false);
+                return;
+            }
+
+            bool isGrpcRequest =
+                context.Request.Path.StartsWithSegments("/servicebroker.v1.BrokerService", StringComparison.OrdinalIgnoreCase)
+                || context.GetEndpoint()?.Metadata.GetMetadata<GrpcMethodMetadata>() is not null;
+
+            if ((localPort == grpcPort && !isGrpcRequest) || (localPort == httpPort && isGrpcRequest))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            await next(context).ConfigureAwait(false);
+        });
     }
 
     /// <summary>

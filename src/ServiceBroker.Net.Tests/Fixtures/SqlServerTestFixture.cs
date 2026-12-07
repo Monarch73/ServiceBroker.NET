@@ -27,7 +27,7 @@ public sealed class SqlServerTestFixture
             s_container = null;
         }
 
-        s_masterConnectionString = null;
+        Volatile.Write(ref s_masterConnectionString, null);
     }
 
     public static async Task<IsolatedTestDatabase> CreateIsolatedDatabaseAsync(CancellationToken cancellationToken = default)
@@ -56,17 +56,19 @@ public sealed class SqlServerTestFixture
 
     private static async Task<string> EnsureServerAsync(CancellationToken cancellationToken)
     {
-        if (s_masterConnectionString is not null)
+        string? existingMaster = Volatile.Read(ref s_masterConnectionString);
+        if (existingMaster is not null)
         {
-            return s_masterConnectionString;
+            return existingMaster;
         }
 
         await InitGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (s_masterConnectionString is not null)
+            existingMaster = Volatile.Read(ref s_masterConnectionString);
+            if (existingMaster is not null)
             {
-                return s_masterConnectionString;
+                return existingMaster;
             }
 
             string? configuredConnection = Environment.GetEnvironmentVariable(ConnectionEnvVar);
@@ -77,13 +79,22 @@ public sealed class SqlServerTestFixture
                     InitialCatalog = "master",
                 };
 
-                s_masterConnectionString = builder.ConnectionString;
-                return s_masterConnectionString;
+                Volatile.Write(ref s_masterConnectionString, builder.ConnectionString);
+                return builder.ConnectionString;
             }
 
             MsSqlContainer container = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2022-latest")
                 .Build();
-            await container.StartAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await container.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await container.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+
             s_container = container;
 
             var containerBuilder = new SqlConnectionStringBuilder(container.GetConnectionString())
@@ -91,8 +102,8 @@ public sealed class SqlServerTestFixture
                 InitialCatalog = "master",
             };
 
-            s_masterConnectionString = containerBuilder.ConnectionString;
-            return s_masterConnectionString;
+            Volatile.Write(ref s_masterConnectionString, containerBuilder.ConnectionString);
+            return containerBuilder.ConnectionString;
         }
         finally
         {
@@ -132,7 +143,10 @@ public sealed class IsolatedTestDatabase : IAsyncDisposable
         _disposed = true;
         string escapedDatabase = SqlIdentifierValidator.EscapeBracketIdentifier(DatabaseName);
 
-        SqlConnection.ClearAllPools();
+        using (var poolTarget = new SqlConnection(ConnectionString))
+        {
+            SqlConnection.ClearPool(poolTarget);
+        }
 
         await using var masterConnection = new SqlConnection(_masterConnectionString);
         await masterConnection.OpenAsync().ConfigureAwait(false);

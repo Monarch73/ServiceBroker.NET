@@ -2,11 +2,11 @@
 
 [![NuGet - ServiceBroker.Net.Client](https://img.shields.io/nuget/v/ServiceBroker.Net.Client?label=NuGet%20Client&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Client)
 [![NuGet - ServiceBroker.Net.Abstractions](https://img.shields.io/nuget/v/ServiceBroker.Net.Abstractions?label=NuGet%20Abstractions&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
-[![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](#prerequisites)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](#prerequisites)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#supported-sql-server-platforms)
 
-**ServiceBroker.NET** is a `.NET 11` **Client–Server Messaging Broker** built natively on top of **Microsoft SQL Server Service Broker**—bringing MassTransit-inspired developer ergonomics (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `IRequestClient<T>`) without introducing a separate messaging infrastructure stack like RabbitMQ or Kafka, and without polluting microservices with SQL credentials or polling tables.
+**ServiceBroker.NET** is a `.NET 10` **Client–Server Messaging Broker** built natively on top of **Microsoft SQL Server Service Broker**—bringing MassTransit-inspired developer ergonomics (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `IRequestClient<T>`) without introducing a separate messaging infrastructure stack like RabbitMQ or Kafka, and without polluting microservices with SQL credentials or polling tables.
 
 ---
 
@@ -366,7 +366,7 @@ MSSQL_SA_PASSWORD="ServiceBroker!Dev2026" \
 
 ## Building & Running Tests from Source
 
-Requires the **`.NET 11` SDK** (and Docker for Integration / E2E / Performance tests):
+Requires the **`.NET 10` SDK** (and Docker for Integration / E2E / Performance tests):
 
 ```bash
 # Build Release (0 warnings, warnings-as-errors enabled)

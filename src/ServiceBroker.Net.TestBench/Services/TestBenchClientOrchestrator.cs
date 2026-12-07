@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.TestBench.Configuration;
 using ServiceBroker.Net.TestBench.Models;
@@ -27,6 +28,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     private readonly ConcurrentDictionary<string, DynamicConsumerSlot> _consumers = new(StringComparer.OrdinalIgnoreCase);
 
     private volatile IHost? _producerHost;
+    private int _disposed;
 
     /// <summary>Initializes a new instance of the <see cref="TestBenchClientOrchestrator"/> class.</summary>
     public TestBenchClientOrchestrator(
@@ -48,6 +50,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     /// <summary>Fetches live pipeline overview from <c>ServiceBroker.Net.Service</c>'s Management API.</summary>
     public async Task<PipelineOverviewDto> GetPipelineOverviewAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         using HttpClient managementHttp = CreateManagementClient();
         PipelineOverviewDto? overview = await managementHttp
             .GetFromJsonAsync<PipelineOverviewDto>("/api/v1/diagnostics/overview", JsonOptions, cancellationToken)
@@ -62,11 +65,13 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         int maxCount = 50,
         CancellationToken cancellationToken = default)
     {
-        _ = TestBenchSafetyGuard.EndpointToQueueName(endpointName);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        string ep = RequireEndpointName(endpointName, "peek-dlq");
+        _ = TestBenchSafetyGuard.EndpointToQueueName(ep);
         using HttpClient managementHttp = CreateManagementClient();
         DeadLetterPeekResponse? peek = await managementHttp
             .GetFromJsonAsync<DeadLetterPeekResponse>(
-                $"/api/v1/endpoints/{Uri.EscapeDataString(endpointName)}/dlq?maxCount={Math.Clamp(maxCount, 1, 500)}",
+                $"/api/v1/endpoints/{Uri.EscapeDataString(ep)}/dlq?maxCount={Math.Clamp(maxCount, 1, 500)}",
                 JsonOptions,
                 cancellationToken)
             .ConfigureAwait(false);
@@ -80,11 +85,13 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         int maxCount = 50,
         CancellationToken cancellationToken = default)
     {
-        _ = TestBenchSafetyGuard.EndpointToQueueName(endpointName);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        string ep = RequireEndpointName(endpointName, "replay-dlq");
+        _ = TestBenchSafetyGuard.EndpointToQueueName(ep);
         using HttpClient managementHttp = CreateManagementClient();
         using HttpResponseMessage response = await managementHttp
             .PostAsJsonAsync(
-                $"/api/v1/endpoints/{Uri.EscapeDataString(endpointName)}/dlq/replay",
+                $"/api/v1/endpoints/{Uri.EscapeDataString(ep)}/dlq/replay",
                 new DeadLetterReplayRequest(Math.Clamp(maxCount, 1, 500)),
                 JsonOptions,
                 cancellationToken)
@@ -94,7 +101,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         DeadLetterReplayResponse? result = await response.Content
             .ReadFromJsonAsync<DeadLetterReplayResponse>(JsonOptions, cancellationToken)
             .ConfigureAwait(false);
-        return result ?? new DeadLetterReplayResponse(endpointName, 0, 0, []);
+        return result ?? new DeadLetterReplayResponse(ep, 0, 0, []);
     }
 
     /// <summary>
@@ -105,21 +112,31 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         SeedMessagesRequest request,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(request);
+        if (request.TimeToLiveMs is <= 0)
+        {
+            throw new ServiceBrokerConfigurationException("timeToLiveMs must be greater than zero.");
+        }
+
         string mode = string.IsNullOrWhiteSpace(request.Mode) ? "send" : request.Mode.Trim().ToLowerInvariant();
         int count = Math.Clamp(request.Count, 1, 500);
+        string keyPrefix = string.IsNullOrEmpty(request.KeyPrefix) ? "tb" : request.KeyPrefix;
+        string payload = request.Payload ?? string.Empty;
 
         if (string.Equals(mode, "raw-corrupt", StringComparison.Ordinal))
         {
-            if (string.IsNullOrWhiteSpace(request.EndpointName))
+            string ep = RequireEndpointName(request.EndpointName, mode);
+            _ = TestBenchSafetyGuard.EndpointToQueueName(ep);
+
+            for (int i = 0; i < count; i++)
             {
-                throw new ServiceBrokerConfigurationException("endpointName is required for raw-corrupt seeding.");
+                await _sqlInspector
+                    .SeedCorruptRawBytesAsync(ep, payload, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
-            await _sqlInspector
-                .SeedCorruptRawBytesAsync(request.EndpointName, request.Payload, cancellationToken)
-                .ConfigureAwait(false);
-            return new SeedMessagesResponse(mode, 1, request.EndpointName, null, null);
+            return new SeedMessagesResponse(mode, count, ep, null, null);
         }
 
         IBus bus = await GetOrCreateProducerBusAsync(cancellationToken).ConfigureAwait(false);
@@ -132,16 +149,10 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                     ISendEndpoint sendEndpoint = await bus.GetSendEndpointAsync(ep, cancellationToken).ConfigureAwait(false);
                     for (int i = 1; i <= count; i++)
                     {
-                        var msg = new TestBenchCommand($"{request.KeyPrefix}-{i}", request.Payload, i);
+                        var msg = new TestBenchCommand($"{keyPrefix}-{i}", payload, i);
                         await sendEndpoint.SendAsync(
                             msg,
-                            ctx =>
-                            {
-                                if (!string.IsNullOrWhiteSpace(request.PartitionKey))
-                                {
-                                    ctx.PartitionKey = request.PartitionKey;
-                                }
-                            },
+                            ctx => ApplySendOptions(ctx, request),
                             cancellationToken).ConfigureAwait(false);
                     }
 
@@ -153,18 +164,12 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                     string ep = RequireEndpointName(request.EndpointName, mode);
                     ISendEndpoint sendEndpoint = await bus.GetSendEndpointAsync(ep, cancellationToken).ConfigureAwait(false);
                     TestBenchCommand[] batch = Enumerable.Range(1, count)
-                        .Select(i => new TestBenchCommand($"{request.KeyPrefix}-{i}", request.Payload, i))
+                        .Select(i => new TestBenchCommand($"{keyPrefix}-{i}", payload, i))
                         .ToArray();
 
                     await sendEndpoint.SendBatchAsync(
                         batch,
-                        ctx =>
-                        {
-                            if (!string.IsNullOrWhiteSpace(request.PartitionKey))
-                            {
-                                ctx.PartitionKey = request.PartitionKey;
-                            }
-                        },
+                        ctx => ApplySendOptions(ctx, request),
                         cancellationToken).ConfigureAwait(false);
                     return new SeedMessagesResponse(mode, count, ep, null, null);
                 }
@@ -173,16 +178,10 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                 {
                     for (int i = 1; i <= count; i++)
                     {
-                        var evt = new TestBenchEvent($"{request.KeyPrefix}-{i}", request.Payload, i);
+                        var evt = new TestBenchEvent($"{keyPrefix}-{i}", payload, i);
                         await bus.PublishAsync(
                             evt,
-                            ctx =>
-                            {
-                                if (!string.IsNullOrWhiteSpace(request.PartitionKey))
-                                {
-                                    ctx.PartitionKey = request.PartitionKey;
-                                }
-                            },
+                            ctx => ApplySendOptions(ctx, request),
                             cancellationToken).ConfigureAwait(false);
                     }
 
@@ -192,17 +191,11 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
             case "publish-batch":
                 {
                     TestBenchEvent[] batch = Enumerable.Range(1, count)
-                        .Select(i => new TestBenchEvent($"{request.KeyPrefix}-{i}", request.Payload, i))
+                        .Select(i => new TestBenchEvent($"{keyPrefix}-{i}", payload, i))
                         .ToArray();
                     await bus.PublishBatchAsync(
                         batch,
-                        ctx =>
-                        {
-                            if (!string.IsNullOrWhiteSpace(request.PartitionKey))
-                            {
-                                ctx.PartitionKey = request.PartitionKey;
-                            }
-                        },
+                        ctx => ApplySendOptions(ctx, request),
                         cancellationToken).ConfigureAwait(false);
                     return new SeedMessagesResponse(mode, count, null, null, null);
                 }
@@ -215,13 +208,27 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
                     try
                     {
                         Response<TestBenchResponse> response = await client
-                            .GetResponseAsync<TestBenchResponse>(new TestBenchRequest($"{request.KeyPrefix}-1", request.Payload), cancellationToken, timeout)
+                            .GetResponseAsync<TestBenchResponse>(new TestBenchRequest($"{keyPrefix}-1", payload), cancellationToken, timeout)
                             .ConfigureAwait(false);
                         return new SeedMessagesResponse(mode, 1, ep, response.Message, null);
                     }
                     catch (RequestFaultException faultEx)
                     {
-                        return new SeedMessagesResponse(mode, 1, ep, null, $"{faultEx.RemoteExceptionType}: {faultEx.RemoteMessage}");
+                        return new SeedMessagesResponse(
+                            mode,
+                            1,
+                            ep,
+                            null,
+                            $"{faultEx.RemoteExceptionType}: {SensitiveDataRedactor.ScrubSecrets(faultEx.RemoteMessage)}");
+                    }
+                    catch (RequestTimeoutException timeoutEx)
+                    {
+                        return new SeedMessagesResponse(
+                            mode,
+                            1,
+                            ep,
+                            null,
+                            $"RequestTimeout: {SensitiveDataRedactor.ScrubSecrets(timeoutEx.Message)}");
                     }
                 }
 
@@ -238,73 +245,57 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         ConfigureConsumerRequest request,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(request);
         string ep = RequireEndpointName(request.EndpointName, "configure-consumer");
         _ = TestBenchSafetyGuard.EndpointToQueueName(ep);
+
+        var structural = new StructuralConsumerConfig(
+            Math.Clamp(request.ConcurrencyLimit, 1, 16),
+            Math.Max(0, request.ImmediateRetryLimit),
+            Math.Max(0, request.DelayedRetrySeconds),
+            request.SubscribeToEvents);
 
         await _consumerGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (_consumers.TryGetValue(ep, out DynamicConsumerSlot? existing))
             {
-                existing.Behavior.Update(request);
-                if (request.ClearCaptured)
+                if (existing.Structural == structural)
                 {
-                    existing.Behavior.ClearCaptured();
+                    existing.Behavior.Update(request);
+                    if (request.ClearCaptured)
+                    {
+                        existing.Behavior.ClearCaptured();
+                    }
+
+                    return new ConfigureConsumerResponse(ep, existing.Behavior.Mode, true);
                 }
 
-                return new ConfigureConsumerResponse(ep, existing.Behavior.Mode, true);
+                var updatedBehavior = new DynamicConsumerBehavior(ep, request, _timeProvider);
+                if (!request.ClearCaptured)
+                {
+                    updatedBehavior.RestoreCaptured(existing.Behavior.SnapshotCaptured());
+                }
+
+                _consumers.TryRemove(ep, out _);
+                try
+                {
+                    await existing.Host.StopAsync(cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    existing.Host.Dispose();
+                }
+
+                IHost rebuiltHost = await BuildAndStartConsumerHostAsync(ep, updatedBehavior, structural, cancellationToken).ConfigureAwait(false);
+                _consumers[ep] = new DynamicConsumerSlot(rebuiltHost, updatedBehavior, structural);
+                return new ConfigureConsumerResponse(ep, updatedBehavior.Mode, true);
             }
 
             var behavior = new DynamicConsumerBehavior(ep, request, _timeProvider);
-            HostApplicationBuilder builder = Host.CreateApplicationBuilder();
-            builder.Logging.SetMinimumLevel(LogLevel.Warning);
-            builder.Services.AddSingleton(behavior);
-            builder.Services.AddServiceBrokerClient(cfg =>
-            {
-                cfg.UseBrokerService(opt =>
-                {
-                    opt.ServiceAddress = new Uri(_options.ServiceGrpcUrl);
-                    opt.ApplicationName = $"testbench-consumer-{ep}";
-                    opt.ShutdownTimeout = TimeSpan.FromSeconds(3);
-                    opt.ReconnectMinDelay = TimeSpan.FromMilliseconds(200);
-                    opt.ReconnectMaxDelay = TimeSpan.FromSeconds(2);
-                });
-                cfg.ReceiveEndpoint(ep, endpointCfg =>
-                {
-                    endpointCfg.ConcurrencyLimit = Math.Clamp(request.ConcurrencyLimit, 1, 16);
-                    endpointCfg.ConfigureConsumer<DynamicTestCommandConsumer>();
-                    endpointCfg.ConfigureConsumer<DynamicTestRequestConsumer>();
-                    if (request.SubscribeToEvents)
-                    {
-                        endpointCfg.ConfigureConsumer<DynamicTestEventConsumer>();
-                    }
-
-                    if (request.ImmediateRetryLimit > 0)
-                    {
-                        endpointCfg.UseImmediateRetry(r => r.Interval(request.ImmediateRetryLimit, TimeSpan.FromMilliseconds(25)));
-                    }
-
-                    if (request.DelayedRetrySeconds > 0)
-                    {
-                        endpointCfg.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(request.DelayedRetrySeconds)));
-                    }
-                });
-            });
-
-            IHost host = builder.Build();
-            try
-            {
-                await host.StartAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                host.Dispose();
-                throw;
-            }
-
-            var slot = new DynamicConsumerSlot(host, behavior);
-            _consumers[ep] = slot;
+            IHost host = await BuildAndStartConsumerHostAsync(ep, behavior, structural, cancellationToken).ConfigureAwait(false);
+            _consumers[ep] = new DynamicConsumerSlot(host, behavior, structural);
             return new ConfigureConsumerResponse(ep, behavior.Mode, true);
         }
         finally
@@ -316,28 +307,41 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     /// <summary>Returns all deliveries captured by the dynamic TestBench consumer on <paramref name="endpointName"/>.</summary>
     public CapturedDeliveriesResponse GetCapturedDeliveries(string endpointName)
     {
-        if (!_consumers.TryGetValue(endpointName, out DynamicConsumerSlot? slot))
+        string ep = RequireEndpointName(endpointName, "get-captured");
+        _ = TestBenchSafetyGuard.EndpointToQueueName(ep);
+        if (!_consumers.TryGetValue(ep, out DynamicConsumerSlot? slot))
         {
-            return new CapturedDeliveriesResponse(endpointName, 0, []);
+            return new CapturedDeliveriesResponse(ep, 0, []);
         }
 
         IReadOnlyList<CapturedDeliveryDto> items = slot.Behavior.SnapshotCaptured();
-        return new CapturedDeliveriesResponse(endpointName, items.Count, items);
+        return new CapturedDeliveriesResponse(ep, items.Count, items);
     }
 
     /// <summary>Stops and removes a dynamic TestBench consumer host for <paramref name="endpointName"/>.</summary>
     public async Task<bool> RemoveConsumerAsync(string endpointName, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        string ep = RequireEndpointName(endpointName, "remove-consumer");
+        _ = TestBenchSafetyGuard.EndpointToQueueName(ep);
+
         await _consumerGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_consumers.TryRemove(endpointName, out DynamicConsumerSlot? slot))
+            if (!_consumers.TryRemove(ep, out DynamicConsumerSlot? slot))
             {
                 return false;
             }
 
-            await slot.Host.StopAsync(cancellationToken).ConfigureAwait(false);
-            slot.Host.Dispose();
+            try
+            {
+                await slot.Host.StopAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                slot.Host.Dispose();
+            }
+
             return true;
         }
         finally
@@ -349,30 +353,70 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        foreach (KeyValuePair<string, DynamicConsumerSlot> kvp in _consumers)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
+            return;
+        }
+
+        try
+        {
+            await _consumerGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
-                await kvp.Value.Host.StopAsync(CancellationToken.None).ConfigureAwait(false);
-                kvp.Value.Host.Dispose();
+                foreach (KeyValuePair<string, DynamicConsumerSlot> kvp in _consumers)
+                {
+                    try
+                    {
+                        await kvp.Value.Host.StopAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        // Best-effort cleanup on shutdown.
+                    }
+                    finally
+                    {
+                        kvp.Value.Host.Dispose();
+                    }
+                }
+
+                _consumers.Clear();
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            finally
             {
-                // Best-effort cleanup on shutdown.
+                _consumerGate.Release();
+            }
+
+            await _producerGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                IHost? producer = _producerHost;
+                _producerHost = null;
+                if (producer is not null)
+                {
+                    try
+                    {
+                        await producer.StopAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        // Best-effort cleanup on shutdown.
+                    }
+                    finally
+                    {
+                        producer.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                _producerGate.Release();
             }
         }
-
-        _consumers.Clear();
-
-        if (_producerHost is not null)
+        finally
         {
-            await _producerHost.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            _producerHost.Dispose();
-            _producerHost = null;
+            _producerGate.Dispose();
+            _consumerGate.Dispose();
         }
-
-        _producerGate.Dispose();
-        _consumerGate.Dispose();
     }
 
     private HttpClient CreateManagementClient()
@@ -435,6 +479,73 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         }
     }
 
+    private async Task<IHost> BuildAndStartConsumerHostAsync(
+        string ep,
+        DynamicConsumerBehavior behavior,
+        StructuralConsumerConfig structural,
+        CancellationToken cancellationToken)
+    {
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Services.AddSingleton(behavior);
+        builder.Services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(opt =>
+            {
+                opt.ServiceAddress = new Uri(_options.ServiceGrpcUrl);
+                opt.ApplicationName = $"testbench-consumer-{ep}";
+                opt.ShutdownTimeout = TimeSpan.FromSeconds(3);
+                opt.ReconnectMinDelay = TimeSpan.FromMilliseconds(200);
+                opt.ReconnectMaxDelay = TimeSpan.FromSeconds(2);
+            });
+            cfg.ReceiveEndpoint(ep, endpointCfg =>
+            {
+                endpointCfg.ConcurrencyLimit = structural.ConcurrencyLimit;
+                endpointCfg.ConfigureConsumer<DynamicTestCommandConsumer>();
+                endpointCfg.ConfigureConsumer<DynamicTestRequestConsumer>();
+                if (structural.SubscribeToEvents)
+                {
+                    endpointCfg.ConfigureConsumer<DynamicTestEventConsumer>();
+                }
+
+                if (structural.ImmediateRetryLimit > 0)
+                {
+                    endpointCfg.UseImmediateRetry(r => r.Interval(structural.ImmediateRetryLimit, TimeSpan.FromMilliseconds(25)));
+                }
+
+                if (structural.DelayedRetrySeconds > 0)
+                {
+                    endpointCfg.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(structural.DelayedRetrySeconds)));
+                }
+            });
+        });
+
+        IHost host = builder.Build();
+        try
+        {
+            await host.StartAsync(cancellationToken).ConfigureAwait(false);
+            return host;
+        }
+        catch
+        {
+            host.Dispose();
+            throw;
+        }
+    }
+
+    private static void ApplySendOptions(SendContext ctx, SeedMessagesRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.PartitionKey))
+        {
+            ctx.PartitionKey = request.PartitionKey;
+        }
+
+        if (request.TimeToLiveMs is > 0)
+        {
+            ctx.TimeToLive = TimeSpan.FromMilliseconds(request.TimeToLiveMs.Value);
+        }
+    }
+
     private static string RequireEndpointName(string? endpointName, string operation)
     {
         if (string.IsNullOrWhiteSpace(endpointName))
@@ -445,7 +556,16 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         return endpointName.Trim().ToLowerInvariant();
     }
 
-    private sealed record DynamicConsumerSlot(IHost Host, DynamicConsumerBehavior Behavior);
+    private sealed record StructuralConsumerConfig(
+        int ConcurrencyLimit,
+        int ImmediateRetryLimit,
+        int DelayedRetrySeconds,
+        bool SubscribeToEvents);
+
+    private sealed record DynamicConsumerSlot(
+        IHost Host,
+        DynamicConsumerBehavior Behavior,
+        StructuralConsumerConfig Structural);
 
     internal sealed class DynamicConsumerBehavior
     {
@@ -473,10 +593,24 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
         public void Update(ConfigureConsumerRequest request)
         {
             string mode = string.IsNullOrWhiteSpace(request.Behavior) ? "succeed" : request.Behavior.Trim().ToLowerInvariant();
+            if (mode is not ("succeed" or "fail-always" or "fail-n-times" or "delay" or "fault"))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Unknown consumer behavior '{request.Behavior}'. Supported behaviors: succeed, fail-always, fail-n-times, delay, fault.");
+            }
+
             int failCount = Math.Max(0, request.FailCount);
             int delayMs = Math.Max(0, request.DelayMs);
             string responsePrefix = request.ResponsePrefix ?? "ok:";
             Volatile.Write(ref _config, new BehaviorConfig(mode, failCount, delayMs, responsePrefix));
+        }
+
+        public void RestoreCaptured(IReadOnlyList<CapturedDeliveryDto> previous)
+        {
+            foreach (CapturedDeliveryDto item in previous)
+            {
+                _captured.Enqueue(item);
+            }
         }
 
         public void ClearCaptured()

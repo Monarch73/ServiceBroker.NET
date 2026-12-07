@@ -312,10 +312,15 @@ public sealed partial class ServiceBrokerManagementService
                  message_type_name,
                  message_body
              FROM {qualifiedDlq}
+             WHERE message_type_name = @dlqMessageType
              ORDER BY queuing_order ASC;
              """,
             connection);
         cmd.Parameters.Add(new SqlParameter("@maxCount", SqlDbType.Int) { Value = clampedMax });
+        cmd.Parameters.Add(new SqlParameter("@dlqMessageType", SqlDbType.NVarChar, 256)
+        {
+            Value = _engine.CurrentModel.DlqMessageTypeUri,
+        });
 
         await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -577,6 +582,9 @@ public sealed partial class ServiceBrokerManagementService
 
         int maxDialogs = Math.Clamp(request.MaxDialogs, 1, 500);
         string servicePrefix = $"{_engine.CurrentModel.ServicePrefix}/";
+        string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            _engine.CurrentModel.SchemaName,
+            TopologyModel.DialogPoolTableName);
         var staleHandles = new List<Guid>();
 
         await using SqlConnection connection = await _engine.ConnectionFactory
@@ -587,12 +595,20 @@ public sealed partial class ServiceBrokerManagementService
             .ConfigureAwait(false);
 
         await using (var selectCmd = new SqlCommand(
-            """
-            SELECT TOP (@maxDialogs) conversation_handle
-            FROM sys.conversation_endpoints
-            WHERE LEFT(far_service, LEN(@servicePrefix)) = @servicePrefix
-              AND state IN ('ER', 'DI', 'DO', 'CD')
-              AND security_timestamp < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME());
+            $"""
+            SELECT TOP (@maxDialogs) ce.conversation_handle
+            FROM sys.conversation_endpoints AS ce
+            LEFT JOIN {dialogPoolTable} AS dp ON dp.[ConversationHandle] = ce.conversation_handle
+            WHERE LEFT(ce.far_service, LEN(@servicePrefix)) = @servicePrefix
+              AND ce.state IN ('ER', 'DI', 'DO')
+              AND (
+                  (dp.[ConversationHandle] IS NOT NULL AND dp.[CreatedAtUtc] < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
+                  OR (dp.[ConversationHandle] IS NULL AND (
+                      (ce.security_timestamp > CAST('1900-01-02' AS DATETIME) AND ce.security_timestamp < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
+                      OR ce.lifetime < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
+                      OR (CASE WHEN ce.lifetime > DATEADD(YEAR, 50, SYSUTCDATETIME()) THEN DATEADD(SECOND, -2147483647, ce.lifetime) ELSE CAST('9999-12-31' AS DATETIME) END) < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
+                  ))
+              );
             """,
             connection,
             transaction))
@@ -627,14 +643,14 @@ public sealed partial class ServiceBrokerManagementService
             }
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-
         foreach (Guid handle in cleanedHandles)
         {
             await _engine.DialogPool
-                .InvalidateHandleAsync(_engine.CurrentModel.SchemaName, handle, cancellationToken: cancellationToken)
+                .InvalidateHandleAsync(_engine.CurrentModel.SchemaName, handle, connection, transaction, cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         if (_logger is not null && cleaned > 0)
         {

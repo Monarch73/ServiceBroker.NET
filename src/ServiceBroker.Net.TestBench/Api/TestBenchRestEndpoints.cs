@@ -18,126 +18,145 @@ public static class TestBenchRestEndpoints
 
         RouteGroupBuilder group = endpoints.MapGroup("/api/testbench").WithTags("ServiceBroker TestBench");
 
-        group.MapGet("/sql/diagnostics", async (
+        group.MapGet("/sql/diagnostics", (
             TestBenchSqlInspector inspector,
             CancellationToken ct) =>
-        {
-            try
+            ExecuteSafeAsync(async () =>
             {
                 SqlBrokerDiagnosticsDto dto = await inspector.QueryDiagnosticsAsync(ct).ConfigureAwait(false);
                 return Results.Ok(dto);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
-            {
-                return Results.Problem(
-                    title: "SQL diagnostics query failed",
-                    detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
-        })
+            }))
         .WithName("GetTestBenchSqlDiagnostics")
-        .Produces<SqlBrokerDiagnosticsDto>(StatusCodes.Status200OK);
+        .Produces<SqlBrokerDiagnosticsDto>(StatusCodes.Status200OK)
+        .Produces(StatusCodes.Status400BadRequest)
+        .Produces(StatusCodes.Status503ServiceUnavailable);
 
-        group.MapGet("/overview", async (
+        group.MapGet("/overview", (
             TestBenchClientOrchestrator orchestrator,
             CancellationToken ct) =>
-        {
-            PipelineOverviewDto overview = await orchestrator.GetPipelineOverviewAsync(ct).ConfigureAwait(false);
-            return Results.Ok(overview);
-        })
+            ExecuteSafeAsync(async () =>
+            {
+                PipelineOverviewDto overview = await orchestrator.GetPipelineOverviewAsync(ct).ConfigureAwait(false);
+                return Results.Ok(overview);
+            }))
         .WithName("GetTestBenchPipelineOverview")
-        .Produces<PipelineOverviewDto>(StatusCodes.Status200OK);
+        .Produces<PipelineOverviewDto>(StatusCodes.Status200OK)
+        .Produces(StatusCodes.Status503ServiceUnavailable);
 
-        group.MapPost("/messages/seed", async (
+        group.MapPost("/messages/seed", (
             [FromBody] SeedMessagesRequest request,
             TestBenchClientOrchestrator orchestrator,
             CancellationToken ct) =>
-        {
-            try
+            ExecuteSafeAsync(async () =>
             {
                 SeedMessagesResponse result = await orchestrator.SeedMessagesAsync(request, ct).ConfigureAwait(false);
                 return Results.Ok(result);
-            }
-            catch (TestBenchSafetyException ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
-            }
-            catch (ServiceBrokerConfigurationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        })
+            }))
         .WithName("SeedTestMessages")
         .Produces<SeedMessagesResponse>(StatusCodes.Status200OK)
         .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status403Forbidden);
+        .Produces(StatusCodes.Status403Forbidden)
+        .Produces(StatusCodes.Status503ServiceUnavailable)
+        .Produces(StatusCodes.Status504GatewayTimeout);
 
-        group.MapPost("/consumers/configure", async (
+        group.MapPost("/consumers/configure", (
             [FromBody] ConfigureConsumerRequest request,
             TestBenchClientOrchestrator orchestrator,
             CancellationToken ct) =>
-        {
-            try
+            ExecuteSafeAsync(async () =>
             {
                 ConfigureConsumerResponse result = await orchestrator.ConfigureConsumerAsync(request, ct).ConfigureAwait(false);
                 return Results.Ok(result);
-            }
-            catch (ServiceBrokerConfigurationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        })
+            }))
         .WithName("ConfigureTestConsumer")
         .Produces<ConfigureConsumerResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest);
+        .Produces(StatusCodes.Status400BadRequest)
+        .Produces(StatusCodes.Status503ServiceUnavailable);
 
         group.MapGet("/consumers/{endpoint}/captured", (
             string endpoint,
             TestBenchClientOrchestrator orchestrator) =>
-        {
-            CapturedDeliveriesResponse captured = orchestrator.GetCapturedDeliveries(endpoint);
-            return Results.Ok(captured);
-        })
+            ExecuteSafe(() =>
+            {
+                CapturedDeliveriesResponse captured = orchestrator.GetCapturedDeliveries(endpoint);
+                return Results.Ok(captured);
+            }))
         .WithName("GetCapturedTestDeliveries")
-        .Produces<CapturedDeliveriesResponse>(StatusCodes.Status200OK);
+        .Produces<CapturedDeliveriesResponse>(StatusCodes.Status200OK)
+        .Produces(StatusCodes.Status400BadRequest);
 
-        group.MapDelete("/consumers/{endpoint}", async (
+        group.MapDelete("/consumers/{endpoint}", (
             string endpoint,
             TestBenchClientOrchestrator orchestrator,
             CancellationToken ct) =>
-        {
-            bool removed = await orchestrator.RemoveConsumerAsync(endpoint, ct).ConfigureAwait(false);
-            return removed ? Results.Ok(new { removed = true }) : Results.NotFound(new { removed = false });
-        })
+            ExecuteSafeAsync(async () =>
+            {
+                bool removed = await orchestrator.RemoveConsumerAsync(endpoint, ct).ConfigureAwait(false);
+                return removed ? Results.Ok(new { removed = true }) : Results.NotFound(new { removed = false });
+            }))
         .WithName("RemoveTestConsumer")
         .Produces(StatusCodes.Status200OK)
+        .Produces(StatusCodes.Status400BadRequest)
         .Produces(StatusCodes.Status404NotFound);
 
-        group.MapPost("/faults/{action}", async (
+        group.MapPost("/faults/{action}", (
             string action,
             [FromBody] FaultInjectionRequest? request,
             TestBenchSqlInspector inspector,
             CancellationToken ct) =>
-        {
-            try
+            ExecuteSafeAsync(async () =>
             {
                 FaultInjectionResponse result = await inspector.InjectGuardedFaultAsync(action, request, ct).ConfigureAwait(false);
                 return Results.Ok(result);
-            }
-            catch (TestBenchSafetyException ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
-            }
-            catch (ServiceBrokerConfigurationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        })
+            }))
         .WithName("InjectGuardedFault")
         .Produces<FaultInjectionResponse>(StatusCodes.Status200OK)
         .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status403Forbidden);
+        .Produces(StatusCodes.Status403Forbidden)
+        .Produces(StatusCodes.Status503ServiceUnavailable);
 
         return endpoints;
+    }
+
+    private static async Task<IResult> ExecuteSafeAsync(Func<Task<IResult>> action)
+    {
+        try
+        {
+            return await action().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            return MapException(ex);
+        }
+    }
+
+    private static IResult ExecuteSafe(Func<IResult> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            return MapException(ex);
+        }
+    }
+
+    private static IResult MapException(Exception ex)
+    {
+        string scrubbed = SensitiveDataRedactor.ScrubSecrets(ex.Message);
+        return ex switch
+        {
+            TestBenchSafetyException => Results.Json(new { error = scrubbed }, statusCode: StatusCodes.Status403Forbidden),
+            ServiceBrokerConfigurationException => Results.BadRequest(new { error = scrubbed }),
+            RequestTimeoutException => Results.Problem(
+                title: "TestBench request timed out",
+                detail: scrubbed,
+                statusCode: StatusCodes.Status504GatewayTimeout),
+            _ => Results.Problem(
+                title: "TestBench operation failed",
+                detail: scrubbed,
+                statusCode: StatusCodes.Status503ServiceUnavailable),
+        };
     }
 }

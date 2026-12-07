@@ -1,7 +1,7 @@
 # Service Stack: ServiceBroker.Net.Service + OPTIONAL local SQL Server 2022 container.
 #
 # Usage (External SQL Server / Azure SQL MI - production default):
-#   ConnectionStrings__ServiceBroker="Server=my-sql;Database=ServiceBroker;..." docker compose -f deploy/docker-compose.service.yml up -d
+#   SERVICEBROKER_SQL_CONNECTION="Server=my-sql;Database=ServiceBroker;..." docker compose -f deploy/docker-compose.service.yml up -d
 #
 # Usage (With optional bundled SQL Server 2022 container for local dev/CI):
 #   MSSQL_SA_PASSWORD="YourStrong!Passw0rd" docker compose -f deploy/docker-compose.service.yml --profile local-sql up -d
@@ -31,7 +31,7 @@ services:
       dockerfile: src/ServiceBroker.Net.Service/Dockerfile
     environment:
       ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Production}"
-      ConnectionStrings__ServiceBroker: "${SERVICEBROKER_SQL_CONNECTION:-Server=mssql,1433;Database=ServiceBroker;User Id=sa;Password=${MSSQL_SA_PASSWORD:-};Encrypt=True;TrustServerCertificate=True;}"
+      ConnectionStrings__ServiceBroker: "${SERVICEBROKER_SQL_CONNECTION:-${ConnectionStrings__ServiceBroker:-Server=mssql,1433;Database=ServiceBroker;User Id=sa;Password=${MSSQL_SA_PASSWORD:-};Encrypt=True;TrustServerCertificate=True;}}"
     ports:
       - "${SERVICEBROKER_HTTP_PORT:-5000}:5000"
       - "${SERVICEBROKER_GRPC_PORT:-5001}:5001"

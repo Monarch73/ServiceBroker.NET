@@ -131,10 +131,23 @@ public sealed partial class DialogPoolManager : IDisposable
     /// Acquires an active pooled dialog handle for <paramref name="targetServiceUri"/> and <paramref name="slotIndex"/>,
     /// adopting an existing handle from <c>[sb].[DialogPool]</c>, creating a new autonomous dialog, or rotating an expired/full slot.
     /// </summary>
+    public Task<CachedDialogSlot> AcquireSlotAsync(
+        TopologyModel model,
+        string targetServiceUri,
+        int slotIndex,
+        CancellationToken cancellationToken = default) =>
+        AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri: null, cancellationToken);
+
+    /// <summary>
+    /// Acquires an active pooled dialog handle for <paramref name="targetServiceUri"/> and <paramref name="slotIndex"/>
+    /// using an explicit Service Broker contract URI (such as <see cref="TopologyModel.DlqContractUri"/>),
+    /// adopting an existing handle from <c>[sb].[DialogPool]</c>, creating a new autonomous dialog, or rotating an expired/full slot.
+    /// </summary>
     public async Task<CachedDialogSlot> AcquireSlotAsync(
         TopologyModel model,
         string targetServiceUri,
         int slotIndex,
+        string? contractUri,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -159,7 +172,7 @@ public sealed partial class DialogPoolManager : IDisposable
                 return cached;
             }
 
-            return await LoadOrCreateOrRotateSlotAsync(model, key, cached, cancellationToken).ConfigureAwait(false);
+            return await LoadOrCreateOrRotateSlotAsync(model, key, cached, contractUri, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -171,11 +184,24 @@ public sealed partial class DialogPoolManager : IDisposable
     /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle (<c>8426</c>, <c>8429</c>, <c>8462</c>),
     /// purging <c>[sb].[DialogPool]</c> if <c>service_broker_guid</c> changed or replacing only the broken slot otherwise.
     /// </summary>
+    public Task<CachedDialogSlot> RecoverBrokenSlotAsync(
+        TopologyModel model,
+        string targetServiceUri,
+        int slotIndex,
+        Guid failedHandle,
+        CancellationToken cancellationToken = default) =>
+        RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri: null, cancellationToken);
+
+    /// <summary>
+    /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle (<c>8426</c>, <c>8429</c>, <c>8462</c>)
+    /// using an explicit Service Broker contract URI, purging <c>[sb].[DialogPool]</c> if <c>service_broker_guid</c> changed or replacing only the broken slot otherwise.
+    /// </summary>
     public async Task<CachedDialogSlot> RecoverBrokenSlotAsync(
         TopologyModel model,
         string targetServiceUri,
         int slotIndex,
         Guid failedHandle,
+        string? contractUri,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -199,7 +225,7 @@ public sealed partial class DialogPoolManager : IDisposable
                     .ConfigureAwait(false);
             }
 
-            return await LoadOrCreateOrRotateSlotAsync(model, key, retiringSlot: null, cancellationToken)
+            return await LoadOrCreateOrRotateSlotAsync(model, key, retiringSlot: null, contractUri, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -246,6 +272,7 @@ public sealed partial class DialogPoolManager : IDisposable
         TopologyModel model,
         DialogSlotKey key,
         CachedDialogSlot? retiringSlot,
+        string? contractUri,
         CancellationToken cancellationToken)
     {
         // Autonomous connection + transaction outside any caller SQL transaction (ADR-011 / SPEC-07)
@@ -313,7 +340,7 @@ public sealed partial class DialogPoolManager : IDisposable
             tx,
             key.InitiatorService,
             key.TargetService,
-            model.MessagingContractUri,
+            contractUri ?? model.MessagingContractUri,
             enableEncryption: route?.EnableDialogEncryption ?? false,
             brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
             relatedConversationGroupId: route?.RelatedConversationGroupId,

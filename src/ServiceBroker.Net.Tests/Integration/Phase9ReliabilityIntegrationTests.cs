@@ -14,6 +14,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
@@ -325,13 +326,14 @@ public sealed class Phase9ReliabilityIntegrationTests
             },
             TestContext.CancellationToken);
 
+        await server.Services.GetRequiredService<BrokerEngine>()
+            .RegisterEndpointAsync("rel6-crash-committed", cancellationToken: TestContext.CancellationToken);
+
         const int totalMessages = 200;
-        var completedIds = new ConcurrentDictionary<Guid, string>();
-        var allCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var host1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int host1Count = 0;
 
-        var state = new CrashRecoveryState(completedIds, allCompleted, host1Started, totalMessages, () =>
+        var state = new CrashRecoveryState(host1Started, () =>
         {
             if (Interlocked.Increment(ref host1Count) >= 20)
             {
@@ -339,8 +341,8 @@ public sealed class Phase9ReliabilityIntegrationTests
             }
         });
 
-        using IHost client1 = BuildCrashClientHost(server.GrpcAddress, "crash-host-1", state, isVictim: true);
-        using IHost client2 = BuildCrashClientHost(server.GrpcAddress, "crash-host-2", state, isVictim: false);
+        using IHost client1 = BuildCrashClientHost(server.GrpcAddress, "crash-host-1", state, isVictim: true, "rel6-crash-orders", "rel6-crash-committed");
+        using IHost client2 = BuildCrashClientHost(server.GrpcAddress, "crash-host-2", state, isVictim: false, "rel6-crash-orders", "rel6-crash-committed");
 
         await client1.StartAsync(TestContext.CancellationToken);
         await client2.StartAsync(TestContext.CancellationToken);
@@ -354,9 +356,20 @@ public sealed class Phase9ReliabilityIntegrationTests
             await host1Started.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.CancellationToken);
             await client1.Services.GetRequiredService<IBrokerGrpcTransport>().DisposeAsync();
 
-            // Surviving client2 MUST receive all rolled-back & remaining messages -> 100% of 200 unique messages completed!
-            await allCompleted.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.CancellationToken);
-            Assert.AreEqual(totalMessages, completedIds.Count, "100% of 200 committed messages must complete with 0 loss after abrupt client abort (NFR-001).");
+            // Surviving client2 MUST drain 100% of rolled-back & remaining messages to SQL-committed downstream queue!
+            await WaitForQueueAndDlqEmptyAsync(testDb, "q_rel6_crash_orders", "q_rel6_crash_orders_dlq", TimeSpan.FromSeconds(30), TestContext.CancellationToken);
+            HashSet<string> committedKeys = await DrainCommittedQueueKeysAsync(
+                testDb,
+                "q_rel6_crash_committed",
+                totalMessages,
+                TimeSpan.FromSeconds(15),
+                TestContext.CancellationToken);
+
+            Assert.AreEqual(totalMessages, committedKeys.Count, "100% of 200 SQL-committed messages must complete with 0 loss after abrupt client abort (NFR-001).");
+            for (int i = 1; i <= totalMessages; i++)
+            {
+                Assert.IsTrue(committedKeys.Contains($"MSG-{i:D3}"), $"Missing SQL-committed key MSG-{i:D3}.");
+            }
         }
         finally
         {
@@ -370,6 +383,189 @@ public sealed class Phase9ReliabilityIntegrationTests
                 // Expected because client1's channel was forcibly disposed to simulate crash.
             }
         }
+    }
+
+    [TestMethod]
+    public async Task UncleanServiceRestartMidFlightRecovers100PercentOfMessagesWithoutLoss()
+    {
+        // IT-REL-06 companion: NFR-001 (abrupt mid-flight Service kill/dispose -> uncommitted SQL txs roll back -> restarted Service #2 drains 100% without loss)
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
+
+        const int totalMessages = 100;
+        var inFlightReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int inFlightCount = 0;
+
+        var state = new CrashRecoveryState(inFlightReached, () =>
+        {
+            if (Interlocked.Increment(ref inFlightCount) >= 10)
+            {
+                inFlightReached.TrySetResult();
+            }
+        });
+
+        BrokerServerHost? server1 = await BrokerServerHost.StartAsync(
+            testDb.ConnectionString,
+            opt =>
+            {
+                opt.DialogPoolSize = 8;
+                opt.DeliveryLeaseTimeout = TimeSpan.FromSeconds(5);
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.ShutdownTimeout = TimeSpan.FromMilliseconds(25);
+            },
+            TestContext.CancellationToken,
+            hostShutdownTimeout: TimeSpan.FromMilliseconds(25));
+
+        IHost? client1 = null;
+        try
+        {
+            await server1.Services.GetRequiredService<BrokerEngine>()
+                .RegisterEndpointAsync("rel6-svc-committed", cancellationToken: TestContext.CancellationToken);
+
+            client1 = BuildCrashClientHost(server1.GrpcAddress, "svc-crash-client-1", state, isVictim: true, "rel6-svc-orders", "rel6-svc-committed", victimDelayMs: 60);
+            await client1.StartAsync(TestContext.CancellationToken);
+
+            ISendEndpoint ep = await client1.Services.GetRequiredService<IBus>().GetSendEndpointAsync("rel6-svc-orders", TestContext.CancellationToken);
+            RelWorkItem[] batch = Enumerable.Range(1, totalMessages).Select(i => new RelWorkItem($"SVC-{i:D3}")).ToArray();
+            await ep.SendBatchAsync(batch, cancellationToken: TestContext.CancellationToken);
+
+            // Wait until Service #1 has multiple uncommitted deliveries in-flight inside ConsumeAsync, then abruptly kill Service #1!
+            await inFlightReached.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.CancellationToken);
+            await server1.KillAbruptlyAsync();
+            server1 = null;
+        }
+        finally
+        {
+            if (server1 is not null)
+            {
+                await server1.DisposeAsync();
+            }
+
+            if (client1 is not null)
+            {
+                try
+                {
+                    await client1.StopAsync(CancellationToken.None);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Expected after abrupt Service termination.
+                }
+
+                client1.Dispose();
+            }
+        }
+
+        // Start Service #2 on the same database + endpoint and verify 100% recovery with 0 loss
+        await using BrokerServerHost server2 = await BrokerServerHost.StartAsync(
+            testDb.ConnectionString,
+            opt =>
+            {
+                opt.DialogPoolSize = 8;
+                opt.DeliveryLeaseTimeout = TimeSpan.FromSeconds(5);
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            TestContext.CancellationToken);
+
+        var recoveryState = new CrashRecoveryState(new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), static () => { });
+        using IHost client2 = BuildCrashClientHost(server2.GrpcAddress, "svc-crash-client-2", recoveryState, isVictim: false, "rel6-svc-orders", "rel6-svc-committed");
+        await client2.StartAsync(TestContext.CancellationToken);
+        try
+        {
+            await WaitForQueueAndDlqEmptyAsync(testDb, "q_rel6_svc_orders", "q_rel6_svc_orders_dlq", TimeSpan.FromSeconds(30), TestContext.CancellationToken);
+            HashSet<string> committedKeys = await DrainCommittedQueueKeysAsync(
+                testDb,
+                "q_rel6_svc_committed",
+                totalMessages,
+                TimeSpan.FromSeconds(15),
+                TestContext.CancellationToken);
+
+            Assert.AreEqual(totalMessages, committedKeys.Count, "100% of 100 SQL-committed messages must recover with 0 loss after abrupt Service crash (NFR-001).");
+            for (int i = 1; i <= totalMessages; i++)
+            {
+                Assert.IsTrue(committedKeys.Contains($"SVC-{i:D3}"), $"Missing SQL-committed key SVC-{i:D3}.");
+            }
+        }
+        finally
+        {
+            await client2.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task WaitForQueueAndDlqEmptyAsync(
+        IsolatedTestDatabase testDb,
+        string queueName,
+        string dlqQueueName,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        await using SqlConnection conn = await testDb.CreateConnectionFactory().CreateOpenConnectionAsync(ct);
+
+        while (sw.Elapsed < timeout)
+        {
+            await using var cmd = new SqlCommand(
+                $"SELECT (SELECT COUNT(*) FROM [sb].[{queueName}]), (SELECT COUNT(*) FROM [sb].[{dlqQueueName}]);",
+                conn);
+            await using SqlDataReader r = await cmd.ExecuteReaderAsync(ct);
+            if (await r.ReadAsync(ct))
+            {
+                int qCount = r.GetInt32(0);
+                int dlqCount = r.GetInt32(1);
+                if (qCount == 0 && dlqCount == 0)
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+        }
+
+        await using var finalCmd = new SqlCommand(
+            $"SELECT (SELECT COUNT(*) FROM [sb].[{queueName}]), (SELECT COUNT(*) FROM [sb].[{dlqQueueName}]);",
+            conn);
+        await using SqlDataReader finalReader = await finalCmd.ExecuteReaderAsync(ct);
+        _ = await finalReader.ReadAsync(ct);
+        Assert.Fail($"Queue [sb].[{queueName}] ({finalReader.GetInt32(0)}) and DLQ [sb].[{dlqQueueName}] ({finalReader.GetInt32(1)}) did not reach 0 within {timeout.TotalSeconds:F1}s.");
+    }
+
+    private static async Task<HashSet<string>> DrainCommittedQueueKeysAsync(
+        IsolatedTestDatabase testDb,
+        string queueName,
+        int expectedUniqueCount,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var serializer = new SystemTextJsonMessageSerializer();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var sw = Stopwatch.StartNew();
+        await using SqlConnection conn = await testDb.CreateConnectionFactory().CreateOpenConnectionAsync(ct);
+
+        while (keys.Count < expectedUniqueCount && sw.Elapsed < timeout)
+        {
+            await using var cmd = new SqlCommand(
+                $"WAITFOR (RECEIVE TOP (50) [message_type_name], [message_body] FROM [sb].[{queueName}]), TIMEOUT 250;",
+                conn);
+            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                string messageTypeName = reader.GetString(0);
+                if (!string.Equals(messageTypeName, "//servicebroker.net/v1/messages/envelope", StringComparison.Ordinal)
+                    || await reader.IsDBNullAsync(1, ct))
+                {
+                    continue;
+                }
+
+                byte[] body = reader.GetFieldValue<byte[]>(1);
+                MessageEnvelope envelope = serializer.DeserializeEnvelope(body);
+                var item = (RelWorkItem?)serializer.DeserializePayload(envelope.Payload, typeof(RelWorkItem));
+                if (item is not null)
+                {
+                    keys.Add(item.Value);
+                }
+            }
+        }
+
+        return keys;
     }
 
     private static async Task<List<DeadLetterEnvelope>> ReceiveDlqEnvelopesAsync(
@@ -447,12 +643,19 @@ public sealed class Phase9ReliabilityIntegrationTests
         return builder.Build();
     }
 
-    private static IHost BuildCrashClientHost(Uri grpcAddress, string appName, CrashRecoveryState state, bool isVictim)
+    private static IHost BuildCrashClientHost(
+        Uri grpcAddress,
+        string appName,
+        CrashRecoveryState state,
+        bool isVictim,
+        string sourceEndpoint,
+        string committedEndpoint,
+        int victimDelayMs = 25)
     {
         HostApplicationBuilder builder = Host.CreateApplicationBuilder();
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Services.AddSingleton(state);
-        builder.Services.AddSingleton(new CrashRole(isVictim));
+        builder.Services.AddSingleton(new CrashRole(isVictim, committedEndpoint, victimDelayMs));
         builder.Services.AddServiceBrokerClient(cfg =>
         {
             cfg.UseBrokerService(opt =>
@@ -461,7 +664,7 @@ public sealed class Phase9ReliabilityIntegrationTests
                 opt.ApplicationName = appName;
                 opt.ShutdownTimeout = TimeSpan.FromMilliseconds(500);
             });
-            cfg.ReceiveEndpoint("rel6-crash-orders", ep =>
+            cfg.ReceiveEndpoint(sourceEndpoint, ep =>
             {
                 ep.ConcurrencyLimit = 4;
                 ep.ConfigureConsumer<CrashRecoveryConsumer>();
@@ -671,13 +874,19 @@ public sealed class Phase9ReliabilityIntegrationTests
             string sqlConnectionString,
             Action<SqlServerTransportOptions> configure,
             CancellationToken cancellationToken,
-            ILoggerProvider? extraLoggerProvider = null)
+            ILoggerProvider? extraLoggerProvider = null,
+            TimeSpan? hostShutdownTimeout = null)
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.Logging.SetMinimumLevel(LogLevel.Warning);
             if (extraLoggerProvider is not null)
             {
                 builder.Logging.AddProvider(extraLoggerProvider);
+            }
+
+            if (hostShutdownTimeout.HasValue)
+            {
+                builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = hostShutdownTimeout.Value);
             }
 
             builder.WebHost.ConfigureKestrel(kestrel =>
@@ -700,6 +909,24 @@ public sealed class Phase9ReliabilityIntegrationTests
             IServer server = app.Services.GetRequiredService<IServer>();
             string address = server.Features.Get<IServerAddressesFeature>()!.Addresses.First();
             return new BrokerServerHost(app, new Uri(address));
+        }
+
+        public async ValueTask KillAbruptlyAsync()
+        {
+            try
+            {
+                using var abortedCts = new CancellationTokenSource();
+                abortedCts.Cancel();
+                await _app.StopAsync(abortedCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Expected during abrupt kill simulation.
+            }
+            finally
+            {
+                await _app.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         public async ValueTask DisposeAsync()
@@ -841,31 +1068,25 @@ public sealed class Phase9ReliabilityIntegrationTests
         }
     }
 
-    private sealed record CrashRole(bool IsVictim);
+    private sealed record CrashRole(bool IsVictim, string CommittedEndpoint, int VictimDelayMs);
 
     private sealed record CrashRecoveryState(
-        ConcurrentDictionary<Guid, string> CompletedIds,
-        TaskCompletionSource AllCompleted,
         TaskCompletionSource VictimActive,
-        int TargetCount,
         Action OnVictimProcessed);
 
     private sealed class CrashRecoveryConsumer(CrashRecoveryState state, CrashRole role) : IConsumer<RelWorkItem>
     {
         public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(role.IsVictim ? 25 : 5), cancellationToken);
+            await Task.Delay(TimeSpan.FromMilliseconds(role.IsVictim ? role.VictimDelayMs : 5), cancellationToken);
 
             if (role.IsVictim)
             {
                 state.OnVictimProcessed();
             }
 
-            state.CompletedIds[context.MessageId] = context.Message.Value;
-            if (state.CompletedIds.Count >= state.TargetCount)
-            {
-                state.AllCompleted.TrySetResult();
-            }
+            ISendEndpoint committed = await context.GetSendEndpointAsync(role.CommittedEndpoint, cancellationToken);
+            await committed.SendAsync(new RelWorkItem(context.Message.Value), cancellationToken);
         }
     }
 }

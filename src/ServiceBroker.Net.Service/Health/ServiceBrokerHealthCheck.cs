@@ -92,26 +92,43 @@ namespace ServiceBroker.Net.Service.Health
                 }
 
                 // 4. Verify all active Service Broker queues in schema have is_receive_enabled = 1 (FR-039, FR-042, IT-REL-05)
-                List<string> disabledSqlQueues = await QueryDisabledQueuesAsync(connection, model.SchemaName, cancellationToken)
+                Dictionary<string, bool> queueStatuses = await QuerySchemaQueueStatusesAsync(connection, model.SchemaName, cancellationToken)
                     .ConfigureAwait(false);
-                if (disabledSqlQueues.Count == 0 && runtimeDisabled.Count > 0)
+                List<string> disabledSqlQueues = queueStatuses
+                    .Where(static kvp => !kvp.Value)
+                    .Select(static kvp => kvp.Key)
+                    .ToList();
+
+                var unconfirmedRuntimeDisabled = new List<string>();
+                foreach (string ep in runtimeDisabled)
                 {
-                    // Live SQL Server catalog confirms all queues are re-enabled; reconcile stale worker flags
-                    foreach (string ep in runtimeDisabled)
+                    string expectedQueue = $"q_{SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(ep)}";
+                    if (queueStatuses.TryGetValue(expectedQueue, out bool isReceiveEnabled) && isReceiveEnabled)
                     {
+                        // Live SQL Server catalog confirms this queue is re-enabled; reconcile stale worker flag
                         _receiveCoordinator.ClearQueueDisabled(ep);
                     }
-
-                    data.Remove("disabledQueues");
+                    else
+                    {
+                        unconfirmedRuntimeDisabled.Add(ep);
+                    }
                 }
-                else if (disabledSqlQueues.Count > 0)
+
+                if (disabledSqlQueues.Count > 0 || unconfirmedRuntimeDisabled.Count > 0)
                 {
-                    string disabledList = string.Join(", ", disabledSqlQueues.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
+                    string disabledList = string.Join(
+                        ", ",
+                        disabledSqlQueues
+                            .Concat(unconfirmedRuntimeDisabled)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
                     data["disabledQueues"] = disabledList;
                     return HealthCheckResult.Unhealthy(
                         $"One or more Service Broker queues are disabled (is_receive_enabled = 0): {disabledList}.",
                         data: data);
                 }
+
+                data.Remove("disabledQueues");
 
                 var degradedReasons = new List<string>();
 
@@ -143,7 +160,7 @@ namespace ServiceBroker.Net.Service.Health
                 }
 
                 // 6. Optional aggregate DLQ depth threshold check
-                if (_options.DegradedDeadLetterQueueThreshold.HasValue && model.Endpoints.Count > 0)
+                if (_options.DegradedDeadLetterQueueThreshold is > 0)
                 {
                     long? dlqRows = await TryQueryDeadLetterDepthAsync(connection, model, cancellationToken)
                         .ConfigureAwait(false);
@@ -192,20 +209,19 @@ namespace ServiceBroker.Net.Service.Health
             return result is bool enabled && enabled;
         }
 
-        private static async Task<List<string>> QueryDisabledQueuesAsync(
+        private static async Task<Dictionary<string, bool>> QuerySchemaQueueStatusesAsync(
             SqlConnection connection,
             string schemaName,
             CancellationToken cancellationToken)
         {
-            var disabled = new List<string>();
+            var statuses = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             await using var cmd = new SqlCommand(
                 """
-                SELECT q.name
+                SELECT q.name, CAST(q.is_receive_enabled AS BIT)
                 FROM sys.service_queues AS q
                 INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
                 WHERE s.name = @schemaName
-                  AND q.is_ms_shipped = 0
-                  AND q.is_receive_enabled = 0;
+                  AND q.is_ms_shipped = 0;
                 """,
                 connection);
             cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = schemaName });
@@ -213,10 +229,10 @@ namespace ServiceBroker.Net.Service.Health
             await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                disabled.Add(reader.GetString(0));
+                statuses[reader.GetString(0)] = reader.GetBoolean(1);
             }
 
-            return disabled;
+            return statuses;
         }
 
         private static async Task<(long TotalCount, long ErrorCount)?> TryQueryTransmissionQueueAsync(

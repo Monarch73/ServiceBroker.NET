@@ -1,6 +1,6 @@
 # ServiceBroker.Net.Client
 
-Zero-SQL **gRPC HTTP/2 Client SDK** for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET)—a `.NET 11` MassTransit-inspired durable messaging broker powered natively by **Microsoft SQL Server Service Broker**.
+Zero-SQL **gRPC HTTP/2 Client SDK** for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET)—a `.NET 10` MassTransit-inspired durable messaging broker powered natively by **Microsoft SQL Server Service Broker**.
 
 Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Server credentials**, **zero `Microsoft.Data.SqlClient` dependencies**, and communicate exclusively over HTTP/2 gRPC with a running [`ServiceBroker.Net.Service`](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) container.
 
@@ -23,7 +23,7 @@ dotnet add package ServiceBroker.Net.Client
 
 ### Prerequisites
 
-- **`.NET 11`** (`net11.0`)
+- **`.NET 10`** (`net10.0`)
 - A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2019 / 2022 / 2025 or Azure SQL Managed Instance.
 
 ## Quickstart

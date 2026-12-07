@@ -211,6 +211,12 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
 
             // Wait for automatic reconnect to succeed (stream #2 opened)
             await fakeTransport.SecondStreamOpened.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            DateTimeOffset connectDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (hostedService.GetEndpointState("orders") != EndpointStreamState.Connected && DateTimeOffset.UtcNow < connectDeadline)
+            {
+                await Task.Delay(10, TestContext.CancellationToken);
+            }
+
             Assert.AreEqual(EndpointStreamState.Connected, hostedService.GetEndpointState("orders"));
             Assert.IsGreaterThanOrEqualTo(3, fakeTransport.RegisterCalls, "Expected initial register + 1 failed retry + 1 successful replay.");
 

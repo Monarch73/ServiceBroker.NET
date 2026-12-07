@@ -113,6 +113,10 @@ public static class TopologyScriptGenerator
 
             string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(queue.SchemaName, queue.QueueName);
             sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT RECEIVE ON {qualifiedQueue} TO {escapedRole};");
+            if (isDlqQueue)
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT ON {qualifiedQueue} TO {escapedRole};");
+            }
         }
 
         foreach (ServiceBrokerServiceDefinition service in model.Services)

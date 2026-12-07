@@ -56,13 +56,48 @@ public sealed class Phase10ObservabilityIntegrationTests
                 listener.EnableMeasurementEvents(instrument);
             }
         };
-        meterListener.SetMeasurementEventCallback<long>((instrument, measurement, _, _) =>
-            metricCounts.AddOrUpdate(instrument.Name, measurement, (_, prev) => prev + measurement));
-        meterListener.SetMeasurementEventCallback<double>((instrument, _, _, _) =>
-            metricCounts.AddOrUpdate(instrument.Name, 1, static (_, prev) => prev + 1));
-        meterListener.SetMeasurementEventCallback<int>((instrument, _, _, _) =>
-            metricCounts.AddOrUpdate(instrument.Name, 1, static (_, prev) => prev + 1));
+        meterListener.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+        {
+            if (IsObservedTestMeasurement(tags))
+            {
+                metricCounts.AddOrUpdate(instrument.Name, measurement, (_, prev) => prev + measurement);
+            }
+        });
+        meterListener.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
+        {
+            if (IsObservedTestMeasurement(tags))
+            {
+                metricCounts.AddOrUpdate(instrument.Name, 1, static (_, prev) => prev + 1);
+            }
+        });
+        meterListener.SetMeasurementEventCallback<int>((instrument, _, tags, _) =>
+        {
+            if (IsObservedTestMeasurement(tags))
+            {
+                metricCounts.AddOrUpdate(instrument.Name, 1, static (_, prev) => prev + 1);
+            }
+        });
         meterListener.Start();
+
+        static bool IsObservedTestMeasurement(ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            foreach (KeyValuePair<string, object?> tag in tags)
+            {
+                if (string.Equals(tag.Key, ServiceBrokerDiagnostics.Tags.MessagingDestinationName, StringComparison.Ordinal)
+                    && tag.Value is "obs-orders" or "obs-audit" or "obs-events")
+                {
+                    return true;
+                }
+
+                if (string.Equals(tag.Key, ServiceBrokerDiagnostics.Tags.ServiceBrokerMessageType, StringComparison.Ordinal)
+                    && tag.Value is "urn:message:it10:obs-order-completed:v1")
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
         var serverLogs = new LogCaptureProvider();

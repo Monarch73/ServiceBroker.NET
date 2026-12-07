@@ -35,6 +35,7 @@ public sealed partial class DeadLetterRouter : IDisposable
     private readonly IServiceBrokerTransport _transport;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeadLetterRouter>? _logger;
+    private readonly DialogPoolManager? _dialogPool;
 
     private readonly ConcurrentDictionary<string, Guid> _dlqHandles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _dlqLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -47,7 +48,8 @@ public sealed partial class DeadLetterRouter : IDisposable
         ISqlConnectionFactory connectionFactory,
         IServiceBrokerTransport transport,
         ILogger<DeadLetterRouter>? logger = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        DialogPoolManager? dialogPool = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(transport);
@@ -56,6 +58,7 @@ public sealed partial class DeadLetterRouter : IDisposable
         _transport = transport;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _dialogPool = dialogPool;
     }
 
     /// <summary>Gets the cumulative count of messages routed to native Dead-Letter Queues.</summary>
@@ -148,6 +151,50 @@ public sealed partial class DeadLetterRouter : IDisposable
         ReadOnlyMemory<byte> dlqBytes,
         CancellationToken cancellationToken)
     {
+        if (_dialogPool is not null)
+        {
+            DialogPoolManager.CachedDialogSlot slot = await _dialogPool
+                .AcquireSlotAsync(model, endpoint.DeadLetterServiceUri, slotIndex: 0, contractUri: model.DlqContractUri, cancellationToken)
+                .ConfigureAwait(false);
+
+            try
+            {
+                await _transport.SendAsync(
+                    connection,
+                    transaction,
+                    slot.ConversationHandle,
+                    model.DlqMessageTypeUri,
+                    dlqBytes,
+                    cancellationToken).ConfigureAwait(false);
+
+                slot.IncrementMessageCount();
+            }
+            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            {
+                DialogPoolManager.CachedDialogSlot replacement = await _dialogPool
+                    .RecoverBrokenSlotAsync(
+                        model,
+                        endpoint.DeadLetterServiceUri,
+                        slotIndex: 0,
+                        failedHandle: slot.ConversationHandle,
+                        contractUri: model.DlqContractUri,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                await _transport.SendAsync(
+                    connection,
+                    transaction,
+                    replacement.ConversationHandle,
+                    model.DlqMessageTypeUri,
+                    dlqBytes,
+                    cancellationToken).ConfigureAwait(false);
+
+                replacement.IncrementMessageCount();
+            }
+
+            return;
+        }
+
         Guid dlqHandle = await GetOrCreateDlqDialogAsync(model, endpoint.DeadLetterServiceUri, cancellationToken)
             .ConfigureAwait(false);
 

@@ -20,7 +20,8 @@ internal sealed class ClientRequestClient<TRequest>(
     IMessageSerializer serializer,
     TimeProvider timeProvider,
     ConsumeContextAccessor? ambientConsumeAccessor = null,
-    MessageUpcasterPipeline? upcasterPipeline = null) : IRequestClient<TRequest>
+    MessageUpcasterPipeline? upcasterPipeline = null,
+    IServiceProvider? activeScopeProvider = null) : IRequestClient<TRequest>
     where TRequest : class
 {
     private const string RequestFaultMessageTypeUrn = "urn:message:servicebroker.net:request-fault:v1";
@@ -142,9 +143,9 @@ internal sealed class ClientRequestClient<TRequest>(
 
         BrokerRequestTransportResponse? rawResponse = null;
 
-        await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+        await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, scopeFactory);
         await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-            scope.ServiceProvider,
+            filterScope.ServiceProvider,
             config.GlobalSendFilterTypes,
             sendContext,
             async (ctx, ct) =>
@@ -244,6 +245,7 @@ internal sealed class ClientRequestClient<TRequest>(
 /// correlation when resolved inside a consumer scope (<c>FR-016</c>, <c>FR-029</c>, <c>SPEC-06</c> §3.3).
 /// </summary>
 internal sealed class ScopedRequestClient<TRequest>(
+    IServiceProvider scopedProvider,
     IServiceScopeFactory scopeFactory,
     IBrokerGrpcTransport transport,
     ClientConfigurationSnapshot config,
@@ -255,6 +257,7 @@ internal sealed class ScopedRequestClient<TRequest>(
     where TRequest : class
 {
     private readonly ClientRequestClient<TRequest> _inner = CreateInner(
+        scopedProvider,
         scopeFactory,
         transport,
         config,
@@ -265,6 +268,7 @@ internal sealed class ScopedRequestClient<TRequest>(
         upcasterPipeline);
 
     private static ClientRequestClient<TRequest> CreateInner(
+        IServiceProvider scopedProvider,
         IServiceScopeFactory scopeFactory,
         IBrokerGrpcTransport transport,
         ClientConfigurationSnapshot config,
@@ -285,7 +289,8 @@ internal sealed class ScopedRequestClient<TRequest>(
             serializer,
             timeProvider ?? TimeProvider.System,
             accessor,
-            upcasterPipeline);
+            upcasterPipeline,
+            activeScopeProvider: scopedProvider);
     }
 
     public Task<Response<TResponse>> GetResponseAsync<TResponse>(TRequest request, CancellationToken cancellationToken = default, TimeSpan? timeout = null) where TResponse : class =>

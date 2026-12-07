@@ -19,12 +19,14 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
     private readonly ReplyEndpointManager _replyManager;
     private readonly IMessageSerializer _serializer;
+    private readonly TimeProvider _timeProvider;
 
     public BrokerGrpcService(
         BrokerEngine engine,
         EndpointReceiveCoordinator receiveCoordinator,
         ReplyEndpointManager replyManager,
-        IMessageSerializer serializer)
+        IMessageSerializer serializer,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
@@ -35,6 +37,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         _receiveCoordinator = receiveCoordinator;
         _replyManager = replyManager;
         _serializer = serializer;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public override async Task<RegisterEndpointResponse> RegisterEndpoint(
@@ -231,9 +234,10 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             ? TimeSpan.FromMilliseconds(request.TimeoutMs)
             : TimeSpan.FromSeconds(30);
 
+        MessageEnvelope? requestEnvelope = null;
         try
         {
-            MessageEnvelope requestEnvelope = _serializer.DeserializeEnvelope(request.EnvelopeJsonUtf8.Memory);
+            requestEnvelope = _serializer.DeserializeEnvelope(request.EnvelopeJsonUtf8.Memory);
             ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
             string destination = string.IsNullOrWhiteSpace(request.DestinationEndpoint)
                 ? requestEnvelope.MessageType
@@ -258,29 +262,98 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 EnvelopeJsonUtf8 = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(result.EnvelopeJsonUtf8),
             };
         }
+        catch (RequestFaultException faultEx)
+        {
+            BrokerRequestResult faultResult = CreateRequestFaultResult(requestEnvelope, faultEx);
+            return new BrokerResponseMessage
+            {
+                IsFault = faultResult.IsFault,
+                EnvelopeJsonUtf8 = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(faultResult.EnvelopeJsonUtf8),
+            };
+        }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
     }
 
-    public override Task ConsumeStream(
+    public override async Task ConsumeStream(
         IAsyncStreamReader<ConsumeClientFrame> requestStream,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
-        ServerCallContext context) =>
-        _receiveCoordinator.RunStreamSessionAsync(requestStream, responseStream, context.CancellationToken);
+        ServerCallContext context)
+    {
+        try
+        {
+            await _receiveCoordinator
+                .RunStreamSessionAsync(requestStream, responseStream, context.CancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
 
     internal static RpcException? MapToRpcException(Exception exception) => exception switch
     {
         RequestTimeoutException => new RpcException(new Status(StatusCode.DeadlineExceeded, exception.Message)),
         ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException =>
             new RpcException(new Status(StatusCode.InvalidArgument, exception.Message)),
-        TopologyValidationException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
+        TopologyValidationException or IncompatibleSchemaVersionException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
             new RpcException(new Status(StatusCode.FailedPrecondition, exception.Message)),
         SqlException sqlEx when SqlTransientErrorDetector.IsTransient(sqlEx) =>
             new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(sqlEx.Message))),
         _ => null,
     };
+
+    internal BrokerRequestResult CreateRequestFaultResult(MessageEnvelope? requestEnvelope, RequestFaultException faultEx) =>
+        new(IsFault: true, BuildRequestFaultEnvelopeBytes(requestEnvelope, faultEx));
+
+    private ReadOnlyMemory<byte> BuildRequestFaultEnvelopeBytes(MessageEnvelope? requestEnvelope, RequestFaultException faultEx)
+    {
+        const int maxFaultMessageLength = 2_048;
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(faultEx.RemoteMessage);
+        if (scrubbedMessage.Length > maxFaultMessageLength)
+        {
+            scrubbedMessage = scrubbedMessage[..maxFaultMessageLength];
+        }
+
+        var faultPayload = new RequestFaultPayload(
+            faultEx.RequestMessageId,
+            now,
+            faultEx.RemoteExceptionType,
+            scrubbedMessage,
+            faultEx.ErrorCode);
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [ServiceBrokerHeaders.MessageKind] = "fault",
+            [ServiceBrokerHeaders.FaultExceptionType] = faultEx.RemoteExceptionType,
+            [ServiceBrokerHeaders.FaultMessage] = scrubbedMessage,
+        };
+
+        var faultEnvelope = new MessageEnvelope
+        {
+            EnvelopeVersion = "1.0",
+            MessageId = Guid.CreateVersion7(),
+            MessageType = ReplyEndpointManager.RequestFaultMessageTypeUrn,
+            MessageTypes = [ReplyEndpointManager.RequestFaultMessageTypeUrn],
+            SchemaVersion = 1,
+            CorrelationId = requestEnvelope?.CorrelationId ?? faultEx.RequestMessageId,
+            CausationId = faultEx.RequestMessageId,
+            ConversationId = requestEnvelope?.ConversationId,
+            SentAt = now,
+            SourceService = _replyManager.ReplyServiceUri ?? _engine.CurrentModel.BusInitiatorServiceUri,
+            DestinationService = requestEnvelope?.ResponseService,
+            ContentType = _serializer.ContentType,
+            Headers = headers,
+            Payload = _serializer.SerializePayload(faultPayload, typeof(RequestFaultPayload)),
+        };
+
+        return _serializer.SerializeEnvelope(faultEnvelope);
+    }
 
     private static bool TryMapToRpcException(Exception exception, [NotNullWhen(true)] out RpcException? rpcException)
     {

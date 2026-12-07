@@ -23,7 +23,8 @@ public static partial class SensitiveDataRedactor
             return string.Empty;
         }
 
-        string scrubbed = SqlPasswordRegex().Replace(input, $"$1$2={RedactedPlaceholder}");
+        string scrubbed = LeadingSqlPasswordRegex().Replace(input, $"$1={RedactedPlaceholder}");
+        scrubbed = SemicolonSqlPasswordRegex().Replace(scrubbed, $";$1={RedactedPlaceholder}");
         scrubbed = KeyValueSecretRegex().Replace(scrubbed, $"$1={RedactedPlaceholder}");
         scrubbed = JsonSecretRegex().Replace(scrubbed, $"\"$1\":\"{RedactedPlaceholder}\"");
         scrubbed = AuthSchemeTokenRegex().Replace(scrubbed, $"$1 {RedactedPlaceholder}");
@@ -58,8 +59,11 @@ public static partial class SensitiveDataRedactor
         return builder.Uri.GetLeftPart(UriPartial.Path);
     }
 
-    [GeneratedRegex(@"(?i)(^|;)(\s*(?:Password|Pwd))\s*=\s*(?!\s*['""])[^;\r\n]+(?=;)", RegexOptions.CultureInvariant)]
-    private static partial Regex SqlPasswordRegex();
+    [GeneratedRegex(@"(?i)^(\s*(?:Password|Pwd))\s*=\s*(?!\s*['""])[^;\r\n]+(?=;)", RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingSqlPasswordRegex();
+
+    [GeneratedRegex(@"(?i);(\s*(?:Password|Pwd))\s*=\s*(?!\s*['""])[^;\r\n]+(?=;|\r|\n|$)", RegexOptions.CultureInvariant)]
+    private static partial Regex SemicolonSqlPasswordRegex();
 
     [GeneratedRegex(@"(?i)\b(Password|Pwd|Secret|ClientSecret|AccessToken|SharedAccessKey|ApiKey)\s*=\s*(?:""[^""]*""|'[^']*'|[^;,\s""']+)", RegexOptions.CultureInvariant)]
     private static partial Regex KeyValueSecretRegex();

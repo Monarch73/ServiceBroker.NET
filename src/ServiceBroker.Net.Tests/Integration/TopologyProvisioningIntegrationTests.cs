@@ -183,6 +183,7 @@ public sealed partial class TopologyProvisioningIntegrationTests
         string loginName = $"sb_lp_{Guid.NewGuid():N}"[..24];
         const string loginPassword = "Lp!User#2026_Test";
         string escapedLogin = SqlIdentifierValidator.EscapeBracketIdentifier(loginName);
+        string? lpConnectionString = null;
 
         try
         {
@@ -205,7 +206,8 @@ public sealed partial class TopologyProvisioningIntegrationTests
                 UserID = loginName,
                 Password = loginPassword,
             };
-            var leastPrivilegeFactory = new SqlConnectionFactory(lpBuilder.ConnectionString);
+            lpConnectionString = lpBuilder.ConnectionString;
+            var leastPrivilegeFactory = new SqlConnectionFactory(lpConnectionString);
 
             // Confirm restricted user genuinely has zero DDL permissions
             await using (SqlConnection lpConn = await leastPrivilegeFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
@@ -262,7 +264,17 @@ public sealed partial class TopologyProvisioningIntegrationTests
         }
         finally
         {
-            SqlConnection.ClearAllPools();
+            using (var testPool = new SqlConnection(testDb.ConnectionString))
+            {
+                SqlConnection.ClearPool(testPool);
+            }
+
+            if (lpConnectionString is not null)
+            {
+                using var lpPool = new SqlConnection(lpConnectionString);
+                SqlConnection.ClearPool(lpPool);
+            }
+
             await ExecuteMasterDatabaseCommandAsync(
                 testDb,
                 $"IF SUSER_ID(N'{loginName}') IS NOT NULL DROP LOGIN {escapedLogin};");
@@ -313,7 +325,11 @@ public sealed partial class TopologyProvisioningIntegrationTests
 
     private static async Task ExecuteMasterDatabaseCommandAsync(IsolatedTestDatabase testDb, string sql)
     {
-        SqlConnection.ClearAllPools();
+        using (var testPool = new SqlConnection(testDb.ConnectionString))
+        {
+            SqlConnection.ClearPool(testPool);
+        }
+
         var masterBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString)
         {
             InitialCatalog = "master",

@@ -44,6 +44,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private long _queueDisabledDetectionCount;
     private long _activeStreamCount;
     private long _activeSqlWorkerCount;
+    private long _totalSqlReceiveRoundTrips;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
@@ -93,6 +94,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
     /// <summary>Gets the cumulative count of delivery leases that expired without settlement, triggering SQL rollback (<c>FR-046</c>).</summary>
     public long LeaseExpirationCount => Volatile.Read(ref _leaseExpirationCount);
+
+    internal long TotalSqlReceiveRoundTrips => Volatile.Read(ref _totalSqlReceiveRoundTrips);
 
     /// <summary>Gets the cumulative count of poison messages quarantined directly to native DLQ (<c>FR-039</c>).</summary>
     public long QuarantinedPoisonCount => Volatile.Read(ref _quarantinedPoisonCount);
@@ -284,9 +287,13 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             .ToArray();
 
         Task allWorkers = Task.WhenAll(workerTasks);
+        var stopAcceptingTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration stopAcceptingReg = stopAcceptingCts.Token.Register(
+            static s => ((TaskCompletionSource)s!).TrySetResult(),
+            stopAcceptingTcs);
         try
         {
-            Task completed = await Task.WhenAny(allWorkers, readerTask).ConfigureAwait(false);
+            Task completed = await Task.WhenAny(allWorkers, readerTask, stopAcceptingTcs.Task).ConfigureAwait(false);
 
             if (completed == readerTask && !allWorkers.IsCompleted)
             {
@@ -418,6 +425,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     IReadOnlyList<ReceivedBrokerMessage> batch;
                     try
                     {
+                        Interlocked.Increment(ref _totalSqlReceiveRoundTrips);
                         batch = await _engine.Transport.ReceiveBatchAsync(
                             connection,
                             transaction,
@@ -459,16 +467,30 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         ? configuredThreshold
                         : 3;
                     var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
+                    var endedHandles = new HashSet<Guid>();
                     int appMessageIndex = 0;
 
                     foreach (ReceivedBrokerMessage message in batch)
                     {
+                        if ((string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal)
+                                || string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.Error, StringComparison.Ordinal))
+                            && endedHandles.Contains(message.ConversationHandle))
+                        {
+                            continue;
+                        }
+
                         if (await _systemHandler.TryHandleAsync(
                                 connection,
                                 transaction,
                                 message,
                                 cancellationToken: abortToken).ConfigureAwait(false))
                         {
+                            if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal)
+                                || string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.Error, StringComparison.Ordinal))
+                            {
+                                endedHandles.Add(message.ConversationHandle);
+                            }
+
                             continue;
                         }
 
@@ -650,6 +672,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     {
                                         // Already closed.
                                     }
+
+                                    endedHandles.Add(message.ConversationHandle);
                                 }
 
                                 committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
@@ -702,6 +726,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     {
                                         // Already closed.
                                     }
+
+                                    endedHandles.Add(message.ConversationHandle);
 
                                     committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                                 }

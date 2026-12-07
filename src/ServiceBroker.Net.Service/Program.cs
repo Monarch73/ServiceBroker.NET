@@ -12,10 +12,15 @@ int? configuredHttpPort = builder.Configuration.GetValue<int?>("ServiceBroker:Ht
 int? configuredGrpcPort = builder.Configuration.GetValue<int?>("ServiceBroker:GrpcPort");
 string? explicitUrls = builder.Configuration["ASPNETCORE_URLS"] ?? builder.Configuration["URLS"];
 
+int? isolatedHttpPort = null;
+int? isolatedGrpcPort = null;
+
 if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue)
 {
     int httpPort = configuredHttpPort ?? 5000;
     int grpcPort = configuredGrpcPort ?? 5001;
+    isolatedHttpPort = httpPort;
+    isolatedGrpcPort = grpcPort;
     builder.WebHost.ConfigureKestrel(kestrel =>
     {
         kestrel.Listen(IPAddress.Any, httpPort, static listen => listen.Protocols = HttpProtocols.Http1AndHttp2);
@@ -27,6 +32,8 @@ if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue)
 }
 else if (string.IsNullOrWhiteSpace(explicitUrls))
 {
+    isolatedHttpPort = 5000;
+    isolatedGrpcPort = 5001;
     builder.WebHost.ConfigureKestrel(static kestrel =>
     {
         kestrel.Listen(IPAddress.Any, 5000, static listen => listen.Protocols = HttpProtocols.Http1AndHttp2);
@@ -68,6 +75,11 @@ else
 }
 
 WebApplication app = builder.Build();
+
+if (isolatedHttpPort.HasValue && isolatedGrpcPort.HasValue && isolatedHttpPort.Value != isolatedGrpcPort.Value)
+{
+    app.UseServiceBrokerPortIsolation(isolatedHttpPort.Value, isolatedGrpcPort.Value);
+}
 
 ManagementOptions managementOptions = app.Services.GetService<IOptions<ManagementOptions>>()?.Value ?? new ManagementOptions();
 if (managementOptions.EnableOpenApi || app.Environment.IsDevelopment())

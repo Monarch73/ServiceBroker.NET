@@ -37,7 +37,54 @@ internal sealed class ClientBus : IBus
         _upcasterPipeline = upcasterPipeline;
     }
 
-    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default)
+    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default) =>
+        CreateSendEndpoint(endpointName, activeScopeProvider: null);
+
+    internal ValueTask<ISendEndpoint> GetSendEndpointForScopeAsync(
+        string endpointName,
+        IServiceProvider activeScopeProvider,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(activeScopeProvider);
+        return CreateSendEndpoint(endpointName, activeScopeProvider);
+    }
+
+    public Task PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default) where TMessage : class =>
+        PublishInternalAsync(message, configure: null, activeScopeProvider: null, cancellationToken);
+
+    public Task PublishAsync<TMessage>(TMessage message, Action<PublishContext<TMessage>> configure, CancellationToken cancellationToken = default) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        return PublishInternalAsync(message, configure, activeScopeProvider: null, cancellationToken);
+    }
+
+    internal Task PublishForScopeAsync<TMessage>(
+        TMessage message,
+        IServiceProvider activeScopeProvider,
+        Action<PublishContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(activeScopeProvider);
+        return PublishInternalAsync(message, configure, activeScopeProvider, cancellationToken);
+    }
+
+    public Task PublishBatchAsync<TMessage>(
+        IEnumerable<TMessage> messages,
+        Action<PublishContext<TMessage>>? configureEach = null,
+        CancellationToken cancellationToken = default) where TMessage : class =>
+        PublishBatchInternalAsync(messages, configureEach, activeScopeProvider: null, cancellationToken);
+
+    internal Task PublishBatchForScopeAsync<TMessage>(
+        IEnumerable<TMessage> messages,
+        IServiceProvider activeScopeProvider,
+        Action<PublishContext<TMessage>>? configureEach = null,
+        CancellationToken cancellationToken = default) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(activeScopeProvider);
+        return PublishBatchInternalAsync(messages, configureEach, activeScopeProvider, cancellationToken);
+    }
+
+    private ValueTask<ISendEndpoint> CreateSendEndpoint(string endpointName, IServiceProvider? activeScopeProvider)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         return ValueTask.FromResult<ISendEndpoint>(new GrpcSendEndpoint(
@@ -47,22 +94,15 @@ internal sealed class ClientBus : IBus
             _config,
             _registry,
             _serializer,
-            _timeProvider));
+            _timeProvider,
+            activeScopeProvider));
     }
 
-    public Task PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default) where TMessage : class =>
-        PublishInternalAsync(message, configure: null, cancellationToken);
-
-    public Task PublishAsync<TMessage>(TMessage message, Action<PublishContext<TMessage>> configure, CancellationToken cancellationToken = default) where TMessage : class
-    {
-        ArgumentNullException.ThrowIfNull(configure);
-        return PublishInternalAsync(message, configure, cancellationToken);
-    }
-
-    public async Task PublishBatchAsync<TMessage>(
+    private async Task PublishBatchInternalAsync<TMessage>(
         IEnumerable<TMessage> messages,
-        Action<PublishContext<TMessage>>? configureEach = null,
-        CancellationToken cancellationToken = default) where TMessage : class
+        Action<PublishContext<TMessage>>? configureEach,
+        IServiceProvider? activeScopeProvider,
+        CancellationToken cancellationToken) where TMessage : class
     {
         ArgumentNullException.ThrowIfNull(messages);
 
@@ -79,7 +119,7 @@ internal sealed class ClientBus : IBus
 
         try
         {
-            await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+            await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, _scopeFactory);
             foreach (TMessage message in messages)
             {
                 ArgumentNullException.ThrowIfNull(message);
@@ -87,7 +127,7 @@ internal sealed class ClientBus : IBus
                 configureEach?.Invoke(publishContext);
 
                 await FilterPipelineExecutor.ExecutePublishFiltersAsync(
-                    scope.ServiceProvider,
+                    filterScope.ServiceProvider,
                     _config.GlobalPublishFilterTypes,
                     publishContext,
                     (ctx, _) =>
@@ -154,15 +194,16 @@ internal sealed class ClientBus : IBus
     private async Task PublishInternalAsync<TMessage>(
         TMessage message,
         Action<PublishContext<TMessage>>? configure,
+        IServiceProvider? activeScopeProvider,
         CancellationToken cancellationToken) where TMessage : class
     {
         ArgumentNullException.ThrowIfNull(message);
         var publishContext = new PublishContext<TMessage>(message);
         configure?.Invoke(publishContext);
 
-        await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+        await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, _scopeFactory);
         await FilterPipelineExecutor.ExecutePublishFiltersAsync(
-            scope.ServiceProvider,
+            filterScope.ServiceProvider,
             _config.GlobalPublishFilterTypes,
             publishContext,
             async (ctx, ct) =>
@@ -210,7 +251,8 @@ internal sealed class ClientBus : IBus
         ClientConfigurationSnapshot config,
         MessageTypeRegistry registry,
         IMessageSerializer serializer,
-        TimeProvider timeProvider) : ISendEndpoint
+        TimeProvider timeProvider,
+        IServiceProvider? activeScopeProvider = null) : ISendEndpoint
     {
         public string EndpointName => endpointName;
 
@@ -242,7 +284,7 @@ internal sealed class ClientBus : IBus
 
             try
             {
-                await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+                await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, scopeFactory);
                 foreach (TMessage message in messages)
                 {
                     ArgumentNullException.ThrowIfNull(message);
@@ -250,7 +292,7 @@ internal sealed class ClientBus : IBus
                     configureEach?.Invoke(sendContext);
 
                     await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-                        scope.ServiceProvider,
+                        filterScope.ServiceProvider,
                         config.GlobalSendFilterTypes,
                         sendContext,
                         (ctx, _) =>
@@ -303,9 +345,9 @@ internal sealed class ClientBus : IBus
             var sendContext = new SendContext<TMessage>(message);
             configure?.Invoke(sendContext);
 
-            await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+            await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, scopeFactory);
             await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-                scope.ServiceProvider,
+                filterScope.ServiceProvider,
                 config.GlobalSendFilterTypes,
                 sendContext,
                 async (ctx, ct) =>
@@ -349,35 +391,95 @@ internal sealed class ClientBus : IBus
 }
 
 /// <summary>
-/// Scoped <see cref="ISendEndpointProvider"/> delegating to the active <see cref="ConsumeContext"/> when inside a consumer scope,
-/// or to <see cref="IBus"/> outside a consumer scope (<c>SPEC-06</c> Section 3.3).
+/// Resolves filter services from an active DI scope when present, creating a short-lived
+/// <see cref="AsyncServiceScope"/> only for root <see cref="IBus"/> calls outside any scope.
 /// </summary>
-internal sealed class ScopedSendEndpointProvider(ConsumeContextAccessor accessor, IBus bus) : ISendEndpointProvider
+internal readonly struct FilterExecutionScope(IServiceProvider serviceProvider, AsyncServiceScope? ownedScope)
+    : IAsyncDisposable
 {
-    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default) =>
-        accessor.Current is not null
-            ? accessor.Current.GetSendEndpointAsync(endpointName, cancellationToken)
+    public IServiceProvider ServiceProvider => serviceProvider;
+
+    public static FilterExecutionScope Enter(IServiceProvider? activeScopeProvider, IServiceScopeFactory scopeFactory)
+    {
+        if (activeScopeProvider is not null)
+        {
+            return new FilterExecutionScope(activeScopeProvider, ownedScope: null);
+        }
+
+        AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+        return new FilterExecutionScope(scope.ServiceProvider, scope);
+    }
+
+    public ValueTask DisposeAsync() =>
+        ownedScope is { } scope ? scope.DisposeAsync() : ValueTask.CompletedTask;
+}
+
+/// <summary>
+/// Scoped <see cref="ISendEndpointProvider"/> delegating to the active <see cref="ConsumeContext"/> when inside a consumer scope,
+/// or preserving <paramref name="scopedProvider"/> when invoked outside a consumer scope (<c>SPEC-06</c> Section 3.3).
+/// </summary>
+internal sealed class ScopedSendEndpointProvider(
+    IServiceProvider scopedProvider,
+    ConsumeContextAccessor accessor,
+    IBus bus) : ISendEndpointProvider
+{
+    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default)
+    {
+        if (accessor.Current is not null)
+        {
+            return accessor.Current.GetSendEndpointAsync(endpointName, cancellationToken);
+        }
+
+        return bus is ClientBus clientBus
+            ? clientBus.GetSendEndpointForScopeAsync(endpointName, scopedProvider, cancellationToken)
             : bus.GetSendEndpointAsync(endpointName, cancellationToken);
+    }
 }
 
 /// <summary>
 /// Scoped <see cref="IPublishEndpoint"/> delegating to the active <see cref="ConsumeContext"/> when inside a consumer scope,
-/// or to <see cref="IBus"/> outside a consumer scope (<c>SPEC-06</c> Section 3.3).
+/// or preserving <paramref name="scopedProvider"/> when invoked outside a consumer scope (<c>SPEC-06</c> Section 3.3).
 /// </summary>
-internal sealed class ScopedPublishEndpoint(ConsumeContextAccessor accessor, IBus bus) : IPublishEndpoint
+internal sealed class ScopedPublishEndpoint(
+    IServiceProvider scopedProvider,
+    ConsumeContextAccessor accessor,
+    IBus bus) : IPublishEndpoint
 {
-    public Task PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default) where TMessage : class =>
-        accessor.Current is not null
-            ? accessor.Current.PublishAsync(message, cancellationToken)
+    public Task PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default) where TMessage : class
+    {
+        if (accessor.Current is not null)
+        {
+            return accessor.Current.PublishAsync(message, cancellationToken);
+        }
+
+        return bus is ClientBus clientBus
+            ? clientBus.PublishForScopeAsync(message, scopedProvider, configure: null, cancellationToken)
             : bus.PublishAsync(message, cancellationToken);
+    }
 
-    public Task PublishAsync<TMessage>(TMessage message, Action<PublishContext<TMessage>> configure, CancellationToken cancellationToken = default) where TMessage : class =>
-        accessor.Current is not null
-            ? accessor.Current.PublishAsync(message, configure, cancellationToken)
+    public Task PublishAsync<TMessage>(TMessage message, Action<PublishContext<TMessage>> configure, CancellationToken cancellationToken = default) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+
+        if (accessor.Current is not null)
+        {
+            return accessor.Current.PublishAsync(message, configure, cancellationToken);
+        }
+
+        return bus is ClientBus clientBus
+            ? clientBus.PublishForScopeAsync(message, scopedProvider, configure, cancellationToken)
             : bus.PublishAsync(message, configure, cancellationToken);
+    }
 
-    public Task PublishBatchAsync<TMessage>(IEnumerable<TMessage> messages, Action<PublishContext<TMessage>>? configureEach = null, CancellationToken cancellationToken = default) where TMessage : class =>
-        accessor.Current is not null
-            ? accessor.Current.PublishBatchAsync(messages, configureEach, cancellationToken)
+    public Task PublishBatchAsync<TMessage>(IEnumerable<TMessage> messages, Action<PublishContext<TMessage>>? configureEach = null, CancellationToken cancellationToken = default) where TMessage : class
+    {
+        if (accessor.Current is not null)
+        {
+            return accessor.Current.PublishBatchAsync(messages, configureEach, cancellationToken);
+        }
+
+        return bus is ClientBus clientBus
+            ? clientBus.PublishBatchForScopeAsync(messages, scopedProvider, configureEach, cancellationToken)
             : bus.PublishBatchAsync(messages, configureEach, cancellationToken);
+    }
 }

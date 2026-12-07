@@ -1,6 +1,7 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Transport;
 
@@ -51,9 +52,16 @@ public sealed partial class ServiceBrokerSystemMessageHandler
 
         if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal))
         {
-            await _transport
-                .EndConversationAsync(connection, transaction, message.ConversationHandle, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                await _transport
+                    .EndConversationAsync(connection, transaction, message.ConversationHandle, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            {
+                // Already closed concurrently or earlier in the same batch.
+            }
 
             if (onEndDialog is not null)
             {
@@ -86,9 +94,16 @@ public sealed partial class ServiceBrokerSystemMessageHandler
                 await onDialogError(message.ConversationHandle, errorInfo, cancellationToken).ConfigureAwait(false);
             }
 
-            await _transport
-                .EndConversationAsync(connection, transaction, message.ConversationHandle, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                await _transport
+                    .EndConversationAsync(connection, transaction, message.ConversationHandle, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            {
+                // Already closed concurrently or earlier in the same batch.
+            }
 
             return true;
         }

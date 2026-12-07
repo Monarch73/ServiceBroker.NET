@@ -75,6 +75,7 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
             }
         }
 
+        string? restrictedConnectionString = null;
         try
         {
             await ExecuteBatchedScriptAsync(testDb.ConnectionString, provisionScript, TestContext.CancellationToken);
@@ -85,6 +86,7 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
                 UserID = loginName,
                 Password = loginPassword,
             };
+            restrictedConnectionString = restrictedBuilder.ConnectionString;
 
             // Verify restricted login genuinely lacks DDL privileges
             await using (var checkDdlConn = new SqlConnection(restrictedBuilder.ConnectionString))
@@ -192,7 +194,17 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
         {
             // Clean up server-level test login
             var masterBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString) { InitialCatalog = "master" };
-            SqlConnection.ClearAllPools();
+            using (var testPool = new SqlConnection(testDb.ConnectionString))
+            {
+                SqlConnection.ClearPool(testPool);
+            }
+
+            if (restrictedConnectionString is not null)
+            {
+                using var restrictedPool = new SqlConnection(restrictedConnectionString);
+                SqlConnection.ClearPool(restrictedPool);
+            }
+
             await using var masterConn = new SqlConnection(masterBuilder.ConnectionString);
             await masterConn.OpenAsync(CancellationToken.None);
             await using var dropLogin = new SqlCommand(
@@ -332,22 +344,22 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
         // IT-COMP-02: NFR-016 (SQL Server 2019 Linux container compatibility matrix alongside 2022)
         string? external2019 = Environment.GetEnvironmentVariable("SERVICEBROKER_TEST_SQL2019_CONNECTION");
         MsSqlContainer? sql2019Container = null;
-        string masterConnStr;
-
-        if (!string.IsNullOrWhiteSpace(external2019))
-        {
-            masterConnStr = new SqlConnectionStringBuilder(external2019) { InitialCatalog = "master" }.ConnectionString;
-        }
-        else
-        {
-            sql2019Container = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2019-latest").Build();
-            await sql2019Container.StartAsync(TestContext.CancellationToken);
-            masterConnStr = new SqlConnectionStringBuilder(sql2019Container.GetConnectionString()) { InitialCatalog = "master" }.ConnectionString;
-        }
-
+        string? masterConnStr = null;
+        string? dbConnStr = null;
         string dbName = $"sb_test_sql2019_{Guid.NewGuid():N}"[..28];
         try
         {
+            if (!string.IsNullOrWhiteSpace(external2019))
+            {
+                masterConnStr = new SqlConnectionStringBuilder(external2019) { InitialCatalog = "master" }.ConnectionString;
+            }
+            else
+            {
+                sql2019Container = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2019-latest").Build();
+                await sql2019Container.StartAsync(TestContext.CancellationToken);
+                masterConnStr = new SqlConnectionStringBuilder(sql2019Container.GetConnectionString()) { InitialCatalog = "master" }.ConnectionString;
+            }
+
             await using (var master = new SqlConnection(masterConnStr))
             {
                 await master.OpenAsync(TestContext.CancellationToken);
@@ -361,7 +373,7 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
                 Assert.AreEqual(15, majorVersion, "Expected SQL Server 2019 (ProductMajorVersion == 15) for IT-COMP-02.");
             }
 
-            string dbConnStr = new SqlConnectionStringBuilder(masterConnStr) { InitialCatalog = dbName }.ConnectionString;
+            dbConnStr = new SqlConnectionStringBuilder(masterConnStr) { InitialCatalog = dbName }.ConnectionString;
             await using DualPortHost server = await DualPortHost.StartAsync(dbConnStr, opt => opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1), TestContext.CancellationToken);
 
             var state = new LeastPrivState();
@@ -408,9 +420,31 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
         }
         finally
         {
+            if (dbConnStr is not null)
+            {
+                using var dbPool = new SqlConnection(dbConnStr);
+                SqlConnection.ClearPool(dbPool);
+            }
+
             if (sql2019Container is not null)
             {
                 await sql2019Container.DisposeAsync();
+            }
+            else if (masterConnStr is not null)
+            {
+                await using var dropConn = new SqlConnection(masterConnStr);
+                await dropConn.OpenAsync(CancellationToken.None);
+                await using var dropDbCmd = new SqlCommand(
+                    $"""
+                    IF DB_ID(@dbName) IS NOT NULL
+                    BEGIN
+                        ALTER DATABASE [{dbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                        DROP DATABASE [{dbName}];
+                    END
+                    """,
+                    dropConn);
+                dropDbCmd.Parameters.Add("@dbName", System.Data.SqlDbType.NVarChar, 128).Value = dbName;
+                await dropDbCmd.ExecuteNonQueryAsync(CancellationToken.None);
             }
         }
     }

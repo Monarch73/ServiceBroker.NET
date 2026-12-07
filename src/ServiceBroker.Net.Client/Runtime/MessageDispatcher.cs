@@ -241,9 +241,11 @@ internal sealed partial class MessageDispatcher
                 responseSlot.Clear();
 
                 Exception unwrapped = UnwrapInvocationException(ex);
+                bool isDeserializationFailure = unwrapped is MessageSerializationException;
 
                 // Tier 1: Immediate in-process retry within active broker delivery lease
-                if (immediatePolicy.ShouldRetry(unwrapped)
+                if (!isDeserializationFailure
+                    && immediatePolicy.ShouldRetry(unwrapped)
                     && immediatePolicy.TryGetDelay(retryAttempt, out TimeSpan immediateDelay))
                 {
                     retryAttempt++;
@@ -288,7 +290,8 @@ internal sealed partial class MessageDispatcher
                 }
 
                 // Tier 2: Native SQL Server BEGIN CONVERSATION TIMER delayed redelivery (FR-037)
-                if (delayedPolicy.ShouldRetry(unwrapped)
+                if (!isDeserializationFailure
+                    && delayedPolicy.ShouldRetry(unwrapped)
                     && delayedPolicy.TryGetDelay(currentRedeliveryAttempt, out TimeSpan delayedWait))
                 {
                     int delaySeconds = Math.Max(1, (int)Math.Ceiling(delayedWait.TotalSeconds));
@@ -308,10 +311,18 @@ internal sealed partial class MessageDispatcher
                 }
 
                 // Tier 4: Terminal Dead-Letter Queue routing (FR-038)
-                bool isRetryableByAnyPolicy = immediatePolicy.ShouldRetry(unwrapped) || delayedPolicy.ShouldRetry(unwrapped);
-                DeadLetterReason reason = isRetryableByAnyPolicy && (retryAttempt > 0 || currentRedeliveryAttempt > 0)
-                    ? DeadLetterReason.RetryExhausted
-                    : DeadLetterReason.NonRetryableException;
+                DeadLetterReason reason;
+                if (isDeserializationFailure)
+                {
+                    reason = DeadLetterReason.DeserializationFailed;
+                }
+                else
+                {
+                    bool isRetryableByAnyPolicy = immediatePolicy.ShouldRetry(unwrapped) || delayedPolicy.ShouldRetry(unwrapped);
+                    reason = isRetryableByAnyPolicy && (retryAttempt > 0 || currentRedeliveryAttempt > 0)
+                        ? DeadLetterReason.RetryExhausted
+                        : DeadLetterReason.NonRetryableException;
+                }
 
                 consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, reason.ToString());
                 ServiceBrokerMetrics.RecordMessageConsumed(

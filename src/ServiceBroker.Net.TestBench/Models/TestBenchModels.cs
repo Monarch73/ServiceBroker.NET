@@ -43,7 +43,8 @@ public sealed record SeedMessagesRequest(
     string KeyPrefix = "tb",
     string Payload = "test-payload",
     string? PartitionKey = null,
-    int TimeoutSeconds = 15);
+    int TimeoutSeconds = 15,
+    int? TimeToLiveMs = null);
 
 /// <summary>Result payload returned after seeding messages via TestBench.</summary>
 public sealed record SeedMessagesResponse(

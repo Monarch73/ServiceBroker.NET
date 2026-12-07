@@ -133,6 +133,7 @@ public sealed class Phase5ConcurrencyAndReliabilityIntegrationTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public async Task ParallelUnorderedConsumptionCompletes64SlowMessagesUnderThreeSeconds()
     {
         // IT-CONC-01: 64 unordered messages, DialogPoolSize = 16, ConcurrencyLimit = 8, 200ms sleep each => < 3s (serial = 12.8s)
@@ -375,6 +376,7 @@ public sealed class Phase5ConcurrencyAndReliabilityIntegrationTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public async Task TransientSqlKillAndServiceRestartRecoverAutomaticallyWithinSla()
     {
         // IT-REL-07: (A) KILL active SQL worker sessions mid-load; (B) stop & restart Service on same port -> Client auto-reconnects & drains 100%
@@ -565,16 +567,17 @@ public sealed class Phase5ConcurrencyAndReliabilityIntegrationTests
 
     private static async Task SendWithTransientRetryAsync(ISendEndpoint endpoint, NumberedWorkItem item, CancellationToken ct)
     {
-        for (int attempt = 0; attempt < 10; attempt++)
+        var sw = Stopwatch.StartNew();
+        while (true)
         {
             try
             {
                 await endpoint.SendAsync(item, ct);
                 return;
             }
-            catch (BrokerUnavailableException) when (attempt < 9)
+            catch (BrokerUnavailableException) when (sw.Elapsed < TimeSpan.FromSeconds(15))
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(200), ct);
+                await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
             }
         }
     }

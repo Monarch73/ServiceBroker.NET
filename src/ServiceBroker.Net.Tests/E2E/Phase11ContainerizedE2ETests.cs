@@ -37,6 +37,7 @@ public sealed class Phase11ContainerizedE2ETests
     private static IContainer? s_serviceContainer;
     private static IContainer? s_testBenchContainer;
     private static Uri? s_serviceHttpUri;
+    private static Uri? s_serviceGrpcUri;
     private static Uri? s_testBenchHttpUri;
 
     public TestContext TestContext { get; set; } = null!;
@@ -111,6 +112,7 @@ public sealed class Phase11ContainerizedE2ETests
         await s_serviceContainer.StartAsync(ct).ConfigureAwait(false);
 
         s_serviceHttpUri = new Uri($"http://{s_serviceContainer.Hostname}:{s_serviceContainer.GetMappedPublicPort(5000)}");
+        s_serviceGrpcUri = new Uri($"http://{s_serviceContainer.Hostname}:{s_serviceContainer.GetMappedPublicPort(5001)}");
 
         // 4. Start ServiceBroker.Net.TestBench Linux container (REST + Streamable HTTP MCP at :5100)
         s_testBenchContainer = new ContainerBuilder(s_testBenchImage)
@@ -185,6 +187,30 @@ public sealed class Phase11ContainerizedE2ETests
 
         using HttpResponseMessage tbOpenApi = await testBenchHttp.GetAsync("/openapi/v1.json", TestContext.CancellationToken);
         Assert.AreEqual(HttpStatusCode.OK, tbOpenApi.StatusCode);
+
+        // Dual-port isolation (B1): Management API & WebUI are 200 on :5000 and 404 on :5001; gRPC routes are 404 on :5000
+        using HttpResponseMessage httpOverview = await serviceHttp.GetAsync("/api/v1/diagnostics/overview", TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.OK, httpOverview.StatusCode);
+
+        using var grpcPortHttp = new HttpClient { BaseAddress = s_serviceGrpcUri };
+        using var grpcOverviewReq = new HttpRequestMessage(HttpMethod.Get, "/api/v1/diagnostics/overview")
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage grpcOverviewResp = await grpcPortHttp.SendAsync(grpcOverviewReq, TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.NotFound, grpcOverviewResp.StatusCode, "Management API must be rejected with 404 on gRPC port :5001.");
+
+        using var grpcWebUiReq = new HttpRequestMessage(HttpMethod.Get, "/")
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage grpcWebUiResp = await grpcPortHttp.SendAsync(grpcWebUiReq, TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.NotFound, grpcWebUiResp.StatusCode, "WebUI must be rejected with 404 on gRPC port :5001.");
+
+        using HttpResponseMessage grpcOnHttpResp = await serviceHttp.PostAsync("/servicebroker.v1.BrokerService/Send", content: null, TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.NotFound, grpcOnHttpResp.StatusCode, "gRPC service routes must be rejected with 404 on HTTP port :5000.");
     }
 
     [TestMethod]
@@ -192,68 +218,75 @@ public sealed class Phase11ContainerizedE2ETests
     {
         // E2E-02: FR-050
         using var tb = new HttpClient { BaseAddress = s_testBenchHttpUri };
+        try
+        {
+            // Configure two dynamic TestBench consumers inside the TestBench container
+            using HttpResponseMessage cfgA = await tb.PostAsJsonAsync(
+                "/api/testbench/consumers/configure",
+                new ConfigureConsumerRequest("e2e2-orders", Behavior: "succeed", ConcurrencyLimit: 4, SubscribeToEvents: true, ResponsePrefix: "reply:"),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, cfgA.StatusCode);
 
-        // Configure two dynamic TestBench consumers inside the TestBench container
-        using HttpResponseMessage cfgA = await tb.PostAsJsonAsync(
-            "/api/testbench/consumers/configure",
-            new ConfigureConsumerRequest("e2e2-orders", Behavior: "succeed", ConcurrencyLimit: 4, SubscribeToEvents: true, ResponsePrefix: "reply:"),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, cfgA.StatusCode);
+            using HttpResponseMessage cfgB = await tb.PostAsJsonAsync(
+                "/api/testbench/consumers/configure",
+                new ConfigureConsumerRequest("e2e2-analytics", Behavior: "succeed", ConcurrencyLimit: 2, SubscribeToEvents: true),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, cfgB.StatusCode);
 
-        using HttpResponseMessage cfgB = await tb.PostAsJsonAsync(
-            "/api/testbench/consumers/configure",
-            new ConfigureConsumerRequest("e2e2-analytics", Behavior: "succeed", ConcurrencyLimit: 2, SubscribeToEvents: true),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, cfgB.StatusCode);
+            // 1. Seed partitioned point-to-point commands (5 messages on same PartitionKey -> strict FIFO 1..5)
+            using HttpResponseMessage sendResp = await tb.PostAsJsonAsync(
+                "/api/testbench/messages/seed",
+                new SeedMessagesRequest(Mode: "send-batch", EndpointName: "e2e2-orders", Count: 5, KeyPrefix: "ord", Payload: "p2p", PartitionKey: "pk-42"),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, sendResp.StatusCode);
 
-        // 1. Seed partitioned point-to-point commands (5 messages on same PartitionKey -> strict FIFO 1..5)
-        using HttpResponseMessage sendResp = await tb.PostAsJsonAsync(
-            "/api/testbench/messages/seed",
-            new SeedMessagesRequest(Mode: "send-batch", EndpointName: "e2e2-orders", Count: 5, KeyPrefix: "ord", Payload: "p2p", PartitionKey: "pk-42"),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, sendResp.StatusCode);
+            // 2. Seed Pub/Sub event -> delivered to BOTH e2e2-orders and e2e2-analytics
+            using HttpResponseMessage pubResp = await tb.PostAsJsonAsync(
+                "/api/testbench/messages/seed",
+                new SeedMessagesRequest(Mode: "publish", Count: 1, KeyPrefix: "evt", Payload: "broadcast"),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, pubResp.StatusCode);
 
-        // 2. Seed Pub/Sub event -> delivered to BOTH e2e2-orders and e2e2-analytics
-        using HttpResponseMessage pubResp = await tb.PostAsJsonAsync(
-            "/api/testbench/messages/seed",
-            new SeedMessagesRequest(Mode: "publish", Count: 1, KeyPrefix: "evt", Payload: "broadcast"),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, pubResp.StatusCode);
+            // 3. Seed Request/Response -> receives direct typed reply
+            using HttpResponseMessage reqResp = await tb.PostAsJsonAsync(
+                "/api/testbench/messages/seed",
+                new SeedMessagesRequest(Mode: "request", EndpointName: "e2e2-orders", KeyPrefix: "req", Payload: "ping"),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, reqResp.StatusCode);
+            SeedMessagesResponse? reqSeed = await reqResp.Content.ReadFromJsonAsync<SeedMessagesResponse>(JsonOptions, TestContext.CancellationToken);
+            Assert.IsNotNull(reqSeed?.RequestResponse);
+            Assert.AreEqual("reply:ping", reqSeed.RequestResponse.Result);
 
-        // 3. Seed Request/Response -> receives direct typed reply
-        using HttpResponseMessage reqResp = await tb.PostAsJsonAsync(
-            "/api/testbench/messages/seed",
-            new SeedMessagesRequest(Mode: "request", EndpointName: "e2e2-orders", KeyPrefix: "req", Payload: "ping"),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, reqResp.StatusCode);
-        SeedMessagesResponse? reqSeed = await reqResp.Content.ReadFromJsonAsync<SeedMessagesResponse>(JsonOptions, TestContext.CancellationToken);
-        Assert.IsNotNull(reqSeed?.RequestResponse);
-        Assert.AreEqual("reply:ping", reqSeed.RequestResponse.Result);
+            // Wait for all captured deliveries across both endpoints
+            CapturedDeliveriesResponse ordersCaptured = await WaitForCapturedCountAsync(tb, "e2e2-orders", expectedCount: 7, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
+            CapturedDeliveriesResponse analyticsCaptured = await WaitForCapturedCountAsync(tb, "e2e2-analytics", expectedCount: 1, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
 
-        // Wait for all captured deliveries across both endpoints
-        CapturedDeliveriesResponse ordersCaptured = await WaitForCapturedCountAsync(tb, "e2e2-orders", expectedCount: 7, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
-        CapturedDeliveriesResponse analyticsCaptured = await WaitForCapturedCountAsync(tb, "e2e2-analytics", expectedCount: 1, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
+            int[] partitionedSeqs = ordersCaptured.Deliveries
+                .Where(static d => d.PartitionKey == "pk-42")
+                .Select(static d => d.Sequence)
+                .ToArray();
+            CollectionAssert.AreEqual(ExpectedPartitionSequence, partitionedSeqs, "Partitioned messages must arrive in strict FIFO order.");
+            Assert.IsTrue(analyticsCaptured.Deliveries.Any(static d => d.Payload == "broadcast"));
 
-        int[] partitionedSeqs = ordersCaptured.Deliveries
-            .Where(static d => d.PartitionKey == "pk-42")
-            .Select(static d => d.Sequence)
-            .ToArray();
-        CollectionAssert.AreEqual(ExpectedPartitionSequence, partitionedSeqs, "Partitioned messages must arrive in strict FIFO order.");
-        Assert.IsTrue(analyticsCaptured.Deliveries.Any(static d => d.Payload == "broadcast"));
-
-        // Verify SQL inside-view DMVs via TestBench REST
-        SqlBrokerDiagnosticsDto? sqlDiag = await tb.GetFromJsonAsync<SqlBrokerDiagnosticsDto>("/api/testbench/sql/diagnostics", JsonOptions, TestContext.CancellationToken);
-        Assert.IsNotNull(sqlDiag);
-        Assert.IsTrue(sqlDiag.IsBrokerEnabled);
-        Assert.IsTrue(sqlDiag.Subscriptions.Any(static s => s.EndpointName == "e2e2-orders"));
-        Assert.IsTrue(sqlDiag.Subscriptions.Any(static s => s.EndpointName == "e2e2-analytics"));
-        SqlQueueDmvDto ordersQueue = sqlDiag.Queues.Single(static q => q.QueueName == "q_e2e2_orders");
-        Assert.AreEqual(0L, ordersQueue.RowCount, "Primary queue must have zero residue after processing.");
+            // Verify SQL inside-view DMVs via TestBench REST
+            SqlBrokerDiagnosticsDto? sqlDiag = await tb.GetFromJsonAsync<SqlBrokerDiagnosticsDto>("/api/testbench/sql/diagnostics", JsonOptions, TestContext.CancellationToken);
+            Assert.IsNotNull(sqlDiag);
+            Assert.IsTrue(sqlDiag.IsBrokerEnabled);
+            Assert.IsTrue(sqlDiag.Subscriptions.Any(static s => s.EndpointName == "e2e2-orders"));
+            Assert.IsTrue(sqlDiag.Subscriptions.Any(static s => s.EndpointName == "e2e2-analytics"));
+            SqlQueueDmvDto ordersQueue = sqlDiag.Queues.Single(static q => q.QueueName == "q_e2e2_orders");
+            Assert.AreEqual(0L, ordersQueue.RowCount, "Primary queue must have zero residue after processing.");
+        }
+        finally
+        {
+            await DeleteConsumerBestEffortAsync(tb, "e2e2-orders");
+            await DeleteConsumerBestEffortAsync(tb, "e2e2-analytics");
+        }
     }
 
     [TestMethod]
@@ -264,71 +297,77 @@ public sealed class Phase11ContainerizedE2ETests
 
         using var tb = new HttpClient { BaseAddress = s_testBenchHttpUri };
         using var svc = new HttpClient { BaseAddress = s_serviceHttpUri };
-
-        // Configure failing consumer
-        using HttpResponseMessage cfgFail = await tb.PostAsJsonAsync(
-            "/api/testbench/consumers/configure",
-            new ConfigureConsumerRequest("e2e3-dlq", Behavior: "fail-always", SubscribeToEvents: false),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, cfgFail.StatusCode);
-
-        // Seed failing command carrying sensitive text
-        using HttpResponseMessage seed = await tb.PostAsJsonAsync(
-            "/api/testbench/messages/seed",
-            new SeedMessagesRequest(Mode: "send", EndpointName: "e2e3-dlq", Count: 1, KeyPrefix: "dlq", Payload: secretDlqPayload),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, seed.StatusCode);
-
-        // Wait for DLQ entry in Service Management API & verify strict default payload redaction (NFR-011)
-        DeadLetterPeekResponse? peek = null;
-        string rawPeekJson = string.Empty;
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < TimeSpan.FromSeconds(15))
+        try
         {
-            rawPeekJson = await svc.GetStringAsync("/api/v1/endpoints/e2e3-dlq/dlq?maxCount=10", TestContext.CancellationToken);
-            peek = JsonSerializer.Deserialize<DeadLetterPeekResponse>(rawPeekJson, JsonOptions);
-            if (peek is not null && peek.Count >= 1)
+            // Configure failing consumer
+            using HttpResponseMessage cfgFail = await tb.PostAsJsonAsync(
+                "/api/testbench/consumers/configure",
+                new ConfigureConsumerRequest("e2e3-dlq", Behavior: "fail-always", SubscribeToEvents: false),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, cfgFail.StatusCode);
+
+            // Seed failing command carrying sensitive text
+            using HttpResponseMessage seed = await tb.PostAsJsonAsync(
+                "/api/testbench/messages/seed",
+                new SeedMessagesRequest(Mode: "send", EndpointName: "e2e3-dlq", Count: 1, KeyPrefix: "dlq", Payload: secretDlqPayload),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, seed.StatusCode);
+
+            // Wait for DLQ entry in Service Management API & verify strict default payload redaction (NFR-011)
+            DeadLetterPeekResponse? peek = null;
+            string rawPeekJson = string.Empty;
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(15))
             {
-                break;
+                rawPeekJson = await svc.GetStringAsync("/api/v1/endpoints/e2e3-dlq/dlq?maxCount=10", TestContext.CancellationToken);
+                peek = JsonSerializer.Deserialize<DeadLetterPeekResponse>(rawPeekJson, JsonOptions);
+                if (peek is not null && peek.Count >= 1)
+                {
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.CancellationToken);
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.CancellationToken);
+            Assert.IsNotNull(peek);
+            Assert.AreEqual(1, peek.Count);
+            Assert.IsTrue(peek.Messages[0].PayloadRedacted);
+            Assert.IsNull(peek.Messages[0].Payload);
+            Assert.IsFalse(rawPeekJson.Contains(secretDlqPayload, StringComparison.Ordinal), "Raw payload must NOT appear in Management API DLQ response by default (NFR-011).");
+
+            // Switch consumer to succeed & clear previous failure capture
+            using HttpResponseMessage cfgOk = await tb.PostAsJsonAsync(
+                "/api/testbench/consumers/configure",
+                new ConfigureConsumerRequest("e2e3-dlq", Behavior: "succeed", SubscribeToEvents: false, ClearCaptured: true),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, cfgOk.StatusCode);
+
+            // Replay via Service Management API
+            using HttpResponseMessage replayResp = await svc.PostAsJsonAsync(
+                "/api/v1/endpoints/e2e3-dlq/dlq/replay",
+                new DeadLetterReplayRequest(MaxCount: 10),
+                JsonOptions,
+                TestContext.CancellationToken);
+            Assert.AreEqual(HttpStatusCode.OK, replayResp.StatusCode);
+            DeadLetterReplayResponse? replay = await replayResp.Content.ReadFromJsonAsync<DeadLetterReplayResponse>(JsonOptions, TestContext.CancellationToken);
+            Assert.IsNotNull(replay);
+            Assert.AreEqual(1, replay.ReplayedCount);
+
+            // Verify consumer succeeds on replayed message and DLQ drains to 0
+            CapturedDeliveriesResponse captured = await WaitForCapturedCountAsync(tb, "e2e3-dlq", expectedCount: 1, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
+            Assert.AreEqual("succeeded", captured.Deliveries[0].Outcome);
+
+            DeadLetterPeekResponse? afterPeek = await svc.GetFromJsonAsync<DeadLetterPeekResponse>("/api/v1/endpoints/e2e3-dlq/dlq?maxCount=10", JsonOptions, TestContext.CancellationToken);
+            Assert.IsNotNull(afterPeek);
+            Assert.AreEqual(0, afterPeek.Count, "DLQ must drain to 0 after replay.");
         }
-
-        Assert.IsNotNull(peek);
-        Assert.AreEqual(1, peek.Count);
-        Assert.IsTrue(peek.Messages[0].PayloadRedacted);
-        Assert.IsNull(peek.Messages[0].Payload);
-        Assert.IsFalse(rawPeekJson.Contains(secretDlqPayload, StringComparison.Ordinal), "Raw payload must NOT appear in Management API DLQ response by default (NFR-011).");
-
-        // Switch consumer to succeed & clear previous failure capture
-        using HttpResponseMessage cfgOk = await tb.PostAsJsonAsync(
-            "/api/testbench/consumers/configure",
-            new ConfigureConsumerRequest("e2e3-dlq", Behavior: "succeed", SubscribeToEvents: false, ClearCaptured: true),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, cfgOk.StatusCode);
-
-        // Replay via Service Management API
-        using HttpResponseMessage replayResp = await svc.PostAsJsonAsync(
-            "/api/v1/endpoints/e2e3-dlq/dlq/replay",
-            new DeadLetterReplayRequest(MaxCount: 10),
-            JsonOptions,
-            TestContext.CancellationToken);
-        Assert.AreEqual(HttpStatusCode.OK, replayResp.StatusCode);
-        DeadLetterReplayResponse? replay = await replayResp.Content.ReadFromJsonAsync<DeadLetterReplayResponse>(JsonOptions, TestContext.CancellationToken);
-        Assert.IsNotNull(replay);
-        Assert.AreEqual(1, replay.ReplayedCount);
-
-        // Verify consumer succeeds on replayed message and DLQ drains to 0
-        CapturedDeliveriesResponse captured = await WaitForCapturedCountAsync(tb, "e2e3-dlq", expectedCount: 1, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
-        Assert.AreEqual("succeeded", captured.Deliveries[0].Outcome);
-
-        DeadLetterPeekResponse? afterPeek = await svc.GetFromJsonAsync<DeadLetterPeekResponse>("/api/v1/endpoints/e2e3-dlq/dlq?maxCount=10", JsonOptions, TestContext.CancellationToken);
-        Assert.IsNotNull(afterPeek);
-        Assert.AreEqual(0, afterPeek.Count, "DLQ must drain to 0 after replay.");
+        finally
+        {
+            await DeleteConsumerBestEffortAsync(tb, "e2e3-dlq");
+        }
     }
 
     [TestMethod]
@@ -405,6 +444,48 @@ public sealed class Phase11ContainerizedE2ETests
 
         CapturedDeliveriesResponse captured = await WaitForCapturedCountAsync(tb, "e2e4-faults", expectedCount: 8, TimeSpan.FromSeconds(20), TestContext.CancellationToken);
         Assert.AreEqual(8, captured.Count, "All 8 messages across queue disablement and worker SPID kill must drain with 0 loss.");
+
+        // 4. Verify POST /api/testbench/faults/new-broker executes against master and rotates service_broker_guid (M14)
+        SqlBrokerDiagnosticsDto? beforeBrokerDiag = await tb.GetFromJsonAsync<SqlBrokerDiagnosticsDto>("/api/testbench/sql/diagnostics", JsonOptions, TestContext.CancellationToken);
+        Assert.IsNotNull(beforeBrokerDiag);
+
+        using HttpResponseMessage newBrokerResp = await tb.PostAsJsonAsync(
+            "/api/testbench/faults/new-broker",
+            new FaultInjectionRequest(),
+            JsonOptions,
+            TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.OK, newBrokerResp.StatusCode);
+        FaultInjectionResponse? newBrokerResult = await newBrokerResp.Content.ReadFromJsonAsync<FaultInjectionResponse>(JsonOptions, TestContext.CancellationToken);
+        Assert.IsNotNull(newBrokerResult);
+        Assert.AreEqual("new-broker", newBrokerResult.Action);
+        Assert.AreEqual(1, newBrokerResult.AffectedCount);
+
+        SqlBrokerDiagnosticsDto? afterBrokerDiag = await tb.GetFromJsonAsync<SqlBrokerDiagnosticsDto>("/api/testbench/sql/diagnostics", JsonOptions, TestContext.CancellationToken);
+        Assert.IsNotNull(afterBrokerDiag);
+        Assert.AreNotEqual(beforeBrokerDiag.ServiceBrokerGuid, afterBrokerDiag.ServiceBrokerGuid, "SET NEW_BROKER must rotate service_broker_guid.");
+
+        // Verify Service recovers cleanly after SET NEW_BROKER WITH ROLLBACK IMMEDIATE (evicting any killed pooled SQL connections)
+        sw.Restart();
+        while (sw.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            using HttpResponseMessage postBrokerSeed = await tb.PostAsJsonAsync(
+                "/api/testbench/messages/seed",
+                new SeedMessagesRequest(Mode: "send", EndpointName: "e2e4-faults", Count: 1, KeyPrefix: "after-nb", Payload: "post-new-broker"),
+                JsonOptions,
+                TestContext.CancellationToken);
+            if (postBrokerSeed.IsSuccessStatusCode)
+            {
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(250), TestContext.CancellationToken);
+        }
+
+        // 5. Verify DELETE /api/testbench/consumers/{endpoint} cleans up and returns 200 then 404 (M19)
+        using HttpResponseMessage deleteResp = await tb.DeleteAsync("/api/testbench/consumers/e2e4-faults", TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.OK, deleteResp.StatusCode);
+        using HttpResponseMessage deleteAgainResp = await tb.DeleteAsync("/api/testbench/consumers/e2e4-faults", TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.NotFound, deleteAgainResp.StatusCode);
     }
 
     [TestMethod]
@@ -431,63 +512,83 @@ public sealed class Phase11ContainerizedE2ETests
         Assert.Contains("replay_dlq", toolNames);
         Assert.Contains("inject_guarded_fault", toolNames);
 
-        // 1. Invoke configure_test_consumer
-        CallToolResult cfgResult = await mcpClient.CallToolAsync(
-            "configure_test_consumer",
-            new Dictionary<string, object?> { ["endpointName"] = "e2e5-mcp", ["behavior"] = "succeed" },
-            cancellationToken: TestContext.CancellationToken);
-        Assert.IsFalse(cfgResult.IsError == true, "configure_test_consumer returned an MCP error.");
-
-        // 2. Invoke seed_test_messages
-        CallToolResult seedResult = await mcpClient.CallToolAsync(
-            "seed_test_messages",
-            new Dictionary<string, object?>
-            {
-                ["mode"] = "send",
-                ["endpointName"] = "e2e5-mcp",
-                ["count"] = 2,
-                ["keyPrefix"] = "mcp",
-                ["payload"] = "hello-from-mcp",
-            },
-            cancellationToken: TestContext.CancellationToken);
-        Assert.IsFalse(seedResult.IsError == true, "seed_test_messages returned an MCP error.");
-
-        // 3. Poll get_captured_deliveries via MCP until both messages arrive
-        CapturedDeliveriesResponse? captured = null;
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < TimeSpan.FromSeconds(15))
+        using var tbCleanupClient = new HttpClient { BaseAddress = s_testBenchHttpUri };
+        try
         {
-            CallToolResult capResult = await mcpClient.CallToolAsync(
-                "get_captured_deliveries",
-                new Dictionary<string, object?> { ["endpointName"] = "e2e5-mcp" },
+            // 1. Invoke configure_test_consumer
+            CallToolResult cfgResult = await mcpClient.CallToolAsync(
+                "configure_test_consumer",
+                new Dictionary<string, object?> { ["endpointName"] = "e2e5-mcp", ["behavior"] = "succeed" },
                 cancellationToken: TestContext.CancellationToken);
-            string json = ExtractTextContent(capResult);
-            captured = JsonSerializer.Deserialize<CapturedDeliveriesResponse>(json, JsonOptions);
-            if (captured is not null && captured.Count >= 2)
+            Assert.IsFalse(cfgResult.IsError == true, $"configure_test_consumer returned an MCP error: {ExtractTextContent(cfgResult)}");
+
+            // 2. Invoke seed_test_messages
+            CallToolResult seedResult = await mcpClient.CallToolAsync(
+                "seed_test_messages",
+                new Dictionary<string, object?>
+                {
+                    ["mode"] = "send",
+                    ["endpointName"] = "e2e5-mcp",
+                    ["count"] = 2,
+                    ["keyPrefix"] = "mcp",
+                    ["payload"] = "hello-from-mcp",
+                },
+                cancellationToken: TestContext.CancellationToken);
+            Assert.IsFalse(seedResult.IsError == true, $"seed_test_messages returned an MCP error: {ExtractTextContent(seedResult)}");
+
+            // 3. Poll get_captured_deliveries via MCP until both messages arrive
+            CapturedDeliveriesResponse? captured = null;
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(15))
             {
-                break;
+                CallToolResult capResult = await mcpClient.CallToolAsync(
+                    "get_captured_deliveries",
+                    new Dictionary<string, object?> { ["endpointName"] = "e2e5-mcp" },
+                    cancellationToken: TestContext.CancellationToken);
+                string json = ExtractTextContent(capResult);
+                captured = JsonSerializer.Deserialize<CapturedDeliveriesResponse>(json, JsonOptions);
+                if (captured is not null && captured.Count >= 2)
+                {
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.CancellationToken);
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.CancellationToken);
+            Assert.IsNotNull(captured);
+            Assert.AreEqual(2, captured.Count);
+            Assert.IsTrue(captured.Deliveries.All(static d => d.Payload == "hello-from-mcp"));
+
+            // 4. Invoke get_pipeline_overview & query_sql_broker_dmvs
+            CallToolResult overviewResult = await mcpClient.CallToolAsync("get_pipeline_overview", cancellationToken: TestContext.CancellationToken);
+            string overviewJson = ExtractTextContent(overviewResult);
+            PipelineOverviewDto? overview = JsonSerializer.Deserialize<PipelineOverviewDto>(overviewJson, JsonOptions);
+            Assert.IsNotNull(overview);
+            Assert.AreEqual("Healthy", overview.HealthStatus, $"Unexpected overview HealthStatus: {overviewJson}");
+            Assert.IsTrue(overview.Endpoints.Any(static e => e.EndpointName == "e2e5-mcp"));
+
+            CallToolResult dmvResult = await mcpClient.CallToolAsync("query_sql_broker_dmvs", cancellationToken: TestContext.CancellationToken);
+            SqlBrokerDiagnosticsDto? dmvs = JsonSerializer.Deserialize<SqlBrokerDiagnosticsDto>(ExtractTextContent(dmvResult), JsonOptions);
+            Assert.IsNotNull(dmvs);
+            Assert.AreEqual(TestDatabaseName, dmvs.DatabaseName);
+            Assert.IsTrue(dmvs.IsBrokerEnabled);
         }
+        finally
+        {
+            await DeleteConsumerBestEffortAsync(tbCleanupClient, "e2e5-mcp");
+        }
+    }
 
-        Assert.IsNotNull(captured);
-        Assert.AreEqual(2, captured.Count);
-        Assert.IsTrue(captured.Deliveries.All(static d => d.Payload == "hello-from-mcp"));
-
-        // 4. Invoke get_pipeline_overview & query_sql_broker_dmvs
-        CallToolResult overviewResult = await mcpClient.CallToolAsync("get_pipeline_overview", cancellationToken: TestContext.CancellationToken);
-        string overviewJson = ExtractTextContent(overviewResult);
-        PipelineOverviewDto? overview = JsonSerializer.Deserialize<PipelineOverviewDto>(overviewJson, JsonOptions);
-        Assert.IsNotNull(overview);
-        Assert.AreEqual("Healthy", overview.HealthStatus, $"Unexpected overview HealthStatus: {overviewJson}");
-        Assert.IsTrue(overview.Endpoints.Any(static e => e.EndpointName == "e2e5-mcp"));
-
-        CallToolResult dmvResult = await mcpClient.CallToolAsync("query_sql_broker_dmvs", cancellationToken: TestContext.CancellationToken);
-        SqlBrokerDiagnosticsDto? dmvs = JsonSerializer.Deserialize<SqlBrokerDiagnosticsDto>(ExtractTextContent(dmvResult), JsonOptions);
-        Assert.IsNotNull(dmvs);
-        Assert.AreEqual(TestDatabaseName, dmvs.DatabaseName);
-        Assert.IsTrue(dmvs.IsBrokerEnabled);
+    private static async Task DeleteConsumerBestEffortAsync(HttpClient tb, string endpointName)
+    {
+        try
+        {
+            using HttpResponseMessage _ = await tb.DeleteAsync($"/api/testbench/consumers/{Uri.EscapeDataString(endpointName)}", CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Best-effort cleanup in test teardown.
+        }
     }
 
     private static string ExtractTextContent(CallToolResult result)

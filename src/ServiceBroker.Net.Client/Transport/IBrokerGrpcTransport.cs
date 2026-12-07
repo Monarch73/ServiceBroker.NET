@@ -131,12 +131,13 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
 /// <summary>
 /// Production HTTP/2 gRPC transport backed by <see cref="GrpcChannel"/> and <c>servicebroker.v1.BrokerService</c>.
 /// </summary>
-internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
+internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
 {
     private readonly ServiceBrokerClientOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly GrpcChannel _channel;
     private readonly BrokerService.BrokerServiceClient _client;
+    private int _disposed;
 
     public GrpcBrokerTransport(ServiceBrokerClientOptions options, TimeProvider? timeProvider = null)
     {
@@ -420,9 +421,17 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         return utcNow.Add(effective).Add(headroom);
     }
 
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _channel.Dispose();
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
-        _channel.Dispose();
+        Dispose();
         return ValueTask.CompletedTask;
     }
 

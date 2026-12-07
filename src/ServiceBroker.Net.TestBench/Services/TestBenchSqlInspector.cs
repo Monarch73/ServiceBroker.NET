@@ -30,7 +30,16 @@ public sealed class TestBenchSqlInspector
     {
         EnsureSqlConfigured();
         string schema = TestBenchSafetyGuard.ValidateSqlIdentifier(_options.SchemaName, nameof(_options.SchemaName));
-        SqlConnectionStringBuilder csb = new(_options.SqlConnectionString);
+        SqlConnectionStringBuilder csb;
+        try
+        {
+            csb = new SqlConnectionStringBuilder(_options.SqlConnectionString);
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException)
+        {
+            throw new ServiceBrokerConfigurationException(SensitiveDataRedactor.ScrubSecrets(ex.Message));
+        }
+
         string sqlTarget = $"{csb.DataSource}/{csb.InitialCatalog}";
 
         await using var conn = new SqlConnection(_options.SqlConnectionString);
@@ -137,14 +146,14 @@ public sealed class TestBenchSqlInspector
     /// Injects raw non-JSON bytes directly into an endpoint's native Service Broker service to verify
     /// <c>DeserializationFailed</c> DLQ routing end-to-end (<c>FR-050</c>).
     /// </summary>
-    public async Task SeedCorruptRawBytesAsync(string endpointName, string rawText, CancellationToken cancellationToken = default)
+    public async Task SeedCorruptRawBytesAsync(string endpointName, string? rawText, CancellationToken cancellationToken = default)
     {
         EnsureSqlConfigured();
         _ = TestBenchSafetyGuard.EnsureDestructiveAllowed("raw-corrupt", _options.SqlConnectionString, _options);
-        string safeEndpoint = endpointName.Trim().ToLowerInvariant();
+        string safeEndpoint = (endpointName ?? string.Empty).Trim().ToLowerInvariant();
         _ = TestBenchSafetyGuard.EndpointToQueueName(safeEndpoint);
         string targetService = $"//servicebroker.net/services/{safeEndpoint}";
-        byte[] rawBytes = System.Text.Encoding.UTF8.GetBytes(rawText);
+        byte[] rawBytes = System.Text.Encoding.UTF8.GetBytes(rawText ?? string.Empty);
 
         await using var conn = new SqlConnection(_options.SqlConnectionString);
         await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -182,8 +191,35 @@ public sealed class TestBenchSqlInspector
         ArgumentException.ThrowIfNullOrWhiteSpace(action);
         string normalizedAction = action.Trim().ToLowerInvariant();
         string dbName = TestBenchSafetyGuard.EnsureDestructiveAllowed(normalizedAction, _options.SqlConnectionString, _options);
+        if (normalizedAction is not ("disable-queue" or "enable-queue" or "kill-worker-spids" or "new-broker" or "break-dialog" or "reset-test-db"))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Unknown fault action '{action}'. Supported actions: disable-queue, enable-queue, kill-worker-spids, new-broker, break-dialog, reset-test-db.");
+        }
+
         string schema = TestBenchSafetyGuard.ValidateSqlIdentifier(_options.SchemaName, nameof(_options.SchemaName));
         string escapedSchema = TestBenchSafetyGuard.EscapeBracket(schema);
+
+        if (string.Equals(normalizedAction, "new-broker", StringComparison.Ordinal))
+        {
+            var masterCsb = new SqlConnectionStringBuilder(_options.SqlConnectionString)
+            {
+                InitialCatalog = "master",
+            };
+            using (var poolConn = new SqlConnection(_options.SqlConnectionString))
+            {
+                SqlConnection.ClearPool(poolConn);
+            }
+
+            string escapedDb = TestBenchSafetyGuard.EscapeBracket(dbName);
+            await using var masterConn = new SqlConnection(masterCsb.ConnectionString);
+            await masterConn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = new SqlCommand(
+                $"ALTER DATABASE {escapedDb} SET NEW_BROKER WITH ROLLBACK IMMEDIATE;",
+                masterConn);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Executed SET NEW_BROKER on database '{dbName}'.");
+        }
 
         await using var conn = new SqlConnection(_options.SqlConnectionString);
         await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -240,16 +276,6 @@ public sealed class TestBenchSqlInspector
                     }
 
                     return new FaultInjectionResponse(normalizedAction, dbName, killed, $"Terminated {killed} active SQL receive worker SPID(s).");
-                }
-
-            case "new-broker":
-                {
-                    string escapedDb = TestBenchSafetyGuard.EscapeBracket(dbName);
-                    await using var cmd = new SqlCommand(
-                        $"ALTER DATABASE {escapedDb} SET NEW_BROKER WITH ROLLBACK IMMEDIATE;",
-                        conn);
-                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    return new FaultInjectionResponse(normalizedAction, dbName, 1, $"Executed SET NEW_BROKER on database '{dbName}'.");
                 }
 
             case "break-dialog":
