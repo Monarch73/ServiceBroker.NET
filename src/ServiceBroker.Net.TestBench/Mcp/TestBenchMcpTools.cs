@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Text.Json;
 using ModelContextProtocol.Server;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.TestBench.Models;
 using ServiceBroker.Net.TestBench.Services;

@@ -1,9 +1,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
-using ServiceBroker.Net.Client.Health;
+using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
 
-namespace ServiceBroker.Net.Client;
+namespace ServiceBroker.Net.Client.Health;
 
 /// <summary>
 /// Health check registration extensions for <c>ServiceBroker.Net.Client</c> (<c>FR-042</c>, <c>SPEC-06</c> Section 3.1).

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
@@ -15,17 +16,6 @@ using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Management;
-
-/// <summary>
-/// Exception thrown when a Management REST API operation is forbidden by configuration guardrails
-/// (e.g., <see cref="ManagementOptions.ReadOnlyMode"/> or <see cref="ManagementOptions.AllowAdministrativeDialogCleanup"/> disabled).
-/// </summary>
-public sealed class ManagementOperationForbiddenException(string message) : ServiceBrokerException(message);
-
-/// <summary>
-/// Exception thrown when a Management REST API request fails explicit validation or confirmation requirements.
-/// </summary>
-public sealed class ManagementOperationValidationException(string message) : ServiceBrokerException(message);
 
 /// <summary>
 /// Operational management and diagnostics engine backing both the OpenAPI Management REST API (<c>/api/v1/...</c>, <c>FR-049</c>)

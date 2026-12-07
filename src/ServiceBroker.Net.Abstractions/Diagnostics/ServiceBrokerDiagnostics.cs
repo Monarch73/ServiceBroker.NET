@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Diagnostics;
 

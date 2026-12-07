@@ -1,3 +1,5 @@
+using ServiceBroker.Net.Exceptions;
+
 namespace ServiceBroker.Net.Tests.Unit;
 
 /// <summary>

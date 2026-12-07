@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
 
 namespace ServiceBroker.Net.Service.Infrastructure;

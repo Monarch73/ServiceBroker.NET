@@ -4,8 +4,11 @@ using System.Globalization;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Runtime;

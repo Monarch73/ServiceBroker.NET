@@ -4,6 +4,9 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Health;
+using ServiceBroker.Net.Service.Management;
+using ServiceBroker.Net.Service.WebUi;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 

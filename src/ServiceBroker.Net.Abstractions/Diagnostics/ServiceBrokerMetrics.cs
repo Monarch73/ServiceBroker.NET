@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Diagnostics;
 

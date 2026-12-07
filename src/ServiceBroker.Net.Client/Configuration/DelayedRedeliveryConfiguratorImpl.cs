@@ -1,0 +1,59 @@
+using ServiceBroker.Net.Exceptions;
+
+namespace ServiceBroker.Net.Client.Configuration;
+
+internal sealed class DelayedRedeliveryConfiguratorImpl : IDelayedRedeliveryConfigurator
+{
+    private readonly RetryConfiguratorImpl _inner = new();
+
+    public IDelayedRedeliveryConfigurator None()
+    {
+        _inner.None();
+        return this;
+    }
+
+    public IDelayedRedeliveryConfigurator Intervals(params ReadOnlySpan<TimeSpan> intervals)
+    {
+        foreach (TimeSpan span in intervals)
+        {
+            if (span < TimeSpan.FromSeconds(1))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    "Delayed redelivery intervals must be at least 1 second (SQL Server BEGIN CONVERSATION TIMER granularity; ADR-008).");
+            }
+        }
+
+        _inner.Intervals(intervals);
+        return this;
+    }
+
+    public IDelayedRedeliveryConfigurator Exponential(
+        int retryLimit,
+        TimeSpan minInterval,
+        TimeSpan maxInterval,
+        bool useJitter = true)
+    {
+        if (retryLimit > 0 && minInterval < TimeSpan.FromSeconds(1))
+        {
+            throw new ServiceBrokerConfigurationException(
+                "Delayed redelivery minInterval must be at least 1 second (SQL Server BEGIN CONVERSATION TIMER granularity; ADR-008).");
+        }
+
+        _inner.Exponential(retryLimit, minInterval, maxInterval, delta: null, useJitter: useJitter);
+        return this;
+    }
+
+    public IDelayedRedeliveryConfigurator Handle<TException>(Func<TException, bool>? predicate = null) where TException : Exception
+    {
+        _inner.Handle(predicate);
+        return this;
+    }
+
+    public IDelayedRedeliveryConfigurator Ignore<TException>(Func<TException, bool>? predicate = null) where TException : Exception
+    {
+        _inner.Ignore(predicate);
+        return this;
+    }
+
+    public RetryPolicyDefinition Build() => _inner.Build();
+}

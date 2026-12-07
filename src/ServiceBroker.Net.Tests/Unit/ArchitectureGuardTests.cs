@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.TestBench;
 

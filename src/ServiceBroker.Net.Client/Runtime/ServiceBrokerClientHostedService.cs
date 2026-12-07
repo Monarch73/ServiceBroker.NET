@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Client.Runtime;
 

@@ -18,8 +18,10 @@ indent_size = 2
 trim_trailing_whitespace = false
 
 [*.cs]
-# File-scoped namespaces & usings
+# File-scoped namespaces, folder alignment & usings
 csharp_style_namespace_declarations = file_scoped:warning
+dotnet_style_namespace_match_folder = true
+dotnet_diagnostic.IDE0130.severity = warning
 dotnet_sort_system_directives_first = true
 dotnet_separate_import_directive_groups = false
 csharp_using_directive_placement = outside_namespace:warning
@@ -99,6 +101,10 @@ dotnet_naming_style.underscore_camel_case.capitalization = camel_case
 dotnet_diagnostic.CA2007.severity = none
 dotnet_diagnostic.CA1848.severity = suggestion
 dotnet_diagnostic.CA2016.severity = warning
+
+# Roslynator: opt-in only to single top-level type per file (RCS1060)
+dotnet_analyzer_diagnostic.category-roslynator.severity = none
+dotnet_diagnostic.RCS1060.severity = warning
 
 [src/ServiceBroker.Net.Tests/**/*.cs]
 # Allow Method_Scenario_ExpectedOutcome test naming convention

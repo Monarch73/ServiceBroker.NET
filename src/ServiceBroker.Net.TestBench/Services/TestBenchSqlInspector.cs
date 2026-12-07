@@ -2,6 +2,7 @@ using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.TestBench.Configuration;
 using ServiceBroker.Net.TestBench.Models;

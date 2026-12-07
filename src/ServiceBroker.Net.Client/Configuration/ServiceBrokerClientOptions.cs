@@ -1,6 +1,7 @@
 using Grpc.Net.Client;
+using ServiceBroker.Net.Protocol;
 
-namespace ServiceBroker.Net.Client;
+namespace ServiceBroker.Net.Client.Configuration;
 
 /// <summary>
 /// Configuration options for <c>ServiceBroker.Net.Client</c> (<c>SPEC-06</c> Section 3.2).

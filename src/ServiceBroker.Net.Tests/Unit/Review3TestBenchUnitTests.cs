@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.TestBench.Api;

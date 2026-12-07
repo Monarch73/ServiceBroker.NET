@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Diagnostics;
 

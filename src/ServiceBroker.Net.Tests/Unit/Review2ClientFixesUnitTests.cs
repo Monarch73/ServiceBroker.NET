@@ -11,8 +11,11 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Tests.Unit;

@@ -167,7 +167,7 @@ dotnet add package ServiceBroker.Net.Abstractions
 Put message contracts in a shared contracts assembly referencing **only** `ServiceBroker.Net.Abstractions`. Annotate contracts with a stable URN via `[MessageType]` so services can evolve independently without CLR type coupling:
 
 ```csharp
-using ServiceBroker.Net;
+using ServiceBroker.Net.Protocol;
 
 namespace MyCompany.Orders.Contracts;
 
@@ -191,8 +191,9 @@ public sealed record OrderStatusReply(string OrderId, string Status);
 Register the client SDK in `Program.cs`—notice there is **no SQL connection string** anywhere in your app:
 
 ```csharp
-using ServiceBroker.Net;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Client.Health;
+using ServiceBroker.Net.Messaging;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -263,7 +264,7 @@ app.Run();
 Implement `IConsumer<TMessage>`. Each delivered message executes inside a fresh DI `AsyncServiceScope`:
 
 ```csharp
-using ServiceBroker.Net;
+using ServiceBroker.Net.Messaging;
 
 public sealed class OrderCommandConsumer(ILogger<OrderCommandConsumer> logger)
     : IConsumer<SubmitOrder>, IConsumer<GetOrderStatus>
@@ -301,6 +302,7 @@ Register receive endpoints, concurrency, and retry policies in the worker's `Pro
 ```csharp
 using System.ComponentModel.DataAnnotations;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Client.Health;
 
 var builder = Host.CreateApplicationBuilder(args);
 

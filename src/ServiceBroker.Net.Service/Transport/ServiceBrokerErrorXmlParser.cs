@@ -1,16 +1,9 @@
 using System.Globalization;
 using System.Xml;
 using System.Xml.Linq;
+using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Service.Transport;
-
-/// <summary>
-/// Parsed diagnostic payload from a native SQL Server Service Broker
-/// <c>http://schemas.microsoft.com/SQL/ServiceBroker/Error</c> system message (<c>FR-012</c>).
-/// </summary>
-/// <param name="Code">The numeric Service Broker error code (e.g., <c>-8490</c>, <c>-8494</c>, or user error code), if present.</param>
-/// <param name="Description">The error description text.</param>
-public sealed record ServiceBrokerErrorInfo(int? Code, string Description);
 
 /// <summary>
 /// XXE-safe XML parser for SQL Server Service Broker <c>Error</c> system messages (<c>UT-07</c>, <c>NFR-010</c>).

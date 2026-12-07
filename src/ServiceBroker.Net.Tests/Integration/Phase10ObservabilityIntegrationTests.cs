@@ -14,9 +14,13 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Client.Health;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Tests.Fixtures;
 
 namespace ServiceBroker.Net.Tests.Integration;

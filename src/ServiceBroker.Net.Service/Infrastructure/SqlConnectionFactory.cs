@@ -1,5 +1,6 @@
 using System.Data;
 using Microsoft.Data.SqlClient;
+using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Service.Infrastructure;
 

@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Topology;
 

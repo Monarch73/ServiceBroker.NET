@@ -11,6 +11,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Tests.Fixtures;

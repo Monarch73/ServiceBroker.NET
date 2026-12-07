@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Service.Topology;
 

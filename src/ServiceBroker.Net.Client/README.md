@@ -33,7 +33,7 @@ dotnet add package ServiceBroker.Net.Client
 Annotate message contracts with a stable URN via `[MessageType]` (no CLR assembly-qualified names are sent on the wire):
 
 ```csharp
-using ServiceBroker.Net;
+using ServiceBroker.Net.Protocol;
 
 namespace MyCompany.Orders.Contracts;
 
@@ -55,8 +55,9 @@ public sealed record OrderStatusReply(string OrderId, string Status);
 Register the client in `Program.cs` and inject `ISendEndpointProvider`, `IPublishEndpoint`, or `IBus`:
 
 ```csharp
-using ServiceBroker.Net;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Client.Health;
+using ServiceBroker.Net.Messaging;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -121,7 +122,7 @@ app.Run();
 Implement `IConsumer<TMessage>` (each delivery runs inside a fresh DI `AsyncServiceScope`):
 
 ```csharp
-using ServiceBroker.Net;
+using ServiceBroker.Net.Messaging;
 
 public sealed class OrderCommandConsumer(ILogger<OrderCommandConsumer> logger)
     : IConsumer<SubmitOrder>, IConsumer<GetOrderStatus>
@@ -147,6 +148,7 @@ Register receive endpoints, concurrency, and retry policies in your worker host:
 ```csharp
 using System.ComponentModel.DataAnnotations;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Client.Health;
 
 var builder = Host.CreateApplicationBuilder(args);
 

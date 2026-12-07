@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Topology;
 
 namespace ServiceBroker.Net.Tests.Unit;

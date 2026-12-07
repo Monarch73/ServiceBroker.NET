@@ -2,6 +2,7 @@ using System.Data;
 using System.Globalization;
 using System.Text;
 using Microsoft.Data.SqlClient;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Transport;

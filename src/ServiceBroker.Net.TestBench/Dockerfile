@@ -3,7 +3,7 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-COPY global.json Directory.Build.props Directory.Packages.props ./
+COPY .editorconfig global.json Directory.Build.props Directory.Packages.props ./
 COPY src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj src/ServiceBroker.Net.Abstractions/
 COPY src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj src/ServiceBroker.Net.Client/
 COPY src/ServiceBroker.Net.TestBench/ServiceBroker.Net.TestBench.csproj src/ServiceBroker.Net.TestBench/

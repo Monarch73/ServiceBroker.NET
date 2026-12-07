@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.TestBench.Models;
 using ServiceBroker.Net.TestBench.Services;

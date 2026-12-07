@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Configuration;

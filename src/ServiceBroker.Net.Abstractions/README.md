@@ -26,7 +26,7 @@ dotnet add package ServiceBroker.Net.Client
 ## Defining Message Contracts
 
 ```csharp
-using ServiceBroker.Net;
+using ServiceBroker.Net.Protocol;
 
 namespace MyCompany.Orders.Contracts;
 

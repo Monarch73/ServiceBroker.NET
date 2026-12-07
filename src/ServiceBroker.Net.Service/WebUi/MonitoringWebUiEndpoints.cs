@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Service.Configuration;
 
-namespace ServiceBroker.Net.Service;
+namespace ServiceBroker.Net.Service.WebUi;
 
 /// <summary>
 /// Maps the embedded, unauthenticated Pipeline Monitoring &amp; Operations WebUI SPA at <c>/</c>

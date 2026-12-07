@@ -4,7 +4,10 @@ using System.Text.Json;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.TestBench.Configuration;
 using ServiceBroker.Net.TestBench.Models;
 

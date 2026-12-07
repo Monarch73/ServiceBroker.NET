@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <RootNamespace>ServiceBroker.Net</RootNamespace>
     <PackageId>ServiceBroker.Net.Abstractions</PackageId>
     <Description>Shared public messaging contracts, envelope types, attributes, OpenTelemetry diagnostics, management DTOs, and exceptions for ServiceBroker.NET.</Description>
     <IsPackable>true</IsPackable>

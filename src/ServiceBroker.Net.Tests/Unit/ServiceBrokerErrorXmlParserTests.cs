@@ -1,4 +1,5 @@
 using System.Text;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Tests.Unit;

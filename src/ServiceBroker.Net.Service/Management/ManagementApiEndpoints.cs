@@ -1,10 +1,10 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
-using ServiceBroker.Net.Service.Management;
 
-namespace ServiceBroker.Net.Service;
+namespace ServiceBroker.Net.Service.Management;
 
 /// <summary>
 /// ASP.NET Core Minimal API endpoint registration for <c>ServiceBroker.Net.Service</c>'s

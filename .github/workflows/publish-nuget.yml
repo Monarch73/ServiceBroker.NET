@@ -158,6 +158,9 @@ jobs:
             if ($absNuspec -match "MinVer") {
               throw "Packaging error: MinVer leaked as a runtime dependency in ServiceBroker.Net.Abstractions.nuspec!"
             }
+            if ($absNuspec -match "Roslynator") {
+              throw "Packaging error: Roslynator leaked as a runtime dependency in ServiceBroker.Net.Abstractions.nuspec!"
+            }
             Write-Host "Verified ServiceBroker.Net.Abstractions.$ver.nupkg nuspec cleanly."
           } finally {
             $absZip.Dispose()
@@ -185,6 +188,9 @@ jobs:
             }
             if ($nuspec -match "MinVer") {
               throw "Packaging error: MinVer leaked as a runtime dependency in ServiceBroker.Net.Client.nuspec!"
+            }
+            if ($nuspec -match "Roslynator") {
+              throw "Packaging error: Roslynator leaked as a runtime dependency in ServiceBroker.Net.Client.nuspec!"
             }
             Write-Host "Verified ServiceBroker.Net.Client.$ver.nupkg nuspec cleanly."
           } finally {
@@ -228,8 +234,8 @@ jobs:
 
           cat > "$SMOKE_DIR/Program.cs" <<'EOF'
           using Microsoft.Extensions.DependencyInjection;
-          using ServiceBroker.Net;
           using ServiceBroker.Net.Client;
+          using ServiceBroker.Net.Messaging;
 
           var services = new ServiceCollection();
           services.AddServiceBrokerClient(cfg =>
