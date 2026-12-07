@@ -84,7 +84,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 {
                     await _transport.RegisterEndpointAsync(endpoint, cancellationToken).ConfigureAwait(false);
                     initialStream = await _transport
-                        .OpenConsumeStreamAsync(endpoint, _abortExecutionCts.Token)
+                        .OpenConsumeStreamAsync(endpoint, _abortExecutionCts.Token, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException and not ServiceBrokerConfigurationException)
@@ -162,7 +162,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             }
         }
 
-        await FinalizeSessionsAsync(sessions).ConfigureAwait(false);
+        await FinalizeSessionsAsync(sessions, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task DrainInFlightTasksAsync(EndpointStreamSession[] sessions, CancellationToken drainToken)
@@ -197,10 +197,10 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         }
 
         EndpointStreamSession[] sessions = [.. _sessions.Values];
-        await FinalizeSessionsAsync(sessions).ConfigureAwait(false);
+        await FinalizeSessionsAsync(sessions, CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task FinalizeSessionsAsync(EndpointStreamSession[] sessions)
+    private async Task FinalizeSessionsAsync(EndpointStreamSession[] sessions, CancellationToken cancellationToken)
     {
         if (_abortExecutionCts is not null)
         {
@@ -213,11 +213,13 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             {
                 try
                 {
-                    await session.PumpTask.ConfigureAwait(false);
+                    using var pumpWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2), _timeProvider);
+                    using var pumpLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, pumpWaitCts.Token);
+                    await session.PumpTask.WaitAsync(pumpLinkedCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
-                    // Expected on shutdown.
+                    // Expected on shutdown or bounded wait expiration.
                 }
             }
         }
@@ -225,13 +227,15 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         Task[] remaining = sessions.SelectMany(static s => s.InFlightTasks.Values).ToArray();
         if (remaining.Length > 0)
         {
+            using var finalWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2), _timeProvider);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, finalWaitCts.Token);
             try
             {
-                await Task.WhenAll(remaining).ConfigureAwait(false);
+                await Task.WhenAll(remaining).WaitAsync(linkedCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                // Expected when aborted.
+                // Expected when aborted or bounded wait expires for non-cooperative consumer.
             }
         }
 
@@ -284,9 +288,20 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
                     // Replay RegisterEndpoint idempotently and reopen ConsumeStream with fresh credits (SPEC-08 §7.2)
                     await _transport.RegisterEndpointAsync(session.Endpoint, stopAcceptingToken).ConfigureAwait(false);
-                    IBrokerConsumeStream reconnected = await _transport
-                        .OpenConsumeStreamAsync(session.Endpoint, abortExecutionToken)
-                        .ConfigureAwait(false);
+                    Task<IBrokerConsumeStream> openTask = _transport.OpenConsumeStreamAsync(
+                        session.Endpoint,
+                        abortExecutionToken,
+                        stopAcceptingToken);
+                    IBrokerConsumeStream reconnected;
+                    try
+                    {
+                        reconnected = await openTask.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
+                    {
+                        _ = ObserveAndDisposeLateOpenStreamAsync(openTask);
+                        break;
+                    }
 
                     if (stopAcceptingToken.IsCancellationRequested ||
                         !session.TryTransitionState(EndpointStreamState.Reconnecting, EndpointStreamState.Connected))
@@ -295,8 +310,15 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                         break;
                     }
 
-                    session.SwapStream(reconnected);
                     ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", +1);
+                    session.SwapStream(reconnected);
+                    if (stopAcceptingToken.IsCancellationRequested)
+                    {
+                        await SafeSendDrainAsync(reconnected).ConfigureAwait(false);
+                        await SafeCompleteRequestsAsync(reconnected).ConfigureAwait(false);
+                        break;
+                    }
+
                     reconnectAttempt = 0;
                     LogConnectivityRecovered(_logger, session.Endpoint.EndpointName);
                     stream = reconnected;
@@ -501,12 +523,13 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 && !streamState.IsDraining
                 && !streamAbortToken.IsCancellationRequested)
             {
-                await stream.GrantCreditsAsync(1, stopAcceptingToken).ConfigureAwait(false);
+                using var creditGrantCts = CancellationTokenSource.CreateLinkedTokenSource(stopAcceptingToken, streamAbortToken);
+                await stream.GrantCreditsAsync(1, creditGrantCts.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (streamAbortToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || streamAbortToken.IsCancellationRequested)
         {
-            // Aborted after ShutdownTimeout or stream drop; Service rolls back SQL tx cleanly.
+            // Aborted after ShutdownTimeout, graceful stop during credit replenishment, or stream drop.
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -582,6 +605,19 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         }
 
         return configured;
+    }
+
+    private static async Task ObserveAndDisposeLateOpenStreamAsync(Task<IBrokerConsumeStream> openTask)
+    {
+        try
+        {
+            IBrokerConsumeStream lateStream = await openTask.ConfigureAwait(false);
+            await lateStream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Observed late failure after shutdown/cancellation.
+        }
     }
 
     private static async Task SafeSendDrainAsync(IBrokerConsumeStream? stream)
@@ -728,7 +764,11 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         public void MarkDraining() => Interlocked.Exchange(ref _draining, 1);
 
         public void RegisterDelivery(string deliveryId, DateTimeOffset leaseExpiresAt) =>
-            DeliveryLeaseExpiryTicks[deliveryId] = leaseExpiresAt.UtcTicks;
+            DeliveryLeaseExpiryTicks.AddOrUpdate(
+                deliveryId,
+                static (_, ticks) => ticks,
+                static (_, current, ticks) => Math.Max(current, ticks),
+                leaseExpiresAt.UtcTicks);
 
         public void UpdateLeaseExpiry(string deliveryId, DateTimeOffset newLeaseExpiresAt) =>
             DeliveryLeaseExpiryTicks.AddOrUpdate(

@@ -26,7 +26,7 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
     private readonly SemaphoreSlim _consumerGate = new(1, 1);
     private readonly ConcurrentDictionary<string, DynamicConsumerSlot> _consumers = new(StringComparer.OrdinalIgnoreCase);
 
-    private IHost? _producerHost;
+    private volatile IHost? _producerHost;
 
     /// <summary>Initializes a new instance of the <see cref="TestBenchClientOrchestrator"/> class.</summary>
     public TestBenchClientOrchestrator(
@@ -388,17 +388,19 @@ public sealed class TestBenchClientOrchestrator : IAsyncDisposable
 
     private async Task<IBus> GetOrCreateProducerBusAsync(CancellationToken ct)
     {
-        if (_producerHost is not null)
+        IHost? producerHost = _producerHost;
+        if (producerHost is not null)
         {
-            return _producerHost.Services.GetRequiredService<IBus>();
+            return producerHost.Services.GetRequiredService<IBus>();
         }
 
         await _producerGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_producerHost is not null)
+            producerHost = _producerHost;
+            if (producerHost is not null)
             {
-                return _producerHost.Services.GetRequiredService<IBus>();
+                return producerHost.Services.GetRequiredService<IBus>();
             }
 
             HostApplicationBuilder builder = Host.CreateApplicationBuilder();

@@ -30,9 +30,9 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
         {
             builder = new SqlConnectionStringBuilder(connectionString);
         }
-        catch (ArgumentException ex)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException)
         {
-            throw new ServiceBrokerConfigurationException("SQL Server connection string is invalid.", ex);
+            throw new ServiceBrokerConfigurationException("SQL Server connection string is invalid.");
         }
 
         _connectionString = connectionString;
@@ -91,7 +91,7 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
             var builder = new SqlConnectionStringBuilder(connectionString);
             return FormatSanitizedTarget(builder.DataSource, builder.InitialCatalog);
         }
-        catch (ArgumentException)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException)
         {
             return "(invalid-connection-string)";
         }

@@ -237,6 +237,34 @@ public sealed class ServiceEngineMajorUnitTests
         Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions
         {
             ConnectionString = "Server=localhost;Database=sb_test_di;Integrated Security=true;",
+            DeliveryLeaseTimeout = TimeSpan.Zero,
+        }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_test_di;Integrated Security=true;",
+            DeliveryLeaseTimeout = TimeSpan.FromSeconds(-1),
+        }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_test_di;Integrated Security=true;",
+            DeliveryLeaseTimeout = TimeSpan.FromSeconds(30),
+            MaxDeliveryLeaseDuration = TimeSpan.FromSeconds(29),
+        }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_test_di;Integrated Security=true;",
+            ShutdownTimeout = TimeSpan.FromMilliseconds(-1),
+        }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_test_di;Integrated Security=true;",
+            DeliveryLeaseTimeout = TimeSpan.FromSeconds(30),
+            MaxDeliveryLeaseDuration = TimeSpan.FromSeconds(30),
+            ShutdownTimeout = TimeSpan.Zero,
+        }).Succeeded);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_test_di;Integrated Security=true;",
         }).Succeeded);
     }
 

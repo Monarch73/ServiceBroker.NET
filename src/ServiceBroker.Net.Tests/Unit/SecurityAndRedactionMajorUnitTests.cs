@@ -334,6 +334,36 @@ public sealed class SecurityAndRedactionMajorUnitTests
         Assert.Contains("redacted", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [TestMethod]
+    public void SensitiveDataRedactorScrubsSqlUnquotedSpacesBareSecretAndAtInUriPassword()
+    {
+        string sqlWithSpaces = SensitiveDataRedactor.ScrubSecrets(
+            "Server=sql.local;Database=app;Password=my secret pass;Encrypt=True");
+        Assert.DoesNotContain("my secret pass", sqlWithSpaces, StringComparison.Ordinal);
+        Assert.AreEqual("Server=sql.local;Database=app;Password=[REDACTED];Encrypt=True", sqlWithSpaces);
+
+        string pwdWithSpaces = SensitiveDataRedactor.ScrubSecrets(
+            "Server=sql.local; Pwd=my secret pwd;TrustServerCertificate=True");
+        Assert.DoesNotContain("my secret pwd", pwdWithSpaces, StringComparison.Ordinal);
+        Assert.AreEqual("Server=sql.local; Pwd=[REDACTED];TrustServerCertificate=True", pwdWithSpaces);
+
+        string proseNotEaten = SensitiveDataRedactor.ScrubSecrets(
+            "Authentication failed near Password=secret123 while connecting to server");
+        Assert.AreEqual("Authentication failed near Password=[REDACTED] while connecting to server", proseNotEaten);
+
+        string bareSecretKv = SensitiveDataRedactor.ScrubSecrets("Secret=top-secret-value;Region=east");
+        Assert.AreEqual("Secret=[REDACTED];Region=east", bareSecretKv);
+
+        string bareSecretJson = SensitiveDataRedactor.ScrubSecrets("""{"secret":"json-secret-1","user":"bob"}""");
+        Assert.AreEqual("""{"secret":"[REDACTED]","user":"bob"}""", bareSecretJson);
+
+        string uriWithAtInPassword = SensitiveDataRedactor.ScrubSecrets(
+            "Failed connecting to https://svcuser:p@ss@w0rd@broker.internal:5001/v1");
+        Assert.DoesNotContain("svcuser", uriWithAtInPassword, StringComparison.Ordinal);
+        Assert.DoesNotContain("p@ss@w0rd", uriWithAtInPassword, StringComparison.Ordinal);
+        Assert.AreEqual("Failed connecting to https://[REDACTED]@broker.internal:5001/v1", uriWithAtInPassword);
+    }
+
     [MessageType("urn:message:sec:cmd:v1")]
     private sealed record SecCommand(string Value);
 

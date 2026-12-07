@@ -120,6 +120,12 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
         TimeSpan timeout,
         CancellationToken cancellationToken);
     Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
+
+    Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+        ClientEndpointRegistration endpoint,
+        CancellationToken cancellationToken,
+        CancellationToken handshakeCancellationToken) =>
+        OpenConsumeStreamAsync(endpoint, cancellationToken);
 }
 
 /// <summary>
@@ -182,6 +188,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         {
             await _client.RegisterEndpointAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         catch (RpcException ex)
         {
             throw TranslateRpcException(ex, $"Failed to register endpoint '{endpoint.EndpointName}' with ServiceBroker.Net.Service.");
@@ -198,6 +208,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         try
         {
             await _client.SendAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
         }
         catch (RpcException ex)
         {
@@ -222,6 +236,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         {
             await _client.SendBatchAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         catch (RpcException ex)
         {
             throw TranslateRpcException(ex, $"Failed to send batch of {messages.Count} message(s).");
@@ -239,6 +257,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         {
             PublishResponse response = await _client.PublishAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
             return response.SubscriberCount;
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
         }
         catch (RpcException ex)
         {
@@ -262,6 +284,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         try
         {
             await _client.PublishBatchAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
         }
         catch (RpcException ex)
         {
@@ -308,15 +334,22 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
         }
     }
 
+    public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+        ClientEndpointRegistration endpoint,
+        CancellationToken cancellationToken) =>
+        OpenConsumeStreamAsync(endpoint, cancellationToken, CancellationToken.None);
+
     public async Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
         ClientEndpointRegistration endpoint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        CancellationToken handshakeCancellationToken)
     {
         AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame>? call = null;
         try
         {
             call = _client.ConsumeStream(cancellationToken: cancellationToken);
 
+            using var initCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, handshakeCancellationToken);
             await call.RequestStream.WriteAsync(
                 new ConsumeClientFrame
                 {
@@ -329,9 +362,26 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
                         ReceiveBatchSize = endpoint.ReceiveBatchSize,
                     },
                 },
-                cancellationToken).ConfigureAwait(false);
+                initCts.Token).ConfigureAwait(false);
 
             return new GrpcBrokerConsumeStream(call);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled
+            && (cancellationToken.IsCancellationRequested || handshakeCancellationToken.IsCancellationRequested))
+        {
+            call?.Dispose();
+            CancellationToken effectiveToken = cancellationToken.IsCancellationRequested
+                ? cancellationToken
+                : handshakeCancellationToken;
+            throw new OperationCanceledException(effectiveToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || handshakeCancellationToken.IsCancellationRequested)
+        {
+            call?.Dispose();
+            CancellationToken effectiveToken = cancellationToken.IsCancellationRequested
+                ? cancellationToken
+                : handshakeCancellationToken;
+            throw new OperationCanceledException(effectiveToken);
         }
         catch (RpcException ex)
         {
@@ -419,10 +469,11 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
             _ => new BrokerUnavailableException($"{contextMessage} [gRPC {ex.StatusCode}: {ex.Status.Detail}]", ex),
         };
 
-    private sealed class GrpcBrokerConsumeStream(AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call)
+    internal sealed class GrpcBrokerConsumeStream(AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call)
         : IBrokerConsumeStream
     {
         private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly CancellationTokenSource _disposeCts = new();
         private int _disposed;
         private bool _requestsCompleted;
 
@@ -564,17 +615,14 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
                 return;
             }
 
+            CancellationTokenSource? linkedCts = null;
+            bool lockAcquired = false;
             try
             {
-                await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+                await _writeLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                lockAcquired = true;
 
-            try
-            {
                 if (Volatile.Read(ref _disposed) != 0 || _requestsCompleted)
                 {
                     return;
@@ -583,13 +631,22 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
                 await call.RequestStream.CompleteAsync().ConfigureAwait(false);
                 _requestsCompleted = true;
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+                throw;
+            }
             catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException or ObjectDisposedException)
             {
-                // Stream already closed.
+                // Stream already closed or disposed.
             }
             finally
             {
-                _writeLock.Release();
+                if (lockAcquired)
+                {
+                    _writeLock.Release();
+                }
+
+                linkedCts?.Dispose();
             }
         }
 
@@ -600,10 +657,13 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
                 return;
             }
 
+            await _disposeCts.CancelAsync().ConfigureAwait(false);
+
+            bool lockAcquired = false;
             try
             {
-                await _writeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                if (!_requestsCompleted)
+                lockAcquired = await _writeLock.WaitAsync(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+                if (lockAcquired && !_requestsCompleted)
                 {
                     await call.RequestStream.CompleteAsync().ConfigureAwait(false);
                     _requestsCompleted = true;
@@ -615,23 +675,56 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport
             }
             finally
             {
+                if (lockAcquired)
+                {
+                    _writeLock.Release();
+                }
+
                 call.Dispose();
-                _writeLock.Dispose();
+                _disposeCts.Dispose();
             }
         }
 
         private async Task WriteFrameAsync(ConsumeClientFrame frame, CancellationToken cancellationToken)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            CancellationTokenSource? linkedCts = null;
+            bool lockAcquired = false;
             try
             {
+                try
+                {
+                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+                }
+                catch (ObjectDisposedException)
+                {
+                    throw new ObjectDisposedException(nameof(GrpcBrokerConsumeStream));
+                }
+
+                await _writeLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                lockAcquired = true;
+
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                await call.RequestStream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+                if (_requestsCompleted)
+                {
+                    throw new InvalidOperationException("ConsumeStream request stream has already been completed.");
+                }
+
+                await call.RequestStream.WriteAsync(frame, linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0 && !cancellationToken.IsCancellationRequested)
+            {
+                throw new ObjectDisposedException(nameof(GrpcBrokerConsumeStream));
             }
             finally
             {
-                _writeLock.Release();
+                if (lockAcquired)
+                {
+                    _writeLock.Release();
+                }
+
+                linkedCts?.Dispose();
             }
         }
     }

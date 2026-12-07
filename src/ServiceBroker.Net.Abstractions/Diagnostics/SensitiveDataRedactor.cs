@@ -11,7 +11,7 @@ public static partial class SensitiveDataRedactor
     private const string RedactedPlaceholder = "[REDACTED]";
 
     /// <summary>
-    /// Scrubs common secret patterns (SQL <c>Password</c>/<c>Pwd</c>, <c>Secret</c>, <c>Bearer</c> tokens,
+    /// Scrubs common secret patterns (SQL <c>Password</c>/<c>Pwd</c>, <c>Secret</c>, <c>Bearer</c>/<c>Basic</c> tokens,
     /// and URI <c>userinfo@</c> credentials) from free-form diagnostic text.
     /// </summary>
     /// <param name="input">The text to sanitize.</param>
@@ -23,7 +23,8 @@ public static partial class SensitiveDataRedactor
             return string.Empty;
         }
 
-        string scrubbed = KeyValueSecretRegex().Replace(input, $"$1={RedactedPlaceholder}");
+        string scrubbed = SqlPasswordRegex().Replace(input, $"$1$2={RedactedPlaceholder}");
+        scrubbed = KeyValueSecretRegex().Replace(scrubbed, $"$1={RedactedPlaceholder}");
         scrubbed = JsonSecretRegex().Replace(scrubbed, $"\"$1\":\"{RedactedPlaceholder}\"");
         scrubbed = AuthSchemeTokenRegex().Replace(scrubbed, $"$1 {RedactedPlaceholder}");
         scrubbed = UriCredentialsRegex().Replace(scrubbed, $"$1{RedactedPlaceholder}@");
@@ -57,15 +58,18 @@ public static partial class SensitiveDataRedactor
         return builder.Uri.GetLeftPart(UriPartial.Path);
     }
 
-    [GeneratedRegex(@"(?i)\b(Password|Pwd|ClientSecret|AccessToken|SharedAccessKey|ApiKey)\s*=\s*(?:""[^""]*""|'[^']*'|[^;,\s""']+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)(^|;)(\s*(?:Password|Pwd))\s*=\s*(?!\s*['""])[^;\r\n]+(?=;)", RegexOptions.CultureInvariant)]
+    private static partial Regex SqlPasswordRegex();
+
+    [GeneratedRegex(@"(?i)\b(Password|Pwd|Secret|ClientSecret|AccessToken|SharedAccessKey|ApiKey)\s*=\s*(?:""[^""]*""|'[^']*'|[^;,\s""']+)", RegexOptions.CultureInvariant)]
     private static partial Regex KeyValueSecretRegex();
 
-    [GeneratedRegex(@"(?i)""(Password|Pwd|ClientSecret|AccessToken|SharedAccessKey|ApiKey)""\s*:\s*""(?:\\.|[^""\\])*""", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)""(Password|Pwd|Secret|ClientSecret|AccessToken|SharedAccessKey|ApiKey)""\s*:\s*""(?:\\.|[^""\\])*""", RegexOptions.CultureInvariant)]
     private static partial Regex JsonSecretRegex();
 
     [GeneratedRegex(@"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*", RegexOptions.CultureInvariant)]
     private static partial Regex AuthSchemeTokenRegex();
 
-    [GeneratedRegex(@"(?i)(\b[a-z][a-z0-9+.\-]*://)[^/\s@]+@", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)(\b[a-z][a-z0-9+.\-]*://)[^/\s]+@", RegexOptions.CultureInvariant)]
     private static partial Regex UriCredentialsRegex();
 }

@@ -223,7 +223,7 @@ public sealed partial class DialogPoolManager : IDisposable
         {
             if (kvp.Value.ConversationHandle == conversationHandle)
             {
-                _slots.TryRemove(kvp.Key, out _);
+                _slots.TryRemove(kvp);
             }
         }
 

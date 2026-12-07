@@ -419,9 +419,18 @@ public sealed class MessageUpcasterPipeline
                     $"Detected cyclic or excessive upcaster chain starting at '{envelope.MessageType}' (stopped at '{upcaster.TargetMessageType}').");
             }
 
-            currentNode = upcaster.Upcast(currentNode, envelope.Headers)
-                ?? throw new MessageSerializationException(
-                    $"Upcaster '{upcaster.GetType().Name}' returned null JsonNode for '{currentType}'.");
+            try
+            {
+                currentNode = upcaster.Upcast(currentNode, envelope.Headers)
+                    ?? throw new MessageSerializationException(
+                        $"Upcaster '{upcaster.GetType().Name}' returned null JsonNode for '{currentType}'.");
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not MessageSerializationException)
+            {
+                throw new MessageSerializationException(
+                    $"Upcaster '{upcaster.GetType().Name}' failed for '{currentType}': {ex.Message}",
+                    ex);
+            }
             currentType = upcaster.TargetMessageType;
         }
 

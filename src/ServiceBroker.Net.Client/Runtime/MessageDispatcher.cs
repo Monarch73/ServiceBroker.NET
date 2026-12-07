@@ -27,6 +27,7 @@ internal sealed partial class MessageDispatcher
         List<OutgoingTransportMessage> bufferedSends,
         List<OutgoingTransportMessage> bufferedPublishes,
         BufferedResponseSlot responseSlot,
+        Lock bufferLock,
         bool expectsResponse,
         CancellationToken cancellationToken);
 
@@ -75,7 +76,7 @@ internal sealed partial class MessageDispatcher
             envelope = _serializer.DeserializeEnvelope(delivery.EnvelopeJsonUtf8);
             envelope = _upcasterPipeline.UpcastIfNeeded(envelope);
         }
-        catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
         {
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
@@ -180,6 +181,7 @@ internal sealed partial class MessageDispatcher
             var bufferedSends = new List<OutgoingTransportMessage>();
             var bufferedPublishes = new List<OutgoingTransportMessage>();
             var responseSlot = new BufferedResponseSlot();
+            var bufferLock = new Lock();
 
             ServiceBrokerReceiveInfo attemptBrokerInfo = delivery.BrokerInfo with
             {
@@ -206,6 +208,7 @@ internal sealed partial class MessageDispatcher
                         bufferedSends,
                         bufferedPublishes,
                         responseSlot,
+                        bufferLock,
                         delivery.ExpectsResponse,
                         cancellationToken).ConfigureAwait(false);
                 }
@@ -340,6 +343,7 @@ internal sealed partial class MessageDispatcher
         List<OutgoingTransportMessage> bufferedSends,
         List<OutgoingTransportMessage> bufferedPublishes,
         BufferedResponseSlot responseSlot,
+        Lock bufferLock,
         bool expectsResponse,
         CancellationToken cancellationToken)
         where TMessage : class
@@ -369,7 +373,8 @@ internal sealed partial class MessageDispatcher
             bufferedPublishes,
             responseSlot,
             expectsResponse,
-            cancellationToken);
+            cancellationToken,
+            bufferLock);
 
         ConsumeContextAccessor accessor = scopedProvider.GetRequiredService<ConsumeContextAccessor>();
         accessor.Current = consumeContext;

@@ -19,6 +19,21 @@ internal sealed class SqlServerTransportOptionsValidator : IValidateOptions<SqlS
             return ValidateOptionsResult.Fail("MaxMessageSizeBytes and MaxBatchPayloadBytes must be positive.");
         }
 
+        if (options.DeliveryLeaseTimeout <= TimeSpan.Zero)
+        {
+            return ValidateOptionsResult.Fail("DeliveryLeaseTimeout must be greater than zero.");
+        }
+
+        if (options.MaxDeliveryLeaseDuration < options.DeliveryLeaseTimeout)
+        {
+            return ValidateOptionsResult.Fail("MaxDeliveryLeaseDuration must be greater than or equal to DeliveryLeaseTimeout.");
+        }
+
+        if (options.ShutdownTimeout < TimeSpan.Zero)
+        {
+            return ValidateOptionsResult.Fail("ShutdownTimeout must not be negative.");
+        }
+
         try
         {
             ConnectionPoolGuard.Validate(options);

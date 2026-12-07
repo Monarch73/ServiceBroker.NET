@@ -3,16 +3,16 @@
 ##
 ## Get latest from `dotnet new gitattributes`
 
-# Auto detect text files and perform LF normalization
-* text=auto
+# Auto detect text files and normalize to LF
+* text=auto eol=lf
 
 #
 # The above will handle all files NOT found below
 #
 
-*.cs     text diff=csharp
-*.cshtml text diff=html
-*.csx    text diff=csharp
+*.cs     text eol=lf diff=csharp
+*.cshtml text eol=lf diff=html
+*.csx    text eol=lf diff=csharp
 *.sln    text eol=crlf
 
 # Content below from: https://github.com/gitattributes/gitattributes/blob/master/Common.gitattributes

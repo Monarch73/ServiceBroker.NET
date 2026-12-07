@@ -31,10 +31,28 @@ public sealed class SqlConnectionFactoryTests
     [DataRow("")]
     [DataRow("   ")]
     [DataRow("InvalidKeywordWithoutEquals")]
+    [DataRow("Server=localhost;Connect Timeout=abc;Password=TopSecret123")]
     public void ConstructorRejectsMissingOrMalformedConnectionStrings(string? connectionString)
     {
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
+        ServiceBrokerConfigurationException ex = Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
             () => new SqlConnectionFactory(connectionString!));
+        Assert.IsNull(ex.InnerException);
+    }
+
+    [TestMethod]
+    public void ConstructorAndRedactorHandleFormatExceptionWithoutLeakingSecrets()
+    {
+        const string badConnectionString = "Server=localhost;Connect Timeout=abc;Password=TopSecret123";
+
+        ServiceBrokerConfigurationException ex = Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
+            () => new SqlConnectionFactory(badConnectionString));
+
+        Assert.IsNull(ex.InnerException);
+        Assert.IsFalse(ex.ToString().Contains("TopSecret123", StringComparison.Ordinal));
+
+        string redacted = SqlConnectionFactory.RedactConnectionString(badConnectionString);
+        Assert.AreEqual("(invalid-connection-string)", redacted);
+        Assert.IsFalse(redacted.Contains("TopSecret123", StringComparison.Ordinal));
     }
 
     [TestMethod]

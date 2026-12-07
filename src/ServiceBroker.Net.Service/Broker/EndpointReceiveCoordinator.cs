@@ -838,6 +838,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 {
                     break;
                 }
+                catch (SqlException) when (stopAcceptingToken.IsCancellationRequested)
+                {
+                    break;
+                }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     bool isQueueDisabled = ex is SqlException qdEx && qdEx.Number == SqlTransientErrorDetector.QueueDisabledErrorNumber;

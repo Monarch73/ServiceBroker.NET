@@ -152,6 +152,123 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         }
     }
 
+    [TestMethod]
+    public async Task DeliveryHeartbeatLoopOptOutWithInfiniteTimeSpanEmitsZeroHeartbeats()
+    {
+        var timeProvider = new RecordingTimerTimeProvider(new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero));
+        var transport = new HeartbeatTestTransport(new HeartbeatGate());
+        var services = new ServiceCollection();
+        services.AddSingleton<ILoggerFactory>(NullLoggerFactory.Instance);
+        services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        services.AddSingleton<TimeProvider>(timeProvider);
+        services.AddSingleton<IBrokerGrpcTransport>(transport);
+
+        services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(opt =>
+            {
+                opt.ApplicationName = "hb-optout-unit";
+                opt.DeliveryLeaseHeartbeatInterval = Timeout.InfiniteTimeSpan;
+            });
+            cfg.ReceiveEndpoint("optout-ep", ep => ep.ConfigureConsumer<OptOutDelayConsumer>());
+        });
+
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        IMessageSerializer serializer = provider.GetRequiredService<IMessageSerializer>();
+        MessageTypeRegistry registry = provider.GetRequiredService<MessageTypeRegistry>();
+        ServiceBrokerClientHostedService hosted = provider
+            .GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .OfType<ServiceBrokerClientHostedService>()
+            .Single();
+
+        await hosted.StartAsync(TestContext.CancellationToken);
+        try
+        {
+            ReadOnlyMemory<byte> body = serializer.SerializeEnvelope(
+                ((SystemTextJsonMessageSerializer)serializer).CreateEnvelope(new BatchItem("OPTOUT"), registry, "caller"));
+
+            transport.Stream!.Push(new ReceivedClientDelivery(
+                "del-hb-optout",
+                body,
+                new ServiceBrokerReceiveInfo("del-hb-optout", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, DateTimeOffset.UtcNow.AddSeconds(5)),
+                ExpectsResponse: false));
+
+            DeliverySettlementRequest settled = await transport.Stream.WaitSettlementAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            Assert.IsTrue(settled.IsAck);
+            Assert.IsEmpty(transport.Stream.Heartbeats);
+            Assert.AreEqual(0, timeProvider.TimerCount, "No heartbeat timer should be scheduled when DeliveryLeaseHeartbeatInterval is Timeout.InfiniteTimeSpan.");
+        }
+        finally
+        {
+            await hosted.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task LeaseExtendedReceivedBeforeDeliveryIsPreservedOverShorterInitialLease()
+    {
+        var fixedNow = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new RecordingTimerTimeProvider(fixedNow);
+        var stream = new LeaseEventConsumeStream();
+        var transport = new SingleEventStreamTransport(stream);
+
+        var services = new ServiceCollection();
+        services.AddSingleton<ILoggerFactory>(NullLoggerFactory.Instance);
+        services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        services.AddSingleton<TimeProvider>(timeProvider);
+        services.AddSingleton<IBrokerGrpcTransport>(transport);
+
+        services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(opt =>
+            {
+                opt.ApplicationName = "lease-ext-unit";
+                opt.DeliveryLeaseHeartbeatInterval = TimeSpan.FromSeconds(11);
+            });
+            cfg.ReceiveEndpoint("lease-ext-ep", ep => ep.ConfigureConsumer<WaitForTimerConsumer>());
+        });
+
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        IMessageSerializer serializer = provider.GetRequiredService<IMessageSerializer>();
+        MessageTypeRegistry registry = provider.GetRequiredService<MessageTypeRegistry>();
+        ServiceBrokerClientHostedService hosted = provider
+            .GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .OfType<ServiceBrokerClientHostedService>()
+            .Single();
+
+        await hosted.StartAsync(TestContext.CancellationToken);
+        try
+        {
+            ReadOnlyMemory<byte> body = serializer.SerializeEnvelope(
+                ((SystemTextJsonMessageSerializer)serializer).CreateEnvelope(new BatchItem("LEASE-EXT"), registry, "caller"));
+
+            stream.PushEvent(new ConsumeServerEvent(
+                ConsumeServerEventKind.LeaseExtended,
+                DeliveryId: "del-ext-1",
+                NewLeaseExpiresAt: fixedNow.AddSeconds(120)));
+            stream.PushEvent(new ConsumeServerEvent(
+                ConsumeServerEventKind.Delivery,
+                Delivery: new ReceivedClientDelivery(
+                    "del-ext-1",
+                    body,
+                    new ServiceBrokerReceiveInfo("del-ext-1", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, fixedNow.AddMilliseconds(400)),
+                    ExpectsResponse: false)));
+
+            DeliverySettlementRequest settled = await stream.WaitSettlementAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            Assert.IsTrue(settled.IsAck);
+
+            TimeSpan scheduledDueTime = await timeProvider.FirstTimerDueTime.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            Assert.AreEqual(
+                TimeSpan.FromSeconds(11),
+                scheduledDueTime,
+                "RegisterDelivery must preserve the earlier extended lease (120s) instead of overwriting it with the shorter initial lease (400ms).");
+        }
+        finally
+        {
+            await hosted.StopAsync(CancellationToken.None);
+        }
+    }
+
     [MessageType("urn:message:tx8:batch-item:v1")]
     private sealed record BatchItem(string Value);
 
@@ -184,6 +301,107 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
     {
         public Task ConsumeAsync(ConsumeContext<BatchItem> context, CancellationToken cancellationToken = default) =>
             gate.TwoHeartbeatsObserved.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+    }
+
+    private sealed class OptOutDelayConsumer : IConsumer<BatchItem>
+    {
+        public Task ConsumeAsync(ConsumeContext<BatchItem> context, CancellationToken cancellationToken = default) =>
+            Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
+    }
+
+    private sealed class WaitForTimerConsumer(TimeProvider timeProvider) : IConsumer<BatchItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<BatchItem> context, CancellationToken cancellationToken = default)
+        {
+            var recording = (RecordingTimerTimeProvider)timeProvider;
+            _ = await recording.FirstTimerDueTime.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        }
+    }
+
+    private sealed class RecordingTimerTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        private readonly TaskCompletionSource<TimeSpan> _firstTimerDueTime = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _timerCount;
+
+        public int TimerCount => Volatile.Read(ref _timerCount);
+        public Task<TimeSpan> FirstTimerDueTime => _firstTimerDueTime.Task;
+
+        public override DateTimeOffset GetUtcNow() => utcNow;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Interlocked.Increment(ref _timerCount);
+            _firstTimerDueTime.TrySetResult(dueTime);
+            return System.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
+    private sealed class SingleEventStreamTransport(IBrokerConsumeStream stream) : IBrokerGrpcTransport
+    {
+        public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.FromResult(0);
+        public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
+            throw new NotImplementedException();
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+            Task.FromResult(stream);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class LeaseEventConsumeStream : IBrokerConsumeStream
+    {
+        private readonly Channel<ConsumeServerEvent> _events = Channel.CreateUnbounded<ConsumeServerEvent>();
+        private readonly Channel<DeliverySettlementRequest> _settlements = Channel.CreateUnbounded<DeliverySettlementRequest>();
+
+        public void PushEvent(ConsumeServerEvent evt) => _events.Writer.TryWrite(evt);
+
+        public async Task<DeliverySettlementRequest> WaitSettlementAsync(TimeSpan timeout, CancellationToken ct) =>
+            await _settlements.Reader.ReadAsync(ct).AsTask().WaitAsync(timeout, ct);
+
+        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (ConsumeServerEvent evt in ReadEventsAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (evt.Delivery is not null)
+                {
+                    yield return evt.Delivery;
+                }
+            }
+        }
+
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (ConsumeServerEvent evt in _events.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                yield return evt;
+            }
+        }
+
+        public Task SendSettlementAsync(DeliverySettlementRequest settlement, CancellationToken cancellationToken)
+        {
+            _settlements.Writer.TryWrite(settlement);
+            return Task.CompletedTask;
+        }
+
+        public Task GrantCreditsAsync(int additionalCredits, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendHeartbeatAsync(string deliveryId, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendDrainAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task CompleteRequestsAsync(CancellationToken cancellationToken)
+        {
+            _events.Writer.TryComplete();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _events.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class BatchRecordingTransport : IBrokerGrpcTransport

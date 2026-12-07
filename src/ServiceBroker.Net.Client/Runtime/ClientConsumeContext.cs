@@ -126,6 +126,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     private readonly List<OutgoingTransportMessage> _bufferedSends;
     private readonly List<OutgoingTransportMessage> _bufferedPublishes;
     private readonly BufferedResponseSlot _responseSlot;
+    private readonly Lock _bufferLock;
     private readonly bool _expectsResponse;
 
     public ClientConsumeContext(
@@ -141,7 +142,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         List<OutgoingTransportMessage> bufferedPublishes,
         BufferedResponseSlot responseSlot,
         bool expectsResponse,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Lock? bufferLock = null)
     {
         Message = message;
         _envelope = envelope;
@@ -154,6 +156,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         _bufferedSends = bufferedSends;
         _bufferedPublishes = bufferedPublishes;
         _responseSlot = responseSlot;
+        _bufferLock = bufferLock ?? new Lock();
         _expectsResponse = expectsResponse;
         CancellationToken = cancellationToken;
     }
@@ -188,7 +191,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             _timeProvider,
             _bufferedSends,
             _bufferedPublishes,
-            _responseSlot));
+            _responseSlot,
+            _bufferLock));
     }
 
     public Task PublishAsync<TEvent>(TEvent message, CancellationToken cancellationToken = default) where TEvent : class =>
@@ -254,12 +258,16 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 
                 ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
                 activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
-                _bufferedPublishes.Add(new OutgoingTransportMessage(
-                    string.Empty,
-                    ctx.PartitionKey,
-                    envelope.MessageTypes,
-                    bytes));
+                lock (_bufferLock)
+                {
+                    EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
+                    _bufferedPublishes.Add(new OutgoingTransportMessage(
+                        string.Empty,
+                        ctx.PartitionKey,
+                        envelope.MessageTypes,
+                        bytes));
+                }
+
                 return Task.CompletedTask;
             },
             cancellationToken).ConfigureAwait(false);
@@ -287,9 +295,12 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                 $"Cannot call RespondAsync for message '{MessageId}': the incoming message is not a Request/Response message expecting a reply.");
         }
 
-        if (_responseSlot.EnvelopeBytes.HasValue)
+        lock (_bufferLock)
         {
-            throw new InvalidOperationException("RespondAsync has already been called for this request delivery.");
+            if (_responseSlot.EnvelopeBytes.HasValue)
+            {
+                throw new InvalidOperationException("RespondAsync has already been called for this request delivery.");
+            }
         }
 
         var sendContext = new SendContext<TResponse>(response)
@@ -317,8 +328,12 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                     messageKind: "response");
 
                 ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(responseEnvelope);
-                EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
-                _responseSlot.Set(bytes);
+                lock (_bufferLock)
+                {
+                    EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
+                    _responseSlot.Set(bytes);
+                }
+
                 return Task.CompletedTask;
             },
             cancellationToken).ConfigureAwait(false);
@@ -365,7 +380,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         TimeProvider timeProvider,
         List<OutgoingTransportMessage> bufferedSends,
         List<OutgoingTransportMessage> bufferedPublishes,
-        BufferedResponseSlot responseSlot) : ISendEndpoint
+        BufferedResponseSlot responseSlot,
+        Lock bufferLock) : ISendEndpoint
     {
         public string EndpointName => endpointName;
 
@@ -432,12 +448,16 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 
                     ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
                     activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                    EnforceBufferedBatchLimit(bufferedSends, bufferedPublishes, responseSlot, bytes.Length, config.Options.MaxBatchPayloadBytes);
-                    bufferedSends.Add(new OutgoingTransportMessage(
-                        endpointName,
-                        ctx.PartitionKey,
-                        envelope.MessageTypes,
-                        bytes));
+                    lock (bufferLock)
+                    {
+                        EnforceBufferedBatchLimit(bufferedSends, bufferedPublishes, responseSlot, bytes.Length, config.Options.MaxBatchPayloadBytes);
+                        bufferedSends.Add(new OutgoingTransportMessage(
+                            endpointName,
+                            ctx.PartitionKey,
+                            envelope.MessageTypes,
+                            bytes));
+                    }
+
                     return Task.CompletedTask;
                 },
                 cancellationToken).ConfigureAwait(false);

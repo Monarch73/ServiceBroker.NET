@@ -338,6 +338,26 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
             throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.ServiceAddress is required.");
         }
 
+        if (options.MaxMessageSizeBytes <= 0)
+        {
+            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.MaxMessageSizeBytes must be greater than zero.");
+        }
+
+        if (options.MaxBatchPayloadBytes <= 0)
+        {
+            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.MaxBatchPayloadBytes must be greater than zero.");
+        }
+
+        if (options.ShutdownTimeout <= TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.ShutdownTimeout must be greater than zero.");
+        }
+
+        if (options.DefaultRequestTimeout <= TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.DefaultRequestTimeout must be greater than zero.");
+        }
+
         if (string.IsNullOrWhiteSpace(options.ApplicationName))
         {
             options.ApplicationName = Assembly.GetEntryAssembly()?.GetName().Name?.ToLowerInvariant() ?? "servicebroker-client";
@@ -392,6 +412,12 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
             {
                 throw new ServiceBrokerConfigurationException(
                     $"Endpoint '{ep.EndpointName}' PoisonRollbackThreshold must be between 1 and 4 (strictly below SQL Server's 5-rollback queue shutdown threshold).");
+            }
+
+            if (ep.ReceiveWaitTimeout <= TimeSpan.Zero)
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Endpoint '{ep.EndpointName}' ReceiveWaitTimeout must be greater than zero.");
             }
 
             var bindings = new List<ConsumerMessageBinding>();

@@ -163,7 +163,7 @@ public sealed partial class DeadLetterRouter : IDisposable
         }
         catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
-            _dlqHandles.TryRemove(endpoint.DeadLetterServiceUri, out _);
+            _dlqHandles.TryRemove(KeyValuePair.Create(endpoint.DeadLetterServiceUri, dlqHandle));
             Guid replacement = await GetOrCreateDlqDialogAsync(model, endpoint.DeadLetterServiceUri, cancellationToken)
                 .ConfigureAwait(false);
             await _transport.SendAsync(

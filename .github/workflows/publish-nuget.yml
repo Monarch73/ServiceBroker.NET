@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - 'client/v*'
-      - 'client/V*'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -51,8 +50,9 @@ jobs:
       - name: Resolve & Validate Version via MinVer
         id: version
         shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
         run: |
-          OVERRIDE="${{ inputs.version_override }}"
           MINVER_ARGS=()
           if [[ -n "$OVERRIDE" ]]; then
             MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
@@ -64,10 +64,9 @@ jobs:
             exit 1
           fi
 
-          # On client/v* or client/V* tag pushes, assert MinVer resolved the exact tag version
+          # On client/v* tag pushes, assert MinVer resolved the exact tag version
           if [[ "${GITHUB_REF}" == refs/tags/client/* && -z "$OVERRIDE" ]]; then
-            TAG_VER="${GITHUB_REF_NAME#client/}"
-            TAG_VER="${TAG_VER#[vV]}"
+            TAG_VER="${GITHUB_REF_NAME#client/v}"
             if [[ "$VER" != "$TAG_VER" ]]; then
               echo "::error::MinVer resolved '$VER' but pushed tag '${GITHUB_REF_NAME}' expects '$TAG_VER'."
               exit 1
@@ -85,8 +84,9 @@ jobs:
 
       - name: Build (Release)
         shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
         run: |
-          OVERRIDE="${{ inputs.version_override }}"
           MINVER_ARGS=()
           if [[ -n "$OVERRIDE" ]]; then
             MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
@@ -100,8 +100,9 @@ jobs:
 
       - name: Pack ServiceBroker.Net.Abstractions & ServiceBroker.Net.Client
         shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
         run: |
-          OVERRIDE="${{ inputs.version_override }}"
           MINVER_ARGS=()
           if [[ -n "$OVERRIDE" ]]; then
             MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
