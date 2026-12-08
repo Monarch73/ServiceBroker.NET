@@ -1,0 +1,81 @@
+# All-in-One Quickstart Stack (Non-Production Only - NFR-022):
+# Starts SQL Server 2022, auto-provisions the [sb_test_e2e] database with Service Broker enabled,
+# pulls the pre-built ServiceBroker.Net.Service image from GHCR (latest), and builds/starts
+# ServiceBroker.Net.TestBench for interactive local evaluation and E2E/MCP testing.
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.quickstart.yml up -d
+#   docker compose -f deploy/docker-compose.quickstart.yml down -v
+
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-ServiceBroker!Dev2026}"
+    ports:
+      - "${MSSQL_PORT:-1433}:1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q \"SELECT 1\" || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    networks:
+      - servicebroker-quickstart-net
+
+  mssql-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    restart: "no"
+    depends_on:
+      mssql:
+        condition: service_healthy
+    environment:
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-ServiceBroker!Dev2026}"
+    entrypoint:
+      - /bin/bash
+      - -c
+      - /opt/mssql-tools18/bin/sqlcmd -S mssql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -Q "IF DB_ID(N'sb_test_e2e') IS NULL CREATE DATABASE [sb_test_e2e]; ALTER DATABASE [sb_test_e2e] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;"
+    networks:
+      - servicebroker-quickstart-net
+
+  servicebroker-service:
+    image: ghcr.io/monarch73/servicebroker.net:latest
+    depends_on:
+      mssql-init:
+        condition: service_completed_successfully
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Production}"
+      ConnectionStrings__ServiceBroker: "Server=mssql,1433;Database=sb_test_e2e;User Id=sa;Password=${MSSQL_SA_PASSWORD:-ServiceBroker!Dev2026};Encrypt=True;TrustServerCertificate=True;Max Pool Size=128;"
+      ServiceBroker__ProvisioningMode: "${SERVICEBROKER_PROVISIONING_MODE:-AutoCreate}"
+    ports:
+      - "${SERVICEBROKER_HTTP_PORT:-5000}:5000"
+      - "${SERVICEBROKER_GRPC_PORT:-5001}:5001"
+    networks:
+      - servicebroker-quickstart-net
+
+  servicebroker-testbench:
+    build:
+      context: ..
+      dockerfile: src/ServiceBroker.Net.TestBench/Dockerfile
+    depends_on:
+      mssql-init:
+        condition: service_completed_successfully
+      servicebroker-service:
+        condition: service_started
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      TestBench__SqlConnectionString: "Server=mssql,1433;Database=sb_test_e2e;User Id=sa;Password=${MSSQL_SA_PASSWORD:-ServiceBroker!Dev2026};Encrypt=True;TrustServerCertificate=True;"
+      TestBench__ServiceGrpcUrl: "http://servicebroker-service:5001"
+      TestBench__ServiceHttpUrl: "http://servicebroker-service:5000"
+      TestBench__AllowedTestDatabasePrefix: "sb_test_"
+    ports:
+      - "${TESTBENCH_HTTP_PORT:-5100}:5100"
+    networks:
+      - servicebroker-quickstart-net
+
+networks:
+  servicebroker-quickstart-net:
+    name: servicebroker-quickstart-net
+    driver: bridge

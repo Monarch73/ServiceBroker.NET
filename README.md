@@ -61,6 +61,81 @@ flowchart LR
 
 ---
 
+## Real Quickstart
+
+Try the full containerized stack locally in one command using [`deploy/docker-compose.quickstart.yml`](deploy/docker-compose.quickstart.yml)—it starts **SQL Server 2022**, automatically creates the `sb_test_e2e` database with `ENABLE_BROKER`, pulls **`ghcr.io/monarch73/servicebroker.net:latest`**, and builds/starts **`ServiceBroker.Net.TestBench`**:
+
+> **Non-Production Only (`NFR-022`):** `docker-compose.quickstart.yml` includes `ServiceBroker.Net.TestBench` and a default local SQL dev password. Never deploy it to production environments.
+
+### 1. Start the Full Local Stack
+
+```bash
+docker compose -f deploy/docker-compose.quickstart.yml up -d
+```
+
+*(If your GHCR package visibility is still private, run `echo "$GHCR_PAT" | docker login ghcr.io -u <username> --password-stdin` first.)*
+
+Exposed local endpoints once startup completes:
+
+- **Broker Monitoring WebUI:** `http://localhost:5000/` (readiness probe: `http://localhost:5000/health/ready`)
+- **Broker gRPC Data Plane (HTTP/2):** `http://localhost:5001`
+- **TestBench REST API & OpenAPI:** `http://localhost:5100/api/testbench/overview` (`/openapi/v1.json`)
+- **TestBench MCP Server (Streamable HTTP):** `http://localhost:5100/mcp`
+
+### 2. Verify Health & Run an Interactive TestBench Round-Trip
+
+```bash
+# Confirm Broker readiness (200 OK) and TestBench overview
+curl http://localhost:5000/health/ready
+curl http://localhost:5100/api/testbench/overview
+
+# Configure a dynamic consumer on endpoint "quickstart-orders"
+curl -X POST http://localhost:5100/api/testbench/consumers/configure \
+  -H "Content-Type: application/json" \
+  -d '{"endpointName":"quickstart-orders","behavior":"succeed","concurrencyLimit":2,"subscribeToEvents":true}'
+
+# Seed 3 messages and inspect captured deliveries
+curl -X POST http://localhost:5100/api/testbench/messages/seed \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"send-batch","endpointName":"quickstart-orders","count":3,"keyPrefix":"qs","payload":"hello-servicebroker"}'
+
+curl http://localhost:5100/api/testbench/consumers/quickstart-orders/captured
+```
+
+### 3. Run the Automated End-to-End Tests
+
+```bash
+dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=E2E
+```
+
+> `TestCategory=E2E` (`E2E01`–`E2E05`) spins up self-contained Testcontainers on random ephemeral ports and exercises SQL Server 2022, `ServiceBroker.Net.Service`, and `ServiceBroker.Net.TestBench` end to end—so it runs cleanly whether or not `docker-compose.quickstart.yml` is active.
+
+### 4. Connect Claude CLI to the TestBench MCP Server
+
+With the quickstart stack running, register the TestBench **Streamable HTTP MCP server** (`http://localhost:5100/mcp`) with the Claude Code CLI (`claude`):
+
+```bash
+claude mcp add --transport http servicebroker-testbench http://localhost:5100/mcp
+claude mcp list
+```
+
+Then start `claude` and try prompts such as:
+
+1. **End-to-End Flow & SQL DMV Inspection** *(exercises `configure_test_consumer`, `seed_test_messages`, `get_captured_deliveries`, `query_sql_broker_dmvs`)*:
+   > Configure a succeeding test consumer on `demo-orders`, seed a batch of 5 messages to `demo-orders`, verify all 5 deliveries were captured, and inspect the SQL Service Broker DMVs to confirm there are zero pending transmission errors or leaked open dialogs.
+
+2. **Dead-Letter Queue (DLQ) & Replay Drill** *(exercises `configure_test_consumer`, `seed_test_messages`, `peek_dlq`, `replay_dlq`, `get_captured_deliveries`)*:
+   > Configure `demo-dlq` to fail always, seed 2 messages to `demo-dlq`, peek its dead-letter queue to inspect the fault metadata, switch `demo-dlq` back to succeeding, replay the DLQ, and confirm both messages arrive.
+
+### 5. Tear Down
+
+```bash
+docker compose -f deploy/docker-compose.quickstart.yml down -v
+claude mcp remove servicebroker-testbench   # optional cleanup if registered
+```
+
+---
+
 ## DevOps Quickstart: Running `ServiceBroker.Net.Service`
 
 ### Prerequisites
