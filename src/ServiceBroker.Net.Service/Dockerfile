@@ -13,11 +13,20 @@ COPY protos/ protos/
 COPY src/ServiceBroker.Net.Abstractions/ src/ServiceBroker.Net.Abstractions/
 COPY src/ServiceBroker.Net.Service/ src/ServiceBroker.Net.Service/
 
-RUN dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj \
-    -c Release \
-    -o /app/publish \
-    --no-restore \
-    -p:MinVerSkip=true
+ARG SERVICE_VERSION=""
+RUN if [ -n "$SERVICE_VERSION" ]; then \
+      dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj \
+        -c Release \
+        -o /app/publish \
+        --no-restore \
+        -p:MinVerVersionOverride="$SERVICE_VERSION"; \
+    else \
+      dotnet publish src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj \
+        -c Release \
+        -o /app/publish \
+        --no-restore \
+        -p:MinVerSkip=true; \
+    fi
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app

@@ -79,14 +79,18 @@ ALTER DATABASE [ServiceBroker] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;
 GO
 ```
 
-**2. Build and start `ServiceBroker.Net.Service`:**
+**2. Pull & start the pre-built GHCR image (or build from source):**
 
 ```bash
-SERVICEBROKER_SQL_CONNECTION="Server=my-sql-host,1433;Database=ServiceBroker;User Id=sb_runtime;Password=YourStrongPassword!;Encrypt=Mandatory;" \
-  docker compose -f deploy/docker-compose.service.yml up -d --build
+docker pull ghcr.io/monarch73/servicebroker.net:latest
+docker run -d \
+  -e ConnectionStrings__ServiceBroker="Server=my-sql-host,1433;Database=ServiceBroker;User Id=sb_runtime;Password=YourStrongPassword!;Encrypt=Mandatory;" \
+  -p 5000:5000 \
+  -p 5001:5001 \
+  ghcr.io/monarch73/servicebroker.net:latest
 ```
 
-*(Prefer `docker run` directly? Build with `docker build -f src/ServiceBroker.Net.Service/Dockerfile -t servicebroker-service:latest .` and pass `-e ConnectionStrings__ServiceBroker="..." -p 5000:5000 -p 5001:5001`.)*
+*(Prefer building locally with Docker Compose? Run `SERVICEBROKER_SQL_CONNECTION="Server=my-sql-host,1433;Database=ServiceBroker;User Id=sb_runtime;Password=YourStrongPassword!;Encrypt=Mandatory;" docker compose -f deploy/docker-compose.service.yml up -d --build`, or build directly with `docker build -f src/ServiceBroker.Net.Service/Dockerfile -t servicebroker-service:latest .`.)*
 
 **3. Verify service health and open the Monitoring WebUI:**
 
@@ -420,6 +424,7 @@ dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCat
 
 - **[DBA & Operations Runbook](docs/operations-runbook.md)** — Least-privilege SQL setup, Kubernetes probes, WebUI security isolation, OpenTelemetry, and incident procedures.
 - **[NuGet Publishing & Release Pipeline](docs/nuget-publishing-spec.md)** — Automated MinVer tag-based releases (`client/vX.Y.Z`) and NuGet.org Trusted Publishing (OIDC).
+- **[Service Docker Publishing Workflow](.github/workflows/publish-service-docker.yml)** — Automated MinVer tag-based (`service/vX.Y.Z`) `linux/amd64` container image publishing to GHCR (`ghcr.io/monarch73/servicebroker.net`).
 - **[Technical Specification (`SPEC-00`–`SPEC-12`) & ADRs (`ADR-001`–`ADR-013`)](docs/spec/README.md)** — Complete architecture, wire protocol, SQL Service Broker mechanics, and roadmap traceability.
 
 ## License

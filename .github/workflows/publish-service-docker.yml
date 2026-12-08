@@ -1,0 +1,250 @@
+name: Publish Service Docker Image (GHCR)
+
+on:
+  push:
+    tags:
+      - 'service/v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and verify without pushing to GHCR'
+        type: boolean
+        default: true
+      version_override:
+        description: 'Optional SemVer override for dry-run testing (e.g. 2.0.0-preview.1)'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish-service-docker-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test & Verify Container
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.semver }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      major: ${{ steps.version.outputs.major }}
+      minor: ${{ steps.version.outputs.minor }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Required for MinVer tag resolution and SourceLink
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Verify Code Formatting
+        run: dotnet format --verify-no-changes --no-restore
+
+      - name: Resolve & Validate Version via MinVer
+        id: version
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
+          fi
+
+          VER="$(dotnet msbuild src/ServiceBroker.Net.Service/ServiceBroker.Net.Service.csproj -t:MinVer -getProperty:MinVerVersion -p:Configuration=Release "${MINVER_ARGS[@]}" | tr -d '\r\n')"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved MinVer version '$VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On service/v* tag pushes, assert MinVer resolved the exact tag version
+          if [[ "${GITHUB_REF}" == refs/tags/service/* && -z "$OVERRIDE" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != service/v* ]]; then
+              echo "::error::Unexpected tag format '${GITHUB_REF_NAME}'; expected 'service/v*'."
+              exit 1
+            fi
+            TAG_VER="${GITHUB_REF_NAME#service/v}"
+            if [[ "$VER" != "$TAG_VER" ]]; then
+              echo "::error::MinVer resolved '$VER' but pushed tag '${GITHUB_REF_NAME}' expects '$TAG_VER'."
+              exit 1
+            fi
+          fi
+
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+
+          CORE_VER="${VER%%-*}"
+          MAJOR="${CORE_VER%%.*}"
+          REST="${CORE_VER#*.}"
+          MINOR="${REST%%.*}"
+
+          echo "semver=$VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "major=$MAJOR" >> "$GITHUB_OUTPUT"
+          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+          echo "Resolved Service version: $VER (prerelease=$IS_PRE, major=$MAJOR, minor=$MINOR)"
+
+      - name: Build (Release)
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:MinVerVersionOverride=$OVERRIDE")
+          fi
+          dotnet build --configuration Release --no-restore \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Run Unit Tests
+        run: dotnet test --configuration Release --no-build --filter TestCategory=Unit --verbosity normal
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build Docker Image (Verify)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/ServiceBroker.Net.Service/Dockerfile
+          platforms: linux/amd64
+          push: false
+          build-args: SERVICE_VERSION=${{ steps.version.outputs.semver }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-ghcr:
+    name: Publish to GHCR & GitHub Release
+    needs: build-and-verify
+    if: >-
+      startsWith(github.ref, 'refs/tags/service/') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa531fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute Image Name, Tags & OCI Labels
+        id: meta
+        shell: bash
+        env:
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          MAJOR: ${{ needs.build-and-verify.outputs.major }}
+          MINOR: ${{ needs.build-and-verify.outputs.minor }}
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          CREATED="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "tags<<EOF_TAGS"
+            echo "${IMAGE_NAME}:${VER}"
+            if [[ "$IS_PRERELEASE" == "false" ]]; then
+              echo "${IMAGE_NAME}:${MAJOR}.${MINOR}"
+              echo "${IMAGE_NAME}:${MAJOR}"
+              echo "${IMAGE_NAME}:latest"
+            fi
+            echo "EOF_TAGS"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "labels<<EOF_LABELS"
+            echo "org.opencontainers.image.title=ServiceBroker.Net.Service"
+            echo "org.opencontainers.image.description=Durable SQL Server Service Broker gRPC broker service with monitoring WebUI and Management REST API"
+            echo "org.opencontainers.image.url=https://github.com/${GITHUB_REPOSITORY}"
+            echo "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}"
+            echo "org.opencontainers.image.version=${VER}"
+            echo "org.opencontainers.image.revision=${GITHUB_SHA}"
+            echo "org.opencontainers.image.created=${CREATED}"
+            echo "org.opencontainers.image.licenses=MIT"
+            echo "EOF_LABELS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & Push Image to GHCR
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/ServiceBroker.Net.Service/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: SERVICE_VERSION=${{ needs.build-and-verify.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest Container Build Provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image_name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create or Update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          TAG: ${{ github.ref_name }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          NOTES="$(cat <<EOF
+          ### Docker Image (GHCR)
+
+          \`\`\`bash
+          docker pull ${IMAGE_NAME}:${VER}
+          \`\`\`
+
+          - **Registry:** \`${IMAGE_NAME}\`
+          - **Tag:** \`${VER}\`
+          - **Digest:** \`${DIGEST}\`
+          EOF
+          )"
+
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release for $TAG already exists. Updating release notes..."
+            gh release edit "$TAG" --repo "$GH_REPO" --notes "$NOTES"
+          else
+            echo "Creating new release for $TAG..."
+            FLAGS=(--repo "$GH_REPO" --title "Broker Service v${VER}" --notes "$NOTES" --generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${FLAGS[@]}"
+          fi
