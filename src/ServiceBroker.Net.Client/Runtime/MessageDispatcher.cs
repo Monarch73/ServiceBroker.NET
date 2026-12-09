@@ -71,7 +71,7 @@ internal sealed partial class MessageDispatcher
         CancellationToken cancellationToken)
     {
         long startTimestamp = _timeProvider.GetTimestamp();
-        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, "client");
+        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client);
 
         MessageEnvelope envelope;
         try
@@ -83,7 +83,7 @@ internal sealed partial class MessageDispatcher
         {
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
-                "dead_letter",
+                ServiceBrokerDiagnostics.Outcomes.DeadLetter,
                 _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
@@ -108,7 +108,7 @@ internal sealed partial class MessageDispatcher
                 consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, DeadLetterReason.MessageExpired.ToString());
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
-                    "expired_dead_letter",
+                    ServiceBrokerDiagnostics.Outcomes.ExpiredDeadLetter,
                     _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 return new DeliverySettlementRequest(
@@ -123,7 +123,7 @@ internal sealed partial class MessageDispatcher
             LogExpiredMessageDiscarded(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType, expiresAt);
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
-                "expired_discard",
+                ServiceBrokerDiagnostics.Outcomes.ExpiredDiscard,
                 _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
             return new DeliverySettlementRequest(
@@ -145,7 +145,7 @@ internal sealed partial class MessageDispatcher
                 LogUnhandledMessage(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType);
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
-                    "discard",
+                    ServiceBrokerDiagnostics.Outcomes.Discard,
                     _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
             }
@@ -154,14 +154,14 @@ internal sealed partial class MessageDispatcher
             {
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
-                    "discard",
+                    ServiceBrokerDiagnostics.Outcomes.Discard,
                     _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
             }
 
             ServiceBrokerMetrics.RecordMessageConsumed(
                 endpoint.EndpointName,
-                "dead_letter",
+                ServiceBrokerDiagnostics.Outcomes.DeadLetter,
                 _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return new DeliverySettlementRequest(
                 delivery.DeliveryId,
@@ -218,7 +218,7 @@ internal sealed partial class MessageDispatcher
 
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
-                    "ack",
+                    ServiceBrokerDiagnostics.Outcomes.Ack,
                     _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 return new DeliverySettlementRequest(
@@ -253,7 +253,7 @@ internal sealed partial class MessageDispatcher
                 {
                     retryAttempt++;
                     consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, retryAttempt);
-                    ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, "immediate");
+                    ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, ServiceBrokerDiagnostics.RetryTiers.Immediate);
                     LogImmediateRetryScheduled(
                         _logger,
                         endpoint.EndpointName,
@@ -277,7 +277,7 @@ internal sealed partial class MessageDispatcher
                 {
                     ServiceBrokerMetrics.RecordMessageConsumed(
                         endpoint.EndpointName,
-                        "fault",
+                        ServiceBrokerDiagnostics.Outcomes.Fault,
                         _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                     return new DeliverySettlementRequest(
@@ -297,10 +297,10 @@ internal sealed partial class MessageDispatcher
                     && delayedPolicy.ShouldRetry(unwrapped)
                     && delayedPolicy.TryGetDelay(currentRedeliveryAttempt, out TimeSpan delayedWait))
                 {
-                    int delaySeconds = Math.Max(1, (int)Math.Ceiling(delayedWait.TotalSeconds));
+                    int delaySeconds = Math.Max(ServiceBrokerClientDefaults.MinDelayedRedeliverySeconds, (int)Math.Ceiling(delayedWait.TotalSeconds));
                     ServiceBrokerMetrics.RecordMessageConsumed(
                         endpoint.EndpointName,
-                        "delayed_redelivery",
+                        ServiceBrokerDiagnostics.Outcomes.DelayedRedelivery,
                         _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                     return new DeliverySettlementRequest(
@@ -330,7 +330,7 @@ internal sealed partial class MessageDispatcher
                 consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, reason.ToString());
                 ServiceBrokerMetrics.RecordMessageConsumed(
                     endpoint.EndpointName,
-                    "dead_letter",
+                    ServiceBrokerDiagnostics.Outcomes.DeadLetter,
                     _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 return new DeliverySettlementRequest(
@@ -363,17 +363,7 @@ internal sealed partial class MessageDispatcher
         where TMessage : class
     {
         // Support polymorphic interface & base-class dispatch (FR-028): deserialize concrete registered CLR type when assignable
-        Type deserializationType = typeof(TMessage);
-        if (_registry.TryGetClrType(envelope.MessageType, out Type? concreteType)
-            && concreteType is not null
-            && !concreteType.IsInterface
-            && !concreteType.IsAbstract
-            && typeof(TMessage).IsAssignableFrom(concreteType))
-        {
-            deserializationType = concreteType;
-        }
-
-        var payload = (TMessage)_serializer.DeserializePayload(envelope.Payload, deserializationType);
+        TMessage payload = PolymorphicPayloadDeserializer.Deserialize<TMessage>(envelope, _registry, _serializer);
         var consumeContext = new ClientConsumeContext<TMessage>(
             payload,
             envelope,
@@ -424,7 +414,7 @@ internal sealed partial class MessageDispatcher
         ex is TargetInvocationException { InnerException: { } inner } ? inner : ex;
 
     private static string TruncateMessage(string message) =>
-        message.Length <= 2_048 ? message : message[..2_048];
+        message.Length <= FaultMetadata.MaxFaultMessageLength ? message : message[..FaultMetadata.MaxFaultMessageLength];
 
     [LoggerMessage(
         EventId = 2001,

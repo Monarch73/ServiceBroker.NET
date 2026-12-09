@@ -1,0 +1,18 @@
+namespace ServiceBroker.Net.Service.Infrastructure;
+
+/// <summary>
+/// Central SQL Server and Service Broker error numbers referenced across transport, health, and management paths.
+/// </summary>
+internal static class SqlErrorNumbers
+{
+    public const int InvalidObjectName = 208;
+    public const int ObjectPermissionDenied = 229;
+    public const int UserPermissionDenied = 297;
+    public const int ViewStatePermissionDenied = 300;
+    public const int DeadlockVictim = 1205;
+    public const int DialogClosed = 8426;
+    public const int DialogErrored = 8429;
+    public const int DialogNotFound = 8462;
+    public const int QueueDisabled = 9617;
+    public const int DialogLifetimeExpired = -8494;
+}

@@ -54,113 +54,48 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
         }
 
         TopologyModel model = _engine.CurrentModel;
-        int waitTimeoutMs = Math.Clamp((int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds, 500, 10_000);
-        int outageAttempt = 0;
 
-        while (!stoppingToken.IsCancellationRequested)
+        await SqlQueueReceiveLoop.RunAsync(
+            _engine,
+            model.SchemaName,
+            model.BusInitiatorQueueName,
+            _logger,
+            _timeProvider,
+            static logger => LogCleanerRecovered(logger),
+            static (logger, delayMs, ex) => LogCleanerError(logger, delayMs, ex),
+            ProcessBusCleanerBatchAsync,
+            stoppingToken).ConfigureAwait(false);
+    }
+
+    private async Task ProcessBusCleanerBatchAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        IReadOnlyList<ReceivedBrokerMessage> batch,
+        List<Action> postCommitActions,
+        CancellationToken cancellationToken)
+    {
+        foreach (ReceivedBrokerMessage message in batch)
         {
-            SqlConnection? connection = null;
-            try
-            {
-                connection = await _engine.ConnectionFactory
-                    .CreateOpenConnectionAsync(stoppingToken)
-                    .ConfigureAwait(false);
-
-                while (!stoppingToken.IsCancellationRequested)
-                {
-                    await using var transaction = (SqlTransaction)await connection
-                        .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stoppingToken)
-                        .ConfigureAwait(false);
-
-                    IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
-                        connection,
-                        transaction,
-                        model.SchemaName,
-                        model.BusInitiatorQueueName,
-                        batchSize: 10,
-                        waitTimeoutMs: waitTimeoutMs,
-                        cancellationToken: stoppingToken).ConfigureAwait(false);
-
-                    if (outageAttempt > 0)
-                    {
-                        outageAttempt = 0;
-                        LogCleanerRecovered(_logger);
-                    }
-
-                    foreach (ReceivedBrokerMessage message in batch)
-                    {
-                        await _systemHandler.TryHandleAsync(
-                            connection,
-                            transaction,
-                            message,
-                            onEndDialog: (handle, ct) =>
-                                _engine.InvalidateDialogHandleAsync(handle, connection, transaction, ct),
-                            onDialogError: (handle, _, ct) =>
-                                _engine.InvalidateDialogHandleAsync(handle, connection, transaction, ct),
-                            cancellationToken: stoppingToken).ConfigureAwait(false);
-                    }
-
-                    await transaction.CommitAsync(stoppingToken).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (SqlException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
-                if (connection is not null && SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
-                {
-                    try
-                    {
-                        SqlConnection.ClearPool(connection);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        // Best-effort pool clear.
-                    }
-                }
-
-                TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
-                    outageAttempt,
-                    _engine.Options.SqlReconnectMinDelay,
-                    _engine.Options.SqlReconnectMaxDelay,
-                    isDeadlock);
-                outageAttempt++;
-
-                LogCleanerError(_logger, (int)delay.TotalMilliseconds, ex);
-                try
-                {
-                    await Task.Delay(delay, _timeProvider, stoppingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-            }
-            finally
-            {
-                if (connection is not null)
-                {
-                    await connection.DisposeAsync().ConfigureAwait(false);
-                }
-            }
+            await _systemHandler.TryHandleAsync(
+                connection,
+                transaction,
+                message,
+                onEndDialog: (handle, ct) =>
+                    _engine.InvalidateDialogHandleAsync(handle, connection, transaction, ct),
+                onDialogError: (handle, _, ct) =>
+                    _engine.InvalidateDialogHandleAsync(handle, connection, transaction, ct),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
         }
     }
 
     [LoggerMessage(
-        EventId = 4001,
+        EventId = ServiceBrokerLogEventIds.InitiatorBusCleanerTransientOutage,
         Level = LogLevel.Warning,
         Message = "Initiator bus cleaner loop encountered a transient outage; retrying in {DelayMs} ms.")]
     private static partial void LogCleanerError(ILogger logger, int delayMs, Exception exception);
 
     [LoggerMessage(
-        EventId = 4002,
+        EventId = ServiceBrokerLogEventIds.InitiatorBusCleanerConnectivityRecovered,
         Level = LogLevel.Information,
         Message = "Initiator bus cleaner loop recovered SQL connectivity cleanly.")]
     private static partial void LogCleanerRecovered(ILogger logger);

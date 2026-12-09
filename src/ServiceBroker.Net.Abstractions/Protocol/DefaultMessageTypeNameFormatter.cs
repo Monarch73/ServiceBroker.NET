@@ -12,6 +12,11 @@ namespace ServiceBroker.Net.Protocol;
 /// </summary>
 public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFormatter
 {
+    /// <summary>
+    /// Maximum allowed logical URN length matching <c>[sb].[Subscriptions].[MessageType]</c> (<c>NVARCHAR(256)</c>).
+    /// </summary>
+    public const int MaxUrnLength = 256;
+
     [GeneratedRegex("^urn:[a-z0-9][a-z0-9._\\-]{0,31}:[a-z0-9._\\-:]+$", RegexOptions.CultureInvariant)]
     private static partial Regex ValidUrnRegex();
 
@@ -40,11 +45,6 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
             && int.TryParse(match.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out version)
             && version >= 1;
     }
-
-    /// <summary>
-    /// Maximum allowed logical URN length matching <c>[sb].[Subscriptions].[MessageType]</c> (<c>NVARCHAR(256)</c>).
-    /// </summary>
-    public const int MaxUrnLength = 256;
 
     /// <inheritdoc />
     public string FormatMessageType(Type messageType)

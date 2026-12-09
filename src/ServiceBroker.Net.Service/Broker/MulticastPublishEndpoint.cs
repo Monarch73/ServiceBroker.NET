@@ -99,7 +99,10 @@ public sealed partial class MulticastPublishEndpoint
             return 0;
         }
 
-        int chunkSize = Math.Clamp(_options.MaxMulticastBatchSize, 1, 256);
+        int chunkSize = Math.Clamp(
+            _options.MaxMulticastBatchSize,
+            ServiceBrokerServiceDefaults.MinMulticastBatchSize,
+            ServiceBrokerServiceDefaults.MaxMulticastBatchSize);
 
         for (int offset = 0; offset < subscribers.Count; offset += chunkSize)
         {
@@ -235,7 +238,7 @@ public sealed partial class MulticastPublishEndpoint
     }
 
     [LoggerMessage(
-        EventId = 1005,
+        EventId = ServiceBrokerLogEventIds.UnsubscribedPublish,
         Level = LogLevel.Debug,
         Message = "Published event of type '{MessageType}' matched 0 subscribers; completing cleanly without SQL SEND.")]
     private static partial void LogUnsubscribedPublish(ILogger logger, string messageType);

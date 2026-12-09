@@ -11,6 +11,11 @@ namespace ServiceBroker.Net.Service.Topology;
 /// </summary>
 public static class TopologyScriptGenerator
 {
+    private const int ProvisioningScriptInitialCapacity = 4096;
+    private const int GrantScriptInitialCapacity = 1024;
+    private const string PoisonStatusOn = "ON";
+    private const string PoisonStatusOff = "OFF";
+
     /// <summary>
     /// Generates a complete, idempotent T-SQL deployment script executable repeatedly against SQL Server with zero side effects.
     /// </summary>
@@ -25,7 +30,7 @@ public static class TopologyScriptGenerator
     {
         ArgumentNullException.ThrowIfNull(model);
 
-        var sb = new StringBuilder(4096);
+        var sb = new StringBuilder(ProvisioningScriptInitialCapacity);
         sb.AppendLine("-- =============================================================================");
         sb.AppendLine("-- ServiceBroker.NET Idempotent Topology Provisioning Script (Schema v1)");
         sb.AppendLine("-- Safe to execute repeatedly; contains zero environment credentials.");
@@ -62,7 +67,7 @@ public static class TopologyScriptGenerator
             $"    INSERT INTO {versionsTable} ([Version], [Description], [LibraryVersion], [ServiceBrokerGuid], [AppliedAtUtc])"));
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"    SELECT {TopologyModel.CurrentSchemaVersion}, N'Initial ServiceBroker.NET v2.0 topology', N'2.0.0', d.service_broker_guid, SYSUTCDATETIME()"));
+            $"    SELECT {TopologyModel.CurrentSchemaVersion}, N'{EscapeSqlStringLiteral(TopologyModel.InitialSchemaDescription)}', N'{EscapeSqlStringLiteral(TopologyModel.LibraryVersion)}', d.service_broker_guid, SYSUTCDATETIME()"));
         sb.AppendLine("    FROM sys.databases AS d WHERE d.database_id = DB_ID();");
         sb.AppendLine("END;");
         sb.AppendLine();
@@ -97,7 +102,7 @@ public static class TopologyScriptGenerator
         string escapedRole = SqlIdentifierValidator.EscapeBracketIdentifier(validRole);
         string escapedSchema = SqlIdentifierValidator.EscapeBracketIdentifier(model.SchemaName);
 
-        var sb = new StringBuilder(1024);
+        var sb = new StringBuilder(GrantScriptInitialCapacity);
         sb.AppendLine(CultureInfo.InvariantCulture, $"-- Least-Privilege Runtime Grants for {escapedRole} (Zero DDL Permissions)");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DialogPoolTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SubscriptionsTableName)} TO {escapedRole};");
@@ -106,7 +111,7 @@ public static class TopologyScriptGenerator
 
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
         {
-            bool isDlqQueue = queue.QueueName.EndsWith("_dlq", StringComparison.Ordinal);
+            bool isDlqQueue = TopologyModel.IsDeadLetterQueueName(queue.QueueName);
             if (isDlqQueue && !includeDlqReceiveGrant)
             {
                 continue;
@@ -199,7 +204,7 @@ public static class TopologyScriptGenerator
             string queueSchemaLiteral = EscapeSqlStringLiteral(queue.SchemaName);
             string queueNameLiteral = EscapeSqlStringLiteral(queue.QueueName);
             string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(queue.SchemaName, queue.QueueName);
-            string poisonStatus = queue.EnableNativePoisonMessageHandling ? "ON" : "OFF";
+            string poisonStatus = queue.EnableNativePoisonMessageHandling ? PoisonStatusOn : PoisonStatusOff;
 
             statements.Add(
                 $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});");
@@ -313,9 +318,9 @@ public static class TopologyScriptGenerator
         string normalized = validation.Trim().ToUpperInvariant();
         return normalized switch
         {
-            "NONE" or "EMPTY" or "WELL_FORMED_XML" => normalized,
+            TopologyModel.ValidationNone or TopologyModel.ValidationEmpty or TopologyModel.ValidationWellFormedXml => normalized,
             _ => throw new ServiceBrokerConfigurationException(
-                $"Unsupported Service Broker MESSAGE TYPE VALIDATION mode '{validation}'. Allowed values: NONE, EMPTY, WELL_FORMED_XML."),
+                $"Unsupported Service Broker MESSAGE TYPE VALIDATION mode '{validation}'. Allowed values: {TopologyModel.ValidationNone}, {TopologyModel.ValidationEmpty}, {TopologyModel.ValidationWellFormedXml}."),
         };
     }
 
@@ -329,9 +334,9 @@ public static class TopologyScriptGenerator
         string normalized = sentBy.Trim().ToUpperInvariant();
         return normalized switch
         {
-            "INITIATOR" or "TARGET" or "ANY" => normalized,
+            TopologyModel.SentByInitiator or TopologyModel.SentByTarget or TopologyModel.SentByAny => normalized,
             _ => throw new ServiceBrokerConfigurationException(
-                $"Unsupported Service Broker CONTRACT SENT BY role '{sentBy}'. Allowed values: INITIATOR, TARGET, ANY."),
+                $"Unsupported Service Broker CONTRACT SENT BY role '{sentBy}'. Allowed values: {TopologyModel.SentByInitiator}, {TopologyModel.SentByTarget}, {TopologyModel.SentByAny}."),
         };
     }
 

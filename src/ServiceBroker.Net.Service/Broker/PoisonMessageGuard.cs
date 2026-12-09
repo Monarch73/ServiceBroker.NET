@@ -9,11 +9,22 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed class PoisonMessageGuard
 {
+    /// <summary>Minimum allowed consecutive rollback threshold before quarantine (<c>SPEC-08</c> §4.3).</summary>
+    public const int MinRollbackThreshold = 1;
+
+    /// <summary>Default consecutive rollback threshold before quarantine (<c>SPEC-08</c> §4.3).</summary>
+    public const int DefaultRollbackThreshold = 3;
+
+    /// <summary>Maximum allowed consecutive rollback threshold before SQL Server's 5-rollback queue disable (<c>SPEC-08</c> §4.3).</summary>
+    public const int MaxRollbackThreshold = 4;
+
     /// <summary>Default maximum LRU entry capacity (<c>SPEC-08</c> §4.3, <c>SPEC-09</c> §6.2).</summary>
     public const int DefaultMaxEntries = 10_000;
 
     /// <summary>Default separate consecutive deadlock threshold before quarantine (<c>SPEC-08</c> §4.3).</summary>
     public const int DefaultDeadlockThreshold = 4;
+
+    private const int InitialMapCapacity = 256;
 
     private readonly Lock _sync = new();
     private readonly Dictionary<MessageKey, LinkedListNode<TrackedEntry>> _map;
@@ -35,7 +46,7 @@ public sealed class PoisonMessageGuard
 
         _maxEntries = maxEntries;
         _deadlockThreshold = deadlockThreshold;
-        _map = new Dictionary<MessageKey, LinkedListNode<TrackedEntry>>(Math.Min(maxEntries, 256));
+        _map = new Dictionary<MessageKey, LinkedListNode<TrackedEntry>>(Math.Min(maxEntries, InitialMapCapacity));
     }
 
     /// <summary>Gets the current number of tracked message keys in the LRU cache.</summary>
@@ -116,7 +127,7 @@ public sealed class PoisonMessageGuard
         out int failureCount,
         out string? lastReason)
     {
-        int clampedThreshold = Math.Clamp(rollbackThreshold, 1, 4);
+        int clampedThreshold = Math.Clamp(rollbackThreshold, MinRollbackThreshold, MaxRollbackThreshold);
         var key = new MessageKey(conversationHandle, messageSequenceNumber);
         lock (_sync)
         {

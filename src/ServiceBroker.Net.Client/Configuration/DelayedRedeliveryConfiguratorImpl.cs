@@ -16,7 +16,7 @@ internal sealed class DelayedRedeliveryConfiguratorImpl : IDelayedRedeliveryConf
     {
         foreach (TimeSpan span in intervals)
         {
-            if (span < TimeSpan.FromSeconds(1))
+            if (span < ServiceBrokerClientDefaults.MinDelayedRedeliveryInterval)
             {
                 throw new ServiceBrokerConfigurationException(
                     "Delayed redelivery intervals must be at least 1 second (SQL Server BEGIN CONVERSATION TIMER granularity; ADR-008).");
@@ -33,7 +33,7 @@ internal sealed class DelayedRedeliveryConfiguratorImpl : IDelayedRedeliveryConf
         TimeSpan maxInterval,
         bool useJitter = true)
     {
-        if (retryLimit > 0 && minInterval < TimeSpan.FromSeconds(1))
+        if (retryLimit > 0 && minInterval < ServiceBrokerClientDefaults.MinDelayedRedeliveryInterval)
         {
             throw new ServiceBrokerConfigurationException(
                 "Delayed redelivery minInterval must be at least 1 second (SQL Server BEGIN CONVERSATION TIMER granularity; ADR-008).");

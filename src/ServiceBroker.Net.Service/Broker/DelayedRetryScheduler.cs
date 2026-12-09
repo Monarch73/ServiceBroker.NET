@@ -18,6 +18,9 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class DelayedRetryScheduler
 {
+    private const int MinDelaySeconds = 1;
+    private const string CurrentDatabaseBrokerInstance = "CURRENT DATABASE";
+
     private readonly IServiceBrokerTransport _transport;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
@@ -64,7 +67,7 @@ public sealed partial class DelayedRetryScheduler
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(originalEnvelope);
 
-        int clampedDelaySeconds = Math.Max(1, delaySeconds);
+        int clampedDelaySeconds = Math.Max(MinDelaySeconds, delaySeconds);
         int currentRedelivery = 0;
         if (originalEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.RedeliveryCount, out string? existingRaw)
             && int.TryParse(existingRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
@@ -96,7 +99,7 @@ public sealed partial class DelayedRetryScheduler
             model.RetryServiceUri,
             model.RetryServiceUri,
             model.RetryContractUri,
-            brokerInstanceSpecifier: "CURRENT DATABASE",
+            brokerInstanceSpecifier: CurrentDatabaseBrokerInstance,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -131,7 +134,7 @@ public sealed partial class DelayedRetryScheduler
             cancellationToken).ConfigureAwait(false);
 
         Interlocked.Increment(ref _scheduledCount);
-        ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, "delayed");
+        ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, ServiceBrokerDiagnostics.RetryTiers.Delayed);
         if (_logger is not null)
         {
             LogDelayedRedeliveryScheduled(_logger, endpoint.EndpointName, originalEnvelope.MessageId, nextRedelivery, clampedDelaySeconds);
@@ -141,7 +144,7 @@ public sealed partial class DelayedRetryScheduler
     }
 
     [LoggerMessage(
-        EventId = 2002,
+        EventId = ServiceBrokerLogEventIds.DelayedRedeliveryScheduled,
         EventName = "DelayedRedeliveryScheduled",
         Level = LogLevel.Warning,
         Message = "Scheduled native DialogTimer delayed redelivery #{RedeliveryAttempt} for message {MessageId} on endpoint '{EndpointName}' in {DelaySeconds}s.")]

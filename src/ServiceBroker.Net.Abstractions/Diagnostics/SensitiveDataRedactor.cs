@@ -8,7 +8,10 @@ namespace ServiceBroker.Net.Diagnostics;
 /// </summary>
 public static partial class SensitiveDataRedactor
 {
-    private const string RedactedPlaceholder = "[REDACTED]";
+    /// <summary>
+    /// Replacement placeholder used when redacting sensitive values from diagnostic output.
+    /// </summary>
+    public const string RedactedPlaceholder = "[REDACTED]";
 
     /// <summary>
     /// Scrubs common secret patterns (SQL <c>Password</c>/<c>Pwd</c>, <c>Secret</c>, <c>Bearer</c>/<c>Basic</c> tokens,

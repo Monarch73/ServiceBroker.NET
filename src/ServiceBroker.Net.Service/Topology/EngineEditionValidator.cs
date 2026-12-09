@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Topology;
 
@@ -85,7 +86,7 @@ public static partial class EngineEditionValidator
     }
 
     [LoggerMessage(
-        EventId = 1010,
+        EventId = ServiceBrokerLogEventIds.ExpressEditionNotice,
         Level = LogLevel.Information,
         Message = "Connected to SQL Server Express / LocalDB (EngineEdition = 4) for database '{DatabaseName}'. Supported for single-database development/testing; cross-instance Express-to-Express Service Broker routing is not supported.")]
     private static partial void LogExpressEditionWarning(ILogger logger, string databaseName);

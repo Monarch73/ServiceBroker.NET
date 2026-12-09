@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
@@ -114,7 +113,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         }
     }
 
-    private async Task PublishInternalAsync<TEvent>(
+    private Task PublishInternalAsync<TEvent>(
         TEvent message,
         Action<PublishContext<TEvent>>? configure,
         CancellationToken cancellationToken) where TEvent : class
@@ -122,40 +121,27 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         ArgumentNullException.ThrowIfNull(message);
 
         // Automatic CorrelationId & CausationId propagation + atomic ACK buffering (FR-014, FR-025, FR-047)
-        var publishContext = new PublishContext<TEvent>(message)
-        {
-            CorrelationId = CorrelationId ?? MessageId,
-            CausationId = MessageId,
-            ConversationId = ConversationId,
-        };
+        var publishContext = new PublishContext<TEvent>(message);
+        OutgoingMessagePipeline.ApplyAmbientCorrelation(publishContext, this);
         configure?.Invoke(publishContext);
 
-        await FilterPipelineExecutor.ExecutePublishFiltersAsync(
-            _scopedProvider,
-            _config.GlobalPublishFilterTypes,
+        return OutgoingMessagePipeline.ExecuteSingleAsync(
+            message,
             publishContext,
-            (ctx, _) =>
+            isPublish: true,
+            ServiceBrokerDiagnostics.Operations.Publish,
+            explicitDestination: null,
+            destinationService: null,
+            messageKind: null,
+            startProduceActivity: true,
+            activeScopeProvider: _scopedProvider,
+            scopeFactory: null,
+            _config,
+            _registry,
+            _serializer,
+            _timeProvider,
+            (envelope, bytes, _, ctx, _) =>
             {
-                RegisteredMessageType reg = _registry.Register(message.GetType());
-                using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                    "publish",
-                    reg.PrimaryUrn,
-                    ctx.MessageId,
-                    reg.PrimaryUrn,
-                    ctx.CorrelationId,
-                    ctx.ConversationId);
-
-                MessageEnvelope envelope = EnvelopeFactory.Create(
-                    message,
-                    _registry,
-                    _serializer,
-                    _config.Options.ApplicationName,
-                    destinationService: null,
-                    ctx,
-                    _timeProvider);
-
-                ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
-                activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
                 lock (_bufferLock)
                 {
                     EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
@@ -168,7 +154,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 
                 return Task.CompletedTask;
             },
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
     }
 
     public Task RespondAsync<TResponse>(TResponse response, CancellationToken cancellationToken = default) where TResponse : class =>
@@ -201,31 +187,27 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             }
         }
 
-        var sendContext = new SendContext<TResponse>(response)
-        {
-            CorrelationId = CorrelationId ?? MessageId,
-            CausationId = MessageId,
-            ConversationId = ConversationId,
-        };
+        var sendContext = new SendContext<TResponse>(response);
+        OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, this);
         configure?.Invoke(sendContext);
 
-        await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-            _scopedProvider,
-            _config.GlobalSendFilterTypes,
+        await OutgoingMessagePipeline.ExecuteSingleAsync(
+            response,
             sendContext,
-            (ctx, _) =>
+            isPublish: false,
+            ServiceBrokerDiagnostics.Operations.Send,
+            explicitDestination: null,
+            destinationService: ResponseService,
+            messageKind: ServiceBrokerHeaders.MessageKinds.Response,
+            startProduceActivity: false,
+            activeScopeProvider: _scopedProvider,
+            scopeFactory: null,
+            _config,
+            _registry,
+            _serializer,
+            _timeProvider,
+            (_, bytes, _, _, _) =>
             {
-                MessageEnvelope responseEnvelope = EnvelopeFactory.Create(
-                    response,
-                    _registry,
-                    _serializer,
-                    _config.Options.ApplicationName,
-                    destinationService: ResponseService,
-                    ctx,
-                    _timeProvider,
-                    messageKind: "response");
-
-                ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(responseEnvelope);
                 lock (_bufferLock)
                 {
                     EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
@@ -304,7 +286,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             }
         }
 
-        private async Task SendInternalAsync<TOutgoing>(
+        private Task SendInternalAsync<TOutgoing>(
             TOutgoing message,
             Action<SendContext<TOutgoing>>? configure,
             CancellationToken cancellationToken) where TOutgoing : class
@@ -312,40 +294,27 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             ArgumentNullException.ThrowIfNull(message);
 
             // Automatic CorrelationId & CausationId propagation per FR-014
-            var sendContext = new SendContext<TOutgoing>(message)
-            {
-                CorrelationId = incomingContext.CorrelationId ?? incomingContext.MessageId,
-                CausationId = incomingContext.MessageId,
-                ConversationId = incomingContext.ConversationId,
-            };
+            var sendContext = new SendContext<TOutgoing>(message);
+            OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, incomingContext);
             configure?.Invoke(sendContext);
 
-            await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-                scopedProvider,
-                config.GlobalSendFilterTypes,
+            return OutgoingMessagePipeline.ExecuteSingleAsync(
+                message,
                 sendContext,
-                (ctx, _) =>
+                isPublish: false,
+                ServiceBrokerDiagnostics.Operations.Send,
+                explicitDestination: endpointName,
+                destinationService: null,
+                messageKind: null,
+                startProduceActivity: true,
+                activeScopeProvider: scopedProvider,
+                scopeFactory: null,
+                config,
+                registry,
+                serializer,
+                timeProvider,
+                (envelope, bytes, _, ctx, _) =>
                 {
-                    RegisteredMessageType reg = registry.Register(message.GetType());
-                    using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                        "send",
-                        endpointName,
-                        ctx.MessageId,
-                        reg.PrimaryUrn,
-                        ctx.CorrelationId,
-                        ctx.ConversationId);
-
-                    MessageEnvelope envelope = EnvelopeFactory.Create(
-                        message,
-                        registry,
-                        serializer,
-                        config.Options.ApplicationName,
-                        destinationService: null,
-                        ctx,
-                        timeProvider);
-
-                    ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
-                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
                     lock (bufferLock)
                     {
                         EnforceBufferedBatchLimit(bufferedSends, bufferedPublishes, responseSlot, bytes.Length, config.Options.MaxBatchPayloadBytes);
@@ -358,7 +327,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 
                     return Task.CompletedTask;
                 },
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken);
         }
     }
 }

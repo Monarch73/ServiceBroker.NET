@@ -8,10 +8,16 @@ namespace ServiceBroker.Net.Protocol;
 /// <param name="ExceptionType">Remote exception type name.</param>
 /// <param name="Message">Sanitized remote error message.</param>
 /// <param name="ErrorCode">Optional domain error code.</param>
-[MessageType("urn:message:servicebroker.net:request-fault:v1")]
+[MessageType(MessageTypeUrn)]
 public sealed record RequestFaultPayload(
     Guid RequestMessageId,
     DateTimeOffset FaultedAt,
     string ExceptionType,
     string Message,
-    string? ErrorCode = null);
+    string? ErrorCode = null)
+{
+    /// <summary>
+    /// Canonical logical URN message type identifier for <see cref="RequestFaultPayload"/>.
+    /// </summary>
+    public const string MessageTypeUrn = "urn:message:servicebroker.net:request-fault:v1";
+}

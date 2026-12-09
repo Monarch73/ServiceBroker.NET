@@ -9,34 +9,17 @@ namespace ServiceBroker.Net.Service.WebUi;
 /// </summary>
 public static class MonitoringWebUiEndpoints
 {
-    /// <summary>
-    /// Maps <c>GET /</c> returning the self-contained Pipeline Monitoring &amp; Operations WebUI when
-    /// <see cref="ManagementOptions.EnableWebUi"/> is <see langword="true"/>.
-    /// </summary>
-    public static IEndpointRouteBuilder MapServiceBrokerWebUi(this IEndpointRouteBuilder endpoints)
-    {
-        ArgumentNullException.ThrowIfNull(endpoints);
-
-        endpoints.MapGet("/", (HttpContext httpContext, IOptions<ManagementOptions>? options) =>
-        {
-            ManagementOptions opts = options?.Value ?? new ManagementOptions();
-            if (!opts.EnableWebUi)
-            {
-                return Results.NotFound();
-            }
-
-            httpContext.Response.Headers["X-Frame-Options"] = "DENY";
-            httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
-            httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
-            httpContext.Response.Headers["Content-Security-Policy"] =
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
-
-            return Results.Content(WebUiHtml, "text/html; charset=utf-8");
-        })
-        .ExcludeFromDescription();
-
-        return endpoints;
-    }
+    private const string RootPath = "/";
+    private const string HtmlContentType = "text/html; charset=utf-8";
+    private const string XFrameOptionsHeader = "X-Frame-Options";
+    private const string XFrameOptionsValue = "DENY";
+    private const string XContentTypeOptionsHeader = "X-Content-Type-Options";
+    private const string XContentTypeOptionsValue = "nosniff";
+    private const string ReferrerPolicyHeader = "Referrer-Policy";
+    private const string ReferrerPolicyValue = "no-referrer";
+    private const string ContentSecurityPolicyHeader = "Content-Security-Policy";
+    private const string ContentSecurityPolicyValue =
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
     private const string WebUiHtml = """
 <!DOCTYPE html>
@@ -544,4 +527,32 @@ public static class MonitoringWebUiEndpoints
 </body>
 </html>
 """;
+
+    /// <summary>
+    /// Maps <c>GET /</c> returning the self-contained Pipeline Monitoring &amp; Operations WebUI when
+    /// <see cref="ManagementOptions.EnableWebUi"/> is <see langword="true"/>.
+    /// </summary>
+    public static IEndpointRouteBuilder MapServiceBrokerWebUi(this IEndpointRouteBuilder endpoints)
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+
+        endpoints.MapGet(RootPath, (HttpContext httpContext, IOptions<ManagementOptions>? options) =>
+        {
+            ManagementOptions opts = options?.Value ?? new ManagementOptions();
+            if (!opts.EnableWebUi)
+            {
+                return Results.NotFound();
+            }
+
+            httpContext.Response.Headers[XFrameOptionsHeader] = XFrameOptionsValue;
+            httpContext.Response.Headers[XContentTypeOptionsHeader] = XContentTypeOptionsValue;
+            httpContext.Response.Headers[ReferrerPolicyHeader] = ReferrerPolicyValue;
+            httpContext.Response.Headers[ContentSecurityPolicyHeader] = ContentSecurityPolicyValue;
+
+            return Results.Content(WebUiHtml, HtmlContentType);
+        })
+        .ExcludeFromDescription();
+
+        return endpoints;
+    }
 }

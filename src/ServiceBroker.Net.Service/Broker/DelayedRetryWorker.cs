@@ -60,114 +60,50 @@ public sealed partial class DelayedRetryWorker : BackgroundService
 
         TopologyModel model = _engine.CurrentModel;
         string stateTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DelayedRetryStateTableName);
-        int waitTimeoutMs = Math.Clamp((int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds, 500, 10_000);
-        int outageAttempt = 0;
 
-        while (!stoppingToken.IsCancellationRequested)
+        await SqlQueueReceiveLoop.RunAsync(
+            _engine,
+            model.SchemaName,
+            model.RetryQueueName,
+            _logger,
+            _timeProvider,
+            static logger => LogWorkerRecovered(logger),
+            static (logger, delayMs, ex) => LogWorkerError(logger, delayMs, ex),
+            (connection, transaction, batch, _, ct) =>
+                ProcessRetryBatchAsync(connection, transaction, stateTable, batch, ct),
+            stoppingToken).ConfigureAwait(false);
+    }
+
+    private async Task ProcessRetryBatchAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string stateTable,
+        IReadOnlyList<ReceivedBrokerMessage> batch,
+        CancellationToken cancellationToken)
+    {
+        var endedHandles = new HashSet<Guid>();
+        foreach (ReceivedBrokerMessage message in batch)
         {
-            SqlConnection? connection = null;
-            try
+            if (endedHandles.Contains(message.ConversationHandle))
             {
-                connection = await _engine.ConnectionFactory
-                    .CreateOpenConnectionAsync(stoppingToken)
+                continue;
+            }
+
+            if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.DialogTimer, StringComparison.Ordinal))
+            {
+                await ProcessDialogTimerAsync(connection, transaction, stateTable, message.ConversationHandle, cancellationToken)
                     .ConfigureAwait(false);
-
-                while (!stoppingToken.IsCancellationRequested)
-                {
-                    await using var transaction = (SqlTransaction)await connection
-                        .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stoppingToken)
-                        .ConfigureAwait(false);
-
-                    IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
-                        connection,
-                        transaction,
-                        model.SchemaName,
-                        model.RetryQueueName,
-                        batchSize: 10,
-                        waitTimeoutMs: waitTimeoutMs,
-                        cancellationToken: stoppingToken).ConfigureAwait(false);
-
-                    if (outageAttempt > 0)
-                    {
-                        outageAttempt = 0;
-                        LogWorkerRecovered(_logger);
-                    }
-
-                    var endedHandles = new HashSet<Guid>();
-                    foreach (ReceivedBrokerMessage message in batch)
-                    {
-                        if (endedHandles.Contains(message.ConversationHandle))
-                        {
-                            continue;
-                        }
-
-                        if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.DialogTimer, StringComparison.Ordinal))
-                        {
-                            await ProcessDialogTimerAsync(connection, transaction, stateTable, message.ConversationHandle, stoppingToken)
-                                .ConfigureAwait(false);
-                            endedHandles.Add(message.ConversationHandle);
-                            continue;
-                        }
-
-                        if (await _systemHandler.TryHandleAsync(
-                                connection,
-                                transaction,
-                                message,
-                                cancellationToken: stoppingToken).ConfigureAwait(false))
-                        {
-                            endedHandles.Add(message.ConversationHandle);
-                        }
-                    }
-
-                    await transaction.CommitAsync(stoppingToken).ConfigureAwait(false);
-                }
+                endedHandles.Add(message.ConversationHandle);
+                continue;
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (SqlException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
-                if (connection is not null && SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
-                {
-                    try
-                    {
-                        SqlConnection.ClearPool(connection);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        // Best-effort pool clear.
-                    }
-                }
 
-                TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
-                    outageAttempt,
-                    _engine.Options.SqlReconnectMinDelay,
-                    _engine.Options.SqlReconnectMaxDelay,
-                    isDeadlock);
-                outageAttempt++;
-
-                LogWorkerError(_logger, (int)delay.TotalMilliseconds, ex);
-                try
-                {
-                    await Task.Delay(delay, _timeProvider, stoppingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-            }
-            finally
+            if (await _systemHandler.TryHandleAsync(
+                    connection,
+                    transaction,
+                    message,
+                    cancellationToken: cancellationToken).ConfigureAwait(false))
             {
-                if (connection is not null)
-                {
-                    await connection.DisposeAsync().ConfigureAwait(false);
-                }
+                endedHandles.Add(message.ConversationHandle);
             }
         }
     }
@@ -226,13 +162,13 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     }
 
     [LoggerMessage(
-        EventId = 4001,
+        EventId = ServiceBrokerLogEventIds.DelayedRetryWorkerTransientOutage,
         Level = LogLevel.Warning,
         Message = "DelayedRetryWorker encountered a transient SQL outage; retrying in {DelayMs} ms.")]
     private static partial void LogWorkerError(ILogger logger, int delayMs, Exception exception);
 
     [LoggerMessage(
-        EventId = 4002,
+        EventId = ServiceBrokerLogEventIds.DelayedRetryWorkerConnectivityRecovered,
         Level = LogLevel.Information,
         Message = "DelayedRetryWorker recovered SQL connectivity cleanly.")]
     private static partial void LogWorkerRecovered(ILogger logger);

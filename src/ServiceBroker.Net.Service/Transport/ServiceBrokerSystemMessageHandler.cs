@@ -123,7 +123,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
     }
 
     [LoggerMessage(
-        EventId = 3002,
+        EventId = ServiceBrokerLogEventIds.ServiceBrokerDialogError,
         EventName = "ServiceBrokerDialogError",
         Level = LogLevel.Error,
         Message = "Service Broker dialog error on handle {ConversationHandle} (Service='{ServiceName}', Code={ErrorCode}): {ErrorDescription}")]

@@ -14,7 +14,27 @@ namespace ServiceBroker.Net.Service.Topology;
 /// </summary>
 public sealed class TopologyProvisioner
 {
-    private const string LibraryVersion = "2.0.0";
+    private const string ProvisioningLockResourcePrefix = "ServiceBroker.Net:Provisioning:";
+
+    private const string ProbeReadinessSql = """
+        SELECT
+            CAST(SERVERPROPERTY('EngineEdition') AS INT) AS EngineEdition,
+            d.is_broker_enabled,
+            d.service_broker_guid,
+            d.name AS DatabaseName
+        FROM sys.databases AS d
+        WHERE d.database_id = DB_ID();
+        """;
+
+    private const string AcquireProvisioningLockSql = """
+        DECLARE @rc INT;
+        EXEC @rc = sp_getapplock
+            @Resource = @Resource,
+            @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction',
+            @LockTimeout = @LockTimeoutMs;
+        SELECT @rc;
+        """;
 
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly ILogger<TopologyProvisioner>? _logger;
@@ -100,17 +120,7 @@ public sealed class TopologyProvisioner
         SqlConnection connection,
         CancellationToken cancellationToken)
     {
-        const string sql = """
-            SELECT
-                CAST(SERVERPROPERTY('EngineEdition') AS INT) AS EngineEdition,
-                d.is_broker_enabled,
-                d.service_broker_guid,
-                d.name AS DatabaseName
-            FROM sys.databases AS d
-            WHERE d.database_id = DB_ID();
-            """;
-
-        await using var command = new SqlCommand(sql, connection);
+        await using var command = new SqlCommand(ProbeReadinessSql, connection);
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -354,18 +364,8 @@ public sealed class TopologyProvisioner
         int lockTimeoutMs,
         CancellationToken cancellationToken)
     {
-        const string lockSql = """
-            DECLARE @rc INT;
-            EXEC @rc = sp_getapplock
-                @Resource = @Resource,
-                @LockMode = 'Exclusive',
-                @LockOwner = 'Transaction',
-                @LockTimeout = @LockTimeoutMs;
-            SELECT @rc;
-            """;
-
-        await using var lockCommand = new SqlCommand(lockSql, connection, transaction);
-        lockCommand.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = $"ServiceBroker.Net:Provisioning:{schemaName}";
+        await using var lockCommand = new SqlCommand(AcquireProvisioningLockSql, connection, transaction);
+        lockCommand.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = $"{ProvisioningLockResourcePrefix}{schemaName}";
         lockCommand.Parameters.Add("@LockTimeoutMs", SqlDbType.Int).Value = lockTimeoutMs;
 
         object? scalar = await lockCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
@@ -403,8 +403,8 @@ public sealed class TopologyProvisioner
                 """;
             await using var insertCmd = new SqlCommand(insertSql, connection, transaction);
             insertCmd.Parameters.Add("@Version", SqlDbType.Int).Value = TopologyModel.CurrentSchemaVersion;
-            insertCmd.Parameters.Add("@Description", SqlDbType.NVarChar, 256).Value = "Initial ServiceBroker.NET v2.0 topology";
-            insertCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, 64).Value = LibraryVersion;
+            insertCmd.Parameters.Add("@Description", SqlDbType.NVarChar, 256).Value = TopologyModel.InitialSchemaDescription;
+            insertCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, 64).Value = TopologyModel.LibraryVersion;
             insertCmd.Parameters.Add("@ServiceBrokerGuid", SqlDbType.UniqueIdentifier).Value = currentBrokerGuid;
             await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return false;
@@ -422,7 +422,7 @@ public sealed class TopologyProvisioner
                 """;
             await using var updateCmd = new SqlCommand(updateSql, connection, transaction);
             updateCmd.Parameters.Add("@Version", SqlDbType.Int).Value = TopologyModel.CurrentSchemaVersion;
-            updateCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, 64).Value = LibraryVersion;
+            updateCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, 64).Value = TopologyModel.LibraryVersion;
             updateCmd.Parameters.Add("@ServiceBrokerGuid", SqlDbType.UniqueIdentifier).Value = currentBrokerGuid;
             await updateCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return true;

@@ -240,10 +240,10 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
                     throw new ServiceBrokerConfigurationException("Message header keys must be non-empty.");
                 }
 
-                if (kvp.Key.StartsWith("sb-", StringComparison.OrdinalIgnoreCase))
+                if (kvp.Key.StartsWith(ServiceBrokerHeaders.ReservedPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new ServiceBrokerConfigurationException(
-                        $"Header '{kvp.Key}' uses the reserved 'sb-' prefix and cannot be set by user code (SPEC-05 Section 4).");
+                        $"Header '{kvp.Key}' uses the reserved '{ServiceBrokerHeaders.ReservedPrefix}' prefix and cannot be set by user code (SPEC-05 Section 4).");
                 }
 
                 headers[kvp.Key] = kvp.Value;
@@ -259,7 +259,7 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
 
         return new MessageEnvelope
         {
-            EnvelopeVersion = "1.0",
+            EnvelopeVersion = MessageEnvelope.CurrentVersion,
             MessageId = messageId,
             MessageType = reg.PrimaryUrn,
             MessageTypes = reg.MessageTypes,
@@ -281,7 +281,7 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
     {
         if (string.IsNullOrWhiteSpace(envelope.EnvelopeVersion)
             || envelope.EnvelopeVersion.Length > 32
-            || !envelope.EnvelopeVersion.StartsWith("1.", StringComparison.Ordinal))
+            || !envelope.EnvelopeVersion.StartsWith(MessageEnvelope.SupportedVersionPrefix, StringComparison.Ordinal))
         {
             throw new MessageSerializationException(
                 $"Unsupported MessageEnvelope.EnvelopeVersion '{envelope.EnvelopeVersion}'.");

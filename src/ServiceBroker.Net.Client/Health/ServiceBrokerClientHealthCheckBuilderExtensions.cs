@@ -21,7 +21,7 @@ public static class ServiceBrokerClientHealthCheckBuilderExtensions
     /// <returns>The updated <see cref="IHealthChecksBuilder"/>.</returns>
     public static IHealthChecksBuilder AddServiceBrokerClientHealthCheck(
         this IHealthChecksBuilder builder,
-        string name = "servicebroker-client",
+        string name = ServiceBrokerClientDefaults.DefaultHealthCheckName,
         HealthStatus? failureStatus = null,
         IEnumerable<string>? tags = null,
         TimeSpan? timeout = null)

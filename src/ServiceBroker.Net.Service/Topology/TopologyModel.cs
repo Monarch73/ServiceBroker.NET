@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -13,6 +14,31 @@ public sealed class TopologyModel : ITopologyModel
     /// Current framework metadata schema version stored in <c>[sb].[SchemaVersions]</c>.
     /// </summary>
     public const int CurrentSchemaVersion = 1;
+
+    /// <summary>
+    /// Default SQL Server schema owning Service Broker queues and metadata tables.
+    /// </summary>
+    public const string DefaultSchemaName = "sb";
+
+    /// <summary>
+    /// Default Service Broker URI prefix.
+    /// </summary>
+    public const string DefaultServicePrefix = "//servicebroker.net";
+
+    /// <summary>
+    /// Default logical broker service name slug.
+    /// </summary>
+    public const string DefaultBrokerServiceName = "broker";
+
+    /// <summary>
+    /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
+    /// </summary>
+    public const string LibraryVersion = "2.0.0";
+
+    /// <summary>
+    /// Canonical schema version description recorded in <c>[sb].[SchemaVersions]</c>.
+    /// </summary>
+    public const string InitialSchemaDescription = "Initial ServiceBroker.NET v2.0 topology";
 
     /// <summary>
     /// Metadata table tracking applied topology schema versions and <c>service_broker_guid</c>.
@@ -33,6 +59,77 @@ public sealed class TopologyModel : ITopologyModel
     /// Metadata table storing delayed retry payload state keyed by <c>ConversationHandle</c>.
     /// </summary>
     public const string DelayedRetryStateTableName = "DelayedRetryState";
+
+    /// <summary>
+    /// SQL Server queue name prefix for Service Broker queues.
+    /// </summary>
+    public const string QueuePrefix = "q_";
+
+    /// <summary>
+    /// SQL Server queue name suffix for native dead-letter queues.
+    /// </summary>
+    public const string DeadLetterQueueSuffix = "_dlq";
+
+    /// <summary>
+    /// SQL Server queue name prefix for Request/Response reply queues.
+    /// </summary>
+    public const string ReplyQueuePrefix = "q_reply_";
+
+    /// <summary>
+    /// Default SQL Server queue name for delayed conversation timer redeliveries.
+    /// </summary>
+    public const string DefaultRetryQueueName = "q_retry";
+
+    /// <summary>
+    /// Service Broker URI path segment preceding logical service slugs.
+    /// </summary>
+    public const string ServicesPathSegment = "/services/";
+
+    /// <summary>
+    /// Service Broker URI suffix for native dead-letter services.
+    /// </summary>
+    public const string DeadLetterServiceSuffix = "/dlq";
+
+    /// <summary>
+    /// Service Broker <c>MESSAGE TYPE</c> validation clause <c>NONE</c>.
+    /// </summary>
+    public const string ValidationNone = "NONE";
+
+    /// <summary>
+    /// Service Broker <c>MESSAGE TYPE</c> validation clause <c>EMPTY</c>.
+    /// </summary>
+    public const string ValidationEmpty = "EMPTY";
+
+    /// <summary>
+    /// Service Broker <c>MESSAGE TYPE</c> validation clause <c>WELL_FORMED_XML</c>.
+    /// </summary>
+    public const string ValidationWellFormedXml = "WELL_FORMED_XML";
+
+    /// <summary>
+    /// Service Broker <c>CONTRACT</c> sender clause <c>INITIATOR</c>.
+    /// </summary>
+    public const string SentByInitiator = "INITIATOR";
+
+    /// <summary>
+    /// Service Broker <c>CONTRACT</c> sender clause <c>TARGET</c>.
+    /// </summary>
+    public const string SentByTarget = "TARGET";
+
+    /// <summary>
+    /// Service Broker <c>CONTRACT</c> sender clause <c>ANY</c>.
+    /// </summary>
+    public const string SentByAny = "ANY";
+
+    private const string BusQueueSuffix = "_bus";
+    private const string BusServiceSegment = "/bus";
+    private const string ReplyServiceSegment = "/reply/";
+    private const string EnvelopeMessageTypePath = "/v1/messages/envelope";
+    private const string DlqMessageTypePath = "/v1/messages/dlq";
+    private const string ControlMessageTypePath = "/v1/messages/control";
+    private const string MessagingContractPath = "/v1/contracts/messaging";
+    private const string DlqContractPath = "/v1/contracts/dlq";
+    private const string RetryContractPath = "/v1/contracts/retry";
+    private const string RetryServicePath = "/services/system/retry";
 
     private static readonly IReadOnlyList<string> FixedMetadataTables =
     [
@@ -163,19 +260,19 @@ public sealed class TopologyModel : ITopologyModel
         string servicePrefix = SqlIdentifierValidator.ValidateServicePrefix(options.ServicePrefix);
         string brokerServiceName = SqlIdentifierValidator.ValidateEndpointName(options.BrokerServiceName);
 
-        string envelopeUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/v1/messages/envelope");
-        string dlqUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/v1/messages/dlq");
-        string controlUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/v1/messages/control");
+        string envelopeUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{EnvelopeMessageTypePath}");
+        string dlqUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{DlqMessageTypePath}");
+        string controlUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{ControlMessageTypePath}");
 
-        string messagingContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/v1/contracts/messaging");
-        string dlqContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/v1/contracts/dlq");
-        string retryContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/v1/contracts/retry");
+        string messagingContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{MessagingContractPath}");
+        string dlqContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{DlqContractPath}");
+        string retryContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{RetryContractPath}");
 
         ServiceBrokerMessageTypeDefinition[] messageTypes =
         [
-            new(envelopeUri, "NONE"),
-            new(dlqUri, "NONE"),
-            new(controlUri, "NONE"),
+            new(envelopeUri, ValidationNone),
+            new(dlqUri, ValidationNone),
+            new(controlUri, ValidationNone),
         ];
 
         ServiceBrokerContractDefinition[] contracts =
@@ -183,18 +280,18 @@ public sealed class TopologyModel : ITopologyModel
             new(
                 messagingContractUri,
                 [
-                    new(envelopeUri, "ANY"),
-                    new(controlUri, "ANY"),
+                    new(envelopeUri, SentByAny),
+                    new(controlUri, SentByAny),
                 ]),
             new(
                 dlqContractUri,
                 [
-                    new(dlqUri, "INITIATOR"),
+                    new(dlqUri, SentByInitiator),
                 ]),
             new(
                 retryContractUri,
                 [
-                    new(controlUri, "INITIATOR"),
+                    new(controlUri, SentByInitiator),
                 ]),
         ];
 
@@ -202,17 +299,15 @@ public sealed class TopologyModel : ITopologyModel
         var services = new List<ServiceBrokerServiceDefinition>();
 
         // 1. Broker initiator bus queue & service (q_{broker}_bus)
-        string safeBrokerSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(brokerServiceName);
-        string busQueueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeBrokerSuffix}_bus");
-        string busServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/services/{brokerServiceName}/bus");
+        string busQueueName = FormatBusQueueName(brokerServiceName);
+        string busServiceUri = FormatBusServiceUri(servicePrefix, brokerServiceName);
         queues.Add(new ServiceBrokerQueueDefinition(schemaName, busQueueName, EnableNativePoisonMessageHandling: true));
         services.Add(new ServiceBrokerServiceDefinition(busServiceUri, schemaName, busQueueName, [messagingContractUri]));
 
         // 2. Delayed retry timer queue & service (q_retry)
-        const string retryQueueName = "q_retry";
-        string retryServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/services/system/retry");
-        queues.Add(new ServiceBrokerQueueDefinition(schemaName, retryQueueName, EnableNativePoisonMessageHandling: true));
-        services.Add(new ServiceBrokerServiceDefinition(retryServiceUri, schemaName, retryQueueName, [retryContractUri]));
+        string retryServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{RetryServicePath}");
+        queues.Add(new ServiceBrokerQueueDefinition(schemaName, DefaultRetryQueueName, EnableNativePoisonMessageHandling: true));
+        services.Add(new ServiceBrokerServiceDefinition(retryServiceUri, schemaName, DefaultRetryQueueName, [retryContractUri]));
 
         // 3. Optional pre-provisioned static reply queue & service (OQ-03)
         string? staticReplyQueueName = null;
@@ -220,9 +315,8 @@ public sealed class TopologyModel : ITopologyModel
         if (!string.IsNullOrWhiteSpace(options.ReplyEndpointName))
         {
             string replySlug = SqlIdentifierValidator.ValidateEndpointName(options.ReplyEndpointName);
-            string safeReplySuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(replySlug);
-            staticReplyQueueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_reply_{safeReplySuffix}");
-            staticReplyServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/services/{brokerServiceName}/reply/{replySlug}");
+            staticReplyQueueName = FormatReplyQueueName(replySlug);
+            staticReplyServiceUri = FormatReplyServiceUri(servicePrefix, brokerServiceName, replySlug);
             queues.Add(new ServiceBrokerQueueDefinition(schemaName, staticReplyQueueName, EnableNativePoisonMessageHandling: true));
             services.Add(new ServiceBrokerServiceDefinition(staticReplyServiceUri, schemaName, staticReplyQueueName, [messagingContractUri]));
         }
@@ -239,39 +333,30 @@ public sealed class TopologyModel : ITopologyModel
         {
             ArgumentNullException.ThrowIfNull(endpoint);
 
-            string endpointName = SqlIdentifierValidator.ValidateEndpointName(endpoint.EndpointName);
-            if (!seenEndpoints.Add(endpointName))
+            EndpointTopologyModel endpointModel = BuildEndpointModel(
+                servicePrefix,
+                endpoint.EndpointName,
+                endpoint.EnableNativePoisonMessageHandling);
+
+            if (!seenEndpoints.Add(endpointModel.EndpointName))
             {
                 throw new ServiceBrokerConfigurationException(
-                    $"Duplicate receive endpoint '{endpointName}' configured in topology.");
+                    $"Duplicate receive endpoint '{endpointModel.EndpointName}' configured in topology.");
             }
 
-            string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(endpointName);
-            string queueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeSuffix}");
-            string dlqQueueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeSuffix}_dlq");
-
-            if (!seenQueueNames.Add(queueName) || !seenQueueNames.Add(dlqQueueName))
+            if (!seenQueueNames.Add(endpointModel.QueueName) || !seenQueueNames.Add(endpointModel.DeadLetterQueueName))
             {
                 throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{endpointName}' produces a colliding SQL queue name ('{queueName}' or '{dlqQueueName}').");
+                    $"Endpoint '{endpointModel.EndpointName}' produces a colliding SQL queue name ('{endpointModel.QueueName}' or '{endpointModel.DeadLetterQueueName}').");
             }
 
-            string serviceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/services/{endpointName}");
-            string dlqServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}/services/{endpointName}/dlq");
+            endpoints.Add(endpointModel);
 
-            endpoints.Add(new EndpointTopologyModel(
-                endpointName,
-                queueName,
-                serviceUri,
-                dlqQueueName,
-                dlqServiceUri,
-                endpoint.EnableNativePoisonMessageHandling));
+            queues.Add(new ServiceBrokerQueueDefinition(schemaName, endpointModel.QueueName, endpointModel.EnableNativePoisonMessageHandling));
+            services.Add(new ServiceBrokerServiceDefinition(endpointModel.ServiceUri, schemaName, endpointModel.QueueName, [messagingContractUri]));
 
-            queues.Add(new ServiceBrokerQueueDefinition(schemaName, queueName, endpoint.EnableNativePoisonMessageHandling));
-            services.Add(new ServiceBrokerServiceDefinition(serviceUri, schemaName, queueName, [messagingContractUri]));
-
-            queues.Add(new ServiceBrokerQueueDefinition(schemaName, dlqQueueName, EnableNativePoisonMessageHandling: true));
-            services.Add(new ServiceBrokerServiceDefinition(dlqServiceUri, schemaName, dlqQueueName, [dlqContractUri]));
+            queues.Add(new ServiceBrokerQueueDefinition(schemaName, endpointModel.DeadLetterQueueName, EnableNativePoisonMessageHandling: true));
+            services.Add(new ServiceBrokerServiceDefinition(endpointModel.DeadLetterServiceUri, schemaName, endpointModel.DeadLetterQueueName, [dlqContractUri]));
         }
 
         return new TopologyModel(
@@ -286,7 +371,7 @@ public sealed class TopologyModel : ITopologyModel
             retryContractUri,
             busQueueName,
             busServiceUri,
-            retryQueueName,
+            DefaultRetryQueueName,
             retryServiceUri,
             staticReplyQueueName,
             staticReplyServiceUri,
@@ -295,5 +380,171 @@ public sealed class TopologyModel : ITopologyModel
             endpoints,
             queues,
             services);
+    }
+
+    /// <summary>
+    /// Formats and validates the primary SQL queue name for <paramref name="endpointName"/> (<c>q_{endpoint}</c>).
+    /// </summary>
+    public static string FormatEndpointQueueName(string endpointName)
+    {
+        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(endpointName);
+        return SqlIdentifierValidator.ValidateSqlObjectName($"{QueuePrefix}{safeSuffix}");
+    }
+
+    /// <summary>
+    /// Formats and validates the native dead-letter SQL queue name for <paramref name="endpointName"/> (<c>q_{endpoint}_dlq</c>).
+    /// </summary>
+    public static string FormatEndpointDeadLetterQueueName(string endpointName)
+    {
+        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(endpointName);
+        return SqlIdentifierValidator.ValidateSqlObjectName($"{QueuePrefix}{safeSuffix}{DeadLetterQueueSuffix}");
+    }
+
+    /// <summary>
+    /// Formats and validates the primary Service Broker service URI for <paramref name="endpointName"/>.
+    /// </summary>
+    public static string FormatEndpointServiceUri(string servicePrefix, string endpointName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(servicePrefix);
+        string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
+        return SqlIdentifierValidator.ValidateServiceBrokerUri(
+            $"{servicePrefix.TrimEnd('/')}{ServicesPathSegment}{validEndpoint}");
+    }
+
+    /// <summary>
+    /// Formats and validates the native dead-letter Service Broker service URI for <paramref name="endpointName"/>.
+    /// </summary>
+    public static string FormatEndpointDeadLetterServiceUri(string servicePrefix, string endpointName) =>
+        SqlIdentifierValidator.ValidateServiceBrokerUri(
+            $"{FormatEndpointServiceUri(servicePrefix, endpointName)}{DeadLetterServiceSuffix}");
+
+    /// <summary>
+    /// Formats and validates a Request/Response reply SQL queue name (<c>q_reply_{slug}</c>).
+    /// </summary>
+    public static string FormatReplyQueueName(string replySlug)
+    {
+        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(replySlug);
+        return SqlIdentifierValidator.ValidateSqlObjectName($"{ReplyQueuePrefix}{safeSuffix}");
+    }
+
+    /// <summary>
+    /// Formats and validates a Request/Response reply Service Broker service URI.
+    /// </summary>
+    public static string FormatReplyServiceUri(string servicePrefix, string brokerServiceName, string replySlug)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(servicePrefix);
+        string validBroker = SqlIdentifierValidator.ValidateEndpointName(brokerServiceName);
+        string validSlug = SqlIdentifierValidator.ValidateEndpointName(replySlug);
+        return SqlIdentifierValidator.ValidateServiceBrokerUri(
+            $"{servicePrefix.TrimEnd('/')}{ServicesPathSegment}{validBroker}{ReplyServiceSegment}{validSlug}");
+    }
+
+    /// <summary>
+    /// Formats and validates the broker initiator bus SQL queue name (<c>q_{broker}_bus</c>).
+    /// </summary>
+    public static string FormatBusQueueName(string brokerServiceName)
+    {
+        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(brokerServiceName);
+        return SqlIdentifierValidator.ValidateSqlObjectName($"{QueuePrefix}{safeSuffix}{BusQueueSuffix}");
+    }
+
+    /// <summary>
+    /// Formats and validates the broker initiator bus Service Broker service URI.
+    /// </summary>
+    public static string FormatBusServiceUri(string servicePrefix, string brokerServiceName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(servicePrefix);
+        string validBroker = SqlIdentifierValidator.ValidateEndpointName(brokerServiceName);
+        return SqlIdentifierValidator.ValidateServiceBrokerUri(
+            $"{servicePrefix.TrimEnd('/')}{ServicesPathSegment}{validBroker}{BusServiceSegment}");
+    }
+
+    /// <summary>
+    /// Builds a validated <see cref="EndpointTopologyModel"/> for <paramref name="endpointName"/>.
+    /// </summary>
+    public static EndpointTopologyModel BuildEndpointModel(
+        string servicePrefix,
+        string endpointName,
+        bool enableNativePoisonMessageHandling = true)
+    {
+        string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
+        return new EndpointTopologyModel(
+            validEndpoint,
+            FormatEndpointQueueName(validEndpoint),
+            FormatEndpointServiceUri(servicePrefix, validEndpoint),
+            FormatEndpointDeadLetterQueueName(validEndpoint),
+            FormatEndpointDeadLetterServiceUri(servicePrefix, validEndpoint),
+            enableNativePoisonMessageHandling);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="queueName"/> follows the dead-letter queue suffix convention.
+    /// </summary>
+    public static bool IsDeadLetterQueueName(string queueName) =>
+        !string.IsNullOrWhiteSpace(queueName)
+        && queueName.EndsWith(DeadLetterQueueSuffix, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="queueName"/> follows the reply queue prefix convention.
+    /// </summary>
+    public static bool IsReplyQueueName(string queueName) =>
+        !string.IsNullOrWhiteSpace(queueName)
+        && queueName.StartsWith(ReplyQueuePrefix, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Extracts the logical endpoint slug from a Service Broker service URI or SQL queue name.
+    /// </summary>
+    public static string ExtractEndpointNameFromServiceOrQueue(
+        string queueName,
+        string? serviceUri,
+        string servicePrefix)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queueName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(servicePrefix);
+
+        string servicesPrefix = $"{servicePrefix.TrimEnd('/')}{ServicesPathSegment}";
+        if (!string.IsNullOrWhiteSpace(serviceUri)
+            && serviceUri.StartsWith(servicesPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string segment = serviceUri[servicesPrefix.Length..];
+            if (segment.EndsWith(DeadLetterServiceSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                segment = segment[..^DeadLetterServiceSuffix.Length];
+            }
+
+            if (!string.IsNullOrWhiteSpace(segment))
+            {
+                return segment;
+            }
+        }
+
+        return queueName.StartsWith(QueuePrefix, StringComparison.OrdinalIgnoreCase)
+            ? queueName[QueuePrefix.Length..]
+            : queueName;
+    }
+
+    /// <summary>
+    /// Attempts to extract the trailing endpoint slug from a full Service Broker service URI (<c>//prefix/services/{slug}</c>).
+    /// </summary>
+    public static bool TryExtractEndpointSlugFromServiceUri(
+        string? targetServiceOrEndpoint,
+        [NotNullWhen(true)] out string? slug)
+    {
+        if (!string.IsNullOrWhiteSpace(targetServiceOrEndpoint))
+        {
+            int servicesMarker = targetServiceOrEndpoint.LastIndexOf(ServicesPathSegment, StringComparison.OrdinalIgnoreCase);
+            if (servicesMarker >= 0)
+            {
+                string candidate = targetServiceOrEndpoint[(servicesMarker + ServicesPathSegment.Length)..];
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    slug = candidate;
+                    return true;
+                }
+            }
+        }
+
+        slug = null;
+        return false;
     }
 }

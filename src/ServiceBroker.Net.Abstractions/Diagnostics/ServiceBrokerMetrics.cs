@@ -125,7 +125,7 @@ public static class ServiceBrokerMetrics
         {
             { ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName },
             { ServiceBrokerDiagnostics.Tags.ServiceBrokerOutcome, outcome },
-            { ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, "client" },
+            { ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, ServiceBrokerDiagnostics.Components.Client },
         };
         MessagesConsumedCounter.Add(1, tags);
         ProcessDurationMsHistogram.Record(durationMs, tags);

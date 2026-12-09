@@ -9,17 +9,55 @@ namespace ServiceBroker.Net.Service.Infrastructure;
 public static class SqlTransientErrorDetector
 {
     /// <summary>SQL Server deadlock victim error number.</summary>
-    public const int DeadlockErrorNumber = 1205;
+    public const int DeadlockErrorNumber = SqlErrorNumbers.DeadlockVictim;
 
     /// <summary>SQL Server queue disabled error number (<c>FR-039</c>).</summary>
-    public const int QueueDisabledErrorNumber = 9617;
+    public const int QueueDisabledErrorNumber = SqlErrorNumbers.QueueDisabled;
+
+    private const double DeadlockMinBackoffMs = 50.0;
+    private const double DeadlockBackoffJitterRangeMs = 450.0;
+    private const int MaxBackoffExponent = 20;
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="sqlErrorNumber"/> indicates a closed, errored, or unknown
     /// Service Broker conversation handle (<c>8426</c>, <c>8429</c>, <c>8462</c>; <c>ADR-003</c>).
     /// </summary>
     public static bool IsDialogStateError(int sqlErrorNumber) =>
-        sqlErrorNumber is 8426 or 8429 or 8462;
+        sqlErrorNumber is SqlErrorNumbers.DialogClosed
+            or SqlErrorNumbers.DialogErrored
+            or SqlErrorNumbers.DialogNotFound;
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="sqlErrorNumber"/> indicates a SQL Server object or DMV permission denial
+    /// (<c>229</c>, <c>297</c>, <c>300</c>).
+    /// </summary>
+    public static bool IsPermissionDeniedErrorNumber(int sqlErrorNumber) =>
+        sqlErrorNumber is SqlErrorNumbers.UserPermissionDenied
+            or SqlErrorNumbers.ViewStatePermissionDenied
+            or SqlErrorNumbers.ObjectPermissionDenied;
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a SQL Server object or DMV permission denial
+    /// (<c>229</c>, <c>297</c>, <c>300</c>).
+    /// </summary>
+    public static bool IsPermissionDenied(SqlException exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (IsPermissionDeniedErrorNumber(exception.Number))
+        {
+            return true;
+        }
+
+        foreach (SqlError error in exception.Errors)
+        {
+            if (IsPermissionDeniedErrorNumber(error.Number))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a closed, errored, or unknown
@@ -139,13 +177,13 @@ public static class SqlTransientErrorDetector
 
         if (isDeadlock)
         {
-            double deadlockMs = 50.0 + (sample * 450.0);
+            double deadlockMs = DeadlockMinBackoffMs + (sample * DeadlockBackoffJitterRangeMs);
             return TimeSpan.FromMilliseconds(deadlockMs);
         }
 
         double minMs = Math.Max(1.0, minDelay.TotalMilliseconds);
         double maxMs = Math.Max(minMs, maxDelay.TotalMilliseconds);
-        int clampedAttempt = Math.Clamp(attempt, 0, 20);
+        int clampedAttempt = Math.Clamp(attempt, 0, MaxBackoffExponent);
         double ceilingMs = Math.Min(maxMs, minMs * Math.Pow(2.0, clampedAttempt));
         double halfFloorMs = Math.Min(minMs, ceilingMs);
         double jitteredMs = halfFloorMs + (sample * Math.Max(0.0, ceilingMs - halfFloorMs));

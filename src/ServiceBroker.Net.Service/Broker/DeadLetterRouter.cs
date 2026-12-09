@@ -1,8 +1,6 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
@@ -17,30 +15,26 @@ namespace ServiceBroker.Net.Service.Broker;
 /// <summary>
 /// Tier 4 native Service Broker Dead-Letter Queue router (<c>FR-038</c>, <c>ADR-008</c>).
 /// Sends structured <see cref="DeadLetterEnvelope"/> payloads onto each endpoint's paired native DLQ service
-/// (<c>//servicebroker.net/services/{endpoint}/dlq</c>) inside the active <c>RECEIVE</c> transaction using autonomously
-/// managed DLQ dialogs (zero <c>WITH CLEANUP</c>, zero table queues).
+/// (<c>//servicebroker.net/services/{endpoint}/dlq</c>) inside the active <c>RECEIVE</c> transaction using pooled
+/// DLQ dialogs managed by <see cref="DialogPoolManager"/> (zero <c>WITH CLEANUP</c>, zero table queues).
 /// </summary>
-public sealed partial class DeadLetterRouter : IDisposable
+public sealed partial class DeadLetterRouter
 {
-    private const int MaxFaultMessageLength = 2_048;
+    private const int DlqDialogSlotIndex = 0;
+    private const int MaxJsonDepth = 64;
 
     private static readonly JsonSerializerOptions DlqJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        MaxDepth = 64,
+        MaxDepth = MaxJsonDepth,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
 
-    private readonly ISqlConnectionFactory _connectionFactory;
-    private readonly IServiceBrokerTransport _transport;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeadLetterRouter>? _logger;
-    private readonly DialogPoolManager? _dialogPool;
-
-    private readonly ConcurrentDictionary<string, Guid> _dlqHandles = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _dlqLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly DialogPoolManager _dialogPool;
     private long _deadLetteredCount;
 
     /// <summary>
@@ -55,9 +49,8 @@ public sealed partial class DeadLetterRouter : IDisposable
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(dialogPool);
 
-        _connectionFactory = connectionFactory;
-        _transport = transport;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _dialogPool = dialogPool;
@@ -99,7 +92,7 @@ public sealed partial class DeadLetterRouter : IDisposable
             : null;
 
         var dlqEnvelope = new DeadLetterEnvelope(
-            DlqVersion: "1.0",
+            DlqVersion: DeadLetterEnvelope.CurrentVersion,
             DeadLetteredAt: now,
             Reason: reason,
             OriginalEndpoint: endpoint.EndpointName,
@@ -145,85 +138,23 @@ public sealed partial class DeadLetterRouter : IDisposable
             .ConfigureAwait(false);
     }
 
-    private async Task SendRawToDlqDialogAsync(
+    private Task SendRawToDlqDialogAsync(
         TopologyModel model,
         EndpointTopologyModel endpoint,
         SqlConnection connection,
         SqlTransaction transaction,
         ReadOnlyMemory<byte> dlqBytes,
-        CancellationToken cancellationToken)
-    {
-        if (_dialogPool is not null)
-        {
-            DialogPoolManager.CachedDialogSlot slot = await _dialogPool
-                .AcquireSlotAsync(model, endpoint.DeadLetterServiceUri, slotIndex: 0, contractUri: model.DlqContractUri, cancellationToken)
-                .ConfigureAwait(false);
-
-            try
-            {
-                await _transport.SendAsync(
-                    connection,
-                    transaction,
-                    slot.ConversationHandle,
-                    model.DlqMessageTypeUri,
-                    dlqBytes,
-                    cancellationToken).ConfigureAwait(false);
-
-                slot.IncrementMessageCount();
-            }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-            {
-                DialogPoolManager.CachedDialogSlot replacement = await _dialogPool
-                    .RecoverBrokenSlotAsync(
-                        model,
-                        endpoint.DeadLetterServiceUri,
-                        slotIndex: 0,
-                        failedHandle: slot.ConversationHandle,
-                        contractUri: model.DlqContractUri,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-
-                await _transport.SendAsync(
-                    connection,
-                    transaction,
-                    replacement.ConversationHandle,
-                    model.DlqMessageTypeUri,
-                    dlqBytes,
-                    cancellationToken).ConfigureAwait(false);
-
-                replacement.IncrementMessageCount();
-            }
-
-            return;
-        }
-
-        Guid dlqHandle = await GetOrCreateDlqDialogAsync(model, endpoint.DeadLetterServiceUri, cancellationToken)
-            .ConfigureAwait(false);
-
-        try
-        {
-            await _transport.SendAsync(
-                connection,
-                transaction,
-                dlqHandle,
-                model.DlqMessageTypeUri,
-                dlqBytes,
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-        {
-            _dlqHandles.TryRemove(KeyValuePair.Create(endpoint.DeadLetterServiceUri, dlqHandle));
-            Guid replacement = await GetOrCreateDlqDialogAsync(model, endpoint.DeadLetterServiceUri, cancellationToken)
-                .ConfigureAwait(false);
-            await _transport.SendAsync(
-                connection,
-                transaction,
-                replacement,
-                model.DlqMessageTypeUri,
-                dlqBytes,
-                cancellationToken).ConfigureAwait(false);
-        }
-    }
+        CancellationToken cancellationToken) =>
+        _dialogPool.SendWithRecoveryAsync(
+            model,
+            connection,
+            transaction,
+            endpoint.DeadLetterServiceUri,
+            DlqDialogSlotIndex,
+            model.DlqMessageTypeUri,
+            dlqBytes,
+            contractUri: model.DlqContractUri,
+            cancellationToken: cancellationToken);
 
     /// <summary>
     /// Deserializes a <see cref="DeadLetterEnvelope"/> from raw UTF-8 JSON bytes read from a native DLQ queue.
@@ -232,62 +163,14 @@ public sealed partial class DeadLetterRouter : IDisposable
         JsonSerializer.Deserialize<DeadLetterEnvelope>(body.Span, DlqJsonOptions)
         ?? throw new MessageSerializationException("DeadLetterEnvelope JSON deserialized to null.");
 
-    private async Task<Guid> GetOrCreateDlqDialogAsync(
-        TopologyModel model,
-        string dlqServiceUri,
-        CancellationToken cancellationToken)
-    {
-        if (_dlqHandles.TryGetValue(dlqServiceUri, out Guid existing))
-        {
-            return existing;
-        }
-
-        SemaphoreSlim gate = _dlqLocks.GetOrAdd(dlqServiceUri, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (_dlqHandles.TryGetValue(dlqServiceUri, out existing))
-            {
-                return existing;
-            }
-
-            // Autonomous dialog creation outside caller receive transaction (ADR-008 / ADR-011)
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _connectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
-                .ConfigureAwait(false);
-            await using var tx = (SqlTransaction)await conn
-                .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-                .ConfigureAwait(false);
-
-            Guid handle = await _transport.BeginDialogAsync(
-                conn,
-                tx,
-                model.BusInitiatorServiceUri,
-                dlqServiceUri,
-                model.DlqContractUri,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            suppress.Complete();
-
-            _dlqHandles[dlqServiceUri] = handle;
-            return handle;
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
     internal static FaultMetadata SanitizeFaultMetadata(FaultMetadata fault)
     {
         ArgumentNullException.ThrowIfNull(fault);
 
         string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(fault.Message);
-        if (scrubbedMessage.Length > MaxFaultMessageLength)
+        if (scrubbedMessage.Length > FaultMetadata.MaxFaultMessageLength)
         {
-            scrubbedMessage = scrubbedMessage[..MaxFaultMessageLength];
+            scrubbedMessage = scrubbedMessage[..FaultMetadata.MaxFaultMessageLength];
         }
 
         string? scrubbedStackTrace = string.IsNullOrWhiteSpace(fault.StackTrace)
@@ -327,20 +210,8 @@ public sealed partial class DeadLetterRouter : IDisposable
         return envelope with { Headers = headers };
     }
 
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        foreach (SemaphoreSlim gate in _dlqLocks.Values)
-        {
-            gate.Dispose();
-        }
-
-        _dlqLocks.Clear();
-        _dlqHandles.Clear();
-    }
-
     [LoggerMessage(
-        EventId = 3001,
+        EventId = ServiceBrokerLogEventIds.MessageDeadLettered,
         EventName = "MessageDeadLettered",
         Level = LogLevel.Error,
         Message = "Message {MessageId} on endpoint '{EndpointName}' routed to native DLQ (Reason={Reason}, Exception={ExceptionType}).")]

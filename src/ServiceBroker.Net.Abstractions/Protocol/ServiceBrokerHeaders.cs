@@ -5,6 +5,9 @@ namespace ServiceBroker.Net.Protocol;
 /// </summary>
 public static class ServiceBrokerHeaders
 {
+    /// <summary>Reserved header key prefix owned by ServiceBroker.NET system headers.</summary>
+    public const string ReservedPrefix = "sb-";
+
     /// <summary>W3C Trace Context parent span header.</summary>
     public const string TraceParent = "traceparent";
 
@@ -46,4 +49,23 @@ public static class ServiceBrokerHeaders
 
     /// <summary>Optional message kind hint: <c>command</c>, <c>event</c>, <c>request</c>, <c>response</c>, or <c>fault</c>.</summary>
     public const string MessageKind = "sb-message-kind";
+
+    /// <summary>Canonical values for the <see cref="MessageKind"/> header.</summary>
+    public static class MessageKinds
+    {
+        /// <summary>Point-to-point command message kind.</summary>
+        public const string Command = "command";
+
+        /// <summary>Publish-subscribe event message kind.</summary>
+        public const string Event = "event";
+
+        /// <summary>Request-response request message kind.</summary>
+        public const string Request = "request";
+
+        /// <summary>Request-response reply message kind.</summary>
+        public const string Response = "response";
+
+        /// <summary>Request-response terminal fault message kind.</summary>
+        public const string Fault = "fault";
+    }
 }

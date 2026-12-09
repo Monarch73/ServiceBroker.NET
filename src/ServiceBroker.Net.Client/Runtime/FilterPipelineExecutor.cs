@@ -14,65 +14,63 @@ internal static class FilterPipelineExecutor
         IReadOnlyList<Type> filterTypes,
         SendContext context,
         Func<SendContext, CancellationToken, Task> terminal,
-        CancellationToken cancellationToken)
-    {
-        if (filterTypes.Count == 0)
-        {
-            return terminal(context, cancellationToken);
-        }
-
-        Func<SendContext, CancellationToken, Task> next = terminal;
-        for (int i = filterTypes.Count - 1; i >= 0; i--)
-        {
-            var filter = (ISendFilter)serviceProvider.GetRequiredService(filterTypes[i]);
-            Func<SendContext, CancellationToken, Task> capturedNext = next;
-            next = (ctx, ct) => filter.InvokeAsync(ctx, capturedNext, ct);
-        }
-
-        return next(context, cancellationToken);
-    }
+        CancellationToken cancellationToken) =>
+        ExecuteFiltersAsync<ISendFilter, SendContext>(
+            serviceProvider,
+            filterTypes,
+            context,
+            static (filter, ctx, next, ct) => filter.InvokeAsync(ctx, next, ct),
+            terminal,
+            cancellationToken);
 
     public static Task ExecutePublishFiltersAsync(
         IServiceProvider serviceProvider,
         IReadOnlyList<Type> filterTypes,
         SendContext context,
         Func<SendContext, CancellationToken, Task> terminal,
-        CancellationToken cancellationToken)
-    {
-        if (filterTypes.Count == 0)
-        {
-            return terminal(context, cancellationToken);
-        }
-
-        Func<SendContext, CancellationToken, Task> next = terminal;
-        for (int i = filterTypes.Count - 1; i >= 0; i--)
-        {
-            var filter = (IPublishFilter)serviceProvider.GetRequiredService(filterTypes[i]);
-            Func<SendContext, CancellationToken, Task> capturedNext = next;
-            next = (ctx, ct) => filter.InvokeAsync(ctx, capturedNext, ct);
-        }
-
-        return next(context, cancellationToken);
-    }
+        CancellationToken cancellationToken) =>
+        ExecuteFiltersAsync<IPublishFilter, SendContext>(
+            serviceProvider,
+            filterTypes,
+            context,
+            static (filter, ctx, next, ct) => filter.InvokeAsync(ctx, next, ct),
+            terminal,
+            cancellationToken);
 
     public static Task ExecuteConsumeFiltersAsync(
         IServiceProvider serviceProvider,
         IReadOnlyList<Type> filterTypes,
         ConsumeContext context,
         Func<ConsumeContext, CancellationToken, Task> terminal,
+        CancellationToken cancellationToken) =>
+        ExecuteFiltersAsync<IConsumeFilter, ConsumeContext>(
+            serviceProvider,
+            filterTypes,
+            context,
+            static (filter, ctx, next, ct) => filter.InvokeAsync(ctx, next, ct),
+            terminal,
+            cancellationToken);
+
+    private static Task ExecuteFiltersAsync<TFilter, TContext>(
+        IServiceProvider serviceProvider,
+        IReadOnlyList<Type> filterTypes,
+        TContext context,
+        Func<TFilter, TContext, Func<TContext, CancellationToken, Task>, CancellationToken, Task> invokeFilter,
+        Func<TContext, CancellationToken, Task> terminal,
         CancellationToken cancellationToken)
+        where TFilter : class
     {
         if (filterTypes.Count == 0)
         {
             return terminal(context, cancellationToken);
         }
 
-        Func<ConsumeContext, CancellationToken, Task> next = terminal;
+        Func<TContext, CancellationToken, Task> next = terminal;
         for (int i = filterTypes.Count - 1; i >= 0; i--)
         {
-            var filter = (IConsumeFilter)serviceProvider.GetRequiredService(filterTypes[i]);
-            Func<ConsumeContext, CancellationToken, Task> capturedNext = next;
-            next = (ctx, ct) => filter.InvokeAsync(ctx, capturedNext, ct);
+            var filter = (TFilter)serviceProvider.GetRequiredService(filterTypes[i]);
+            Func<TContext, CancellationToken, Task> capturedNext = next;
+            next = (ctx, ct) => invokeFilter(filter, ctx, capturedNext, ct);
         }
 
         return next(context, cancellationToken);

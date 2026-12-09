@@ -15,6 +15,8 @@ public static partial class ConnectionPoolGuard
     /// </summary>
     public const int ReservedSystemWorkerConnections = 3;
 
+    private const double PoolUtilizationWarningRatio = 0.7;
+
     /// <summary>
     /// Validates <paramref name="options"/> against the SQL connection string pool configuration.
     /// Throws <see cref="ServiceBrokerConfigurationException"/> on guaranteed pool starvation or MARS enabled;
@@ -26,10 +28,10 @@ public static partial class ConnectionPoolGuard
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        if (options.DialogPoolSize is < 1 or > 256)
+        if (options.DialogPoolSize is < ServiceBrokerServiceDefaults.MinDialogPoolSize or > ServiceBrokerServiceDefaults.MaxDialogPoolSize)
         {
             throw new ServiceBrokerConfigurationException(
-                $"DialogPoolSize must be between 1 and 256 (configured: {options.DialogPoolSize}).");
+                $"DialogPoolSize must be between {ServiceBrokerServiceDefaults.MinDialogPoolSize} and {ServiceBrokerServiceDefaults.MaxDialogPoolSize} (configured: {options.DialogPoolSize}).");
         }
 
         if (options.MaxDialogAge <= TimeSpan.Zero)
@@ -52,10 +54,10 @@ public static partial class ConnectionPoolGuard
             throw new ServiceBrokerConfigurationException("SubscriptionCacheTtl cannot be negative.");
         }
 
-        if (options.MaxMulticastBatchSize is < 1 or > 256)
+        if (options.MaxMulticastBatchSize is < ServiceBrokerServiceDefaults.MinMulticastBatchSize or > ServiceBrokerServiceDefaults.MaxMulticastBatchSize)
         {
             throw new ServiceBrokerConfigurationException(
-                $"MaxMulticastBatchSize must be between 1 and 256 (configured: {options.MaxMulticastBatchSize}).");
+                $"MaxMulticastBatchSize must be between {ServiceBrokerServiceDefaults.MinMulticastBatchSize} and {ServiceBrokerServiceDefaults.MaxMulticastBatchSize} (configured: {options.MaxMulticastBatchSize}).");
         }
 
         if (string.IsNullOrWhiteSpace(options.ConnectionString))
@@ -97,14 +99,14 @@ public static partial class ConnectionPoolGuard
                 $"SQL connection pool starvation detected for {safeTarget}: dedicated Service Broker worker budget ({dedicatedWorkers} = {options.MaxTotalSqlReceiveWorkers} receive workers + {ReservedSystemWorkerConnections} system workers) meets or exceeds Max Pool Size ({maxPoolSize}). Increase 'Max Pool Size' in the SQL connection string or lower MaxTotalSqlReceiveWorkers.");
         }
 
-        if (dedicatedWorkers > maxPoolSize * 0.7 && logger is not null)
+        if (dedicatedWorkers > maxPoolSize * PoolUtilizationWarningRatio && logger is not null)
         {
             LogPoolUtilizationWarning(logger, safeTarget, dedicatedWorkers, maxPoolSize);
         }
     }
 
     [LoggerMessage(
-        EventId = 1004,
+        EventId = ServiceBrokerLogEventIds.PoolUtilizationWarning,
         Level = LogLevel.Warning,
         Message = "SQL connection pool utilization for {Target} is high: {DedicatedWorkers} dedicated worker connections exceed 70% of Max Pool Size ({MaxPoolSize}). Consider increasing 'Max Pool Size'.")]
     private static partial void LogPoolUtilizationWarning(ILogger logger, string target, int dedicatedWorkers, int maxPoolSize);

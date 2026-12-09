@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
@@ -27,8 +26,6 @@ internal sealed class ClientRequestClient<TRequest>(
     IServiceProvider? activeScopeProvider = null) : IRequestClient<TRequest>
     where TRequest : class
 {
-    private const string RequestFaultMessageTypeUrn = "urn:message:servicebroker.net:request-fault:v1";
-
     public Task<Response<TResponse>> GetResponseAsync<TResponse>(
         TRequest request,
         CancellationToken cancellationToken = default,
@@ -84,7 +81,7 @@ internal sealed class ClientRequestClient<TRequest>(
                 $"Received unexpected response message type '{responseEnvelope.MessageType}' (expected '{expectedReg.PrimaryUrn}').");
         }
 
-        TResponse payload = DeserializeTypedPayload<TResponse>(responseEnvelope);
+        TResponse payload = PolymorphicPayloadDeserializer.Deserialize<TResponse>(responseEnvelope, registry, serializer);
         return new Response<TResponse>(payload, responseEnvelope.MessageId, responseEnvelope.CorrelationId, responseEnvelope.Headers);
     }
 
@@ -102,7 +99,7 @@ internal sealed class ClientRequestClient<TRequest>(
         RegisteredMessageType reg1 = registry.Register<T1>();
         if (MatchesMessageType(responseEnvelope, reg1.PrimaryUrn))
         {
-            T1 payload1 = DeserializeTypedPayload<T1>(responseEnvelope);
+            T1 payload1 = PolymorphicPayloadDeserializer.Deserialize<T1>(responseEnvelope, registry, serializer);
             return new Response<T1, T2>(
                 new Response<T1>(payload1, responseEnvelope.MessageId, responseEnvelope.CorrelationId, responseEnvelope.Headers));
         }
@@ -110,7 +107,7 @@ internal sealed class ClientRequestClient<TRequest>(
         RegisteredMessageType reg2 = registry.Register<T2>();
         if (MatchesMessageType(responseEnvelope, reg2.PrimaryUrn))
         {
-            T2 payload2 = DeserializeTypedPayload<T2>(responseEnvelope);
+            T2 payload2 = PolymorphicPayloadDeserializer.Deserialize<T2>(responseEnvelope, registry, serializer);
             return new Response<T1, T2>(
                 new Response<T2>(payload2, responseEnvelope.MessageId, responseEnvelope.CorrelationId, responseEnvelope.Headers));
         }
@@ -134,61 +131,35 @@ internal sealed class ClientRequestClient<TRequest>(
         }
 
         var sendContext = new SendContext<TRequest>(request);
-        ConsumeContext? ambient = ambientConsumeAccessor?.Current;
-        if (ambient is not null)
-        {
-            sendContext.CorrelationId = ambient.CorrelationId ?? ambient.MessageId;
-            sendContext.CausationId = ambient.MessageId;
-            sendContext.ConversationId = ambient.ConversationId;
-        }
-
+        OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, ambientConsumeAccessor?.Current);
         configure?.Invoke(sendContext);
 
         BrokerRequestTransportResponse? rawResponse = null;
 
-        await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, scopeFactory);
-        await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-            filterScope.ServiceProvider,
-            config.GlobalSendFilterTypes,
+        await OutgoingMessagePipeline.ExecuteSingleAsync(
+            request,
             sendContext,
-            async (ctx, ct) =>
+            isPublish: false,
+            ServiceBrokerDiagnostics.Operations.Request,
+            explicitDestination: destinationEndpoint,
+            destinationService: null,
+            messageKind: ServiceBrokerHeaders.MessageKinds.Request,
+            startProduceActivity: true,
+            activeScopeProvider,
+            scopeFactory,
+            config,
+            registry,
+            serializer,
+            timeProvider,
+            async (requestEnvelope, bytes, reg, _, ct) =>
             {
-                RegisteredMessageType reg = registry.Register(request.GetType());
-                using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                    "request",
-                    destinationEndpoint ?? reg.PrimaryUrn,
-                    ctx.MessageId,
-                    reg.PrimaryUrn,
-                    ctx.CorrelationId,
-                    ctx.ConversationId);
-
-                try
-                {
-                    MessageEnvelope requestEnvelope = EnvelopeFactory.Create(
-                        request,
-                        registry,
-                        serializer,
-                        config.Options.ApplicationName,
-                        destinationService: null,
-                        ctx,
-                        timeProvider,
-                        messageKind: "request");
-
-                    ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(requestEnvelope);
-                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                    rawResponse = await transport.RequestAsync(
-                        destinationEndpoint,
-                        requestEnvelope.MessageId,
-                        bytes,
-                        effectiveTimeout,
-                        ct).ConfigureAwait(false);
-                    ServiceBrokerMetrics.RecordMessageSent(destinationEndpoint ?? reg.PrimaryUrn, "client");
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    ServiceBrokerDiagnostics.RecordException(activity, ex);
-                    throw;
-                }
+                rawResponse = await transport.RequestAsync(
+                    destinationEndpoint,
+                    requestEnvelope.MessageId,
+                    bytes,
+                    effectiveTimeout,
+                    ct).ConfigureAwait(false);
+                ServiceBrokerMetrics.RecordMessageSent(destinationEndpoint ?? reg.PrimaryUrn, ServiceBrokerDiagnostics.Components.Client);
             },
             cancellationToken).ConfigureAwait(false);
 
@@ -200,9 +171,9 @@ internal sealed class ClientRequestClient<TRequest>(
         MessageEnvelope responseEnvelope = serializer.DeserializeEnvelope(rawResponse.EnvelopeJsonUtf8);
 
         bool isFault = rawResponse.IsFault
-            || string.Equals(responseEnvelope.MessageType, RequestFaultMessageTypeUrn, StringComparison.Ordinal)
+            || string.Equals(responseEnvelope.MessageType, RequestFaultPayload.MessageTypeUrn, StringComparison.Ordinal)
             || (responseEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
-                && string.Equals(kind, "fault", StringComparison.OrdinalIgnoreCase));
+                && string.Equals(kind, ServiceBrokerHeaders.MessageKinds.Fault, StringComparison.OrdinalIgnoreCase));
 
         if (isFault)
         {
@@ -225,20 +196,4 @@ internal sealed class ClientRequestClient<TRequest>(
     private static bool MatchesMessageType(MessageEnvelope envelope, string expectedUrn) =>
         string.Equals(envelope.MessageType, expectedUrn, StringComparison.Ordinal)
         || envelope.MessageTypes.Contains(expectedUrn, StringComparer.Ordinal);
-
-    private TResponse DeserializeTypedPayload<TResponse>(MessageEnvelope envelope)
-        where TResponse : class
-    {
-        Type targetType = typeof(TResponse);
-        if (registry.TryGetClrType(envelope.MessageType, out Type? concreteType)
-            && concreteType is not null
-            && !concreteType.IsInterface
-            && !concreteType.IsAbstract
-            && typeof(TResponse).IsAssignableFrom(concreteType))
-        {
-            targetType = concreteType;
-        }
-
-        return (TResponse)serializer.DeserializePayload(envelope.Payload, targetType);
-    }
 }

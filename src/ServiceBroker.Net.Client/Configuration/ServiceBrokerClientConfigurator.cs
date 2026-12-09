@@ -9,7 +9,9 @@ namespace ServiceBroker.Net.Client.Configuration;
 
 internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerClientConfigurator
 {
-    [GeneratedRegex("^[a-z0-9][a-z0-9\\-_]{0,63}$", RegexOptions.CultureInvariant)]
+    private const string EndpointNamePattern = "^[a-z0-9][a-z0-9\\-_]{0,63}$";
+
+    [GeneratedRegex(EndpointNamePattern, RegexOptions.CultureInvariant)]
     private static partial Regex EndpointNameRegex();
 
     private readonly List<Action<ServiceBrokerClientOptions>> _optionCallbacks = [];
@@ -228,9 +230,20 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
             throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.DefaultRequestTimeout must be greater than zero.");
         }
 
+        if (options.GrpcKeepAlivePingDelay <= TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.GrpcKeepAlivePingDelay must be greater than zero.");
+        }
+
+        if (options.GrpcKeepAlivePingTimeout <= TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.GrpcKeepAlivePingTimeout must be greater than zero.");
+        }
+
         if (string.IsNullOrWhiteSpace(options.ApplicationName))
         {
-            options.ApplicationName = Assembly.GetEntryAssembly()?.GetName().Name?.ToLowerInvariant() ?? "servicebroker-client";
+            options.ApplicationName = Assembly.GetEntryAssembly()?.GetName().Name?.ToLowerInvariant()
+                ?? ServiceBrokerClientDefaults.DefaultApplicationName;
         }
 
         foreach (Type explicitMessageType in _registeredMessageTypes)
@@ -272,16 +285,16 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
                     $"Endpoint '{ep.EndpointName}' ConcurrencyLimit must be >= 1.");
             }
 
-            if (ep.ReceiveBatchSize < 1 || ep.ReceiveBatchSize > 1_000)
+            if (ep.ReceiveBatchSize < 1 || ep.ReceiveBatchSize > ServiceBrokerClientDefaults.MaxReceiveBatchSize)
             {
                 throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{ep.EndpointName}' ReceiveBatchSize must be between 1 and 1000.");
+                    $"Endpoint '{ep.EndpointName}' ReceiveBatchSize must be between 1 and {ServiceBrokerClientDefaults.MaxReceiveBatchSize}.");
             }
 
-            if (ep.PoisonRollbackThreshold < 1 || ep.PoisonRollbackThreshold >= 5)
+            if (ep.PoisonRollbackThreshold < 1 || ep.PoisonRollbackThreshold >= ServiceBrokerClientDefaults.SqlServerPoisonRollbackLimit)
             {
                 throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{ep.EndpointName}' PoisonRollbackThreshold must be between 1 and 4 (strictly below SQL Server's 5-rollback queue shutdown threshold).");
+                    $"Endpoint '{ep.EndpointName}' PoisonRollbackThreshold must be between 1 and {ServiceBrokerClientDefaults.MaxPoisonRollbackThreshold} (strictly below SQL Server's {ServiceBrokerClientDefaults.SqlServerPoisonRollbackLimit}-rollback queue shutdown threshold).");
             }
 
             if (ep.ReceiveWaitTimeout <= TimeSpan.Zero)
@@ -350,7 +363,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         if (string.IsNullOrWhiteSpace(endpointName) || !EndpointNameRegex().IsMatch(endpointName))
         {
             throw new ServiceBrokerConfigurationException(
-                $"Invalid receive endpoint name '{endpointName}'. Endpoint names must match '^[a-z0-9][a-z0-9-_]{{0,63}}$'.");
+                $"Invalid receive endpoint name '{endpointName}'. Endpoint names must match '{EndpointNamePattern}'.");
         }
     }
 
@@ -360,11 +373,11 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         private readonly List<Type> _consumeFilterTypes = [];
 
         public string EndpointName { get; } = endpointName;
-        public int ConcurrencyLimit { get; set; } = 1;
-        public int ReceiveBatchSize { get; set; } = 1;
-        public TimeSpan ReceiveWaitTimeout { get; set; } = TimeSpan.FromSeconds(5);
+        public int ConcurrencyLimit { get; set; } = ServiceBrokerClientDefaults.DefaultConcurrencyLimit;
+        public int ReceiveBatchSize { get; set; } = ServiceBrokerClientDefaults.DefaultReceiveBatchSize;
+        public TimeSpan ReceiveWaitTimeout { get; set; } = ServiceBrokerClientDefaults.DefaultReceiveWaitTimeout;
         public bool EnableNativePoisonMessageHandling { get; set; } = true;
-        public int PoisonRollbackThreshold { get; set; } = 3;
+        public int PoisonRollbackThreshold { get; set; } = ServiceBrokerClientDefaults.DefaultPoisonRollbackThreshold;
         public UnhandledMessagePolicy UnhandledMessagePolicy { get; set; } = UnhandledMessagePolicy.MoveToDeadLetter;
         public ExpiredMessagePolicy ExpiredMessagePolicy { get; set; } = ExpiredMessagePolicy.Discard;
         public IReadOnlyList<Type> ConsumerTypes => _consumerTypes;

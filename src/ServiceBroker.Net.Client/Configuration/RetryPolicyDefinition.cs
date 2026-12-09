@@ -7,6 +7,9 @@ namespace ServiceBroker.Net.Client.Configuration;
 /// </summary>
 internal sealed class RetryPolicyDefinition
 {
+    private const int MaxBackoffExponent = 20;
+    private const double MinFallbackStepMs = 1.0;
+
     public static readonly RetryPolicyDefinition Disabled = new(
         RetryPolicyKind.None,
         retryLimit: 0,
@@ -126,11 +129,11 @@ internal sealed class RetryPolicyDefinition
             case RetryPolicyKind.Exponential:
                 double minMs = Math.Max(0.0, MinInterval.TotalMilliseconds);
                 double maxMs = Math.Max(minMs, MaxInterval.TotalMilliseconds);
-                double stepMs = Delta > TimeSpan.Zero ? Delta.TotalMilliseconds : Math.Max(1.0, minMs);
-                double ceilingMs = Math.Min(maxMs, minMs + (stepMs * (Math.Pow(2.0, Math.Min(attemptIndex, 20)) - 1.0)));
+                double stepMs = Delta > TimeSpan.Zero ? Delta.TotalMilliseconds : Math.Max(MinFallbackStepMs, minMs);
+                double ceilingMs = Math.Min(maxMs, minMs + (stepMs * (Math.Pow(2.0, Math.Min(attemptIndex, MaxBackoffExponent)) - 1.0)));
                 if (attemptIndex > 0 && Delta <= TimeSpan.Zero)
                 {
-                    ceilingMs = Math.Min(maxMs, stepMs * Math.Pow(2.0, Math.Min(attemptIndex, 20)));
+                    ceilingMs = Math.Min(maxMs, stepMs * Math.Pow(2.0, Math.Min(attemptIndex, MaxBackoffExponent)));
                 }
 
                 if (!UseJitter)

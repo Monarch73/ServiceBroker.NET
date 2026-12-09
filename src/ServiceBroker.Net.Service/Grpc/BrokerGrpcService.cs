@@ -92,7 +92,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
             ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
             using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
-                "send",
+                ServiceBrokerDiagnostics.Operations.Send,
                 request.Message.EndpointName,
                 envelope,
                 grpcParent,
@@ -108,7 +108,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 partitionKey,
                 context.CancellationToken).ConfigureAwait(false);
 
-            ServiceBrokerMetrics.RecordMessageSent(request.Message.EndpointName, "service");
+            ServiceBrokerMetrics.RecordMessageSent(request.Message.EndpointName, ServiceBrokerDiagnostics.Components.Service);
             return new SendResponse { MessageId = envelope.MessageId.ToString("D") };
         }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
@@ -136,7 +136,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             await _engine.SendBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
             foreach ((string endpointName, _, _) in items)
             {
-                ServiceBrokerMetrics.RecordMessageSent(endpointName, "service");
+                ServiceBrokerMetrics.RecordMessageSent(endpointName, ServiceBrokerDiagnostics.Components.Service);
             }
 
             return response;
@@ -160,7 +160,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             MessageEnvelope envelope = _serializer.DeserializeEnvelope(bytes);
             ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
             using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
-                "publish",
+                ServiceBrokerDiagnostics.Operations.Publish,
                 envelope.MessageType,
                 envelope,
                 grpcParent,
@@ -179,7 +179,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 partitionKey,
                 context.CancellationToken).ConfigureAwait(false);
 
-            ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "service");
+            ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, ServiceBrokerDiagnostics.Components.Service);
             return new PublishResponse
             {
                 MessageId = envelope.MessageId.ToString("D"),
@@ -213,7 +213,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             foreach ((IReadOnlyList<string> messageTypes, _, _) in items)
             {
                 string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "unknown";
-                ServiceBrokerMetrics.RecordMessagePublished(primaryType, "service");
+                ServiceBrokerMetrics.RecordMessagePublished(primaryType, ServiceBrokerDiagnostics.Components.Service);
             }
 
             return response;
@@ -233,7 +233,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
         TimeSpan timeout = request.TimeoutMs > 0
             ? TimeSpan.FromMilliseconds(request.TimeoutMs)
-            : TimeSpan.FromSeconds(30);
+            : _engine.Options.DefaultRequestTimeout;
 
         MessageEnvelope? requestEnvelope = null;
         try
@@ -244,7 +244,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ? requestEnvelope.MessageType
                 : request.DestinationEndpoint;
             using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
-                "request",
+                ServiceBrokerDiagnostics.Operations.Request,
                 destination,
                 requestEnvelope,
                 grpcParent,
@@ -256,7 +256,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 timeout,
                 context.CancellationToken).ConfigureAwait(false);
 
-            ServiceBrokerMetrics.RecordMessageSent(destination, "service");
+            ServiceBrokerMetrics.RecordMessageSent(destination, ServiceBrokerDiagnostics.Components.Service);
             return new BrokerResponseMessage
             {
                 IsFault = result.IsFault,
@@ -308,53 +308,17 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     };
 
     internal BrokerRequestResult CreateRequestFaultResult(MessageEnvelope? requestEnvelope, RequestFaultException faultEx) =>
-        new(IsFault: true, BuildRequestFaultEnvelopeBytes(requestEnvelope, faultEx));
-
-    private ReadOnlyMemory<byte> BuildRequestFaultEnvelopeBytes(MessageEnvelope? requestEnvelope, RequestFaultException faultEx)
-    {
-        const int maxFaultMessageLength = 2_048;
-
-        DateTimeOffset now = _timeProvider.GetUtcNow();
-        string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(faultEx.RemoteMessage);
-        if (scrubbedMessage.Length > maxFaultMessageLength)
-        {
-            scrubbedMessage = scrubbedMessage[..maxFaultMessageLength];
-        }
-
-        var faultPayload = new RequestFaultPayload(
-            faultEx.RequestMessageId,
-            now,
-            faultEx.RemoteExceptionType,
-            scrubbedMessage,
-            faultEx.ErrorCode);
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            [ServiceBrokerHeaders.MessageKind] = "fault",
-            [ServiceBrokerHeaders.FaultExceptionType] = faultEx.RemoteExceptionType,
-            [ServiceBrokerHeaders.FaultMessage] = scrubbedMessage,
-        };
-
-        var faultEnvelope = new MessageEnvelope
-        {
-            EnvelopeVersion = "1.0",
-            MessageId = Guid.CreateVersion7(),
-            MessageType = ReplyEndpointManager.RequestFaultMessageTypeUrn,
-            MessageTypes = [ReplyEndpointManager.RequestFaultMessageTypeUrn],
-            SchemaVersion = 1,
-            CorrelationId = requestEnvelope?.CorrelationId ?? faultEx.RequestMessageId,
-            CausationId = faultEx.RequestMessageId,
-            ConversationId = requestEnvelope?.ConversationId,
-            SentAt = now,
-            SourceService = _replyManager.ReplyServiceUri ?? _engine.CurrentModel.BusInitiatorServiceUri,
-            DestinationService = requestEnvelope?.ResponseService,
-            ContentType = _serializer.ContentType,
-            Headers = headers,
-            Payload = _serializer.SerializePayload(faultPayload, typeof(RequestFaultPayload)),
-        };
-
-        return _serializer.SerializeEnvelope(faultEnvelope);
-    }
+        new(
+            IsFault: true,
+            RequestFaultEnvelopeFactory.CreateBytes(
+                _serializer,
+                _timeProvider,
+                requestEnvelope,
+                _replyManager.ReplyServiceUri ?? _engine.CurrentModel.BusInitiatorServiceUri,
+                faultEx.RequestMessageId,
+                faultEx.RemoteExceptionType,
+                faultEx.RemoteMessage,
+                faultEx.ErrorCode));
 
     private static bool TryMapToRpcException(Exception exception, [NotNullWhen(true)] out RpcException? rpcException)
     {

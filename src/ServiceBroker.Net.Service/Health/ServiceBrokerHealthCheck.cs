@@ -1,4 +1,3 @@
-using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
@@ -17,6 +16,21 @@ namespace ServiceBroker.Net.Service.Health;
 /// </summary>
 public sealed class ServiceBrokerHealthCheck : IHealthCheck
 {
+    private const string SqlTargetDataKey = "sqlTarget";
+    private const string SchemaDataKey = "schema";
+    private const string ServiceInstanceIdDataKey = "serviceInstanceId";
+    private const string ConfiguredEndpointsDataKey = "configuredEndpoints";
+    private const string ActiveGrpcStreamsDataKey = "activeGrpcStreams";
+    private const string ActiveSqlWorkersDataKey = "activeSqlWorkers";
+    private const string DisabledQueuesDataKey = "disabledQueues";
+    private const string IsBrokerEnabledDataKey = "isBrokerEnabled";
+    private const string TransmissionQueueCountDataKey = "transmissionQueueCount";
+    private const string TransmissionQueueErrorCountDataKey = "transmissionQueueErrorCount";
+    private const string TransmissionQueueCheckDataKey = "transmissionQueueCheck";
+    private const string DeadLetterQueueDepthDataKey = "deadLetterQueueDepth";
+    private const string ErrorTypeDataKey = "errorType";
+    private const string SkippedInsufficientPermissionsValue = "skipped_insufficient_permissions";
+
     private readonly BrokerEngine _engine;
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
     private readonly IHostApplicationLifetime _hostLifetime;
@@ -51,12 +65,12 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
 
         var data = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            ["sqlTarget"] = target,
-            ["schema"] = model.SchemaName,
-            ["serviceInstanceId"] = _engine.ServiceInstanceId,
-            ["configuredEndpoints"] = model.Endpoints.Count,
-            ["activeGrpcStreams"] = _receiveCoordinator.ActiveStreamCount,
-            ["activeSqlWorkers"] = _receiveCoordinator.ActiveSqlWorkerCount,
+            [SqlTargetDataKey] = target,
+            [SchemaDataKey] = model.SchemaName,
+            [ServiceInstanceIdDataKey] = _engine.ServiceInstanceId,
+            [ConfiguredEndpointsDataKey] = model.Endpoints.Count,
+            [ActiveGrpcStreamsDataKey] = _receiveCoordinator.ActiveStreamCount,
+            [ActiveSqlWorkersDataKey] = _receiveCoordinator.ActiveSqlWorkerCount,
         };
 
         // 1. Transition /health/ready to Unhealthy immediately on SIGTERM graceful shutdown (SPEC-03 §7.1)
@@ -69,7 +83,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         IReadOnlyList<string> runtimeDisabled = _receiveCoordinator.GetDisabledEndpoints();
         if (runtimeDisabled.Count > 0)
         {
-            data["disabledQueues"] = string.Join(", ", runtimeDisabled);
+            data[DisabledQueuesDataKey] = string.Join(", ", runtimeDisabled);
         }
 
         try
@@ -79,8 +93,10 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
                 .ConfigureAwait(false);
 
             // 3. Verify sys.databases.is_broker_enabled = 1 (FR-042)
-            bool isBrokerEnabled = await QueryIsBrokerEnabledAsync(connection, cancellationToken).ConfigureAwait(false);
-            data["isBrokerEnabled"] = isBrokerEnabled;
+            bool isBrokerEnabled = await SqlBrokerCatalogReader
+                .QueryIsBrokerEnabledAsync(connection, cancellationToken)
+                .ConfigureAwait(false);
+            data[IsBrokerEnabledDataKey] = isBrokerEnabled;
             if (!isBrokerEnabled)
             {
                 return HealthCheckResult.Unhealthy(
@@ -89,7 +105,8 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
             }
 
             // 4. Verify all active Service Broker queues in schema have is_receive_enabled = 1 (FR-039, FR-042, IT-REL-05)
-            Dictionary<string, bool> queueStatuses = await QuerySchemaQueueStatusesAsync(connection, model.SchemaName, cancellationToken)
+            Dictionary<string, bool> queueStatuses = await SqlBrokerCatalogReader
+                .QuerySchemaQueueStatusesAsync(connection, model.SchemaName, cancellationToken)
                 .ConfigureAwait(false);
             List<string> disabledSqlQueues = queueStatuses
                 .Where(static kvp => !kvp.Value)
@@ -99,7 +116,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
             var unconfirmedRuntimeDisabled = new List<string>();
             foreach (string ep in runtimeDisabled)
             {
-                string expectedQueue = $"q_{SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(ep)}";
+                string expectedQueue = TopologyModel.FormatEndpointQueueName(ep);
                 if (queueStatuses.TryGetValue(expectedQueue, out bool isReceiveEnabled) && isReceiveEnabled)
                 {
                     // Live SQL Server catalog confirms this queue is re-enabled; reconcile stale worker flag
@@ -119,25 +136,26 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
                         .Concat(unconfirmedRuntimeDisabled)
                         .Distinct(StringComparer.OrdinalIgnoreCase)
                         .OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
-                data["disabledQueues"] = disabledList;
+                data[DisabledQueuesDataKey] = disabledList;
                 return HealthCheckResult.Unhealthy(
                     $"One or more Service Broker queues are disabled (is_receive_enabled = 0): {disabledList}.",
                     data: data);
             }
 
-            data.Remove("disabledQueues");
+            data.Remove(DisabledQueuesDataKey);
 
             var degradedReasons = new List<string>();
 
             // 5. Probe sys.transmission_queue for error statuses or backlog thresholds (gracefully degraded if VIEW DATABASE STATE denied)
             if (_options.CheckTransmissionQueue)
             {
-                (long TotalCount, long ErrorCount)? txStats = await TryQueryTransmissionQueueAsync(connection, cancellationToken)
+                (long TotalCount, long ErrorCount)? txStats = await SqlBrokerCatalogReader
+                    .TryQueryTransmissionQueueStatsAsync(connection, cancellationToken)
                     .ConfigureAwait(false);
                 if (txStats.HasValue)
                 {
-                    data["transmissionQueueCount"] = txStats.Value.TotalCount;
-                    data["transmissionQueueErrorCount"] = txStats.Value.ErrorCount;
+                    data[TransmissionQueueCountDataKey] = txStats.Value.TotalCount;
+                    data[TransmissionQueueErrorCountDataKey] = txStats.Value.ErrorCount;
 
                     if (txStats.Value.ErrorCount > 0)
                     {
@@ -152,18 +170,19 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
                 }
                 else
                 {
-                    data["transmissionQueueCheck"] = "skipped_insufficient_permissions";
+                    data[TransmissionQueueCheckDataKey] = SkippedInsufficientPermissionsValue;
                 }
             }
 
             // 6. Optional aggregate DLQ depth threshold check
             if (_options.DegradedDeadLetterQueueThreshold is > 0)
             {
-                long? dlqRows = await TryQueryDeadLetterDepthAsync(connection, model, cancellationToken)
+                long? dlqRows = await SqlBrokerCatalogReader
+                    .TryQueryDeadLetterDepthAsync(connection, model.SchemaName, cancellationToken)
                     .ConfigureAwait(false);
                 if (dlqRows.HasValue)
                 {
-                    data["deadLetterQueueDepth"] = dlqRows.Value;
+                    data[DeadLetterQueueDepthDataKey] = dlqRows.Value;
                     if (dlqRows.Value >= _options.DegradedDeadLetterQueueThreshold.Value)
                     {
                         degradedReasons.Add($"Dead-letter queue depth ({dlqRows.Value}) reached threshold ({_options.DegradedDeadLetterQueueThreshold.Value})");
@@ -190,103 +209,10 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         {
             // Strictly scrub any secrets before placing exception message in health output (NFR-011)
             string safeError = SensitiveDataRedactor.ScrubSecrets(ex.Message);
-            data["errorType"] = ex.GetType().Name;
+            data[ErrorTypeDataKey] = ex.GetType().Name;
             return HealthCheckResult.Unhealthy(
                 $"ServiceBroker.Net.Service failed SQL readiness probe on '{target}': {safeError}",
                 data: data);
-        }
-    }
-
-    private static async Task<bool> QueryIsBrokerEnabledAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        await using var cmd = new SqlCommand(
-            "SELECT CAST(is_broker_enabled AS BIT) FROM sys.databases WHERE database_id = DB_ID();",
-            connection);
-        object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is bool enabled && enabled;
-    }
-
-    private static async Task<Dictionary<string, bool>> QuerySchemaQueueStatusesAsync(
-        SqlConnection connection,
-        string schemaName,
-        CancellationToken cancellationToken)
-    {
-        var statuses = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        await using var cmd = new SqlCommand(
-            """
-            SELECT q.name, CAST(q.is_receive_enabled AS BIT)
-            FROM sys.service_queues AS q
-            INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
-            WHERE s.name = @schemaName
-              AND q.is_ms_shipped = 0;
-            """,
-            connection);
-        cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = schemaName });
-
-        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            statuses[reader.GetString(0)] = reader.GetBoolean(1);
-        }
-
-        return statuses;
-    }
-
-    private static async Task<(long TotalCount, long ErrorCount)?> TryQueryTransmissionQueueAsync(
-        SqlConnection connection,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await using var cmd = new SqlCommand(
-                """
-                SELECT
-                    COUNT_BIG(*) AS TotalCount,
-                    ISNULL(SUM(CASE WHEN transmission_status IS NOT NULL AND LEN(transmission_status) > 0 THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END), 0) AS ErrorCount
-                FROM sys.transmission_queue;
-                """,
-                connection);
-            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                return (reader.GetInt64(0), reader.GetInt64(1));
-            }
-
-            return (0, 0);
-        }
-        catch (SqlException ex) when (ex.Number is 297 or 300 or 229)
-        {
-            // VIEW DATABASE STATE denied under strict least-privilege runtime role (SPEC-10 §2.2)
-            return null;
-        }
-    }
-
-    private static async Task<long?> TryQueryDeadLetterDepthAsync(
-        SqlConnection connection,
-        TopologyModel model,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await using var cmd = new SqlCommand(
-                """
-                SELECT ISNULL(SUM(p.rows), 0)
-                FROM sys.service_queues AS q
-                INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
-                INNER JOIN sys.internal_tables AS it ON it.parent_object_id = q.object_id
-                INNER JOIN sys.partitions AS p ON p.object_id = it.object_id AND p.index_id IN (0, 1)
-                WHERE s.name = @schemaName
-                  AND q.is_ms_shipped = 0
-                  AND q.name LIKE N'%\_dlq' ESCAPE N'\';
-                """,
-                connection);
-            cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = model.SchemaName });
-            object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            return scalar is null || scalar is DBNull ? 0L : Convert.ToInt64(scalar, System.Globalization.CultureInfo.InvariantCulture);
-        }
-        catch (SqlException ex) when (ex.Number is 297 or 300 or 229)
-        {
-            return null;
         }
     }
 }

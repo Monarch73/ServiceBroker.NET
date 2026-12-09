@@ -10,6 +10,9 @@ namespace ServiceBroker.Net.Service.Transport;
 /// </summary>
 public static class SavepointTransactionManager
 {
+    private const int ActiveCommittableXactState = 1;
+    private const int DoomedXactState = -1;
+
     /// <summary>
     /// Ensures <c>SET XACT_ABORT OFF</c> on a receive worker connection so ordinary SQL errors keep
     /// <c>XACT_STATE() = 1</c> and permit savepoint rollbacks (<c>SPEC-07</c> §4.1).
@@ -56,7 +59,7 @@ public static class SavepointTransactionManager
         string escaped = SqlIdentifierValidator.EscapeBracketIdentifier(validName);
 
         int xactState = await QueryXactStateAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        if (xactState != 1)
+        if (xactState != ActiveCommittableXactState)
         {
             return false;
         }
@@ -85,7 +88,7 @@ public static class SavepointTransactionManager
         }
         catch (Exception ex) when (ex is SqlException or InvalidOperationException)
         {
-            return -1;
+            return DoomedXactState;
         }
     }
 }

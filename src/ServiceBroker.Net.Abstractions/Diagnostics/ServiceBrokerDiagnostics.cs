@@ -44,6 +44,9 @@ public static class ServiceBrokerDiagnostics
         /// <summary>Serialized envelope size in bytes (never the payload content itself, <c>NFR-011</c>).</summary>
         public const string MessagingMessageBodySize = "messaging.message.body.size";
 
+        /// <summary>Number of messages in a batch receive or send operation.</summary>
+        public const string MessagingBatchMessageCount = "messaging.batch.message_count";
+
         /// <summary>Logical URN message type identifier.</summary>
         public const string ServiceBrokerMessageType = "servicebroker.message_type";
 
@@ -69,6 +72,70 @@ public static class ServiceBrokerDiagnostics
         public const string ServiceBrokerRetryTier = "servicebroker.retry_tier";
     }
 
+    /// <summary>Component identifier values for <see cref="Tags.ServiceBrokerComponent"/>.</summary>
+    public static class Components
+    {
+        /// <summary>Client library component.</summary>
+        public const string Client = "client";
+
+        /// <summary>Broker service host component.</summary>
+        public const string Service = "service";
+    }
+
+    /// <summary>Operation type and name values for <see cref="Tags.MessagingOperationType"/> and <see cref="Tags.MessagingOperationName"/>.</summary>
+    public static class Operations
+    {
+        /// <summary>Point-to-point send operation.</summary>
+        public const string Send = "send";
+
+        /// <summary>Publish-subscribe event broadcast operation.</summary>
+        public const string Publish = "publish";
+
+        /// <summary>Request-response operation.</summary>
+        public const string Request = "request";
+
+        /// <summary>Message receive operation.</summary>
+        public const string Receive = "receive";
+
+        /// <summary>Consumer message processing operation.</summary>
+        public const string Process = "process";
+    }
+
+    /// <summary>Retry tier values for <see cref="Tags.ServiceBrokerRetryTier"/>.</summary>
+    public static class RetryTiers
+    {
+        /// <summary>In-memory immediate retry tier.</summary>
+        public const string Immediate = "immediate";
+
+        /// <summary>Delayed conversation-timer redelivery tier.</summary>
+        public const string Delayed = "delayed";
+    }
+
+    /// <summary>Message settlement outcome values for <see cref="Tags.ServiceBrokerOutcome"/>.</summary>
+    public static class Outcomes
+    {
+        /// <summary>Message acknowledged and completed successfully.</summary>
+        public const string Ack = "ack";
+
+        /// <summary>Message routed to a dead-letter queue.</summary>
+        public const string DeadLetter = "dead_letter";
+
+        /// <summary>Expired message routed to a dead-letter queue.</summary>
+        public const string ExpiredDeadLetter = "expired_dead_letter";
+
+        /// <summary>Expired message discarded without dead-lettering.</summary>
+        public const string ExpiredDiscard = "expired_discard";
+
+        /// <summary>Message discarded without dead-lettering.</summary>
+        public const string Discard = "discard";
+
+        /// <summary>Message faulted during processing.</summary>
+        public const string Fault = "fault";
+
+        /// <summary>Message scheduled for delayed redelivery.</summary>
+        public const string DelayedRedelivery = "delayed_redelivery";
+    }
+
     /// <summary>
     /// Starts a <see cref="ActivityKind.Producer"/> span for an outgoing send, publish, or request operation in <c>Client</c>.
     /// </summary>
@@ -92,7 +159,7 @@ public static class ServiceBrokerDiagnostics
 
         if (activity.IsAllDataRequested)
         {
-            PopulateCommonTags(activity, operationType, destinationName, messageId, messageType, correlationId, conversationId, bodySizeBytes, "client");
+            PopulateCommonTags(activity, operationType, destinationName, messageId, messageType, correlationId, conversationId, bodySizeBytes, Components.Client);
         }
 
         return activity;
@@ -133,7 +200,7 @@ public static class ServiceBrokerDiagnostics
                 envelope.CorrelationId,
                 envelope.ConversationId,
                 bodySizeBytes,
-                "service");
+                Components.Service);
         }
 
         return activity;
@@ -154,8 +221,8 @@ public static class ServiceBrokerDiagnostics
             : default;
 
         Activity? activity = parentContext != default
-            ? ActivitySource.StartActivity($"receive {endpointName}", ActivityKind.Consumer, parentContext)
-            : ActivitySource.StartActivity($"receive {endpointName}", ActivityKind.Consumer);
+            ? ActivitySource.StartActivity($"{Operations.Receive} {endpointName}", ActivityKind.Consumer, parentContext)
+            : ActivitySource.StartActivity($"{Operations.Receive} {endpointName}", ActivityKind.Consumer);
 
         if (activity is null)
         {
@@ -166,14 +233,14 @@ public static class ServiceBrokerDiagnostics
         {
             PopulateCommonTags(
                 activity,
-                "receive",
+                Operations.Receive,
                 endpointName,
                 envelope?.MessageId ?? Guid.Empty,
                 envelope?.MessageType ?? "unknown",
                 envelope?.CorrelationId,
                 envelope?.ConversationId ?? conversationHandle,
                 bodySizeBytes,
-                "service");
+                Components.Service);
         }
 
         return activity;
@@ -197,8 +264,8 @@ public static class ServiceBrokerDiagnostics
             : default;
 
         Activity? activity = parentContext != default
-            ? ActivitySource.StartActivity($"process {endpointName}", ActivityKind.Consumer, parentContext)
-            : ActivitySource.StartActivity($"process {endpointName}", ActivityKind.Consumer);
+            ? ActivitySource.StartActivity($"{Operations.Process} {endpointName}", ActivityKind.Consumer, parentContext)
+            : ActivitySource.StartActivity($"{Operations.Process} {endpointName}", ActivityKind.Consumer);
 
         if (activity is null)
         {
@@ -209,14 +276,14 @@ public static class ServiceBrokerDiagnostics
         {
             PopulateCommonTags(
                 activity,
-                "process",
+                Operations.Process,
                 endpointName,
                 envelope.MessageId,
                 envelope.MessageType,
                 envelope.CorrelationId,
                 envelope.ConversationId ?? brokerInfo.ConversationHandle,
                 bodySizeBytes,
-                "client");
+                Components.Client);
             activity.SetTag(Tags.ServiceBrokerRedeliveryAttempt, brokerInfo.RedeliveryAttempt);
         }
 

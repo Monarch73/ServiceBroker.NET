@@ -15,6 +15,13 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// </summary>
 internal sealed partial class ServiceBrokerClientHostedService : IHostedService, IDisposable
 {
+    private const int AdaptiveHeartbeatLeaseMultiplier = 2;
+    private const double MinAdaptiveHeartbeatIntervalMs = 100.0;
+    private const double AdaptiveHeartbeatLeaseDivisor = 3.0;
+    private static readonly TimeSpan ImmediateRetryWarningThreshold = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StreamCloseGraceTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan FinalCleanupWaitTimeout = TimeSpan.FromSeconds(2);
+
     private readonly ClientConfigurationSnapshot _config;
     private readonly IBrokerGrpcTransport _transport;
     private readonly MessageDispatcher _dispatcher;
@@ -76,7 +83,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             foreach (ClientEndpointRegistration endpoint in _config.Endpoints)
             {
                 TimeSpan maxImmediateDelay = endpoint.ImmediateRetryPolicy.ComputeMaxTotalDelay();
-                if (maxImmediateDelay > TimeSpan.FromSeconds(30))
+                if (maxImmediateDelay > ImmediateRetryWarningThreshold)
                 {
                     LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (int)maxImmediateDelay.TotalSeconds);
                 }
@@ -100,7 +107,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 var session = new EndpointStreamSession(endpoint, initialStream, initialState);
                 if (initialState == EndpointStreamState.Connected)
                 {
-                    ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "client", +1);
+                    ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
                 }
 
                 _sessions[endpoint.EndpointName] = session;
@@ -149,7 +156,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
         if (pumpTasks.Length > 0)
         {
-            using var closeTimerCts = new CancellationTokenSource(TimeSpan.FromSeconds(5), _timeProvider);
+            using var closeTimerCts = new CancellationTokenSource(StreamCloseGraceTimeout, _timeProvider);
             using var closeGraceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeTimerCts.Token);
             try
             {
@@ -215,7 +222,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             {
                 try
                 {
-                    using var pumpWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2), _timeProvider);
+                    using var pumpWaitCts = new CancellationTokenSource(FinalCleanupWaitTimeout, _timeProvider);
                     using var pumpLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, pumpWaitCts.Token);
                     await session.PumpTask.WaitAsync(pumpLinkedCts.Token).ConfigureAwait(false);
                 }
@@ -229,7 +236,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         Task[] remaining = sessions.SelectMany(static s => s.InFlightTasks.Values).ToArray();
         if (remaining.Length > 0)
         {
-            using var finalWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2), _timeProvider);
+            using var finalWaitCts = new CancellationTokenSource(FinalCleanupWaitTimeout, _timeProvider);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, finalWaitCts.Token);
             try
             {
@@ -312,7 +319,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                         break;
                     }
 
-                    ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", +1);
+                    ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
                     session.SwapStream(reconnected);
                     if (stopAcceptingToken.IsCancellationRequested)
                     {
@@ -426,7 +433,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
             return;
         }
 
-        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5), _timeProvider);
+        using var timeoutCts = new CancellationTokenSource(StreamCloseGraceTimeout, _timeProvider);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         try
         {
@@ -504,7 +511,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 {
                     foreach (OutgoingTransportMessage send in settlement.DownstreamSends)
                     {
-                        ServiceBrokerMetrics.RecordMessageSent(send.EndpointName, "client");
+                        ServiceBrokerMetrics.RecordMessageSent(send.EndpointName, ServiceBrokerDiagnostics.Components.Client);
                     }
                 }
 
@@ -514,7 +521,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                     {
                         if (pub.MessageTypes.Count > 0)
                         {
-                            ServiceBrokerMetrics.RecordMessagePublished(pub.MessageTypes[0], "client");
+                            ServiceBrokerMetrics.RecordMessagePublished(pub.MessageTypes[0], ServiceBrokerDiagnostics.Components.Client);
                         }
                     }
                 }
@@ -600,9 +607,9 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
     {
         DateTimeOffset leaseExpiresAt = streamState.TryGetLeaseExpiry(deliveryId) ?? fallbackLeaseExpiresAt;
         TimeSpan remaining = leaseExpiresAt - _timeProvider.GetUtcNow();
-        if (remaining > TimeSpan.Zero && remaining < configured * 2)
+        if (remaining > TimeSpan.Zero && remaining < configured * AdaptiveHeartbeatLeaseMultiplier)
         {
-            TimeSpan clamped = TimeSpan.FromMilliseconds(Math.Max(100, remaining.TotalMilliseconds / 3.0));
+            TimeSpan clamped = TimeSpan.FromMilliseconds(Math.Max(MinAdaptiveHeartbeatIntervalMs, remaining.TotalMilliseconds / AdaptiveHeartbeatLeaseDivisor));
             return clamped < configured ? clamped : configured;
         }
 
@@ -727,7 +734,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         EndpointStreamState previous = session.TransitionState(next);
         if (previous == EndpointStreamState.Connected && next != EndpointStreamState.Connected)
         {
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, "client", -1);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, -1);
         }
     }
 

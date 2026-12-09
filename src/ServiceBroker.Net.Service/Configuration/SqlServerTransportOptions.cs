@@ -1,3 +1,6 @@
+using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Service.Topology;
+
 namespace ServiceBroker.Net.Service.Configuration;
 
 /// <summary>
@@ -9,13 +12,13 @@ public sealed class SqlServerTransportOptions
     public string ConnectionString { get; set; } = string.Empty;
 
     /// <summary>Gets or sets the SQL Server schema name (default <c>sb</c>).</summary>
-    public string SchemaName { get; set; } = "sb";
+    public string SchemaName { get; set; } = TopologyModel.DefaultSchemaName;
 
     /// <summary>Gets or sets the Service Broker URI prefix (default <c>//servicebroker.net</c>).</summary>
-    public string ServicePrefix { get; set; } = "//servicebroker.net";
+    public string ServicePrefix { get; set; } = TopologyModel.DefaultServicePrefix;
 
     /// <summary>Gets or sets the logical broker service name slug (default <c>broker</c>).</summary>
-    public string BrokerServiceName { get; set; } = "broker";
+    public string BrokerServiceName { get; set; } = TopologyModel.DefaultBrokerServiceName;
 
     /// <summary>Gets or sets an optional pre-provisioned static reply endpoint name (<c>OQ-03</c>).</summary>
     public string? ReplyEndpointName { get; set; }
@@ -27,49 +30,61 @@ public sealed class SqlServerTransportOptions
     public bool SkipBrokerReadinessCheck { get; set; }
 
     /// <summary>Gets or sets the default <c>WAITFOR (RECEIVE)</c> timeout (default 5 seconds).</summary>
-    public TimeSpan ReceiveWaitTimeout { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan ReceiveWaitTimeout { get; set; } = ServiceBrokerServiceDefaults.DefaultReceiveWaitTimeout;
 
     /// <summary>Gets or sets the default delivery lease timeout while awaiting client settlement (default 30 seconds).</summary>
-    public TimeSpan DeliveryLeaseTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan DeliveryLeaseTimeout { get; set; } = ServiceBrokerServiceDefaults.DefaultDeliveryLeaseTimeout;
 
     /// <summary>Gets or sets the maximum cumulative lease duration extendable via client heartbeats (default 5 minutes).</summary>
-    public TimeSpan MaxDeliveryLeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan MaxDeliveryLeaseDuration { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxDeliveryLeaseDuration;
 
     /// <summary>Gets or sets the graceful shutdown drain timeout (default 30 seconds, <c>NFR-019</c>).</summary>
-    public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan ShutdownTimeout { get; set; } = ServiceBrokerServiceDefaults.DefaultShutdownTimeout;
+
+    /// <summary>Gets or sets the default timeout for server-side Request/Response operations when a client omits a timeout (default 30 seconds).</summary>
+    public TimeSpan DefaultRequestTimeout { get; set; } = ServiceBrokerServiceDefaults.DefaultRequestTimeout;
 
     /// <summary>Gets or sets the maximum allowed message size in bytes (default 4 MiB, <c>NFR-018</c>).</summary>
-    public int MaxMessageSizeBytes { get; set; } = 4 * 1024 * 1024;
+    public int MaxMessageSizeBytes { get; set; } = SystemTextJsonMessageSerializer.DefaultMaxMessageSizeBytes;
 
     /// <summary>Gets or sets the maximum aggregate payload size for a single atomic batch RPC (default 16 MiB, <c>SPEC-05</c> §6.2).</summary>
-    public int MaxBatchPayloadBytes { get; set; } = 16 * 1024 * 1024;
+    public int MaxBatchPayloadBytes { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxBatchPayloadBytes;
 
     /// <summary>Gets or sets the threshold after which a slow in-flight consumer triggers a structured warning (default 10 seconds, <c>SPEC-09</c> §4).</summary>
-    public TimeSpan SlowConsumerWarningThreshold { get; set; } = TimeSpan.FromSeconds(10);
+    public TimeSpan SlowConsumerWarningThreshold { get; set; } = ServiceBrokerServiceDefaults.DefaultSlowConsumerWarningThreshold;
 
     /// <summary>Gets or sets the number of independent pooled dialogs per target service (default 16, range 1..256, <c>ADR-003</c>, <c>ADR-004</c>).</summary>
-    public int DialogPoolSize { get; set; } = 16;
+    public int DialogPoolSize { get; set; } = ServiceBrokerServiceDefaults.DefaultDialogPoolSize;
 
     /// <summary>Gets or sets the maximum lifetime of a pooled dialog before graceful rotation (default 1 hour, <c>FR-013</c>).</summary>
-    public TimeSpan MaxDialogAge { get; set; } = TimeSpan.FromHours(1);
+    public TimeSpan MaxDialogAge { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxDialogAge;
 
     /// <summary>Gets or sets the maximum number of messages sent on a pooled dialog before graceful rotation (default 10,000, <c>FR-013</c>).</summary>
-    public long MaxMessagesPerDialog { get; set; } = 10_000;
+    public long MaxMessagesPerDialog { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxMessagesPerDialog;
 
     /// <summary>Gets or sets the maximum total concurrent SQL receive workers across all endpoints on this service instance (default 64, <c>NFR-018</c>).</summary>
-    public int MaxTotalSqlReceiveWorkers { get; set; } = 64;
+    public int MaxTotalSqlReceiveWorkers { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxTotalSqlReceiveWorkers;
+
+    /// <summary>Gets or sets the SQL <c>RECEIVE</c> batch size used by internal system background workers (default 10).</summary>
+    public int SystemWorkerReceiveBatchSize { get; set; } = ServiceBrokerServiceDefaults.DefaultSystemWorkerReceiveBatchSize;
+
+    /// <summary>Gets or sets the default consecutive outer rollback threshold before <c>PoisonMessageGuard</c> quarantines a message (default 3, range 1..4).</summary>
+    public int DefaultPoisonRollbackThreshold { get; set; } = ServiceBrokerServiceDefaults.DefaultPoisonRollbackThreshold;
+
+    /// <summary>Gets or sets the maximum initial credit window granted per bidirectional client <c>ConsumeStream</c> (default 256).</summary>
+    public int MaxClientCreditsPerStream { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxClientCreditsPerStream;
 
     /// <summary>Gets or sets the minimum backoff delay when recovering from transient SQL outages (default 500 ms, <c>FR-024</c>).</summary>
-    public TimeSpan SqlReconnectMinDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+    public TimeSpan SqlReconnectMinDelay { get; set; } = ServiceBrokerServiceDefaults.DefaultSqlReconnectMinDelay;
 
     /// <summary>Gets or sets the maximum backoff delay when recovering from transient SQL outages (default 30 seconds, <c>FR-024</c>).</summary>
-    public TimeSpan SqlReconnectMaxDelay { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan SqlReconnectMaxDelay { get; set; } = ServiceBrokerServiceDefaults.DefaultSqlReconnectMaxDelay;
 
     /// <summary>Gets or sets the in-memory subscription cache TTL across <c>Service</c> replicas (default 30 seconds, <c>FR-026</c>, <c>ADR-007</c>).</summary>
-    public TimeSpan SubscriptionCacheTtl { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan SubscriptionCacheTtl { get; set; } = ServiceBrokerServiceDefaults.DefaultSubscriptionCacheTtl;
 
     /// <summary>Gets or sets the maximum number of conversation handles per native SQL multicast <c>SEND</c> chunk (default 64, range 1..256, <c>FR-027</c>, <c>ADR-007</c>).</summary>
-    public int MaxMulticastBatchSize { get; set; } = 64;
+    public int MaxMulticastBatchSize { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxMulticastBatchSize;
 
     /// <summary>Gets or sets whether raw message payloads may be emitted to debug diagnostics (default <see langword="false"/>, <c>NFR-011</c>).</summary>
     public bool LogMessagePayloads { get; set; }

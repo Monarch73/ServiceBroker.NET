@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 
@@ -17,6 +18,10 @@ public static class ServiceBrokerHealthCheckExtensions
     /// <summary>The default readiness health check tag used by <c>/health/ready</c>.</summary>
     public const string ReadyTag = "ready";
 
+    private const string DefaultHealthCheckName = "servicebroker-service";
+    private const string LivenessPath = "/health/live";
+    private const string ReadinessPath = "/health/ready";
+
     private static readonly JsonSerializerOptions HealthJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -29,7 +34,7 @@ public static class ServiceBrokerHealthCheckExtensions
     public static IHealthChecksBuilder AddServiceBrokerHealthCheck(
         this IHealthChecksBuilder builder,
         Action<ServiceBrokerHealthCheckOptions>? configure = null,
-        string name = "servicebroker-service",
+        string name = DefaultHealthCheckName,
         HealthStatus? failureStatus = null,
         IEnumerable<string>? tags = null,
         TimeSpan? timeout = null)
@@ -66,13 +71,13 @@ public static class ServiceBrokerHealthCheckExtensions
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        endpoints.MapHealthChecks("/health/live", new HealthCheckOptions
+        endpoints.MapHealthChecks(LivenessPath, new HealthCheckOptions
         {
             Predicate = static _ => false,
             ResponseWriter = WriteHealthJsonResponseAsync,
         });
 
-        endpoints.MapHealthChecks("/health/ready", new HealthCheckOptions
+        endpoints.MapHealthChecks(ReadinessPath, new HealthCheckOptions
         {
             Predicate = static registration => registration.Tags.Contains(ReadyTag, StringComparer.OrdinalIgnoreCase),
             ResponseWriter = WriteHealthJsonResponseAsync,
@@ -83,7 +88,7 @@ public static class ServiceBrokerHealthCheckExtensions
 
     private static Task WriteHealthJsonResponseAsync(HttpContext httpContext, HealthReport report)
     {
-        httpContext.Response.ContentType = "application/json; charset=utf-8";
+        httpContext.Response.ContentType = SystemTextJsonMessageSerializer.DefaultContentType;
 
         var payload = new
         {

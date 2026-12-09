@@ -332,7 +332,7 @@ public sealed class Phase10ObservabilityUnitTests
         using var engine = new BrokerEngine(failingFactory, transport, provisioner, dialogPool, subscriptions, multicast, opts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
-        using var dlqRouter = new DeadLetterRouter(failingFactory, transport);
+        var dlqRouter = new DeadLetterRouter(failingFactory, transport, dialogPool: dialogPool);
         var delayedScheduler = new DelayedRetryScheduler(transport, serializer);
         var poisonGuard = new PoisonMessageGuard();
         var lifetime = new FakeHostApplicationLifetime();

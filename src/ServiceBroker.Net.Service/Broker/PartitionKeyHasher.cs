@@ -16,6 +16,7 @@ public static class PartitionKeyHasher
     private const uint Prime3 = 3266489917U;
     private const uint Prime4 = 668265263U;
     private const uint Prime5 = 374761393U;
+    private const int StackAllocByteThreshold = 256;
 
     /// <summary>
     /// Computes the canonical 32-bit <c>XxHash32</c> digest of the UTF-8 representation of <paramref name="partitionKey"/>.
@@ -28,7 +29,7 @@ public static class PartitionKeyHasher
         ArgumentNullException.ThrowIfNull(partitionKey);
 
         int maxByteCount = Encoding.UTF8.GetMaxByteCount(partitionKey.Length);
-        if (maxByteCount <= 256)
+        if (maxByteCount <= StackAllocByteThreshold)
         {
             Span<byte> buffer = stackalloc byte[maxByteCount];
             int written = Encoding.UTF8.GetBytes(partitionKey, buffer);

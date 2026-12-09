@@ -15,6 +15,9 @@ namespace ServiceBroker.Net.Client.Transport;
 /// </summary>
 internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
 {
+    private const int MinTimeoutMs = 1;
+    private static readonly TimeSpan GrpcDeadlineHeadroom = TimeSpan.FromSeconds(5);
+
     private readonly ServiceBrokerClientOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly GrpcChannel _channel;
@@ -27,7 +30,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         _options = options;
         _timeProvider = timeProvider ?? TimeProvider.System;
 
-        int maxGrpcSize = Math.Max(options.MaxMessageSizeBytes, options.MaxBatchPayloadBytes) + (256 * 1024);
+        int maxGrpcSize = Math.Max(options.MaxMessageSizeBytes, options.MaxBatchPayloadBytes) + ServiceBrokerClientDefaults.GrpcFramingHeadroomBytes;
         var channelOptions = new GrpcChannelOptions
         {
             MaxReceiveMessageSize = maxGrpcSize,
@@ -41,8 +44,8 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
             {
                 EnableMultipleHttp2Connections = true,
                 PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
-                KeepAlivePingDelay = TimeSpan.FromSeconds(60),
-                KeepAlivePingTimeout = TimeSpan.FromSeconds(30),
+                KeepAlivePingDelay = options.GrpcKeepAlivePingDelay,
+                KeepAlivePingTimeout = options.GrpcKeepAlivePingTimeout,
             };
             channelOptions.DisposeHttpClient = true;
         }
@@ -282,25 +285,24 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
     {
         if (timeout <= TimeSpan.Zero)
         {
-            return 1;
+            return MinTimeoutMs;
         }
 
         double totalMs = Math.Ceiling(timeout.TotalMilliseconds);
-        return totalMs >= int.MaxValue ? int.MaxValue : Math.Max(1, (int)totalMs);
+        return totalMs >= int.MaxValue ? int.MaxValue : Math.Max(MinTimeoutMs, (int)totalMs);
     }
 
     internal static DateTime ComputeGrpcDeadline(TimeProvider timeProvider, TimeSpan timeout)
     {
         DateTime utcNow = timeProvider.GetUtcNow().UtcDateTime;
-        TimeSpan effective = timeout > TimeSpan.Zero ? timeout : TimeSpan.FromMilliseconds(1);
-        TimeSpan headroom = TimeSpan.FromSeconds(5);
+        TimeSpan effective = timeout > TimeSpan.Zero ? timeout : TimeSpan.FromMilliseconds(MinTimeoutMs);
         TimeSpan maxRemaining = DateTime.MaxValue - utcNow;
-        if (effective >= maxRemaining || maxRemaining - effective <= headroom)
+        if (effective >= maxRemaining || maxRemaining - effective <= GrpcDeadlineHeadroom)
         {
             return DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc);
         }
 
-        return utcNow.Add(effective).Add(headroom);
+        return utcNow.Add(effective).Add(GrpcDeadlineHeadroom);
     }
 
     public void Dispose()
@@ -363,6 +365,8 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
     internal sealed class GrpcBrokerConsumeStream(AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call)
         : IBrokerConsumeStream
     {
+        private static readonly TimeSpan DisposeWriteLockTimeout = TimeSpan.FromMilliseconds(250);
+
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly CancellationTokenSource _disposeCts = new();
         private int _disposed;
@@ -553,7 +557,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
             bool lockAcquired = false;
             try
             {
-                lockAcquired = await _writeLock.WaitAsync(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+                lockAcquired = await _writeLock.WaitAsync(DisposeWriteLockTimeout).ConfigureAwait(false);
                 if (lockAcquired && !_requestsCompleted)
                 {
                     await call.RequestStream.CompleteAsync().ConfigureAwait(false);

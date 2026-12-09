@@ -15,4 +15,10 @@ public sealed record FaultMetadata(
     string? StackTrace,
     int RetryAttempts,
     int RedeliveryAttempts,
-    string HostName);
+    string HostName)
+{
+    /// <summary>
+    /// Maximum character length for sanitized fault messages.
+    /// </summary>
+    public const int MaxFaultMessageLength = 2_048;
+}

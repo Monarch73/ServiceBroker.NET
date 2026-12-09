@@ -19,6 +19,8 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class DialogPoolManager : IDisposable
 {
+    private const byte ActiveDialogState = 1;
+
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly IServiceBrokerTransport _transport;
     private readonly SqlServerTransportOptions _options;
@@ -106,15 +108,10 @@ public sealed partial class DialogPoolManager : IDisposable
             return exact;
         }
 
-        // Extract trailing endpoint slug from "//prefix/services/{endpoint}"
-        int servicesMarker = targetServiceOrEndpoint.LastIndexOf("/services/", StringComparison.OrdinalIgnoreCase);
-        if (servicesMarker >= 0)
+        if (TopologyModel.TryExtractEndpointSlugFromServiceUri(targetServiceOrEndpoint, out string? slug)
+            && _options.EndpointRoutes.TryGetValue(slug, out EndpointRoutingOptions? bySlug))
         {
-            string slug = targetServiceOrEndpoint[(servicesMarker + "/services/".Length)..];
-            if (_options.EndpointRoutes.TryGetValue(slug, out EndpointRoutingOptions? bySlug))
-            {
-                return bySlug;
-            }
+            return bySlug;
         }
 
         return null;
@@ -124,7 +121,10 @@ public sealed partial class DialogPoolManager : IDisposable
     {
         EndpointRoutingOptions? route = ResolveRoutingOptions(targetServiceOrEndpoint);
         int raw = route?.DialogPoolSizeOverride ?? _options.DialogPoolSize;
-        return Math.Clamp(raw, 1, 256);
+        return Math.Clamp(
+            raw,
+            ServiceBrokerServiceDefaults.MinDialogPoolSize,
+            ServiceBrokerServiceDefaults.MaxDialogPoolSize);
     }
 
     /// <summary>
@@ -235,6 +235,61 @@ public sealed partial class DialogPoolManager : IDisposable
     }
 
     /// <summary>
+    /// Sends <paramref name="messageBody"/> over a pooled dialog slot on <paramref name="transaction"/>,
+    /// transparently recovering from broken/errored handles and <c>NEW_BROKER</c> resets.
+    /// </summary>
+    public async Task SendWithRecoveryAsync(
+        TopologyModel model,
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string targetServiceUri,
+        int slotIndex,
+        string messageTypeUri,
+        ReadOnlyMemory<byte> messageBody,
+        string? contractUri = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
+        ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
+        ArgumentException.ThrowIfNullOrWhiteSpace(messageTypeUri);
+
+        CachedDialogSlot slot = await AcquireSlotAsync(
+            model,
+            targetServiceUri,
+            slotIndex,
+            contractUri,
+            cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            await _transport
+                .SendAsync(connection, transaction, slot.ConversationHandle, messageTypeUri, messageBody, cancellationToken)
+                .ConfigureAwait(false);
+
+            slot.IncrementMessageCount();
+        }
+        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        {
+            CachedDialogSlot replacement = await RecoverBrokenSlotAsync(
+                model,
+                targetServiceUri,
+                slotIndex,
+                slot.ConversationHandle,
+                contractUri,
+                cancellationToken).ConfigureAwait(false);
+
+            await _transport
+                .SendAsync(connection, transaction, replacement.ConversationHandle, messageTypeUri, messageBody, cancellationToken)
+                .ConfigureAwait(false);
+
+            replacement.IncrementMessageCount();
+        }
+    }
+
+    /// <summary>
     /// Removes a closed or errored conversation handle from the in-memory cache and optionally deletes any matching
     /// row from <c>[sb].[DialogPool]</c> using the caller's active transaction (e.g., <see cref="InitiatorBusCleanerWorker"/>).
     /// </summary>
@@ -299,7 +354,7 @@ public sealed partial class DialogPoolManager : IDisposable
              WHERE [InitiatorService] = @initiator
                AND [TargetService] = @target
                AND [SlotIndex] = @slotIndex
-               AND [State] = 1;
+               AND [State] = @activeState;
              """,
             conn,
             tx))
@@ -307,6 +362,7 @@ public sealed partial class DialogPoolManager : IDisposable
             selectCmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = key.InitiatorService });
             selectCmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = key.TargetService });
             selectCmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = key.SlotIndex });
+            selectCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = ActiveDialogState });
 
             await using SqlDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -355,7 +411,7 @@ public sealed partial class DialogPoolManager : IDisposable
                  [CreatedAtUtc]       = @createdAt,
                  [ExpiresAtUtc]       = @expiresAt,
                  [MessageCount]       = 0,
-                 [State]              = 1
+                 [State]              = @activeState
              WHERE [InitiatorService] = @initiator
                AND [TargetService]    = @target
                AND [SlotIndex]        = @slotIndex;
@@ -365,7 +421,7 @@ public sealed partial class DialogPoolManager : IDisposable
                  INSERT INTO {tableName}
                      ([InitiatorService], [TargetService], [SlotIndex], [ConversationHandle], [CreatedAtUtc], [ExpiresAtUtc], [MessageCount], [State])
                  VALUES
-                     (@initiator, @target, @slotIndex, @handle, @createdAt, @expiresAt, 0, 1);
+                     (@initiator, @target, @slotIndex, @handle, @createdAt, @expiresAt, 0, @activeState);
              END
              """,
             conn,
@@ -377,6 +433,7 @@ public sealed partial class DialogPoolManager : IDisposable
             upsertCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = newHandle });
             upsertCmd.Parameters.Add(new SqlParameter("@createdAt", SqlDbType.DateTime2, 3) { Value = now.UtcDateTime });
             upsertCmd.Parameters.Add(new SqlParameter("@expiresAt", SqlDbType.DateTime2, 3) { Value = expiresAt.UtcDateTime });
+            upsertCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = ActiveDialogState });
             await upsertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -548,7 +605,7 @@ public sealed partial class DialogPoolManager : IDisposable
     }
 
     [LoggerMessage(
-        EventId = 4001,
+        EventId = ServiceBrokerLogEventIds.NewBrokerDetected,
         Level = LogLevel.Warning,
         Message = "SQL Server service_broker_guid changed from {PreviousGuid} to {CurrentGuid} (NEW_BROKER detected); purged DialogPool and rebuilding fresh dialogs.")]
     private static partial void LogNewBrokerDetected(ILogger logger, Guid previousGuid, Guid currentGuid);

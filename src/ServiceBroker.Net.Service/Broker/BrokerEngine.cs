@@ -16,6 +16,8 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class BrokerEngine : IDisposable
 {
+    private const int MaxServiceInstanceIdLength = 48;
+
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly IServiceBrokerTransport _transport;
     private readonly TopologyProvisioner _provisioner;
@@ -65,7 +67,7 @@ public sealed partial class BrokerEngine : IDisposable
         }
 
         _currentModel = TopologyModel.Build(_options.ToTopologyOptions());
-        ServiceInstanceId = $"{Environment.MachineName}-{Guid.NewGuid():N}"[..Math.Min(48, Environment.MachineName.Length + 33)];
+        ServiceInstanceId = $"{Environment.MachineName}-{Guid.NewGuid():N}"[..Math.Min(MaxServiceInstanceIdLength, Environment.MachineName.Length + 33)];
     }
 
     /// <summary>Gets the unique identifier for this <c>ServiceBroker.Net.Service</c> replica.</summary>
@@ -197,11 +199,8 @@ public sealed partial class BrokerEngine : IDisposable
     /// <summary>
     /// Resolves a target endpoint's SQL Service Broker service URI (validating the endpoint slug).
     /// </summary>
-    public string ResolveTargetServiceUri(string endpointName)
-    {
-        string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
-        return SqlIdentifierValidator.ValidateServiceBrokerUri($"{_currentModel.ServicePrefix}/services/{validEndpoint}");
-    }
+    public string ResolveTargetServiceUri(string endpointName) =>
+        TopologyModel.FormatEndpointServiceUri(_currentModel.ServicePrefix, endpointName);
 
     /// <summary>
     /// Sends a serialized canonical JSON envelope point-to-point to <paramref name="endpointName"/> inside a committed SQL transaction,
@@ -235,7 +234,7 @@ public sealed partial class BrokerEngine : IDisposable
     /// Executes a native SQL Service Broker <c>SEND</c> on an already-open caller/receive <see cref="SqlTransaction"/>
     /// using <see cref="DialogPoolManager"/> with transparent broken-handle and <c>NEW_BROKER</c> recovery.
     /// </summary>
-    public async Task SendOnTransactionAsync(
+    public Task SendOnTransactionAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         string targetServiceUri,
@@ -249,30 +248,15 @@ public sealed partial class BrokerEngine : IDisposable
 
         TopologyModel model = _currentModel;
         int slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
-        DialogPoolManager.CachedDialogSlot slot = await _dialogPool
-            .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken)
-            .ConfigureAwait(false);
-
-        try
-        {
-            await _transport
-                .SendAsync(connection, transaction, slot.ConversationHandle, model.EnvelopeMessageTypeUri, envelopeUtf8Bytes, cancellationToken)
-                .ConfigureAwait(false);
-
-            slot.IncrementMessageCount();
-        }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-        {
-            DialogPoolManager.CachedDialogSlot replacement = await _dialogPool
-                .RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, slot.ConversationHandle, cancellationToken)
-                .ConfigureAwait(false);
-
-            await _transport
-                .SendAsync(connection, transaction, replacement.ConversationHandle, model.EnvelopeMessageTypeUri, envelopeUtf8Bytes, cancellationToken)
-                .ConfigureAwait(false);
-
-            replacement.IncrementMessageCount();
-        }
+        return _dialogPool.SendWithRecoveryAsync(
+            model,
+            connection,
+            transaction,
+            targetServiceUri,
+            slotIndex,
+            model.EnvelopeMessageTypeUri,
+            envelopeUtf8Bytes,
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>
@@ -339,68 +323,47 @@ public sealed partial class BrokerEngine : IDisposable
     /// Atomically sends a batch of serialized canonical JSON envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
     /// Either every message in the batch commits together, or zero messages commit on failure.
     /// </summary>
-    public async Task SendBatchAsync(
+    public Task SendBatchAsync(
         IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-        if (messages.Count == 0)
-        {
-            return;
-        }
-
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        EnforceBatchPayloadSize(messages.Sum(static m => (long)m.EnvelopeUtf8Bytes.Length));
-
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-
-        try
-        {
-            foreach ((string endpointName, ReadOnlyMemory<byte> body, string? partitionKey) in messages)
+        CancellationToken cancellationToken = default) =>
+        ExecuteBatchInTransactionAsync(
+            messages,
+            static m => m.EnvelopeUtf8Bytes.Length,
+            (connection, transaction, item, ct) =>
             {
-                string targetServiceUri = ResolveTargetServiceUri(endpointName);
-                await SendOnTransactionAsync(connection, transaction, targetServiceUri, body, partitionKey, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            try
-            {
-                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (InvalidOperationException)
-            {
-                // Already rolled back.
-            }
-
-            throw;
-        }
-    }
+                string targetServiceUri = ResolveTargetServiceUri(item.EndpointName);
+                return SendOnTransactionAsync(connection, transaction, targetServiceUri, item.EnvelopeUtf8Bytes, item.PartitionKey, ct);
+            },
+            cancellationToken);
 
     /// <summary>
     /// Atomically publishes a batch of serialized canonical JSON event envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
     /// Either every event in the batch commits together, or zero events commit on failure.
     /// </summary>
-    public async Task PublishBatchAsync(
+    public Task PublishBatchAsync(
         IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ExecuteBatchInTransactionAsync(
+            messages,
+            static m => m.EnvelopeUtf8Bytes.Length,
+            (connection, transaction, item, ct) =>
+                PublishOnTransactionAsync(connection, transaction, item.MessageTypes, item.EnvelopeUtf8Bytes, item.PartitionKey, ct),
+            cancellationToken);
+
+    private async Task ExecuteBatchInTransactionAsync<TItem>(
+        IReadOnlyList<TItem> items,
+        Func<TItem, long> getPayloadLength,
+        Func<SqlConnection, SqlTransaction, TItem, CancellationToken, Task> processItemAsync,
+        CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(messages);
-        if (messages.Count == 0)
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count == 0)
         {
             return;
         }
 
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        EnforceBatchPayloadSize(messages.Sum(static m => (long)m.EnvelopeUtf8Bytes.Length));
+        EnforceBatchPayloadSize(items.Sum(getPayloadLength));
 
         await using SqlConnection connection = await _connectionFactory
             .CreateOpenConnectionAsync(cancellationToken)
@@ -411,10 +374,9 @@ public sealed partial class BrokerEngine : IDisposable
 
         try
         {
-            foreach ((IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> body, string? partitionKey) in messages)
+            foreach (TItem item in items)
             {
-                await PublishOnTransactionAsync(connection, transaction, messageTypes, body, partitionKey, cancellationToken)
-                    .ConfigureAwait(false);
+                await processItemAsync(connection, transaction, item, cancellationToken).ConfigureAwait(false);
             }
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -473,14 +435,14 @@ public sealed partial class BrokerEngine : IDisposable
     }
 
     [LoggerMessage(
-        EventId = 1001,
+        EventId = ServiceBrokerLogEventIds.BusStarted,
         EventName = "BusStarted",
         Level = LogLevel.Information,
         Message = "ServiceBroker.Net.Service instance '{ServiceInstanceId}' initialized against SQL target '{SqlTarget}' with {EndpointCount} configured endpoint(s) and max {MaxSqlWorkers} SQL receive worker(s).")]
     private static partial void LogBrokerStarted(ILogger logger, string serviceInstanceId, string sqlTarget, int endpointCount, int maxSqlWorkers);
 
     [LoggerMessage(
-        EventId = 1011,
+        EventId = ServiceBrokerLogEventIds.PayloadLoggingEnabledWarning,
         EventName = "PayloadLoggingEnabledWarning",
         Level = LogLevel.Warning,
         Message = "ServiceBroker.Net.Service targeting '{SqlTarget}' has LogMessagePayloads enabled; disable this diagnostic option in production to prevent sensitive data leakage (NFR-011).")]

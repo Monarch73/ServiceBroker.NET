@@ -11,6 +11,7 @@ using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
+using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
@@ -25,6 +26,8 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class EndpointReceiveCoordinator : IDisposable
 {
+    private const string SavepointNamePrefix = "sb_msg_";
+
     private readonly BrokerEngine _engine;
     private readonly IMessageSerializer _serializer;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
@@ -131,7 +134,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     {
         if (!string.IsNullOrWhiteSpace(endpointName) && threshold > 0)
         {
-            _poisonThresholds[endpointName] = Math.Clamp(threshold, 1, 4);
+            _poisonThresholds[endpointName] = Math.Clamp(
+                threshold,
+                PoisonMessageGuard.MinRollbackThreshold,
+                PoisonMessageGuard.MaxRollbackThreshold);
         }
     }
 
@@ -159,7 +165,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             .RegisterEndpointAsync(init.EndpointName, cancellationToken: callCancellationToken)
             .ConfigureAwait(false);
 
-        int initialCredits = Math.Clamp(init.InitialCredits <= 0 ? 1 : init.InitialCredits, 1, 256);
+        int initialCredits = Math.Clamp(
+            init.InitialCredits <= 0 ? 1 : init.InitialCredits,
+            1,
+            _engine.Options.MaxClientCreditsPerStream);
         int batchSize = Math.Clamp(init.ReceiveBatchSize <= 0 ? 1 : init.ReceiveBatchSize, 1, SqlServiceBrokerTransport.MaxReceiveBatchSize);
         int effectiveBatchSize = Math.Min(batchSize, initialCredits);
         int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _engine.Options.MaxTotalSqlReceiveWorkers));
@@ -175,7 +184,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             ConnectedAtUtc: _timeProvider.GetUtcNow());
 
         Interlocked.Increment(ref _activeStreamCount);
-        ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", +1);
+        ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, +1);
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
 
         using var creditWindow = new CreditWindow(initialCredits);
@@ -347,7 +356,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
             _connectedStreams.TryRemove(streamId, out _);
             Interlocked.Decrement(ref _activeStreamCount);
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, "service", -1);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, -1);
             LogClientDisconnected(_logger, init.ClientInstanceId, endpoint.EndpointName);
         }
     }
@@ -375,7 +384,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             return;
         }
 
-        int waitTimeoutMs = Math.Clamp((int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds, 500, 10_000);
+        int waitTimeoutMs = Math.Clamp(
+            (int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds,
+            ServiceBrokerServiceDefaults.MinReceiveWaitTimeoutMs,
+            ServiceBrokerServiceDefaults.MaxReceiveWaitTimeoutMs);
         string schemaName = _engine.CurrentModel.SchemaName;
         SqlConnection? connection = null;
         int outageAttempt = 0;
@@ -466,7 +478,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     bool shouldRollbackOuter = false;
                     int poisonThreshold = _poisonThresholds.TryGetValue(endpoint.EndpointName, out int configuredThreshold)
                         ? configuredThreshold
-                        : 3;
+                        : _engine.Options.DefaultPoisonRollbackThreshold;
                     var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
                     var endedHandles = new HashSet<Guid>();
                     int appMessageIndex = 0;
@@ -539,13 +551,13 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         }
 
                         // Establish per-message savepoint sb_msg_i so NACK routing commits with 0 SQL rollbacks (SPEC-07 §4)
-                        string savepointName = string.Create(CultureInfo.InvariantCulture, $"sb_msg_{appMessageIndex++}");
+                        string savepointName = string.Create(CultureInfo.InvariantCulture, $"{SavepointNamePrefix}{appMessageIndex++}");
                         await SavepointTransactionManager.SaveAsync(connection, transaction, savepointName, abortToken)
                             .ConfigureAwait(false);
 
                         deliveredAppMessages++;
                         creditWindow.MarkDelivered();
-                        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, "service");
+                        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service);
                         using Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
                             endpoint.EndpointName,
                             parsedEnvelope,
@@ -563,7 +575,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         bool expectsResponse = parsedEnvelope is not null
                             && (!string.IsNullOrWhiteSpace(parsedEnvelope.ResponseService)
                                 || (parsedEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
-                                    && string.Equals(kind, "request", StringComparison.OrdinalIgnoreCase)));
+                                    && string.Equals(kind, ServiceBrokerHeaders.MessageKinds.Request, StringComparison.OrdinalIgnoreCase)));
 
                         bool deliverySent = false;
                         try
@@ -695,10 +707,15 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         break;
                                     }
 
-                                    ReadOnlyMemory<byte> faultBytes = BuildRequestFaultEnvelopeBytes(
+                                    ReadOnlyMemory<byte> faultBytes = RequestFaultEnvelopeFactory.CreateBytes(
+                                        _serializer,
+                                        _timeProvider,
                                         parsedEnvelope,
                                         endpoint.ServiceUri,
-                                        (DeliveryNack)settlement.Nack);
+                                        parsedEnvelope?.MessageId ?? Guid.Empty,
+                                        settlement.Nack.ExceptionType,
+                                        settlement.Nack.FaultMessage,
+                                        settlement.Nack.FaultErrorCode);
 
                                     try
                                     {
@@ -973,50 +990,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         }
     }
 
-    private ReadOnlyMemory<byte> BuildRequestFaultEnvelopeBytes(
-        MessageEnvelope? requestEnvelope,
-        string responderServiceUri,
-        DeliveryNack nack)
-    {
-        DateTimeOffset now = _timeProvider.GetUtcNow();
-        Guid requestMessageId = requestEnvelope?.MessageId ?? Guid.Empty;
-        string exceptionType = string.IsNullOrWhiteSpace(nack.ExceptionType)
-            ? typeof(InvalidOperationException).FullName!
-            : nack.ExceptionType;
-        string faultMessage = string.IsNullOrWhiteSpace(nack.FaultMessage)
-            ? "The remote consumer failed to process the request."
-            : nack.FaultMessage;
-        string? errorCode = string.IsNullOrWhiteSpace(nack.FaultErrorCode) ? null : nack.FaultErrorCode;
-
-        var faultPayload = new RequestFaultPayload(requestMessageId, now, exceptionType, faultMessage, errorCode);
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            [ServiceBrokerHeaders.MessageKind] = "fault",
-            [ServiceBrokerHeaders.FaultExceptionType] = exceptionType,
-            [ServiceBrokerHeaders.FaultMessage] = faultMessage,
-        };
-
-        var faultEnvelope = new MessageEnvelope
-        {
-            EnvelopeVersion = "1.0",
-            MessageId = Guid.CreateVersion7(),
-            MessageType = ReplyEndpointManager.RequestFaultMessageTypeUrn,
-            MessageTypes = [ReplyEndpointManager.RequestFaultMessageTypeUrn],
-            SchemaVersion = 1,
-            CorrelationId = requestEnvelope?.CorrelationId ?? requestMessageId,
-            CausationId = requestMessageId,
-            ConversationId = requestEnvelope?.ConversationId,
-            SentAt = now,
-            SourceService = responderServiceUri,
-            DestinationService = requestEnvelope?.ResponseService,
-            ContentType = _serializer.ContentType,
-            Headers = headers,
-            Payload = _serializer.SerializePayload(faultPayload, typeof(RequestFaultPayload)),
-        };
-
-        return _serializer.SerializeEnvelope(faultEnvelope);
-    }
-
     private static async Task WriteFrameAsync(
         IServerStreamWriter<ConsumeServerFrame> responseStream,
         SemaphoreSlim writeLock,
@@ -1094,56 +1067,56 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     }
 
     [LoggerMessage(
-        EventId = 1002,
+        EventId = ServiceBrokerLogEventIds.ClientStreamConnected,
         EventName = "ClientStreamConnected",
         Level = LogLevel.Information,
         Message = "Client '{ClientInstanceId}' connected to endpoint '{EndpointName}' with {InitialCredits} initial credit(s).")]
     private static partial void LogClientConnected(ILogger logger, string clientInstanceId, string endpointName, int initialCredits);
 
     [LoggerMessage(
-        EventId = 1003,
+        EventId = ServiceBrokerLogEventIds.ClientStreamDisconnected,
         EventName = "ClientStreamDisconnected",
         Level = LogLevel.Information,
         Message = "Client '{ClientInstanceId}' disconnected from endpoint '{EndpointName}'.")]
     private static partial void LogClientDisconnected(ILogger logger, string clientInstanceId, string endpointName);
 
     [LoggerMessage(
-        EventId = 4001,
+        EventId = ServiceBrokerLogEventIds.ReceiveWorkerTransientOutage,
         EventName = "TransientOutageDetected",
         Level = LogLevel.Warning,
         Message = "SQL receive worker for endpoint '{EndpointName}' encountered a transient outage; retrying in {DelayMs} ms.")]
     private static partial void LogReceiveWorkerError(ILogger logger, string endpointName, int delayMs, Exception exception);
 
     [LoggerMessage(
-        EventId = 4002,
+        EventId = ServiceBrokerLogEventIds.ReceiveWorkerConnectivityRecovered,
         EventName = "ConnectivityRecovered",
         Level = LogLevel.Information,
         Message = "SQL receive worker for endpoint '{EndpointName}' recovered connectivity cleanly.")]
     private static partial void LogConnectivityRecovered(ILogger logger, string endpointName);
 
     [LoggerMessage(
-        EventId = 2003,
+        EventId = ServiceBrokerLogEventIds.DeliveryLeaseExpired,
         EventName = "DeliveryLeaseExpired",
         Level = LogLevel.Warning,
         Message = "Delivery '{DeliveryId}' on endpoint '{EndpointName}' exceeded its delivery lease ({LeaseTimeoutSeconds}s); rolling back SQL transaction for redelivery.")]
     private static partial void LogDeliveryLeaseExpired(ILogger logger, string endpointName, string deliveryId, int leaseTimeoutSeconds);
 
     [LoggerMessage(
-        EventId = 2004,
+        EventId = ServiceBrokerLogEventIds.SlowConsumerDetected,
         EventName = "SlowConsumerDetected",
         Level = LogLevel.Warning,
         Message = "Consumer for endpoint '{EndpointName}' took {ElapsedMs} ms to settle delivery '{DeliveryId}' (threshold: {ThresholdMs} ms).")]
     private static partial void LogSlowConsumerDetected(ILogger logger, string endpointName, string deliveryId, long elapsedMs, long thresholdMs);
 
     [LoggerMessage(
-        EventId = 5001,
+        EventId = ServiceBrokerLogEventIds.QueueDisabledDetected,
         EventName = "QueueDisabledDetected",
         Level = LogLevel.Critical,
         Message = "Service Broker queue '{QueueName}' for endpoint '{EndpointName}' is disabled (SQL error 9617 / is_receive_enabled = 0). Inspect poison messages and re-enable via ALTER QUEUE WITH STATUS = ON.")]
     private static partial void LogQueueDisabledDetected(ILogger logger, string endpointName, string queueName);
 
     [LoggerMessage(
-        EventId = 5002,
+        EventId = ServiceBrokerLogEventIds.PoisonMessageQuarantined,
         EventName = "PoisonMessageQuarantined",
         Level = LogLevel.Critical,
         Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' to native DLQ after {RollbackCount} consecutive rollbacks.")]

@@ -18,6 +18,12 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
     /// </summary>
     public const int MaxReceiveBatchSize = 1_000;
 
+    private const int BeginDialogSqlInitialCapacity = 256;
+    private const int MinReceiveCommandTimeoutSeconds = 30;
+    private const int ReceiveCommandTimeoutGraceSeconds = 30;
+    private const int InitialReceiveListCapacityCap = 16;
+    private const string BeginConversationTimerSql = "BEGIN CONVERSATION TIMER (@Handle) TIMEOUT = @TimeoutSeconds;";
+
     /// <inheritdoc />
     public async Task<Guid> BeginDialogAsync(
         SqlConnection connection,
@@ -44,7 +50,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         string escapedFrom = SqlIdentifierValidator.EscapeBracketIdentifier(validFromService);
         string escapedContract = SqlIdentifierValidator.EscapeBracketIdentifier(validContract);
 
-        var sql = new StringBuilder(256);
+        var sql = new StringBuilder(BeginDialogSqlInitialCapacity);
         sql.AppendLine("DECLARE @Handle UNIQUEIDENTIFIER;");
         sql.AppendLine("BEGIN DIALOG CONVERSATION @Handle");
         sql.AppendLine(CultureInfo.InvariantCulture, $"    FROM SERVICE {escapedFrom}");
@@ -199,12 +205,12 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         await using var command = new SqlCommand(sql, connection, transaction)
         {
             // Strictly greater than WAITFOR timeout per SPEC-09 Section 4
-            CommandTimeout = Math.Max(30, (waitTimeoutMs / 1000) + 30),
+            CommandTimeout = Math.Max(MinReceiveCommandTimeoutSeconds, (waitTimeoutMs / 1000) + ReceiveCommandTimeoutGraceSeconds),
         };
         command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
         command.Parameters.Add("@WaitTimeoutMs", SqlDbType.Int).Value = waitTimeoutMs;
 
-        var messages = new List<ReceivedBrokerMessage>(Math.Min(batchSize, 16));
+        var messages = new List<ReceivedBrokerMessage>(Math.Min(batchSize, InitialReceiveListCapacityCap));
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -267,8 +273,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentOutOfRangeException.ThrowIfLessThan(timeoutSeconds, 1);
 
-        const string sql = "BEGIN CONVERSATION TIMER (@Handle) TIMEOUT = @TimeoutSeconds;";
-        await using var command = new SqlCommand(sql, connection, transaction);
+        await using var command = new SqlCommand(BeginConversationTimerSql, connection, transaction);
         command.Parameters.Add("@Handle", SqlDbType.UniqueIdentifier).Value = conversationHandle;
         command.Parameters.Add("@TimeoutSeconds", SqlDbType.Int).Value = timeoutSeconds;
 

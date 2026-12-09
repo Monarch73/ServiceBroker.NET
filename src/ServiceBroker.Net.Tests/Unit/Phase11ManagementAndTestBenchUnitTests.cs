@@ -253,7 +253,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var engine = new BrokerEngine(factory, transport, provisioner, dialogPool, subscriptions, multicast, sqlOpts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
-        var dlqRouter = new DeadLetterRouter(factory, transport);
+        var dlqRouter = new DeadLetterRouter(factory, transport, dialogPool: dialogPool);
         var delayedScheduler = new DelayedRetryScheduler(transport, serializer);
         var poisonGuard = new PoisonMessageGuard();
         var lifetime = new DummyLifetime();
@@ -276,7 +276,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
             serializer,
             Options.Create(managementOptions));
 
-        return new DisposableManagementHarness(service, coordinator, dlqRouter, engine, subscriptions, dialogPool);
+        return new DisposableManagementHarness(service, coordinator, engine, subscriptions, dialogPool);
     }
 
     private sealed class DisposableManagementHarness(

@@ -14,9 +14,10 @@ internal static class EnvelopeFactory
         string? destinationService,
         SendContext context,
         TimeProvider timeProvider,
-        string? messageKind = null) where TMessage : class
+        string? messageKind = null,
+        RegisteredMessageType? resolvedMessageType = null) where TMessage : class
     {
-        RegisteredMessageType reg = registry.Register(message.GetType());
+        RegisteredMessageType reg = resolvedMessageType ?? registry.Register(message.GetType());
         DateTimeOffset now = timeProvider.GetUtcNow();
         Guid messageId = context.MessageId != Guid.Empty ? context.MessageId : Guid.CreateVersion7();
 
@@ -28,10 +29,10 @@ internal static class EnvelopeFactory
                 throw new ServiceBrokerConfigurationException("Message header keys must be non-empty.");
             }
 
-            if (kvp.Key.StartsWith("sb-", StringComparison.OrdinalIgnoreCase))
+            if (kvp.Key.StartsWith(ServiceBrokerHeaders.ReservedPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 throw new ServiceBrokerConfigurationException(
-                    $"Header '{kvp.Key}' uses the reserved 'sb-' prefix and cannot be set by user code (SPEC-05 Section 4).");
+                    $"Header '{kvp.Key}' uses the reserved '{ServiceBrokerHeaders.ReservedPrefix}' prefix and cannot be set by user code (SPEC-05 Section 4).");
             }
 
             headers[kvp.Key] = kvp.Value;
@@ -54,7 +55,7 @@ internal static class EnvelopeFactory
 
         return new MessageEnvelope
         {
-            EnvelopeVersion = "1.0",
+            EnvelopeVersion = MessageEnvelope.CurrentVersion,
             MessageId = messageId,
             MessageType = reg.PrimaryUrn,
             MessageTypes = reg.MessageTypes,

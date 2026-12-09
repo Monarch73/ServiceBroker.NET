@@ -36,4 +36,35 @@ public sealed class ManagementOptions
     /// (default <see langword="false"/>, <c>ADR-003</c>, <c>ADR-012</c>).
     /// </summary>
     public bool AllowAdministrativeDialogCleanup { get; set; }
+
+    /// <summary>
+    /// Gets or sets the default number of dead-letter messages returned when <c>maxCount</c> is omitted on
+    /// <c>GET /api/v1/endpoints/{name}/dlq</c> (default <c>50</c>).
+    /// </summary>
+    public int DefaultDeadLetterPeekCount { get; set; } = ServiceBrokerServiceDefaults.DefaultDeadLetterPeekCount;
+
+    /// <summary>
+    /// Gets or sets the upper bound for <c>maxCount</c> accepted by dead-letter peek operations (default <c>500</c>).
+    /// </summary>
+    public int MaxDeadLetterPeekCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterPeekCount;
+
+    /// <summary>
+    /// Gets or sets the upper bound for <c>MaxCount</c> accepted by dead-letter replay operations (default <c>500</c>).
+    /// </summary>
+    public int MaxDeadLetterReplayCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterReplayCount;
+
+    /// <summary>
+    /// Gets or sets the upper bound for <c>MaxCount</c> accepted by dead-letter purge operations (default <c>5,000</c>).
+    /// </summary>
+    public int MaxDeadLetterPurgeCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterPurgeCount;
+
+    /// <summary>
+    /// Gets or sets the upper bound for <c>MaxDialogs</c> accepted by administrative dialog cleanup operations (default <c>500</c>).
+    /// </summary>
+    public int MaxDialogCleanupCount { get; set; } = ServiceBrokerServiceDefaults.MaxDialogCleanupCount;
+
+    /// <summary>
+    /// Gets or sets the maximum number of <c>sys.transmission_queue</c> error rows returned in management overview diagnostics (default <c>50</c>).
+    /// </summary>
+    public int MaxTransmissionQueueErrorsCount { get; set; } = ServiceBrokerServiceDefaults.MaxTransmissionQueueErrorsCount;
 }

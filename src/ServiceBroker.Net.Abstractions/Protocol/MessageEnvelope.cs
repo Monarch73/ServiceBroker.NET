@@ -8,9 +8,19 @@ namespace ServiceBroker.Net.Protocol;
 public sealed record MessageEnvelope
 {
     /// <summary>
+    /// Current canonical wire message envelope protocol version.
+    /// </summary>
+    public const string CurrentVersion = "1.0";
+
+    /// <summary>
+    /// Supported major version prefix for wire message envelopes.
+    /// </summary>
+    public const string SupportedVersionPrefix = "1.";
+
+    /// <summary>
     /// Gets the protocol envelope version (always <c>"1.0"</c> for v1.x).
     /// </summary>
-    public string EnvelopeVersion { get; init; } = "1.0";
+    public string EnvelopeVersion { get; init; } = CurrentVersion;
 
     /// <summary>
     /// Gets the unique time-ordered message identifier (UUIDv7).

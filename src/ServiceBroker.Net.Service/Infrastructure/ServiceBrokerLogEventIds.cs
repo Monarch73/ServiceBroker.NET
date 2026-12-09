@@ -1,0 +1,39 @@
+namespace ServiceBroker.Net.Service.Infrastructure;
+
+/// <summary>
+/// Centralized, non-colliding <c>EventId</c> constants for all structured <c>[LoggerMessage]</c> declarations
+/// in <c>ServiceBroker.Net.Service</c>.
+/// </summary>
+internal static class ServiceBrokerLogEventIds
+{
+    public const int BusStarted = 1001;
+    public const int ClientStreamConnected = 1002;
+    public const int ClientStreamDisconnected = 1003;
+    public const int PoolUtilizationWarning = 1004;
+    public const int UnsubscribedPublish = 1005;
+    public const int ReplyEndpointReady = 1006;
+    public const int ExpressEditionNotice = 1010;
+    public const int PayloadLoggingEnabledWarning = 1011;
+    public const int PayloadInspectionEnabledWarning = 1012;
+    public const int AdministrativeDialogCleanupExecuted = 1013;
+
+    public const int DelayedRedeliveryScheduled = 2002;
+    public const int DeliveryLeaseExpired = 2003;
+    public const int SlowConsumerDetected = 2004;
+
+    public const int MessageDeadLettered = 3001;
+    public const int ServiceBrokerDialogError = 3002;
+
+    public const int ReceiveWorkerTransientOutage = 4001;
+    public const int ReceiveWorkerConnectivityRecovered = 4002;
+    public const int DelayedRetryWorkerTransientOutage = 4003;
+    public const int DelayedRetryWorkerConnectivityRecovered = 4004;
+    public const int InitiatorBusCleanerTransientOutage = 4005;
+    public const int InitiatorBusCleanerConnectivityRecovered = 4006;
+    public const int ReplyWorkerTransientOutage = 4007;
+    public const int ReplyWorkerConnectivityRecovered = 4008;
+    public const int NewBrokerDetected = 4010;
+
+    public const int QueueDisabledDetected = 5001;
+    public const int PoisonMessageQuarantined = 5002;
+}

@@ -21,7 +21,11 @@ namespace ServiceBroker.Net.Service.Broker;
 public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 {
     /// <summary>Canonical logical message type URN for Request/Response remote fault replies (<c>SPEC-05</c> Section 5.2).</summary>
-    public const string RequestFaultMessageTypeUrn = "urn:message:servicebroker.net:request-fault:v1";
+    public const string RequestFaultMessageTypeUrn = RequestFaultPayload.MessageTypeUrn;
+
+    private const int MinRequestDialogLifetimeSeconds = 2;
+    private const int RequestDialogLifetimeGraceSeconds = 5;
+    private const int DynamicReplySlugLength = 12;
 
     private readonly BrokerEngine _engine;
     private readonly IMessageSerializer _serializer;
@@ -174,7 +178,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
         // Stamp ResponseService & sb-message-kind = "request" on the envelope transmitted over SQL Service Broker
         var headers = new Dictionary<string, string>(incomingEnvelope.Headers, StringComparer.OrdinalIgnoreCase)
         {
-            [ServiceBrokerHeaders.MessageKind] = "request",
+            [ServiceBrokerHeaders.MessageKind] = ServiceBrokerHeaders.MessageKinds.Request,
         };
 
         MessageEnvelope stampedEnvelope = incomingEnvelope with
@@ -185,7 +189,9 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
         };
         ReadOnlyMemory<byte> stampedBytes = _serializer.SerializeEnvelope(stampedEnvelope);
 
-        int lifetimeSeconds = Math.Max(2, (int)Math.Ceiling(timeout.TotalSeconds) + 5);
+        int lifetimeSeconds = Math.Max(
+            MinRequestDialogLifetimeSeconds,
+            (int)Math.Ceiling(timeout.TotalSeconds) + RequestDialogLifetimeGraceSeconds);
         var pending = new PendingRequest(
             incomingEnvelope.MessageId,
             timeout,
@@ -291,10 +297,9 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             }
             else if (_engine.Options.ProvisioningMode == ProvisioningMode.AutoCreate)
             {
-                string slug = Guid.NewGuid().ToString("N")[..12];
-                string queueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_reply_{slug}");
-                string serviceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(
-                    $"{model.ServicePrefix}/services/{model.BrokerServiceName}/reply/{slug}");
+                string slug = Guid.NewGuid().ToString("N")[..DynamicReplySlugLength];
+                string queueName = TopologyModel.FormatReplyQueueName(slug);
+                string serviceUri = TopologyModel.FormatReplyServiceUri(model.ServicePrefix, model.BrokerServiceName, slug);
 
                 await CreateDynamicReplyEndpointAsync(model, queueName, serviceUri, cancellationToken)
                     .ConfigureAwait(false);
@@ -425,179 +430,105 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
         }
     }
 
-    private async Task RunReplyReceiveLoopAsync(string schemaName, string queueName, CancellationToken stoppingToken)
+    private Task RunReplyReceiveLoopAsync(string schemaName, string queueName, CancellationToken stoppingToken) =>
+        SqlQueueReceiveLoop.RunAsync(
+            _engine,
+            schemaName,
+            queueName,
+            _logger,
+            _timeProvider,
+            logger => LogReplyWorkerRecovered(logger, queueName),
+            (logger, delayMs, ex) => LogReplyWorkerError(logger, queueName, delayMs, ex),
+            ProcessReplyBatchAsync,
+            stoppingToken);
+
+    private async Task ProcessReplyBatchAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        IReadOnlyList<ReceivedBrokerMessage> batch,
+        List<Action> postCommitActions,
+        CancellationToken cancellationToken)
     {
-        int waitTimeoutMs = Math.Clamp((int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds, 500, 10_000);
-        int outageAttempt = 0;
+        var endedHandles = new HashSet<Guid>();
 
-        while (!stoppingToken.IsCancellationRequested)
+        foreach (ReceivedBrokerMessage message in batch)
         {
-            SqlConnection? connection = null;
-            try
+            if (endedHandles.Contains(message.ConversationHandle))
             {
-                connection = await _engine.ConnectionFactory
-                    .CreateOpenConnectionAsync(stoppingToken)
-                    .ConfigureAwait(false);
+                // Responder sent Reply + EndDialog in the same RECEIVE batch; handle was already ended in this transaction.
+                continue;
+            }
 
-                while (!stoppingToken.IsCancellationRequested)
-                {
-                    await using var transaction = (SqlTransaction)await connection
-                        .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stoppingToken)
-                        .ConfigureAwait(false);
-
-                    IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
-                        connection,
-                        transaction,
-                        schemaName,
-                        queueName,
-                        batchSize: 10,
-                        waitTimeoutMs: waitTimeoutMs,
-                        cancellationToken: stoppingToken).ConfigureAwait(false);
-
-                    if (outageAttempt > 0)
+            if (await _systemHandler.TryHandleAsync(
+                    connection,
+                    transaction,
+                    message,
+                    onEndDialog: (handle, _) =>
                     {
-                        outageAttempt = 0;
-                        LogReplyWorkerRecovered(_logger, queueName);
-                    }
-
-                    var endedHandles = new HashSet<Guid>();
-                    var postCommitActions = new List<Action>();
-
-                    foreach (ReceivedBrokerMessage message in batch)
-                    {
-                        if (endedHandles.Contains(message.ConversationHandle))
-                        {
-                            // Responder sent Reply + EndDialog in the same RECEIVE TOP(10) batch; handle was already ended in this transaction.
-                            continue;
-                        }
-
-                        if (await _systemHandler.TryHandleAsync(
-                                connection,
-                                transaction,
-                                message,
-                                onEndDialog: (handle, _) =>
-                                {
-                                    postCommitActions.Add(() =>
-                                    {
-                                        if (_pending.TryRemove(handle, out PendingRequest? abandoned))
-                                        {
-                                            abandoned.Tcs.TrySetException(new RequestFaultException(
-                                                abandoned.RequestMessageId,
-                                                typeof(InvalidOperationException).FullName!,
-                                                "Responder closed the request conversation without sending a response."));
-                                        }
-                                    });
-
-                                    return Task.CompletedTask;
-                                },
-                                onDialogError: (handle, error, _) =>
-                                {
-                                    postCommitActions.Add(() =>
-                                    {
-                                        if (_pending.TryRemove(handle, out PendingRequest? failed))
-                                        {
-                                            Exception ex = error.Code == -8494
-                                                ? new RequestTimeoutException(failed.RequestMessageId, failed.Timeout)
-                                                : new RequestFaultException(
-                                                    failed.RequestMessageId,
-                                                    "SqlServer.ServiceBroker.Error",
-                                                    string.Create(CultureInfo.InvariantCulture, $"Service Broker dialog error {error.Code}: {error.Description}"),
-                                                    error.Code?.ToString(CultureInfo.InvariantCulture));
-                                            failed.Tcs.TrySetException(ex);
-                                        }
-                                    });
-
-                                    return Task.CompletedTask;
-                                },
-                                cancellationToken: stoppingToken).ConfigureAwait(false))
-                        {
-                            endedHandles.Add(message.ConversationHandle);
-                            continue;
-                        }
-
-                        // Application reply or fault envelope received -> complete pending awaiter after SQL commit and close dialog cleanly!
-                        bool isFault = DetectFaultEnvelope(message.MessageBody);
-                        Guid replyHandle = message.ConversationHandle;
-                        ReadOnlyMemory<byte> replyBody = message.MessageBody;
                         postCommitActions.Add(() =>
                         {
-                            if (_pending.TryRemove(replyHandle, out PendingRequest? pending))
+                            if (_pending.TryRemove(handle, out PendingRequest? abandoned))
                             {
-                                pending.Tcs.TrySetResult(new BrokerRequestResult(isFault, replyBody));
+                                abandoned.Tcs.TrySetException(new RequestFaultException(
+                                    abandoned.RequestMessageId,
+                                    typeof(InvalidOperationException).FullName!,
+                                    "Responder closed the request conversation without sending a response."));
                             }
                         });
 
-                        try
+                        return Task.CompletedTask;
+                    },
+                    onDialogError: (handle, error, _) =>
+                    {
+                        postCommitActions.Add(() =>
                         {
-                            await _engine.Transport.EndConversationAsync(
-                                connection,
-                                transaction,
-                                message.ConversationHandle,
-                                cancellationToken: stoppingToken).ConfigureAwait(false);
-                        }
-                        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-                        {
-                            // Already closed.
-                        }
+                            if (_pending.TryRemove(handle, out PendingRequest? failed))
+                            {
+                                Exception ex = error.Code == SqlErrorNumbers.DialogLifetimeExpired
+                                    ? new RequestTimeoutException(failed.RequestMessageId, failed.Timeout)
+                                    : new RequestFaultException(
+                                        failed.RequestMessageId,
+                                        "SqlServer.ServiceBroker.Error",
+                                        string.Create(CultureInfo.InvariantCulture, $"Service Broker dialog error {error.Code}: {error.Description}"),
+                                        error.Code?.ToString(CultureInfo.InvariantCulture));
+                                failed.Tcs.TrySetException(ex);
+                            }
+                        });
 
-                        endedHandles.Add(message.ConversationHandle);
-                    }
-
-                    await transaction.CommitAsync(stoppingToken).ConfigureAwait(false);
-
-                    foreach (Action complete in postCommitActions)
-                    {
-                        complete();
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                        return Task.CompletedTask;
+                    },
+                    cancellationToken: cancellationToken).ConfigureAwait(false))
             {
-                break;
+                endedHandles.Add(message.ConversationHandle);
+                continue;
             }
-            catch (SqlException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
-                if (connection is not null && SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
-                {
-                    try
-                    {
-                        SqlConnection.ClearPool(connection);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        // Best-effort pool clear.
-                    }
-                }
 
-                TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
-                    outageAttempt,
-                    _engine.Options.SqlReconnectMinDelay,
-                    _engine.Options.SqlReconnectMaxDelay,
-                    isDeadlock);
-                outageAttempt++;
-
-                LogReplyWorkerError(_logger, queueName, (int)delay.TotalMilliseconds, ex);
-                try
-                {
-                    await Task.Delay(delay, _timeProvider, stoppingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-            }
-            finally
+            // Application reply or fault envelope received -> complete pending awaiter after SQL commit and close dialog cleanly!
+            bool isFault = DetectFaultEnvelope(message.MessageBody);
+            Guid replyHandle = message.ConversationHandle;
+            ReadOnlyMemory<byte> replyBody = message.MessageBody;
+            postCommitActions.Add(() =>
             {
-                if (connection is not null)
+                if (_pending.TryRemove(replyHandle, out PendingRequest? pending))
                 {
-                    await connection.DisposeAsync().ConfigureAwait(false);
+                    pending.Tcs.TrySetResult(new BrokerRequestResult(isFault, replyBody));
                 }
+            });
+
+            try
+            {
+                await _engine.Transport.EndConversationAsync(
+                    connection,
+                    transaction,
+                    message.ConversationHandle,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
             }
+            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            {
+                // Already closed.
+            }
+
+            endedHandles.Add(message.ConversationHandle);
         }
     }
 
@@ -612,7 +543,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             }
 
             if (env.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
-                && string.Equals(kind, "fault", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(kind, ServiceBrokerHeaders.MessageKinds.Fault, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -660,19 +591,19 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     }
 
     [LoggerMessage(
-        EventId = 1006,
+        EventId = ServiceBrokerLogEventIds.ReplyEndpointReady,
         Level = LogLevel.Information,
         Message = "Request/Response reply endpoint '{ReplyServiceUri}' on queue '{ReplyQueueName}' initialized ({Mode} mode).")]
     private static partial void LogReplyEndpointReady(ILogger logger, string replyServiceUri, string replyQueueName, string mode);
 
     [LoggerMessage(
-        EventId = 4001,
+        EventId = ServiceBrokerLogEventIds.ReplyWorkerTransientOutage,
         Level = LogLevel.Warning,
         Message = "Reply receive worker for queue '{ReplyQueueName}' encountered a transient outage; retrying in {DelayMs} ms.")]
     private static partial void LogReplyWorkerError(ILogger logger, string replyQueueName, int delayMs, Exception exception);
 
     [LoggerMessage(
-        EventId = 4002,
+        EventId = ServiceBrokerLogEventIds.ReplyWorkerConnectivityRecovered,
         Level = LogLevel.Information,
         Message = "Reply receive worker for queue '{ReplyQueueName}' recovered SQL connectivity cleanly.")]
     private static partial void LogReplyWorkerRecovered(ILogger logger, string replyQueueName);

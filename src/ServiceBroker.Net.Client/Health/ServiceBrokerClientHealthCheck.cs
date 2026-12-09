@@ -11,6 +11,11 @@ namespace ServiceBroker.Net.Client.Health;
 /// </summary>
 internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
 {
+    private const string ServiceAddressKey = "serviceAddress";
+    private const string ApplicationNameKey = "applicationName";
+    private const string EndpointCountKey = "endpointCount";
+    private const string EndpointKeyPrefix = "endpoint:";
+
     private readonly ClientConfigurationSnapshot _config;
     private readonly ServiceBrokerClientHostedService _hostedService;
 
@@ -32,9 +37,9 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
         string sanitizedAddress = SensitiveDataRedactor.SanitizeUri(_config.Options.ServiceAddress);
         var data = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            ["serviceAddress"] = sanitizedAddress,
-            ["applicationName"] = _config.Options.ApplicationName,
-            ["endpointCount"] = _config.Endpoints.Count,
+            [ServiceAddressKey] = sanitizedAddress,
+            [ApplicationNameKey] = _config.Options.ApplicationName,
+            [EndpointCountKey] = _config.Endpoints.Count,
         };
 
         // Producer-only clients with zero receive endpoints are Healthy once configured and running
@@ -56,7 +61,7 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
                 ? current
                 : EndpointStreamState.Stopped;
 
-            data[$"endpoint:{endpoint.EndpointName}"] = state.ToString();
+            data[$"{EndpointKeyPrefix}{endpoint.EndpointName}"] = state.ToString();
             switch (state)
             {
                 case EndpointStreamState.Connected:

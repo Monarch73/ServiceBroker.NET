@@ -5,16 +5,17 @@ namespace ServiceBroker.Net.Protocol;
 /// </summary>
 public sealed class KebabCaseEndpointNameFormatter : IEndpointNameFormatter
 {
+    private const string ConsumerSuffix = "Consumer";
+
     /// <inheritdoc />
     public string FormatEndpointName(Type consumerType)
     {
         ArgumentNullException.ThrowIfNull(consumerType);
 
         string name = consumerType.Name;
-        const string suffix = "Consumer";
-        if (name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.Ordinal))
+        if (name.Length > ConsumerSuffix.Length && name.EndsWith(ConsumerSuffix, StringComparison.Ordinal))
         {
-            name = name[..^suffix.Length];
+            name = name[..^ConsumerSuffix.Length];
         }
 
         return DefaultMessageTypeNameFormatter.ToKebabCase(name);

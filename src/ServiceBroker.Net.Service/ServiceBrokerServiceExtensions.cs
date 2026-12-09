@@ -16,6 +16,8 @@ namespace ServiceBroker.Net.Service;
 /// </summary>
 public static class ServiceBrokerServiceExtensions
 {
+    private const string GrpcServicePathPrefix = "/servicebroker.v1.BrokerService";
+
     /// <summary>
     /// Registers the SQL Server Service Broker engine, gRPC broker server, management service, and background cleaner services.
     /// </summary>
@@ -42,6 +44,7 @@ public static class ServiceBrokerServiceExtensions
             services.Configure(configureManagement);
         }
 
+        services.AddSingleton<IValidateOptions<ManagementOptions>, ManagementOptionsValidator>();
         services.AddOptions<ManagementOptions>().ValidateOnStart();
 
         services.AddGrpc();
@@ -49,7 +52,8 @@ public static class ServiceBrokerServiceExtensions
             .Configure<IOptions<SqlServerTransportOptions>>((grpc, transportOptions) =>
             {
                 SqlServerTransportOptions opts = transportOptions.Value;
-                int maxGrpcMessageSize = Math.Max(opts.MaxMessageSizeBytes, opts.MaxBatchPayloadBytes) + (256 * 1024);
+                int maxGrpcMessageSize = Math.Max(opts.MaxMessageSizeBytes, opts.MaxBatchPayloadBytes)
+                    + ServiceBrokerServiceDefaults.GrpcFramingOverheadBytes;
                 grpc.MaxReceiveMessageSize = maxGrpcMessageSize;
                 grpc.MaxSendMessageSize = maxGrpcMessageSize;
             });
@@ -139,7 +143,7 @@ public static class ServiceBrokerServiceExtensions
             }
 
             bool isGrpcRequest =
-                context.Request.Path.StartsWithSegments("/servicebroker.v1.BrokerService", StringComparison.OrdinalIgnoreCase)
+                context.Request.Path.StartsWithSegments(GrpcServicePathPrefix, StringComparison.OrdinalIgnoreCase)
                 || context.GetEndpoint()?.Metadata.GetMetadata<GrpcMethodMetadata>() is not null;
 
             if ((localPort == grpcPort && !isGrpcRequest) || (localPort == httpPort && isGrpcRequest))

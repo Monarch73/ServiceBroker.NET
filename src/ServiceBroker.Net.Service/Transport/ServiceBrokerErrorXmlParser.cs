@@ -11,6 +11,9 @@ namespace ServiceBroker.Net.Service.Transport;
 public static class ServiceBrokerErrorXmlParser
 {
     private const int MaxXmlDocumentCharacters = 65_536;
+    private const string EmptyErrorPayloadDescription = "Empty Service Broker error payload.";
+    private const string CodeElementName = "Code";
+    private const string DescriptionElementName = "Description";
 
     /// <summary>
     /// Safely parses raw XML bytes (UTF-16LE as written by SQL Server Service Broker, or UTF-8)
@@ -23,7 +26,7 @@ public static class ServiceBrokerErrorXmlParser
     {
         if (body.IsEmpty)
         {
-            return new ServiceBrokerErrorInfo(null, "Empty Service Broker error payload.");
+            return new ServiceBrokerErrorInfo(null, EmptyErrorPayloadDescription);
         }
 
         using var stream = new MemoryStream(body.ToArray(), writable: false);
@@ -41,7 +44,7 @@ public static class ServiceBrokerErrorXmlParser
     {
         if (string.IsNullOrWhiteSpace(xml))
         {
-            return new ServiceBrokerErrorInfo(null, "Empty Service Broker error payload.");
+            return new ServiceBrokerErrorInfo(null, EmptyErrorPayloadDescription);
         }
 
         using var stringReader = new StringReader(xml);
@@ -67,9 +70,9 @@ public static class ServiceBrokerErrorXmlParser
             XElement root = doc.Root ?? throw new MessageSerializationException("Service Broker Error XML contained no root element.");
 
             XElement? codeElement = root.Elements().FirstOrDefault(
-                static e => string.Equals(e.Name.LocalName, "Code", StringComparison.OrdinalIgnoreCase));
+                static e => string.Equals(e.Name.LocalName, CodeElementName, StringComparison.OrdinalIgnoreCase));
             XElement? descriptionElement = root.Elements().FirstOrDefault(
-                static e => string.Equals(e.Name.LocalName, "Description", StringComparison.OrdinalIgnoreCase));
+                static e => string.Equals(e.Name.LocalName, DescriptionElementName, StringComparison.OrdinalIgnoreCase));
 
             int? code = null;
             if (codeElement is not null

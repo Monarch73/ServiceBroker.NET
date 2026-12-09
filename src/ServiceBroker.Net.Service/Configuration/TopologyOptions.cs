@@ -1,3 +1,5 @@
+using ServiceBroker.Net.Service.Topology;
+
 namespace ServiceBroker.Net.Service.Configuration;
 
 /// <summary>
@@ -8,17 +10,17 @@ public sealed class TopologyOptions
     /// <summary>
     /// Gets or sets the SQL Server schema owning Service Broker queues and metadata tables (default <c>sb</c>).
     /// </summary>
-    public string SchemaName { get; set; } = "sb";
+    public string SchemaName { get; set; } = TopologyModel.DefaultSchemaName;
 
     /// <summary>
     /// Gets or sets the Service Broker URI prefix (default <c>//servicebroker.net</c>).
     /// </summary>
-    public string ServicePrefix { get; set; } = "//servicebroker.net";
+    public string ServicePrefix { get; set; } = TopologyModel.DefaultServicePrefix;
 
     /// <summary>
     /// Gets or sets the logical broker service name used for the initiator bus queue and reply services (default <c>broker</c>).
     /// </summary>
-    public string BrokerServiceName { get; set; } = "broker";
+    public string BrokerServiceName { get; set; } = TopologyModel.DefaultBrokerServiceName;
 
     /// <summary>
     /// Gets or sets an optional static pre-provisioned reply endpoint slug for least-privilege Request/Response deployments (<c>OQ-03</c>).
@@ -38,7 +40,7 @@ public sealed class TopologyOptions
     /// <summary>
     /// Gets or sets the timeout in milliseconds to acquire <c>sp_getapplock</c> during <see cref="ProvisioningMode.AutoCreate"/> (default 30,000 ms).
     /// </summary>
-    public int ProvisioningLockTimeoutMs { get; set; } = 30_000;
+    public int ProvisioningLockTimeoutMs { get; set; } = ServiceBrokerServiceDefaults.DefaultProvisioningLockTimeoutMs;
 
     /// <summary>
     /// Gets the configured receive endpoints managed by this service instance.

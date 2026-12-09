@@ -23,6 +23,17 @@ namespace ServiceBroker.Net.Service.Management;
 /// </summary>
 public sealed partial class ServiceBrokerManagementService
 {
+    private const int ReplayScanMultiplier = 4;
+    private const int MaxReplayScanCount = 2_000;
+    private const int DeadLetterPurgeBatchSize = 64;
+    private const int MaxDialogLifetimeSeconds = int.MaxValue;
+    private const int DefaultLifetimeDetectionHorizonYears = 50;
+    private const string SqlMinValidSecurityTimestamp = "1900-01-02";
+    private const string SqlMaxDateTimeLiteral = "9999-12-31";
+    private const string HealthStatusHealthy = "Healthy";
+    private const string HealthStatusDegraded = "Degraded";
+    private const string HealthStatusUnhealthy = "Unhealthy";
+
     private static readonly string[] FaultHeadersToStripOnReplay =
     [
         ServiceBrokerHeaders.FaultExceptionType,
@@ -31,6 +42,26 @@ public sealed partial class ServiceBrokerManagementService
         ServiceBrokerHeaders.FaultTimestamp,
         ServiceBrokerHeaders.FaultHost,
         ServiceBrokerHeaders.RetryCount,
+    ];
+
+    private static readonly HashSet<string> SensitiveHeaderExactNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        ServiceBrokerHeaders.FaultStackTrace,
+    };
+
+    private static readonly string[] SensitiveHeaderSubstrings =
+    [
+        "secret",
+        "password",
+        "token",
     ];
 
     private readonly BrokerEngine _engine;
@@ -165,16 +196,26 @@ public sealed partial class ServiceBrokerManagementService
             .CreateOpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        bool isBrokerEnabled = await QueryIsBrokerEnabledAsync(connection, cancellationToken).ConfigureAwait(false);
+        bool isBrokerEnabled = await SqlBrokerCatalogReader
+            .QueryIsBrokerEnabledAsync(connection, cancellationToken)
+            .ConfigureAwait(false);
         Dictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats =
-            await QueryQueueStatsAsync(connection, model.SchemaName, cancellationToken).ConfigureAwait(false);
+            await SqlBrokerCatalogReader
+                .QueryQueueStatsAsync(connection, model.SchemaName, cancellationToken)
+                .ConfigureAwait(false);
         Dictionary<string, string> queueServiceUris =
-            await QueryQueueServiceUrisAsync(connection, model.SchemaName, cancellationToken).ConfigureAwait(false);
+            await SqlBrokerCatalogReader
+                .QueryQueueServiceUrisAsync(connection, model.SchemaName, cancellationToken)
+                .ConfigureAwait(false);
 
         List<ConversationStateCountDto> conversationStates =
-            await TryQueryConversationStatesAsync(connection, cancellationToken).ConfigureAwait(false);
+            await SqlBrokerCatalogReader
+                .TryQueryConversationStatesAsync(connection, cancellationToken)
+                .ConfigureAwait(false);
         List<TransmissionQueueErrorDto> txErrors =
-            await TryQueryTransmissionQueueErrorsAsync(connection, cancellationToken).ConfigureAwait(false);
+            await SqlBrokerCatalogReader
+                .TryQueryTransmissionQueueErrorsAsync(connection, _options.MaxTransmissionQueueErrorsCount, cancellationToken)
+                .ConfigureAwait(false);
 
         IReadOnlyList<SubscriptionDto> subscriptions = await TryListSubscriptionsAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
@@ -218,23 +259,23 @@ public sealed partial class ServiceBrokerManagementService
             if (seenQueueNames.Contains(qName)
                 || string.Equals(qName, model.RetryQueueName, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(qName, model.BusInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
-                || qName.StartsWith("q_reply_", StringComparison.OrdinalIgnoreCase)
-                || qName.EndsWith("_dlq", StringComparison.OrdinalIgnoreCase)
-                || !qName.StartsWith("q_", StringComparison.OrdinalIgnoreCase))
+                || TopologyModel.IsReplyQueueName(qName)
+                || TopologyModel.IsDeadLetterQueueName(qName)
+                || !qName.StartsWith(TopologyModel.QueuePrefix, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
             queueServiceUris.TryGetValue(qName, out string? discoveredServiceUri);
             string inferredSlug = ExtractEndpointNameFromServiceOrQueue(qName, discoveredServiceUri, model.ServicePrefix);
-            string dlqQueueName = $"{qName}_dlq";
+            string dlqQueueName = $"{qName}{TopologyModel.DeadLetterQueueSuffix}";
             bool hasDlq = queueStats.TryGetValue(dlqQueueName, out (bool IsReceiveEnabled, long RowCount) dlqStat);
             endpointList.Add(new EndpointDiagnosticsDto(
                 EndpointName: inferredSlug,
                 QueueName: qName,
-                ServiceUri: discoveredServiceUri ?? $"{model.ServicePrefix}/services/{inferredSlug}",
+                ServiceUri: discoveredServiceUri ?? TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, inferredSlug),
                 DeadLetterQueueName: dlqQueueName,
-                DeadLetterServiceUri: $"{model.ServicePrefix}/services/{inferredSlug}/dlq",
+                DeadLetterServiceUri: TopologyModel.FormatEndpointDeadLetterServiceUri(model.ServicePrefix, inferredSlug),
                 IsReceiveEnabled: kvp.Value.IsReceiveEnabled,
                 IsFlaggedDisabled: !kvp.Value.IsReceiveEnabled,
                 QueueDepth: kvp.Value.RowCount,
@@ -250,8 +291,8 @@ public sealed partial class ServiceBrokerManagementService
             || queueStats.Values.Any(static q => !q.IsReceiveEnabled);
 
         string healthStatus = anyQueueDisabled
-            ? "Unhealthy"
-            : txErrors.Count > 0 ? "Degraded" : "Healthy";
+            ? HealthStatusUnhealthy
+            : txErrors.Count > 0 ? HealthStatusDegraded : HealthStatusHealthy;
 
         return new PipelineOverviewDto(
             ServiceInstanceId: _engine.ServiceInstanceId,
@@ -280,13 +321,13 @@ public sealed partial class ServiceBrokerManagementService
     /// </summary>
     public async Task<DeadLetterPeekResponse> PeekDeadLettersAsync(
         string endpointName,
-        int maxCount = 50,
+        int? maxCount = null,
         CancellationToken cancellationToken = default)
     {
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
-        int clampedMax = Math.Clamp(maxCount, 1, 500);
-        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(validEndpoint);
-        string dlqQueueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeSuffix}_dlq");
+        int requestedCount = maxCount ?? _options.DefaultDeadLetterPeekCount;
+        int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxDeadLetterPeekCount);
+        string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
         string qualifiedDlq = SqlIdentifierValidator.FormatSchemaQualifiedObject(_engine.CurrentModel.SchemaName, dlqQueueName);
 
         var items = new List<DeadLetterSummaryDto>();
@@ -348,21 +389,17 @@ public sealed partial class ServiceBrokerManagementService
 
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
         request ??= new DeadLetterReplayRequest();
-        int clampedMax = Math.Clamp(request.MaxCount, 1, 500);
+        int clampedMax = Math.Clamp(request.MaxCount, 1, _options.MaxDeadLetterReplayCount);
         HashSet<Guid>? filterIds = request.MessageIds is { Count: > 0 } ? [.. request.MessageIds] : null;
 
         await _engine.InitializeAsync(cancellationToken).ConfigureAwait(false);
         TopologyModel model = _engine.CurrentModel;
-        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(validEndpoint);
-        string dlqQueueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeSuffix}_dlq");
-        string targetServiceUri = _engine.ResolveTargetServiceUri(validEndpoint);
-        EndpointTopologyModel endpointModel = new(
+        EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
+            model.ServicePrefix,
             validEndpoint,
-            SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeSuffix}"),
-            targetServiceUri,
-            dlqQueueName,
-            SqlIdentifierValidator.ValidateServiceBrokerUri($"{model.ServicePrefix}/services/{validEndpoint}/dlq"),
-            EnableNativePoisonMessageHandling: true);
+            enableNativePoisonMessageHandling: true);
+        string dlqQueueName = endpointModel.DeadLetterQueueName;
+        string targetServiceUri = endpointModel.ServiceUri;
 
         var replayedIds = new List<Guid>();
         int skippedUnparseable = 0;
@@ -377,7 +414,7 @@ public sealed partial class ServiceBrokerManagementService
             .ConfigureAwait(false);
 
         int scanned = 0;
-        int maxScan = Math.Min(clampedMax * 4, 2_000);
+        int maxScan = Math.Min(clampedMax * ReplayScanMultiplier, MaxReplayScanCount);
 
         while (replayedIds.Count < clampedMax && scanned < maxScan)
         {
@@ -471,9 +508,8 @@ public sealed partial class ServiceBrokerManagementService
         }
 
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
-        int clampedMax = Math.Clamp(request.MaxCount, 1, 5_000);
-        string safeSuffix = SqlIdentifierValidator.NormalizeEndpointToQueueSuffix(validEndpoint);
-        string dlqQueueName = SqlIdentifierValidator.ValidateSqlObjectName($"q_{safeSuffix}_dlq");
+        int clampedMax = Math.Clamp(request.MaxCount, 1, _options.MaxDeadLetterPurgeCount);
+        string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
         TopologyModel model = _engine.CurrentModel;
 
         int purged = 0;
@@ -487,7 +523,7 @@ public sealed partial class ServiceBrokerManagementService
 
         while (purged < clampedMax)
         {
-            int take = Math.Min(64, clampedMax - purged);
+            int take = Math.Min(DeadLetterPurgeBatchSize, clampedMax - purged);
             IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
                 connection,
                 transaction,
@@ -570,7 +606,7 @@ public sealed partial class ServiceBrokerManagementService
                 "olderThanMinutes must be strictly greater than 0.");
         }
 
-        int maxDialogs = Math.Clamp(request.MaxDialogs, 1, 500);
+        int maxDialogs = Math.Clamp(request.MaxDialogs, 1, _options.MaxDialogCleanupCount);
         string servicePrefix = $"{_engine.CurrentModel.ServicePrefix}/";
         string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
             _engine.CurrentModel.SchemaName,
@@ -584,22 +620,26 @@ public sealed partial class ServiceBrokerManagementService
             .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
             .ConfigureAwait(false);
 
-        await using (var selectCmd = new SqlCommand(
+        string selectStaleDialogsSql = string.Create(
+            CultureInfo.InvariantCulture,
             $"""
-            SELECT TOP (@maxDialogs) ce.conversation_handle
-            FROM sys.conversation_endpoints AS ce
-            LEFT JOIN {dialogPoolTable} AS dp ON dp.[ConversationHandle] = ce.conversation_handle
-            WHERE LEFT(ce.far_service, LEN(@servicePrefix)) = @servicePrefix
-              AND ce.state IN ('ER', 'DI', 'DO')
-              AND (
-                  (dp.[ConversationHandle] IS NOT NULL AND dp.[CreatedAtUtc] < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
-                  OR (dp.[ConversationHandle] IS NULL AND (
-                      (ce.security_timestamp > CAST('1900-01-02' AS DATETIME) AND ce.security_timestamp < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
-                      OR ce.lifetime < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
-                      OR (CASE WHEN ce.lifetime > DATEADD(YEAR, 50, SYSUTCDATETIME()) THEN DATEADD(SECOND, -2147483647, ce.lifetime) ELSE CAST('9999-12-31' AS DATETIME) END) < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
-                  ))
-              );
-            """,
+             SELECT TOP (@maxDialogs) ce.conversation_handle
+             FROM sys.conversation_endpoints AS ce
+             LEFT JOIN {dialogPoolTable} AS dp ON dp.[ConversationHandle] = ce.conversation_handle
+             WHERE LEFT(ce.far_service, LEN(@servicePrefix)) = @servicePrefix
+               AND ce.state IN ('ER', 'DI', 'DO')
+               AND (
+                   (dp.[ConversationHandle] IS NOT NULL AND dp.[CreatedAtUtc] < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
+                   OR (dp.[ConversationHandle] IS NULL AND (
+                       (ce.security_timestamp > CAST('{SqlMinValidSecurityTimestamp}' AS DATETIME) AND ce.security_timestamp < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
+                       OR ce.lifetime < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
+                       OR (CASE WHEN ce.lifetime > DATEADD(YEAR, {DefaultLifetimeDetectionHorizonYears}, SYSUTCDATETIME()) THEN DATEADD(SECOND, -{MaxDialogLifetimeSeconds}, ce.lifetime) ELSE CAST('{SqlMaxDateTimeLiteral}' AS DATETIME) END) < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
+                   ))
+               );
+             """);
+
+        await using (var selectCmd = new SqlCommand(
+            selectStaleDialogsSql,
             connection,
             transaction))
         {
@@ -718,7 +758,7 @@ public sealed partial class ServiceBrokerManagementService
         foreach (KeyValuePair<string, string> kvp in headers)
         {
             sanitized[kvp.Key] = !includePayload && IsSensitiveHeaderKey(kvp.Key)
-                ? "[REDACTED]"
+                ? SensitiveDataRedactor.RedactedPlaceholder
                 : SensitiveDataRedactor.ScrubSecrets(kvp.Value);
         }
 
@@ -726,18 +766,8 @@ public sealed partial class ServiceBrokerManagementService
     }
 
     private static bool IsSensitiveHeaderKey(string key) =>
-        string.Equals(key, "authorization", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "proxy-authorization", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "cookie", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "set-cookie", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "x-api-key", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "api-key", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "x-auth-token", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, "x-access-token", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, ServiceBrokerHeaders.FaultStackTrace, StringComparison.OrdinalIgnoreCase)
-        || key.Contains("secret", StringComparison.OrdinalIgnoreCase)
-        || key.Contains("password", StringComparison.OrdinalIgnoreCase)
-        || key.Contains("token", StringComparison.OrdinalIgnoreCase);
+        SensitiveHeaderExactNames.Contains(key)
+        || SensitiveHeaderSubstrings.Any(s => key.Contains(s, StringComparison.OrdinalIgnoreCase));
 
     private static MessageEnvelope PrepareReplayedEnvelope(MessageEnvelope original, DateTimeOffset replayedAtUtc)
     {
@@ -790,206 +820,27 @@ public sealed partial class ServiceBrokerManagementService
         {
             return await _engine.Subscriptions.ListSubscriptionsAsync(schemaName, ct).ConfigureAwait(false);
         }
-        catch (SqlException ex) when (ex.Number is 208 or 229)
+        catch (SqlException ex) when (ex.Number is SqlErrorNumbers.InvalidObjectName or SqlErrorNumbers.ObjectPermissionDenied)
         {
             return [];
         }
     }
 
-    private static async Task<bool> QueryIsBrokerEnabledAsync(SqlConnection connection, CancellationToken ct)
-    {
-        await using var cmd = new SqlCommand(
-            "SELECT CAST(is_broker_enabled AS BIT) FROM sys.databases WHERE database_id = DB_ID();",
-            connection);
-        object? scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-        return scalar is bool enabled && enabled;
-    }
-
-    private static async Task<Dictionary<string, (bool IsReceiveEnabled, long RowCount)>> QueryQueueStatsAsync(
-        SqlConnection connection,
-        string schemaName,
-        CancellationToken ct)
-    {
-        var result = new Dictionary<string, (bool, long)>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            await using var cmd = new SqlCommand(
-                """
-                SELECT
-                    q.name,
-                    CAST(q.is_receive_enabled AS BIT) AS IsReceiveEnabled,
-                    ISNULL(SUM(p.rows), 0) AS QueueRowCount
-                FROM sys.service_queues AS q
-                INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
-                LEFT JOIN sys.internal_tables AS it ON it.parent_object_id = q.object_id
-                LEFT JOIN sys.partitions AS p ON p.object_id = it.object_id AND p.index_id IN (0, 1)
-                WHERE s.name = @schemaName
-                  AND q.is_ms_shipped = 0
-                GROUP BY q.name, q.is_receive_enabled;
-                """,
-                connection);
-            cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = schemaName });
-
-            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                result[reader.GetString(0)] = (reader.GetBoolean(1), reader.GetInt64(2));
-            }
-        }
-        catch (SqlException ex) when (ex.Number is 297 or 300 or 229)
-        {
-            // Fallback without partition row counts if VIEW DATABASE STATE is denied
-            await using var fallbackCmd = new SqlCommand(
-                """
-                SELECT q.name, CAST(q.is_receive_enabled AS BIT)
-                FROM sys.service_queues AS q
-                INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
-                WHERE s.name = @schemaName AND q.is_ms_shipped = 0;
-                """,
-                connection);
-            fallbackCmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = schemaName });
-            await using SqlDataReader reader = await fallbackCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                result[reader.GetString(0)] = (reader.GetBoolean(1), 0L);
-            }
-        }
-
-        return result;
-    }
-
     internal static string ExtractEndpointNameFromServiceOrQueue(
         string queueName,
         string? serviceUri,
-        string servicePrefix)
-    {
-        string servicesPrefix = $"{servicePrefix.TrimEnd('/')}/services/";
-        if (!string.IsNullOrWhiteSpace(serviceUri)
-            && serviceUri.StartsWith(servicesPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            string segment = serviceUri[servicesPrefix.Length..];
-            if (segment.EndsWith("/dlq", StringComparison.OrdinalIgnoreCase))
-            {
-                segment = segment[..^4];
-            }
-
-            if (!string.IsNullOrWhiteSpace(segment))
-            {
-                return segment;
-            }
-        }
-
-        return queueName.StartsWith("q_", StringComparison.OrdinalIgnoreCase)
-            ? queueName[2..]
-            : queueName;
-    }
-
-    private static async Task<Dictionary<string, string>> QueryQueueServiceUrisAsync(
-        SqlConnection connection,
-        string schemaName,
-        CancellationToken ct)
-    {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        await using var cmd = new SqlCommand(
-            """
-            SELECT q.name, svc.name
-            FROM sys.service_queues AS q
-            INNER JOIN sys.schemas AS s ON s.schema_id = q.schema_id
-            INNER JOIN sys.services AS svc ON svc.service_queue_id = q.object_id
-            WHERE s.name = @schemaName
-              AND q.is_ms_shipped = 0;
-            """,
-            connection);
-        cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, 128) { Value = schemaName });
-
-        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await reader.ReadAsync(ct).ConfigureAwait(false))
-        {
-            string queueName = reader.GetString(0);
-            string serviceName = reader.GetString(1);
-            if (!serviceName.EndsWith("/dlq", StringComparison.OrdinalIgnoreCase) || !result.ContainsKey(queueName))
-            {
-                result[queueName] = serviceName;
-            }
-        }
-
-        return result;
-    }
-
-    private static async Task<List<ConversationStateCountDto>> TryQueryConversationStatesAsync(SqlConnection connection, CancellationToken ct)
-    {
-        var states = new List<ConversationStateCountDto>();
-        try
-        {
-            await using var cmd = new SqlCommand(
-                """
-                SELECT state, state_desc, COUNT_BIG(*) AS Cnt
-                FROM sys.conversation_endpoints
-                GROUP BY state, state_desc
-                ORDER BY state ASC;
-                """,
-                connection);
-            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                states.Add(new ConversationStateCountDto(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
-            }
-        }
-        catch (SqlException ex) when (ex.Number is 297 or 300 or 229)
-        {
-            // Gracefully degrade if VIEW DATABASE STATE is denied (SPEC-10 §2.2)
-        }
-
-        return states;
-    }
-
-    private static async Task<List<TransmissionQueueErrorDto>> TryQueryTransmissionQueueErrorsAsync(SqlConnection connection, CancellationToken ct)
-    {
-        var errors = new List<TransmissionQueueErrorDto>();
-        try
-        {
-            await using var cmd = new SqlCommand(
-                """
-                SELECT TOP (50)
-                    conversation_handle,
-                    to_service_name,
-                    message_type_name,
-                    enqueue_time,
-                    transmission_status
-                FROM sys.transmission_queue
-                WHERE transmission_status IS NOT NULL
-                  AND LEN(transmission_status) > 0
-                ORDER BY enqueue_time DESC;
-                """,
-                connection);
-            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                errors.Add(new TransmissionQueueErrorDto(
-                    ConversationHandle: reader.GetGuid(0),
-                    ToServiceName: reader.GetString(1),
-                    MessageTypeName: reader.GetString(2),
-                    EnqueueTimeUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc)),
-                    TransmissionStatus: SensitiveDataRedactor.ScrubSecrets(reader.GetString(4))));
-            }
-        }
-        catch (SqlException ex) when (ex.Number is 297 or 300 or 229)
-        {
-            // Gracefully degrade if VIEW DATABASE STATE is denied
-        }
-
-        return errors;
-    }
+        string servicePrefix) =>
+        TopologyModel.ExtractEndpointNameFromServiceOrQueue(queueName, serviceUri, servicePrefix);
 
     [LoggerMessage(
-        EventId = 1012,
+        EventId = ServiceBrokerLogEventIds.PayloadInspectionEnabledWarning,
         EventName = "PayloadInspectionEnabledWarning",
         Level = LogLevel.Warning,
         Message = "ManagementOptions.EnablePayloadInspection is enabled in environment '{EnvironmentName}'; raw message payloads will be exposed on the unauthenticated Management API and WebUI (NFR-011).")]
     private static partial void LogPayloadInspectionEnabledWarning(ILogger logger, string environmentName);
 
     [LoggerMessage(
-        EventId = 1013,
+        EventId = ServiceBrokerLogEventIds.AdministrativeDialogCleanupExecuted,
         EventName = "AdministrativeDialogCleanupExecuted",
         Level = LogLevel.Warning,
         Message = "Administrative END CONVERSATION WITH CLEANUP terminated {CleanedUpCount} orphaned dialog(s) older than {OlderThanMinutes} minute(s).")]

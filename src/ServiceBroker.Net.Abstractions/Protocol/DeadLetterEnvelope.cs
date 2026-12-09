@@ -23,4 +23,10 @@ public sealed record DeadLetterEnvelope(
     long OriginalMessageSequenceNumber,
     FaultMetadata Fault,
     MessageEnvelope? OriginalEnvelope,
-    string? RawBodyBase64);
+    string? RawBodyBase64)
+{
+    /// <summary>
+    /// Current dead-letter envelope schema version.
+    /// </summary>
+    public const string CurrentVersion = "1.0";
+}

@@ -1,0 +1,58 @@
+namespace ServiceBroker.Net.Service.Configuration;
+
+/// <summary>
+/// Centralized default configuration values, listener settings, and operational bounds for <c>ServiceBroker.Net.Service</c>.
+/// </summary>
+internal static class ServiceBrokerServiceDefaults
+{
+    public const int DefaultHttpPort = 5000;
+    public const int DefaultGrpcPort = 5001;
+
+    public const string ServiceBrokerSectionName = "ServiceBroker";
+    public const string ConnectionStringName = "ServiceBroker";
+    public const string HttpPortConfigKey = "ServiceBroker:HttpPort";
+    public const string GrpcPortConfigKey = "ServiceBroker:GrpcPort";
+    public const string ManagementSectionKey = "ServiceBroker:Management";
+    public const string HealthCheckSectionKey = "ServiceBroker:HealthCheck";
+    public const string AspNetCoreUrlsConfigKey = "ASPNETCORE_URLS";
+    public const string UrlsConfigKey = "URLS";
+
+    public const int MinDialogPoolSize = 1;
+    public const int DefaultDialogPoolSize = 16;
+    public const int MaxDialogPoolSize = 256;
+
+    public const int MinMulticastBatchSize = 1;
+    public const int DefaultMaxMulticastBatchSize = 64;
+    public const int MaxMulticastBatchSize = 256;
+
+    public const int MinReceiveWaitTimeoutMs = 500;
+    public const int MaxReceiveWaitTimeoutMs = 10_000;
+
+    public const int DefaultMaxBatchPayloadBytes = 16 * 1024 * 1024;
+    public const int GrpcFramingOverheadBytes = 256 * 1024;
+    public const long DefaultMaxMessagesPerDialog = 10_000;
+    public const int DefaultMaxTotalSqlReceiveWorkers = 64;
+    public const int DefaultProvisioningLockTimeoutMs = 30_000;
+
+    public const int DefaultSystemWorkerReceiveBatchSize = 10;
+    public const int DefaultPoisonRollbackThreshold = 3;
+    public const int DefaultMaxClientCreditsPerStream = 256;
+
+    public const int DefaultDeadLetterPeekCount = 50;
+    public const int MaxDeadLetterPeekCount = 500;
+    public const int MaxDeadLetterReplayCount = 500;
+    public const int MaxDeadLetterPurgeCount = 5_000;
+    public const int MaxDialogCleanupCount = 500;
+    public const int MaxTransmissionQueueErrorsCount = 50;
+
+    public static readonly TimeSpan DefaultReceiveWaitTimeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultDeliveryLeaseTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultMaxDeliveryLeaseDuration = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan DefaultShutdownTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultSlowConsumerWarningThreshold = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan DefaultMaxDialogAge = TimeSpan.FromHours(1);
+    public static readonly TimeSpan DefaultSqlReconnectMinDelay = TimeSpan.FromMilliseconds(500);
+    public static readonly TimeSpan DefaultSqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultSubscriptionCacheTtl = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+}

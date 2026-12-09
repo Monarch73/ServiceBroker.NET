@@ -1,9 +1,7 @@
-using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
-using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -101,83 +99,38 @@ internal sealed class ClientBus : IBus
             activeScopeProvider));
     }
 
-    private async Task PublishBatchInternalAsync<TMessage>(
+    private Task PublishBatchInternalAsync<TMessage>(
         IEnumerable<TMessage> messages,
         Action<PublishContext<TMessage>>? configureEach,
         IServiceProvider? activeScopeProvider,
-        CancellationToken cancellationToken) where TMessage : class
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-
-        var outgoing = new List<OutgoingTransportMessage>();
-        var publishedMessageTypes = new List<string>();
-        long totalBytes = 0;
-
-        RegisteredMessageType batchReg = _registry.Register<TMessage>();
-        using Activity? batchActivity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-            "publish",
-            batchReg.PrimaryUrn,
-            Guid.CreateVersion7(),
-            batchReg.PrimaryUrn);
-
-        try
-        {
-            await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, _scopeFactory);
-            foreach (TMessage message in messages)
+        CancellationToken cancellationToken) where TMessage : class =>
+        OutgoingMessagePipeline.ExecuteBatchAsync(
+            messages,
+            message =>
             {
-                ArgumentNullException.ThrowIfNull(message);
                 var publishContext = new PublishContext<TMessage>(message);
                 configureEach?.Invoke(publishContext);
-
-                await FilterPipelineExecutor.ExecutePublishFiltersAsync(
-                    filterScope.ServiceProvider,
-                    _config.GlobalPublishFilterTypes,
-                    publishContext,
-                    (ctx, _) =>
-                    {
-                        MessageEnvelope envelope = EnvelopeFactory.Create(
-                            message,
-                            _registry,
-                            _serializer,
-                            _config.Options.ApplicationName,
-                            destinationService: null,
-                            ctx,
-                            _timeProvider);
-
-                        ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
-                        totalBytes += bytes.Length;
-                        if (totalBytes > _config.Options.MaxBatchPayloadBytes)
-                        {
-                            throw new MessageTooLargeException(
-                                totalBytes > int.MaxValue ? int.MaxValue : (int)totalBytes,
-                                _config.Options.MaxBatchPayloadBytes);
-                        }
-
-                        outgoing.Add(new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes));
-                        publishedMessageTypes.Add(envelope.MessageType);
-                        return Task.CompletedTask;
-                    },
-                    cancellationToken).ConfigureAwait(false);
-            }
-
-            if (outgoing.Count > 0)
+                return publishContext;
+            },
+            isPublish: true,
+            ServiceBrokerDiagnostics.Operations.Publish,
+            endpointName: string.Empty,
+            activeScopeProvider,
+            _scopeFactory,
+            _config,
+            _registry,
+            _serializer,
+            _timeProvider,
+            async (outgoing, publishedMessageTypes, ct) =>
             {
-                batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, totalBytes);
-                batchActivity?.SetTag("messaging.batch.message_count", outgoing.Count);
-                await _transport.PublishBatchAsync(outgoing, cancellationToken).ConfigureAwait(false);
+                await _transport.PublishBatchAsync(outgoing, ct).ConfigureAwait(false);
 
                 foreach (string msgType in publishedMessageTypes)
                 {
-                    ServiceBrokerMetrics.RecordMessagePublished(msgType, "client");
+                    ServiceBrokerMetrics.RecordMessagePublished(msgType, ServiceBrokerDiagnostics.Components.Client);
                 }
-            }
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            ServiceBrokerDiagnostics.RecordException(batchActivity, ex);
-            throw;
-        }
-    }
+            },
+            cancellationToken);
 
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(string? destinationEndpoint = null, TimeSpan? timeout = null) where TRequest : class
     {
@@ -194,7 +147,7 @@ internal sealed class ClientBus : IBus
             upcasterPipeline: _upcasterPipeline);
     }
 
-    private async Task PublishInternalAsync<TMessage>(
+    private Task PublishInternalAsync<TMessage>(
         TMessage message,
         Action<PublishContext<TMessage>>? configure,
         IServiceProvider? activeScopeProvider,
@@ -204,47 +157,29 @@ internal sealed class ClientBus : IBus
         var publishContext = new PublishContext<TMessage>(message);
         configure?.Invoke(publishContext);
 
-        await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, _scopeFactory);
-        await FilterPipelineExecutor.ExecutePublishFiltersAsync(
-            filterScope.ServiceProvider,
-            _config.GlobalPublishFilterTypes,
+        return OutgoingMessagePipeline.ExecuteSingleAsync(
+            message,
             publishContext,
-            async (ctx, ct) =>
+            isPublish: true,
+            ServiceBrokerDiagnostics.Operations.Publish,
+            explicitDestination: null,
+            destinationService: null,
+            messageKind: null,
+            startProduceActivity: true,
+            activeScopeProvider,
+            _scopeFactory,
+            _config,
+            _registry,
+            _serializer,
+            _timeProvider,
+            async (envelope, bytes, _, ctx, ct) =>
             {
-                RegisteredMessageType reg = _registry.Register(message.GetType());
-                using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                    "publish",
-                    reg.PrimaryUrn,
-                    ctx.MessageId,
-                    reg.PrimaryUrn,
-                    ctx.CorrelationId,
-                    ctx.ConversationId);
-
-                try
-                {
-                    MessageEnvelope envelope = EnvelopeFactory.Create(
-                        message,
-                        _registry,
-                        _serializer,
-                        _config.Options.ApplicationName,
-                        destinationService: null,
-                        ctx,
-                        _timeProvider);
-
-                    ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
-                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                    await _transport.PublishAsync(
-                        new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes),
-                        ct).ConfigureAwait(false);
-                    ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, "client");
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    ServiceBrokerDiagnostics.RecordException(activity, ex);
-                    throw;
-                }
+                await _transport.PublishAsync(
+                    new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes),
+                    ct).ConfigureAwait(false);
+                ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, ServiceBrokerDiagnostics.Components.Client);
             },
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
     }
 
     private sealed class GrpcSendEndpoint(
@@ -268,78 +203,35 @@ internal sealed class ClientBus : IBus
             return SendInternalAsync(message, configure, cancellationToken);
         }
 
-        public async Task SendBatchAsync<TMessage>(
+        public Task SendBatchAsync<TMessage>(
             IEnumerable<TMessage> messages,
             Action<SendContext<TMessage>>? configureEach = null,
-            CancellationToken cancellationToken = default) where TMessage : class
-        {
-            ArgumentNullException.ThrowIfNull(messages);
-
-            var outgoing = new List<OutgoingTransportMessage>();
-            long totalBytes = 0;
-
-            RegisteredMessageType batchReg = registry.Register<TMessage>();
-            using Activity? batchActivity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                "send",
-                endpointName,
-                Guid.CreateVersion7(),
-                batchReg.PrimaryUrn);
-
-            try
-            {
-                await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, scopeFactory);
-                foreach (TMessage message in messages)
+            CancellationToken cancellationToken = default) where TMessage : class =>
+            OutgoingMessagePipeline.ExecuteBatchAsync(
+                messages,
+                message =>
                 {
-                    ArgumentNullException.ThrowIfNull(message);
                     var sendContext = new SendContext<TMessage>(message);
                     configureEach?.Invoke(sendContext);
-
-                    await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-                        filterScope.ServiceProvider,
-                        config.GlobalSendFilterTypes,
-                        sendContext,
-                        (ctx, _) =>
-                        {
-                            MessageEnvelope envelope = EnvelopeFactory.Create(
-                                message,
-                                registry,
-                                serializer,
-                                config.Options.ApplicationName,
-                                destinationService: null,
-                                ctx,
-                                timeProvider);
-
-                            ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
-                            totalBytes += bytes.Length;
-                            if (totalBytes > config.Options.MaxBatchPayloadBytes)
-                            {
-                                throw new MessageTooLargeException(
-                                    totalBytes > int.MaxValue ? int.MaxValue : (int)totalBytes,
-                                    config.Options.MaxBatchPayloadBytes);
-                            }
-
-                            outgoing.Add(new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes));
-                            return Task.CompletedTask;
-                        },
-                        cancellationToken).ConfigureAwait(false);
-                }
-
-                if (outgoing.Count > 0)
+                    return sendContext;
+                },
+                isPublish: false,
+                ServiceBrokerDiagnostics.Operations.Send,
+                endpointName,
+                activeScopeProvider,
+                scopeFactory,
+                config,
+                registry,
+                serializer,
+                timeProvider,
+                async (outgoing, _, ct) =>
                 {
-                    batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, totalBytes);
-                    batchActivity?.SetTag("messaging.batch.message_count", outgoing.Count);
-                    await transport.SendBatchAsync(outgoing, cancellationToken).ConfigureAwait(false);
-                    ServiceBrokerMetrics.RecordMessageSent(endpointName, "client", outgoing.Count);
-                }
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                ServiceBrokerDiagnostics.RecordException(batchActivity, ex);
-                throw;
-            }
-        }
+                    await transport.SendBatchAsync(outgoing, ct).ConfigureAwait(false);
+                    ServiceBrokerMetrics.RecordMessageSent(endpointName, ServiceBrokerDiagnostics.Components.Client, outgoing.Count);
+                },
+                cancellationToken);
 
-        private async Task SendInternalAsync<TMessage>(
+        private Task SendInternalAsync<TMessage>(
             TMessage message,
             Action<SendContext<TMessage>>? configure,
             CancellationToken cancellationToken) where TMessage : class
@@ -348,47 +240,29 @@ internal sealed class ClientBus : IBus
             var sendContext = new SendContext<TMessage>(message);
             configure?.Invoke(sendContext);
 
-            await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(activeScopeProvider, scopeFactory);
-            await FilterPipelineExecutor.ExecuteSendFiltersAsync(
-                filterScope.ServiceProvider,
-                config.GlobalSendFilterTypes,
+            return OutgoingMessagePipeline.ExecuteSingleAsync(
+                message,
                 sendContext,
-                async (ctx, ct) =>
+                isPublish: false,
+                ServiceBrokerDiagnostics.Operations.Send,
+                explicitDestination: endpointName,
+                destinationService: null,
+                messageKind: null,
+                startProduceActivity: true,
+                activeScopeProvider,
+                scopeFactory,
+                config,
+                registry,
+                serializer,
+                timeProvider,
+                async (envelope, bytes, _, ctx, ct) =>
                 {
-                    RegisteredMessageType reg = registry.Register(message.GetType());
-                    using Activity? activity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                        "send",
-                        endpointName,
-                        ctx.MessageId,
-                        reg.PrimaryUrn,
-                        ctx.CorrelationId,
-                        ctx.ConversationId);
-
-                    try
-                    {
-                        MessageEnvelope envelope = EnvelopeFactory.Create(
-                            message,
-                            registry,
-                            serializer,
-                            config.Options.ApplicationName,
-                            destinationService: null,
-                            ctx,
-                            timeProvider);
-
-                        ReadOnlyMemory<byte> bytes = serializer.SerializeEnvelope(envelope);
-                        activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                        await transport.SendAsync(
-                            new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes),
-                            ct).ConfigureAwait(false);
-                        ServiceBrokerMetrics.RecordMessageSent(endpointName, "client");
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        ServiceBrokerDiagnostics.RecordException(activity, ex);
-                        throw;
-                    }
+                    await transport.SendAsync(
+                        new OutgoingTransportMessage(endpointName, ctx.PartitionKey, envelope.MessageTypes, bytes),
+                        ct).ConfigureAwait(false);
+                    ServiceBrokerMetrics.RecordMessageSent(endpointName, ServiceBrokerDiagnostics.Components.Client);
                 },
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken);
         }
     }
 }

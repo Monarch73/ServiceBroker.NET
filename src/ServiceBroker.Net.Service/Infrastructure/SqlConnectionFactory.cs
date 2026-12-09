@@ -10,6 +10,12 @@ namespace ServiceBroker.Net.Service.Infrastructure;
 /// </summary>
 public sealed class SqlConnectionFactory : ISqlConnectionFactory
 {
+    private const string CustomConnectionFactoryDescription = "custom-sql-connection-factory";
+    private const string UnconfiguredTargetPlaceholder = "(unconfigured)";
+    private const string InvalidConnectionStringPlaceholder = "(invalid-connection-string)";
+    private const string DefaultServerPlaceholder = "(default-server)";
+    private const string DefaultDatabasePlaceholder = "(default-db)";
+
     private readonly string? _connectionString;
     private readonly Func<CancellationToken, ValueTask<SqlConnection>>? _customFactory;
     private readonly string _sanitizedTarget;
@@ -52,7 +58,7 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
         ArgumentNullException.ThrowIfNull(customFactory);
         _customFactory = customFactory;
         _sanitizedTarget = string.IsNullOrWhiteSpace(targetDescription)
-            ? "custom-sql-connection-factory"
+            ? CustomConnectionFactoryDescription
             : targetDescription;
     }
 
@@ -84,7 +90,7 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
     {
         if (string.IsNullOrWhiteSpace(connectionString))
         {
-            return "(unconfigured)";
+            return UnconfiguredTargetPlaceholder;
         }
 
         try
@@ -94,14 +100,14 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException)
         {
-            return "(invalid-connection-string)";
+            return InvalidConnectionStringPlaceholder;
         }
     }
 
     private static string FormatSanitizedTarget(string? dataSource, string? initialCatalog)
     {
-        string server = string.IsNullOrWhiteSpace(dataSource) ? "(default-server)" : dataSource;
-        string database = string.IsNullOrWhiteSpace(initialCatalog) ? "(default-db)" : initialCatalog;
+        string server = string.IsNullOrWhiteSpace(dataSource) ? DefaultServerPlaceholder : dataSource;
+        string database = string.IsNullOrWhiteSpace(initialCatalog) ? DefaultDatabasePlaceholder : initialCatalog;
         return $"{server}/{database}";
     }
 }

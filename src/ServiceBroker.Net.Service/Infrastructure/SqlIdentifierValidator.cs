@@ -9,6 +9,8 @@ namespace ServiceBroker.Net.Service.Infrastructure;
 /// </summary>
 public static partial class SqlIdentifierValidator
 {
+    private const int MaxBracketIdentifierLength = 256;
+
     [GeneratedRegex("^[a-zA-Z_][a-zA-Z0-9_]{0,63}$", RegexOptions.CultureInvariant)]
     private static partial Regex SchemaNameRegex();
 
@@ -139,11 +141,11 @@ public static partial class SqlIdentifierValidator
     public static string EscapeBracketIdentifier(string? identifier)
     {
         if (string.IsNullOrWhiteSpace(identifier)
-            || identifier.Length > 256
+            || identifier.Length > MaxBracketIdentifierLength
             || identifier.Contains('\0', StringComparison.Ordinal))
         {
             throw new ServiceBrokerConfigurationException(
-                "SQL identifier cannot be null, whitespace, exceed 256 characters, or contain NUL characters.");
+                $"SQL identifier cannot be null, whitespace, exceed {MaxBracketIdentifierLength} characters, or contain NUL characters.");
         }
 
         return $"[{identifier.Replace("]", "]]", StringComparison.Ordinal)}]";

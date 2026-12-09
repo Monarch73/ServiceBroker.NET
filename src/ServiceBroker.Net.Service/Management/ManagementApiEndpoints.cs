@@ -3,6 +3,7 @@ using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Management;
 
@@ -12,6 +13,9 @@ namespace ServiceBroker.Net.Service.Management;
 /// </summary>
 public static class ManagementApiEndpoints
 {
+    private const string ApiRoutePrefix = "/api/v1";
+    private const string ApiTag = "ServiceBroker Management";
+
     /// <summary>
     /// Maps all versioned Management &amp; Diagnostics REST endpoints under <c>/api/v1</c>.
     /// </summary>
@@ -19,7 +23,7 @@ public static class ManagementApiEndpoints
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        RouteGroupBuilder group = endpoints.MapGroup("/api/v1").WithTags("ServiceBroker Management");
+        RouteGroupBuilder group = endpoints.MapGroup(ApiRoutePrefix).WithTags(ApiTag);
 
         group.MapGet("/diagnostics/overview", async (
             ServiceBrokerManagementService management,
@@ -86,7 +90,7 @@ public static class ManagementApiEndpoints
             try
             {
                 DeadLetterPeekResponse result = await management
-                    .PeekDeadLettersAsync(name, maxCount ?? 50, ct)
+                    .PeekDeadLettersAsync(name, maxCount, ct)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
             }
@@ -258,7 +262,7 @@ public static class ManagementApiEndpoints
     private static IResult MapSqlError(SqlException ex, string contextTitle)
     {
         string scrubbed = SensitiveDataRedactor.ScrubSecrets(ex.Message);
-        if (ex.Number == 208)
+        if (ex.Number == SqlErrorNumbers.InvalidObjectName)
         {
             return Results.NotFound(new { error = scrubbed });
         }
