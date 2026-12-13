@@ -1,13 +1,21 @@
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Configuration;
 
 /// <summary>
-/// Validates <see cref="ManagementOptions"/> operational bounds at startup.
+/// Validates <see cref="ManagementOptions"/> operational bounds at startup and emits the eager
+/// non-Development <see cref="ManagementOptions.EnablePayloadInspection"/> warning (<c>EventId 1012</c>).
 /// </summary>
-internal sealed class ManagementOptionsValidator : IValidateOptions<ManagementOptions>
+internal sealed partial class ManagementOptionsValidator(
+    IHostEnvironment? hostEnvironment = null,
+    ILogger<ManagementOptionsValidator>? logger = null) : IValidateOptions<ManagementOptions>
 {
     private const int MinPositiveCount = 1;
+
+    private int _payloadInspectionWarningLogged;
 
     public ValidateOptionsResult Validate(string? name, ManagementOptions options)
     {
@@ -49,6 +57,22 @@ internal sealed class ManagementOptionsValidator : IValidateOptions<ManagementOp
             return ValidateOptionsResult.Fail("ManagementOptions.MaxTransmissionQueueErrorsCount must be at least 1.");
         }
 
+        if (options.EnablePayloadInspection
+            && logger is not null
+            && hostEnvironment is not null
+            && !hostEnvironment.IsDevelopment()
+            && Interlocked.Exchange(ref _payloadInspectionWarningLogged, 1) == 0)
+        {
+            LogPayloadInspectionEnabledWarning(logger, hostEnvironment.EnvironmentName);
+        }
+
         return ValidateOptionsResult.Success;
     }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.PayloadInspectionEnabledWarning,
+        EventName = "PayloadInspectionEnabledWarning",
+        Level = LogLevel.Warning,
+        Message = "ManagementOptions.EnablePayloadInspection is enabled in environment '{EnvironmentName}'; raw message payloads will be exposed on the unauthenticated Management API and WebUI (NFR-011).")]
+    private static partial void LogPayloadInspectionEnabledWarning(ILogger logger, string environmentName);
 }

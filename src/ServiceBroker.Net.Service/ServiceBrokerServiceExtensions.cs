@@ -117,7 +117,11 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<ReplyEndpointManager>();
         services.AddSingleton<IRequestCoordinator>(sp => sp.GetRequiredService<ReplyEndpointManager>());
         services.AddSingleton<DelayedRetryWorker>();
-        services.AddSingleton<ServiceBrokerManagementService>();
+        services.AddSingleton<PipelineDiagnosticsService>();
+        services.AddSingleton<TopologyManagementService>();
+        services.AddSingleton<DeadLetterManagementService>();
+        services.AddSingleton<SubscriptionManagementService>();
+        services.AddSingleton<DialogMaintenanceService>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());

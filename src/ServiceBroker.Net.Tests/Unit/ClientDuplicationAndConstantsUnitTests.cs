@@ -152,9 +152,7 @@ public sealed class ClientDuplicationAndConstantsUnitTests
             registry,
             serializer,
             TimeProvider.System,
-            [],
-            [],
-            new BufferedResponseSlot(),
+            new AtomicOutgoingBuffer(config.Options.MaxBatchPayloadBytes),
             expectsResponse: false,
             TestContext.CancellationToken);
 
@@ -331,9 +329,7 @@ public sealed class ClientDuplicationAndConstantsUnitTests
             registry,
             "src");
 
-        var bufferedSends = new List<OutgoingTransportMessage>();
-        var bufferedPublishes = new List<OutgoingTransportMessage>();
-        var responseSlot = new BufferedResponseSlot();
+        var outgoingBuffer = new AtomicOutgoingBuffer(config.Options.MaxBatchPayloadBytes);
 
         var consumeContext = new ClientConsumeContext<Wave2BSingleCommand>(
             new Wave2BSingleCommand("in"),
@@ -344,9 +340,7 @@ public sealed class ClientDuplicationAndConstantsUnitTests
             registry,
             serializer,
             TimeProvider.System,
-            bufferedSends,
-            bufferedPublishes,
-            responseSlot,
+            outgoingBuffer,
             expectsResponse: true,
             TestContext.CancellationToken);
 
@@ -364,8 +358,8 @@ public sealed class ClientDuplicationAndConstantsUnitTests
 
         Assert.AreEqual(0, Interlocked.Read(ref sentCount), "Buffered send must emit zero metrics before ACK.");
         Assert.AreEqual(0, Interlocked.Read(ref publishedCount), "Buffered publish must emit zero metrics before ACK.");
-        Assert.HasCount(1, bufferedPublishes);
-        Assert.HasCount(1, bufferedSends);
+        Assert.HasCount(1, outgoingBuffer.SnapshotPublishes());
+        Assert.HasCount(1, outgoingBuffer.SnapshotSends());
 
         Activity[] captured = [.. activities];
         Assert.HasCount(4, captured);
@@ -373,11 +367,11 @@ public sealed class ClientDuplicationAndConstantsUnitTests
         Assert.HasCount(2, failed, "Both failing buffered publish and buffered send must record Error status.");
         Assert.IsTrue(failed.All(static a => a.Events.Any(static e => e.Name == "exception")));
 
-        // RespondAsync must NOT start a Producer Activity and must still populate responseSlot.
+        // RespondAsync must NOT start a Producer Activity and must still populate ResponseEnvelopeBytes.
         activities.Clear();
         await consumeContext.RespondAsync(new Wave2BReply("reply-ok"), TestContext.CancellationToken);
         Assert.IsEmpty(activities, "RespondAsync must run with startProduceActivity: false.");
-        Assert.IsTrue(responseSlot.EnvelopeBytes.HasValue);
+        Assert.IsTrue(outgoingBuffer.ResponseEnvelopeBytes.HasValue);
 
         // Double-reply remains rejected.
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(

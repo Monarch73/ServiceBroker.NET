@@ -136,9 +136,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     /// <summary>Returns a snapshot of endpoint names currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
     public IReadOnlyList<string> GetDisabledEndpoints() => [.. _disabledQueues.Keys];
 
-    /// <summary>Clears any stale runtime disabled-queue flag once SQL catalog confirms <c>is_receive_enabled = 1</c>.</summary>
-    public void ClearQueueDisabled(string endpointName) => _disabledQueues.TryRemove(endpointName, out _);
-
     /// <summary>Returns a live snapshot of all currently connected gRPC <c>ConsumeStream</c> sessions (<c>FR-048</c>, <c>FR-049</c>).</summary>
     public IReadOnlyList<ConnectedClientStreamDto> GetConnectedClients() =>
         _connectedStreams.Values

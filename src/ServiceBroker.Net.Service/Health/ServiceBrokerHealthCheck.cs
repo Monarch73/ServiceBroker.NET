@@ -121,12 +121,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
             foreach (string ep in runtimeDisabled)
             {
                 string expectedQueue = TopologyModel.FormatEndpointQueueName(ep);
-                if (queueStatuses.TryGetValue(expectedQueue, out bool isReceiveEnabled) && isReceiveEnabled)
-                {
-                    // Live SQL Server catalog confirms this queue is re-enabled; reconcile stale worker flag
-                    _receiveCoordinator.ClearQueueDisabled(ep);
-                }
-                else
+                if (!(queueStatuses.TryGetValue(expectedQueue, out bool isReceiveEnabled) && isReceiveEnabled))
                 {
                     unconfirmedRuntimeDisabled.Add(ep);
                 }

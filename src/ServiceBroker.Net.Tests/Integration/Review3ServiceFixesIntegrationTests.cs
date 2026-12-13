@@ -275,7 +275,6 @@ public sealed class Review3ServiceFixesIntegrationTests
         var txFactory = new SqlBrokerTransactionFactory(factory);
         var dialogPoolStore = new SqlDialogPoolStore(txFactory);
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
-        var delayedRetryStore = new SqlDelayedRetryStore();
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, transportOpts.Value);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, transportOpts.Value);
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, transportOpts.Value);
@@ -284,35 +283,10 @@ public sealed class Review3ServiceFixesIntegrationTests
         await engine.InitializeAsync(TestContext.CancellationToken);
 
         var serializer = new SystemTextJsonMessageSerializer();
-        var sysHandler = new ServiceBrokerSystemMessageHandler(transport);
-        using var lifetime = new TestLifetime();
-        var dlqRouter = new DeadLetterRouter(dialogPool);
-        using var coordinator = new EndpointReceiveCoordinator(
-            engine,
-            engine,
-            txFactory,
-            transport,
-            transportOpts,
-            serializer,
-            sysHandler,
-            dlqRouter,
-            new DelayedRetryScheduler(delayedRetryStore, transport, serializer),
-            new PoisonMessageGuard(),
-            lifetime,
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
-        var mgmt = new ServiceBrokerManagementService(
-            engine,
+        var dialogMaintenance = new DialogMaintenanceService(
             engine,
             factory,
-            transport,
             dialogPool,
-            subscriptions,
-            coordinator,
-            provisioner,
-            sysHandler,
-            dlqRouter,
-            serializer,
-            transportOpts,
             Options.Create(new ManagementOptions { AllowAdministrativeDialogCleanup = true }));
 
         ReadOnlyMemory<byte> payload = serializer.SerializeEnvelope(new MessageEnvelope
@@ -381,7 +355,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             TestContext.CancellationToken);
 
         // Fresh ENCRYPTION = OFF dialog (even in ER/DI state) MUST NOT be cleaned up while CreatedAtUtc < OlderThanMinutes
-        CleanupDialogsResponse freshCleanup = await mgmt.CleanupOrphanedDialogsAsync(
+        CleanupDialogsResponse freshCleanup = await dialogMaintenance.CleanupOrphanedDialogsAsync(
             new CleanupDialogsRequest(ConfirmForce: true, OlderThanMinutes: 60),
             TestContext.CancellationToken);
         Assert.AreEqual(0, freshCleanup.CleanedUpCount);
@@ -396,7 +370,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             Assert.IsGreaterThanOrEqualTo(1, updated);
         }
 
-        CleanupDialogsResponse agedCleanup = await mgmt.CleanupOrphanedDialogsAsync(
+        CleanupDialogsResponse agedCleanup = await dialogMaintenance.CleanupOrphanedDialogsAsync(
             new CleanupDialogsRequest(ConfirmForce: true, OlderThanMinutes: 60),
             TestContext.CancellationToken);
         Assert.IsGreaterThanOrEqualTo(1, agedCleanup.CleanedUpCount);
@@ -568,7 +542,6 @@ public sealed class Review3ServiceFixesIntegrationTests
             var lpTxFactory = new SqlBrokerTransactionFactory(lpFactory);
             var lpDialogPoolStore = new SqlDialogPoolStore(lpTxFactory);
             var lpSubscriptionStore = new SqlSubscriptionStore(lpTxFactory);
-            var lpDelayedRetryStore = new SqlDelayedRetryStore();
             using var lpPool = new DialogPoolManager(lpDialogPoolStore, lpTxFactory, transport, lpOpts.Value);
             using var lpSubs = new SubscriptionRegistry(lpSubscriptionStore, lpOpts.Value);
             var lpMulti = new MulticastPublishEndpoint(lpDialogPoolStore, transport, lpSubs, lpPool, lpOpts.Value);
@@ -578,37 +551,18 @@ public sealed class Review3ServiceFixesIntegrationTests
 
             var serializer = new SystemTextJsonMessageSerializer();
             var sysHandler = new ServiceBrokerSystemMessageHandler(transport);
-            using var lifetime = new TestLifetime();
             var lpDlq = new DeadLetterRouter(lpPool);
-            using var lpCoord = new EndpointReceiveCoordinator(
-                lpEngine,
-                lpEngine,
-                lpTxFactory,
-                transport,
-                lpOpts,
-                serializer,
-                sysHandler,
-                lpDlq,
-                new DelayedRetryScheduler(lpDelayedRetryStore, transport, serializer),
-                new PoisonMessageGuard(),
-                lifetime,
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
-            var lpMgmt = new ServiceBrokerManagementService(
+            var lpDlqMgmt = new DeadLetterManagementService(
                 lpEngine,
                 lpEngine,
                 lpFactory,
                 transport,
-                lpPool,
-                lpSubs,
-                lpCoord,
-                lpProvisioner,
                 sysHandler,
                 lpDlq,
                 serializer,
-                lpOpts,
                 Options.Create(new ManagementOptions()));
 
-            DeadLetterPeekResponse peeked = await lpMgmt.PeekDeadLettersAsync("m3-dlq", maxCount: 1, TestContext.CancellationToken);
+            DeadLetterPeekResponse peeked = await lpDlqMgmt.PeekDeadLettersAsync("m3-dlq", maxCount: 1, TestContext.CancellationToken);
             Assert.AreEqual(1, peeked.Count);
             Assert.AreEqual("m3-dlq", peeked.Messages[0].OriginalEndpoint);
         }

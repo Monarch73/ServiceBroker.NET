@@ -118,7 +118,7 @@ public sealed class SecurityAndRedactionMajorUnitTests
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlq, DlqJsonOptions);
 
         // includePayload = false: sensitive header keys redacted, values scrubbed
-        DeadLetterSummaryDto redacted = ServiceBrokerManagementService.MapDeadLetterToSummaryDto(
+        DeadLetterSummaryDto redacted = DeadLetterManagementService.MapDeadLetterToSummaryDto(
             Guid.NewGuid(),
             1,
             dlqBytes,
@@ -135,7 +135,7 @@ public sealed class SecurityAndRedactionMajorUnitTests
         Assert.AreEqual("tenant-42", redacted.Headers["x-tenant"]);
 
         // includePayload = true: header values still scrubbed of inline secrets
-        DeadLetterSummaryDto inspected = ServiceBrokerManagementService.MapDeadLetterToSummaryDto(
+        DeadLetterSummaryDto inspected = DeadLetterManagementService.MapDeadLetterToSummaryDto(
             Guid.NewGuid(),
             1,
             dlqBytes,

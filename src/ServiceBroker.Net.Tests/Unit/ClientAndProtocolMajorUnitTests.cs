@@ -298,9 +298,7 @@ public sealed class ClientAndProtocolMajorUnitTests
         ClientConfigurationSnapshot config = sp.GetRequiredService<ClientConfigurationSnapshot>();
         MessageTypeRegistry registry = sp.GetRequiredService<MessageTypeRegistry>();
         IMessageSerializer serializer = sp.GetRequiredService<IMessageSerializer>();
-        var bufferedSends = new List<OutgoingTransportMessage>();
-        var bufferedPublishes = new List<OutgoingTransportMessage>();
-        var responseSlot = new BufferedResponseSlot();
+        var outgoingBuffer = new AtomicOutgoingBuffer(config.Options.MaxBatchPayloadBytes);
 
         MessageEnvelope incomingEnv = ((SystemTextJsonMessageSerializer)serializer).CreateEnvelope(
             new BatchMetricsPingCommand("in"),
@@ -315,9 +313,7 @@ public sealed class ClientAndProtocolMajorUnitTests
             registry,
             serializer,
             TimeProvider.System,
-            bufferedSends,
-            bufferedPublishes,
-            responseSlot,
+            outgoingBuffer,
             expectsResponse: false,
             TestContext.CancellationToken);
 
@@ -326,8 +322,8 @@ public sealed class ClientAndProtocolMajorUnitTests
 
         await Assert.ThrowsExactlyAsync<MessageTooLargeException>(
             () => consumeCtx.PublishAsync(new BatchMetricsPingCommand(new string('Z', 1_000)), TestContext.CancellationToken));
-        Assert.HasCount(1, bufferedSends);
-        Assert.IsEmpty(bufferedPublishes);
+        Assert.HasCount(1, outgoingBuffer.SnapshotSends());
+        Assert.IsEmpty(outgoingBuffer.SnapshotPublishes());
     }
 
     [TestMethod]

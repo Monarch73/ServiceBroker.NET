@@ -124,19 +124,19 @@ public sealed class MinorItemsRegressionUnitTests
     [TestMethod]
     public void ManagementServicePreservesUnderscoresInDynamicQueueServiceExtraction()
     {
-        string extracted = ServiceBrokerManagementService.ExtractEndpointNameFromServiceOrQueue(
+        string extracted = TopologyModel.ExtractEndpointNameFromServiceOrQueue(
             queueName: "q_billing_v2",
             serviceUri: "//servicebroker.net/services/billing_v2",
             servicePrefix: "//servicebroker.net");
         Assert.AreEqual("billing_v2", extracted);
 
-        string extractedDlq = ServiceBrokerManagementService.ExtractEndpointNameFromServiceOrQueue(
+        string extractedDlq = TopologyModel.ExtractEndpointNameFromServiceOrQueue(
             queueName: "q_billing_v2_dlq",
             serviceUri: "//servicebroker.net/services/billing_v2/dlq",
             servicePrefix: "//servicebroker.net");
         Assert.AreEqual("billing_v2", extractedDlq);
 
-        string fallback = ServiceBrokerManagementService.ExtractEndpointNameFromServiceOrQueue(
+        string fallback = TopologyModel.ExtractEndpointNameFromServiceOrQueue(
             queueName: "q_billing_v2",
             serviceUri: null,
             servicePrefix: "//servicebroker.net");

@@ -1,7 +1,6 @@
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
-using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -20,10 +19,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     private readonly MessageTypeRegistry _registry;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
-    private readonly List<OutgoingTransportMessage> _bufferedSends;
-    private readonly List<OutgoingTransportMessage> _bufferedPublishes;
-    private readonly BufferedResponseSlot _responseSlot;
-    private readonly Lock _bufferLock;
+    private readonly AtomicOutgoingBuffer _outgoingBuffer;
     private readonly bool _expectsResponse;
 
     public ClientConsumeContext(
@@ -35,12 +31,9 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         MessageTypeRegistry registry,
         IMessageSerializer serializer,
         TimeProvider timeProvider,
-        List<OutgoingTransportMessage> bufferedSends,
-        List<OutgoingTransportMessage> bufferedPublishes,
-        BufferedResponseSlot responseSlot,
+        AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
-        CancellationToken cancellationToken,
-        Lock? bufferLock = null)
+        CancellationToken cancellationToken)
     {
         Message = message;
         _envelope = envelope;
@@ -50,10 +43,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         _registry = registry;
         _serializer = serializer;
         _timeProvider = timeProvider;
-        _bufferedSends = bufferedSends;
-        _bufferedPublishes = bufferedPublishes;
-        _responseSlot = responseSlot;
-        _bufferLock = bufferLock ?? new Lock();
+        _outgoingBuffer = outgoingBuffer;
         _expectsResponse = expectsResponse;
         CancellationToken = cancellationToken;
     }
@@ -86,10 +76,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             _registry,
             _serializer,
             _timeProvider,
-            _bufferedSends,
-            _bufferedPublishes,
-            _responseSlot,
-            _bufferLock));
+            _outgoingBuffer));
     }
 
     public Task PublishAsync<TEvent>(TEvent message, CancellationToken cancellationToken = default) where TEvent : class =>
@@ -142,15 +129,11 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             _timeProvider,
             (envelope, bytes, _, ctx, _) =>
             {
-                lock (_bufferLock)
-                {
-                    EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
-                    _bufferedPublishes.Add(new OutgoingTransportMessage(
-                        string.Empty,
-                        ctx.PartitionKey,
-                        envelope.MessageTypes,
-                        bytes));
-                }
+                _outgoingBuffer.AddPublish(new OutgoingTransportMessage(
+                    string.Empty,
+                    ctx.PartitionKey,
+                    envelope.MessageTypes,
+                    bytes));
 
                 return Task.CompletedTask;
             },
@@ -179,13 +162,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
                 $"Cannot call RespondAsync for message '{MessageId}': the incoming message is not a Request/Response message expecting a reply.");
         }
 
-        lock (_bufferLock)
-        {
-            if (_responseSlot.EnvelopeBytes.HasValue)
-            {
-                throw new InvalidOperationException("RespondAsync has already been called for this request delivery.");
-            }
-        }
+        _outgoingBuffer.EnsureCanRespond();
 
         var sendContext = new SendContext<TResponse>(response);
         OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, this);
@@ -208,126 +185,9 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             _timeProvider,
             (_, bytes, _, _, _) =>
             {
-                lock (_bufferLock)
-                {
-                    EnforceBufferedBatchLimit(_bufferedSends, _bufferedPublishes, _responseSlot, bytes.Length, _config.Options.MaxBatchPayloadBytes);
-                    _responseSlot.Set(bytes);
-                }
-
+                _outgoingBuffer.SetResponse(bytes);
                 return Task.CompletedTask;
             },
             cancellationToken).ConfigureAwait(false);
-    }
-
-    internal static void EnforceBufferedBatchLimit(
-        List<OutgoingTransportMessage> bufferedSends,
-        List<OutgoingTransportMessage> bufferedPublishes,
-        BufferedResponseSlot responseSlot,
-        int additionalBytes,
-        int maxBatchPayloadBytes)
-    {
-        long total = additionalBytes;
-        foreach (OutgoingTransportMessage send in bufferedSends)
-        {
-            total += send.EnvelopeJsonUtf8.Length;
-        }
-
-        foreach (OutgoingTransportMessage publish in bufferedPublishes)
-        {
-            total += publish.EnvelopeJsonUtf8.Length;
-        }
-
-        if (responseSlot.EnvelopeBytes is { } responseBytes)
-        {
-            total += responseBytes.Length;
-        }
-
-        if (total > maxBatchPayloadBytes)
-        {
-            throw new MessageTooLargeException(
-                total > int.MaxValue ? int.MaxValue : (int)total,
-                maxBatchPayloadBytes);
-        }
-    }
-
-    private sealed class BufferedSendEndpoint(
-        string endpointName,
-        ConsumeContext incomingContext,
-        IServiceProvider scopedProvider,
-        ClientConfigurationSnapshot config,
-        MessageTypeRegistry registry,
-        IMessageSerializer serializer,
-        TimeProvider timeProvider,
-        List<OutgoingTransportMessage> bufferedSends,
-        List<OutgoingTransportMessage> bufferedPublishes,
-        BufferedResponseSlot responseSlot,
-        Lock bufferLock) : ISendEndpoint
-    {
-        public string EndpointName => endpointName;
-
-        public Task SendAsync<TOutgoing>(TOutgoing message, CancellationToken cancellationToken = default) where TOutgoing : class =>
-            SendInternalAsync(message, configure: null, cancellationToken);
-
-        public Task SendAsync<TOutgoing>(TOutgoing message, Action<SendContext<TOutgoing>> configure, CancellationToken cancellationToken = default) where TOutgoing : class
-        {
-            ArgumentNullException.ThrowIfNull(configure);
-            return SendInternalAsync(message, configure, cancellationToken);
-        }
-
-        public async Task SendBatchAsync<TOutgoing>(
-            IEnumerable<TOutgoing> messages,
-            Action<SendContext<TOutgoing>>? configureEach = null,
-            CancellationToken cancellationToken = default) where TOutgoing : class
-        {
-            ArgumentNullException.ThrowIfNull(messages);
-            foreach (TOutgoing message in messages)
-            {
-                await SendInternalAsync(message, configureEach, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        private Task SendInternalAsync<TOutgoing>(
-            TOutgoing message,
-            Action<SendContext<TOutgoing>>? configure,
-            CancellationToken cancellationToken) where TOutgoing : class
-        {
-            ArgumentNullException.ThrowIfNull(message);
-
-            // Automatic CorrelationId & CausationId propagation per FR-014
-            var sendContext = new SendContext<TOutgoing>(message);
-            OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, incomingContext);
-            configure?.Invoke(sendContext);
-
-            return OutgoingMessagePipeline.ExecuteSingleAsync(
-                message,
-                sendContext,
-                isPublish: false,
-                ServiceBrokerDiagnostics.Operations.Send,
-                explicitDestination: endpointName,
-                destinationService: null,
-                messageKind: null,
-                startProduceActivity: true,
-                activeScopeProvider: scopedProvider,
-                scopeFactory: null,
-                config,
-                registry,
-                serializer,
-                timeProvider,
-                (envelope, bytes, _, ctx, _) =>
-                {
-                    lock (bufferLock)
-                    {
-                        EnforceBufferedBatchLimit(bufferedSends, bufferedPublishes, responseSlot, bytes.Length, config.Options.MaxBatchPayloadBytes);
-                        bufferedSends.Add(new OutgoingTransportMessage(
-                            endpointName,
-                            ctx.PartitionKey,
-                            envelope.MessageTypes,
-                            bytes));
-                    }
-
-                    return Task.CompletedTask;
-                },
-                cancellationToken);
-        }
     }
 }

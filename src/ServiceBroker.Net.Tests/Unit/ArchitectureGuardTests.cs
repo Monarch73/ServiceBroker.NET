@@ -102,7 +102,7 @@ public sealed class ArchitectureGuardTests
     public void RuntimeMessagingPathsContainZeroWithCleanupOutsideAdministrativeCleanup()
     {
         // SPEC-11 §5 item 5 & ADR-003: WITH CLEANUP must NEVER appear in Client or Service messaging runtime paths;
-        // the sole permitted SQL execution is ServiceBrokerManagementService.CleanupOrphanedDialogsAsync.
+        // the sole permitted SQL execution is DialogMaintenanceService.CleanupOrphanedDialogsAsync.
         string repoRoot = FindRepositoryRoot();
         string[] scanRoots =
         [
@@ -127,7 +127,7 @@ public sealed class ArchitectureGuardTests
 
                 if (stripped.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.Equals(fileName, "ServiceBrokerManagementService.cs", StringComparison.Ordinal))
+                    if (string.Equals(fileName, "DialogMaintenanceService.cs", StringComparison.Ordinal))
                     {
                         continue;
                     }
@@ -147,7 +147,7 @@ public sealed class ArchitectureGuardTests
         Assert.AreEqual(
             0,
             violations.Count,
-            $"Found prohibited non-comment 'WITH CLEANUP' outside ServiceBrokerManagementService.cs: {string.Join(", ", violations)}");
+            $"Found prohibited non-comment 'WITH CLEANUP' outside DialogMaintenanceService.cs: {string.Join(", ", violations)}");
     }
 
     private static string FindRepositoryRoot()

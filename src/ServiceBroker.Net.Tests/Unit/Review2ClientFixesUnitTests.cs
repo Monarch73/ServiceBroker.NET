@@ -447,10 +447,7 @@ public sealed class Review2ClientFixesUnitTests
                 MaxBatchPayloadBytes = 2_500,
             },
         };
-        var bufferedSends = new List<OutgoingTransportMessage>();
-        var bufferedPublishes = new List<OutgoingTransportMessage>();
-        var responseSlot = new BufferedResponseSlot();
-        var bufferLock = new Lock();
+        var outgoingBuffer = new AtomicOutgoingBuffer(tightConfig.Options.MaxBatchPayloadBytes);
 
         MessageEnvelope reqEnv = serializer.CreateEnvelope(
             new Rev2Command("req"),
@@ -467,12 +464,9 @@ public sealed class Review2ClientFixesUnitTests
             registry,
             serializer,
             TimeProvider.System,
-            bufferedSends,
-            bufferedPublishes,
-            responseSlot,
+            outgoingBuffer,
             expectsResponse: true,
-            TestContext.CancellationToken,
-            bufferLock);
+            TestContext.CancellationToken);
 
         ISendEndpoint downstreamEp = await ctx.GetSendEndpointAsync("downstream", TestContext.CancellationToken);
         Task[] publishTasks = Enumerable.Range(0, 10)
@@ -482,13 +476,13 @@ public sealed class Review2ClientFixesUnitTests
             .ToArray();
 
         await Assert.ThrowsExactlyAsync<MessageTooLargeException>(() => Task.WhenAll(publishTasks));
-        int totalBufferedBytes = bufferedSends.Sum(static m => m.EnvelopeJsonUtf8.Length)
-            + bufferedPublishes.Sum(static m => m.EnvelopeJsonUtf8.Length);
+        int totalBufferedBytes = outgoingBuffer.SnapshotSends().Sum(static m => m.EnvelopeJsonUtf8.Length)
+            + outgoingBuffer.SnapshotPublishes().Sum(static m => m.EnvelopeJsonUtf8.Length);
         Assert.IsLessThanOrEqualTo(2_500, totalBufferedBytes);
+        Assert.AreEqual(totalBufferedBytes, outgoingBuffer.TotalBufferedBytes);
 
         // Concurrent RespondAsync: reset buffers with higher limit and race two replies
-        bufferedSends.Clear();
-        bufferedPublishes.Clear();
+        outgoingBuffer.Clear();
         ClientConfigurationSnapshot replyConfig = config with
         {
             Options = new ServiceBrokerClientOptions
@@ -497,6 +491,7 @@ public sealed class Review2ClientFixesUnitTests
                 MaxBatchPayloadBytes = 1024 * 1024,
             },
         };
+        var replyBuffer = new AtomicOutgoingBuffer(replyConfig.Options.MaxBatchPayloadBytes);
         var replyCtx = new ClientConsumeContext<Rev2Command>(
             new Rev2Command("req"),
             reqEnv,
@@ -506,17 +501,14 @@ public sealed class Review2ClientFixesUnitTests
             registry,
             serializer,
             TimeProvider.System,
-            bufferedSends,
-            bufferedPublishes,
-            responseSlot,
+            replyBuffer,
             expectsResponse: true,
-            TestContext.CancellationToken,
-            bufferLock);
+            TestContext.CancellationToken);
 
         Task r1 = replyCtx.RespondAsync(new Rev2Command("r1"), TestContext.CancellationToken);
         Task r2 = replyCtx.RespondAsync(new Rev2Command("r2"), TestContext.CancellationToken);
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => Task.WhenAll(r1, r2));
-        Assert.IsTrue(responseSlot.EnvelopeBytes.HasValue);
+        Assert.IsTrue(replyBuffer.ResponseEnvelopeBytes.HasValue);
     }
 
     [TestMethod]

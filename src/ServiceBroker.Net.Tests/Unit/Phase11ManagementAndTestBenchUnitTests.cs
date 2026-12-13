@@ -1,7 +1,6 @@
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
@@ -117,31 +116,30 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
     public async Task ManagementReadOnlyModeBlocksAllMutatingOperations()
     {
         // UT-11: FR-049, ADR-012
-        using DisposableManagementHarness harness = CreateManagementService(new ManagementOptions
+        using DisposableManagementHarness harness = CreateManagementServices(new ManagementOptions
         {
             ReadOnlyMode = true,
             AllowAdministrativeDialogCleanup = true,
         });
-        ServiceBrokerManagementService mgmt = harness.Service;
 
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
-            await mgmt.ReplayDeadLettersAsync("orders", new DeadLetterReplayRequest(10), TestContext.CancellationToken));
+            await harness.DeadLetters.ReplayDeadLettersAsync("orders", new DeadLetterReplayRequest(10), TestContext.CancellationToken));
 
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
-            await mgmt.PurgeDeadLettersAsync("orders", new DeadLetterPurgeRequest(Confirm: true, MaxCount: 10), TestContext.CancellationToken));
+            await harness.DeadLetters.PurgeDeadLettersAsync("orders", new DeadLetterPurgeRequest(Confirm: true, MaxCount: 10), TestContext.CancellationToken));
 
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
-            await mgmt.DeleteSubscriptionAsync(
+            await harness.Subscriptions.DeleteSubscriptionAsync(
                 new DeleteSubscriptionRequest("urn:message:orders:evt:v1", "//servicebroker.net/services/orders"),
                 TestContext.CancellationToken));
 
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
-            await mgmt.CleanupOrphanedDialogsAsync(
+            await harness.DialogMaintenance.CleanupOrphanedDialogsAsync(
                 new CleanupDialogsRequest(ConfirmForce: true, OlderThanMinutes: 60),
                 TestContext.CancellationToken));
 
         // Read-only script export still succeeds
-        TopologyScriptResponse script = mgmt.GenerateTopologyScript("sb_service_runtime");
+        TopologyScriptResponse script = harness.Topology.GenerateTopologyScript("sb_service_runtime");
         Assert.Contains("CREATE SCHEMA", script.Script, StringComparison.Ordinal);
         Assert.Contains("[sb_service_runtime]", script.Script, StringComparison.Ordinal);
     }
@@ -151,34 +149,34 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
     {
         // UT-11: FR-049, ADR-003, ADR-012
         // 1. Disabled by default -> 403 Forbidden
-        using DisposableManagementHarness defaultHarness = CreateManagementService(new ManagementOptions());
-        ServiceBrokerManagementService defaultMgmt = defaultHarness.Service;
-        Assert.IsFalse(defaultMgmt.Options.AllowAdministrativeDialogCleanup);
+        using DisposableManagementHarness defaultHarness = CreateManagementServices(new ManagementOptions());
+        DialogMaintenanceService defaultDialogs = defaultHarness.DialogMaintenance;
+        Assert.IsFalse(defaultDialogs.Options.AllowAdministrativeDialogCleanup);
         await Assert.ThrowsExactlyAsync<ManagementOperationForbiddenException>(async () =>
-            await defaultMgmt.CleanupOrphanedDialogsAsync(
+            await defaultDialogs.CleanupOrphanedDialogsAsync(
                 new CleanupDialogsRequest(ConfirmForce: true, OlderThanMinutes: 60),
                 TestContext.CancellationToken));
 
         // 2. Enabled in options, but ConfirmForce = false -> 400 Validation error
-        using DisposableManagementHarness optedInHarness = CreateManagementService(new ManagementOptions
+        using DisposableManagementHarness optedInHarness = CreateManagementServices(new ManagementOptions
         {
             AllowAdministrativeDialogCleanup = true,
         });
-        ServiceBrokerManagementService optedInMgmt = optedInHarness.Service;
+        DialogMaintenanceService optedInDialogs = optedInHarness.DialogMaintenance;
 
         await Assert.ThrowsExactlyAsync<ManagementOperationValidationException>(async () =>
-            await optedInMgmt.CleanupOrphanedDialogsAsync(
+            await optedInDialogs.CleanupOrphanedDialogsAsync(
                 new CleanupDialogsRequest(ConfirmForce: false, OlderThanMinutes: 60),
                 TestContext.CancellationToken));
 
         // 3. Enabled & ConfirmForce = true, but OlderThanMinutes <= 0 -> 400 Validation error
         await Assert.ThrowsExactlyAsync<ManagementOperationValidationException>(async () =>
-            await optedInMgmt.CleanupOrphanedDialogsAsync(
+            await optedInDialogs.CleanupOrphanedDialogsAsync(
                 new CleanupDialogsRequest(ConfirmForce: true, OlderThanMinutes: 0),
                 TestContext.CancellationToken));
 
         await Assert.ThrowsExactlyAsync<ManagementOperationValidationException>(async () =>
-            await optedInMgmt.CleanupOrphanedDialogsAsync(
+            await optedInDialogs.CleanupOrphanedDialogsAsync(
                 new CleanupDialogsRequest(ConfirmForce: true, OlderThanMinutes: -5),
                 TestContext.CancellationToken));
     }
@@ -215,7 +213,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlq, DlqJsonOptions);
 
         // Default: includePayload = false -> Payload & RawBodyBase64 MUST be null, password scrubbed from fault message
-        DeadLetterSummaryDto redacted = ServiceBrokerManagementService.MapDeadLetterToSummaryDto(
+        DeadLetterSummaryDto redacted = DeadLetterManagementService.MapDeadLetterToSummaryDto(
             Guid.NewGuid(), 1, dlqBytes, includePayload: false, fallbackEndpoint: "payments");
         Assert.IsTrue(redacted.PayloadRedacted);
         Assert.IsNull(redacted.Payload, "Payload must be redacted by default (NFR-011).");
@@ -223,7 +221,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         Assert.IsFalse(redacted.FaultMessage.Contains("TopSecretSql99", StringComparison.Ordinal), "Password must be scrubbed from DLQ fault message.");
 
         // Opt-in: includePayload = true -> Payload & RawBodyBase64 exposed
-        DeadLetterSummaryDto inspected = ServiceBrokerManagementService.MapDeadLetterToSummaryDto(
+        DeadLetterSummaryDto inspected = DeadLetterManagementService.MapDeadLetterToSummaryDto(
             Guid.NewGuid(), 1, dlqBytes, includePayload: true, fallbackEndpoint: "payments");
         Assert.IsFalse(inspected.PayloadRedacted);
         Assert.IsNotNull(inspected.Payload);
@@ -238,7 +236,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         Assert.AreEqual(DeadLetterReason.RetryExhausted, roundTripped.Reason);
     }
 
-    private static DisposableManagementHarness CreateManagementService(ManagementOptions managementOptions)
+    private static DisposableManagementHarness CreateManagementServices(ManagementOptions managementOptions)
     {
         var factory = new DummySqlFactory();
         var transport = new DummySqlTransport();
@@ -251,7 +249,6 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var txFactory = new SqlBrokerTransactionFactory(factory);
         var dialogPoolStore = new SqlDialogPoolStore(txFactory);
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
-        var delayedRetryStore = new SqlDelayedRetryStore();
         var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, sqlOpts.Value);
         var subscriptions = new SubscriptionRegistry(subscriptionStore, sqlOpts.Value);
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, sqlOpts.Value);
@@ -259,46 +256,42 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         var dlqRouter = new DeadLetterRouter(dialogPool);
-        var delayedScheduler = new DelayedRetryScheduler(delayedRetryStore, transport, serializer);
-        var poisonGuard = new PoisonMessageGuard();
-        var lifetime = new DummyLifetime();
-        var coordinator = new EndpointReceiveCoordinator(
-            engine,
-            engine,
-            txFactory,
-            transport,
-            sqlOpts,
-            serializer,
-            systemHandler,
-            dlqRouter,
-            delayedScheduler,
-            poisonGuard,
-            lifetime,
-            NullLogger<EndpointReceiveCoordinator>.Instance);
+        IOptions<ManagementOptions> wrappedMgmtOpts = Options.Create(managementOptions);
 
-        var service = new ServiceBrokerManagementService(
+        var deadLetters = new DeadLetterManagementService(
             engine,
             engine,
             factory,
             transport,
-            dialogPool,
-            subscriptions,
-            coordinator,
-            provisioner,
             systemHandler,
             dlqRouter,
             serializer,
-            sqlOpts,
-            Options.Create(managementOptions));
+            wrappedMgmtOpts);
+        var subscriptionService = new SubscriptionManagementService(engine, subscriptions, wrappedMgmtOpts);
+        var dialogMaintenance = new DialogMaintenanceService(engine, factory, dialogPool, wrappedMgmtOpts);
+        var topology = new TopologyManagementService(engine, factory, provisioner, sqlOpts);
 
-        return new DisposableManagementHarness(service, coordinator, engine, subscriptions, dialogPool);
+        return new DisposableManagementHarness(
+            deadLetters,
+            subscriptionService,
+            dialogMaintenance,
+            topology,
+            engine,
+            subscriptions,
+            dialogPool);
     }
 
     private sealed class DisposableManagementHarness(
-        ServiceBrokerManagementService service,
+        DeadLetterManagementService deadLetters,
+        SubscriptionManagementService subscriptions,
+        DialogMaintenanceService dialogMaintenance,
+        TopologyManagementService topology,
         params IDisposable[] disposables) : IDisposable
     {
-        public ServiceBrokerManagementService Service { get; } = service;
+        public DeadLetterManagementService DeadLetters { get; } = deadLetters;
+        public SubscriptionManagementService Subscriptions { get; } = subscriptions;
+        public DialogMaintenanceService DialogMaintenance { get; } = dialogMaintenance;
+        public TopologyManagementService Topology { get; } = topology;
 
         public void Dispose()
         {
@@ -330,13 +323,5 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
             Task.CompletedTask;
         public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
-    }
-
-    private sealed class DummyLifetime : Microsoft.Extensions.Hosting.IHostApplicationLifetime
-    {
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => CancellationToken.None;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() { }
     }
 }

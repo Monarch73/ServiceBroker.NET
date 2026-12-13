@@ -26,12 +26,12 @@ public static class ManagementApiEndpoints
         RouteGroupBuilder group = endpoints.MapGroup(ApiRoutePrefix).WithTags(ApiTag);
 
         group.MapGet("/diagnostics/overview", async (
-            ServiceBrokerManagementService management,
+            PipelineDiagnosticsService diagnostics,
             CancellationToken ct) =>
         {
             try
             {
-                PipelineOverviewDto overview = await management.GetOverviewAsync(ct).ConfigureAwait(false);
+                PipelineOverviewDto overview = await diagnostics.GetOverviewAsync(ct).ConfigureAwait(false);
                 return Results.Ok(overview);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
@@ -47,11 +47,11 @@ public static class ManagementApiEndpoints
 
         group.MapGet("/topology/script", (
             [FromQuery] string? grantRole,
-            ServiceBrokerManagementService management) =>
+            TopologyManagementService topology) =>
         {
             try
             {
-                TopologyScriptResponse response = management.GenerateTopologyScript(grantRole);
+                TopologyScriptResponse response = topology.GenerateTopologyScript(grantRole);
                 return Results.Ok(response);
             }
             catch (ServiceBrokerConfigurationException ex)
@@ -64,12 +64,12 @@ public static class ManagementApiEndpoints
         .Produces(StatusCodes.Status400BadRequest);
 
         group.MapPost("/topology/validate", async (
-            ServiceBrokerManagementService management,
+            TopologyManagementService topology,
             CancellationToken ct) =>
         {
             try
             {
-                TopologyValidationReport report = await management.ValidateTopologyAsync(ct).ConfigureAwait(false);
+                TopologyValidationReport report = await topology.ValidateTopologyAsync(ct).ConfigureAwait(false);
                 return Results.Ok(report);
             }
             catch (SqlException ex)
@@ -84,12 +84,12 @@ public static class ManagementApiEndpoints
         group.MapGet("/endpoints/{name}/dlq", async (
             string name,
             [FromQuery] int? maxCount,
-            ServiceBrokerManagementService management,
+            DeadLetterManagementService deadLetters,
             CancellationToken ct) =>
         {
             try
             {
-                DeadLetterPeekResponse result = await management
+                DeadLetterPeekResponse result = await deadLetters
                     .PeekDeadLettersAsync(name, maxCount, ct)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
@@ -112,12 +112,12 @@ public static class ManagementApiEndpoints
         group.MapPost("/endpoints/{name}/dlq/replay", async (
             string name,
             [FromBody] DeadLetterReplayRequest? request,
-            ServiceBrokerManagementService management,
+            DeadLetterManagementService deadLetters,
             CancellationToken ct) =>
         {
             try
             {
-                DeadLetterReplayResponse result = await management
+                DeadLetterReplayResponse result = await deadLetters
                     .ReplayDeadLettersAsync(name, request, ct)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
@@ -145,12 +145,12 @@ public static class ManagementApiEndpoints
         group.MapDelete("/endpoints/{name}/dlq", async (
             string name,
             [FromBody] DeadLetterPurgeRequest? request,
-            ServiceBrokerManagementService management,
+            DeadLetterManagementService deadLetters,
             CancellationToken ct) =>
         {
             try
             {
-                DeadLetterPurgeResponse result = await management
+                DeadLetterPurgeResponse result = await deadLetters
                     .PurgeDeadLettersAsync(name, request, ct)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
@@ -176,13 +176,13 @@ public static class ManagementApiEndpoints
         .Produces(StatusCodes.Status503ServiceUnavailable);
 
         group.MapGet("/subscriptions", async (
-            ServiceBrokerManagementService management,
+            SubscriptionManagementService subscriptions,
             CancellationToken ct) =>
         {
             try
             {
-                IReadOnlyList<SubscriptionDto> subscriptions = await management.ListSubscriptionsAsync(ct).ConfigureAwait(false);
-                return Results.Ok(subscriptions);
+                IReadOnlyList<SubscriptionDto> items = await subscriptions.ListSubscriptionsAsync(ct).ConfigureAwait(false);
+                return Results.Ok(items);
             }
             catch (SqlException ex)
             {
@@ -195,12 +195,12 @@ public static class ManagementApiEndpoints
 
         group.MapDelete("/subscriptions", async (
             [FromBody] DeleteSubscriptionRequest request,
-            ServiceBrokerManagementService management,
+            SubscriptionManagementService subscriptions,
             CancellationToken ct) =>
         {
             try
             {
-                bool deleted = await management.DeleteSubscriptionAsync(request, ct).ConfigureAwait(false);
+                bool deleted = await subscriptions.DeleteSubscriptionAsync(request, ct).ConfigureAwait(false);
                 return deleted
                     ? Results.Ok(new { deleted = true })
                     : Results.NotFound(new { deleted = false });
@@ -227,12 +227,12 @@ public static class ManagementApiEndpoints
 
         group.MapPost("/admin/cleanup-dialogs", async (
             [FromBody] CleanupDialogsRequest? request,
-            ServiceBrokerManagementService management,
+            DialogMaintenanceService dialogMaintenance,
             CancellationToken ct) =>
         {
             try
             {
-                CleanupDialogsResponse result = await management
+                CleanupDialogsResponse result = await dialogMaintenance
                     .CleanupOrphanedDialogsAsync(request, ct)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
