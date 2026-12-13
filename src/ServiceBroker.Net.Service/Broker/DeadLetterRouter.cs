@@ -39,20 +39,19 @@ public sealed partial class DeadLetterRouter
     /// <summary>
     /// Initializes a new instance of the <see cref="DeadLetterRouter"/> class.
     /// </summary>
+    /// <param name="dialogPool">The dialog pool manager used to send messages onto native DLQ dialogs.</param>
+    /// <param name="logger">Optional logger for structured dead-letter diagnostics.</param>
+    /// <param name="timeProvider">Optional time provider for deterministic UTC timestamps.</param>
     public DeadLetterRouter(
-        ISqlConnectionFactory connectionFactory,
-        IServiceBrokerTransport transport,
+        DialogPoolManager dialogPool,
         ILogger<DeadLetterRouter>? logger = null,
-        TimeProvider? timeProvider = null,
-        DialogPoolManager? dialogPool = null)
+        TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(connectionFactory);
-        ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(dialogPool);
 
+        _dialogPool = dialogPool;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _dialogPool = dialogPool;
     }
 
     /// <summary>Gets the cumulative count of messages routed to native Dead-Letter Queues.</summary>

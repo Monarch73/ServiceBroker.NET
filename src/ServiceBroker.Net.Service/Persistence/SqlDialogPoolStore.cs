@@ -94,7 +94,6 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
         DateTime createdAtUtc,
         DateTime expiresAtUtc,
         int messageCount,
-        int activeState,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(initiatorService);
@@ -135,7 +134,7 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
         upsertCmd.Parameters.Add(new SqlParameter("@createdAt", SqlDbType.DateTime2, 3) { Value = createdAtUtc });
         upsertCmd.Parameters.Add(new SqlParameter("@expiresAt", SqlDbType.DateTime2, 3) { Value = expiresAtUtc });
         upsertCmd.Parameters.Add(new SqlParameter("@messageCount", SqlDbType.BigInt) { Value = (long)messageCount });
-        upsertCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = (byte)activeState });
+        upsertCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = ActiveDialogState });
 
         await upsertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }

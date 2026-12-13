@@ -99,11 +99,9 @@ public static class ServiceBrokerServiceExtensions
             sp.GetService<ILogger<MulticastPublishEndpoint>>()));
         services.AddSingleton<BrokerEngine>();
         services.AddSingleton<DeadLetterRouter>(sp => new DeadLetterRouter(
-            sp.GetRequiredService<ISqlConnectionFactory>(),
-            sp.GetRequiredService<IServiceBrokerTransport>(),
+            sp.GetRequiredService<DialogPoolManager>(),
             sp.GetService<ILogger<DeadLetterRouter>>(),
-            sp.GetService<TimeProvider>(),
-            sp.GetRequiredService<DialogPoolManager>()));
+            sp.GetService<TimeProvider>()));
         services.AddSingleton<DelayedRetryScheduler>(sp => new DelayedRetryScheduler(
             sp.GetRequiredService<IDelayedRetryStore>(),
             sp.GetRequiredService<IServiceBrokerTransport>(),

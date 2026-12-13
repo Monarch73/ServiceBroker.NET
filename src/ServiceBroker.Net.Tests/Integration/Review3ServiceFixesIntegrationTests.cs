@@ -285,7 +285,7 @@ public sealed class Review3ServiceFixesIntegrationTests
         var serializer = new SystemTextJsonMessageSerializer();
         var sysHandler = new ServiceBrokerSystemMessageHandler(transport);
         using var lifetime = new TestLifetime();
-        var dlqRouter = new DeadLetterRouter(factory, transport, dialogPool: dialogPool);
+        var dlqRouter = new DeadLetterRouter(dialogPool);
         using var coordinator = new EndpointReceiveCoordinator(
             engine,
             serializer,
@@ -518,7 +518,7 @@ public sealed class Review3ServiceFixesIntegrationTests
                 adminTxFactory,
                 transport,
                 new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString });
-            var dlqRouter = new DeadLetterRouter(adminFactory, transport, dialogPool: dlqPool);
+            var dlqRouter = new DeadLetterRouter(dlqPool);
             await using (SqlConnection adminConn = await adminFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
             await using (var tx = (SqlTransaction)await adminConn.BeginTransactionAsync(IsolationLevel.ReadCommitted, TestContext.CancellationToken))
             {
@@ -568,7 +568,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             var serializer = new SystemTextJsonMessageSerializer();
             var sysHandler = new ServiceBrokerSystemMessageHandler(transport);
             using var lifetime = new TestLifetime();
-            var lpDlq = new DeadLetterRouter(lpFactory, transport, dialogPool: lpPool);
+            var lpDlq = new DeadLetterRouter(lpPool);
             using var lpCoord = new EndpointReceiveCoordinator(
                 lpEngine,
                 serializer,
@@ -698,7 +698,7 @@ public sealed class Review3ServiceFixesIntegrationTests
                 adminTxFactory,
                 transport,
                 new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString });
-            var dlqRouter = new DeadLetterRouter(adminFactory, transport, dialogPool: dlqPool);
+            var dlqRouter = new DeadLetterRouter(dlqPool);
             await using (SqlConnection adminConn = await adminFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
             {
                 await using var enableCmd = new SqlCommand("ALTER QUEUE [sb].[q_m4_orders] WITH STATUS = ON;", adminConn);
@@ -741,7 +741,7 @@ public sealed class Review3ServiceFixesIntegrationTests
 
             var serializer = new SystemTextJsonMessageSerializer();
             using var lifetime = new TestLifetime();
-            var emptyDlq = new DeadLetterRouter(adminFactory, transport, dialogPool: emptyPool);
+            var emptyDlq = new DeadLetterRouter(emptyPool);
             using var emptyCoord = new EndpointReceiveCoordinator(
                 emptyEngine,
                 serializer,
@@ -795,7 +795,7 @@ public sealed class Review3ServiceFixesIntegrationTests
         Guid handle1;
         using (var pool1 = new DialogPoolManager(dialogPoolStore, txFactory, transport, transportOpts))
         {
-            var dlq1 = new DeadLetterRouter(factory, transport, dialogPool: pool1);
+            var dlq1 = new DeadLetterRouter(pool1);
             await using SqlConnection conn = await factory.CreateOpenConnectionAsync(TestContext.CancellationToken);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, TestContext.CancellationToken);
             await dlq1.SendToDeadLetterAsync(
@@ -815,7 +815,7 @@ public sealed class Review3ServiceFixesIntegrationTests
         Guid handle2;
         using (var pool2 = new DialogPoolManager(dialogPoolStore, txFactory, transport, transportOpts))
         {
-            var dlq2 = new DeadLetterRouter(factory, transport, dialogPool: pool2);
+            var dlq2 = new DeadLetterRouter(pool2);
             await using SqlConnection conn = await factory.CreateOpenConnectionAsync(TestContext.CancellationToken);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, TestContext.CancellationToken);
             await dlq2.SendToDeadLetterAsync(

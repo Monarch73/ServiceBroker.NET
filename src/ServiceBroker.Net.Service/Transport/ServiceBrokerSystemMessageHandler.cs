@@ -1,4 +1,3 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -52,16 +51,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
 
         if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal))
         {
-            try
-            {
-                await _transport
-                    .EndConversationAsync(transaction, message.ConversationHandle, cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-            {
-                // Already closed concurrently or earlier in the same batch.
-            }
+            await TryEndConversationAsync(transaction, message.ConversationHandle, cancellationToken).ConfigureAwait(false);
 
             if (onEndDialog is not null)
             {
@@ -94,16 +84,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
                 await onDialogError(message.ConversationHandle, errorInfo, cancellationToken).ConfigureAwait(false);
             }
 
-            try
-            {
-                await _transport
-                    .EndConversationAsync(transaction, message.ConversationHandle, cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-            {
-                // Already closed concurrently or earlier in the same batch.
-            }
+            await TryEndConversationAsync(transaction, message.ConversationHandle, cancellationToken).ConfigureAwait(false);
 
             return true;
         }
@@ -119,6 +100,23 @@ public sealed partial class ServiceBrokerSystemMessageHandler
         }
 
         return false;
+    }
+
+    private async Task TryEndConversationAsync(
+        IBrokerTransactionContext transaction,
+        Guid conversationHandle,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _transport
+                .EndConversationAsync(transaction, conversationHandle, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        {
+            // Already closed concurrently or earlier in the same batch.
+        }
     }
 
     [LoggerMessage(

@@ -51,7 +51,6 @@ public interface IDialogPoolStore
     /// <param name="createdAtUtc">The UTC creation timestamp.</param>
     /// <param name="expiresAtUtc">The UTC expiration timestamp.</param>
     /// <param name="messageCount">The initial message count to persist.</param>
-    /// <param name="activeState">The numeric active state flag.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task UpsertSlotAsync(
         IBrokerTransactionContext transaction,
@@ -63,7 +62,6 @@ public interface IDialogPoolStore
         DateTime createdAtUtc,
         DateTime expiresAtUtc,
         int messageCount,
-        int activeState,
         CancellationToken cancellationToken = default);
 
     /// <summary>

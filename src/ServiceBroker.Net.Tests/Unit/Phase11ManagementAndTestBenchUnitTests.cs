@@ -258,7 +258,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var engine = new BrokerEngine(factory, transport, txFactory, provisioner, dialogPool, subscriptions, multicast, sqlOpts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
-        var dlqRouter = new DeadLetterRouter(factory, transport, dialogPool: dialogPool);
+        var dlqRouter = new DeadLetterRouter(dialogPool);
         var delayedScheduler = new DelayedRetryScheduler(delayedRetryStore, transport, serializer);
         var poisonGuard = new PoisonMessageGuard();
         var lifetime = new DummyLifetime();

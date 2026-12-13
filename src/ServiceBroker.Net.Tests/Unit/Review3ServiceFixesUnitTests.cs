@@ -243,7 +243,7 @@ public sealed class Review3ServiceFixesUnitTests
             engine,
             serializer,
             systemHandler,
-            new DeadLetterRouter(connectionFactory, transport, dialogPool: dialogPool),
+            new DeadLetterRouter(dialogPool),
             new DelayedRetryScheduler(delayedRetryStore, transport, serializer),
             new PoisonMessageGuard(),
             lifetime,

@@ -1,5 +1,4 @@
 using System.Reflection;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -385,11 +384,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
     {
         Assert.IsFalse(typeof(IDisposable).IsAssignableFrom(typeof(DeadLetterRouter)));
 
-        var connectionFactory = new DummySqlConnectionFactory();
-        var transport = new NoOpTransport();
-
-        Assert.ThrowsExactly<ArgumentNullException>(() =>
-            new DeadLetterRouter(connectionFactory, transport, dialogPool: null));
+        Assert.ThrowsExactly<ArgumentNullException>(() => new DeadLetterRouter(null!));
     }
 
     private sealed record TestRequest(string Value);
@@ -428,68 +423,5 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
-    }
-
-    private sealed class DummySqlConnectionFactory : ISqlConnectionFactory
-    {
-        public ValueTask<SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) =>
-            throw new InvalidOperationException("Not expected to open a SQL connection in unit tests.");
-
-        public string DescribeTarget() => "localhost/sb_unit_tests";
-    }
-
-    private sealed class NoOpTransport : IServiceBrokerTransport
-    {
-        public Task<Guid> BeginDialogAsync(
-            IBrokerTransactionContext transaction,
-            string fromServiceUri,
-            string toServiceUri,
-            string contractUri,
-            bool enableEncryption = false,
-            int? lifetimeSeconds = null,
-            string? brokerInstanceSpecifier = null,
-            Guid? relatedConversationGroupId = null,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult(Guid.Empty);
-
-        public Task SendAsync(
-            IBrokerTransactionContext transaction,
-            Guid conversationHandle,
-            string messageTypeUri,
-            ReadOnlyMemory<byte> messageBody,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
-
-        public Task SendMulticastAsync(
-            IBrokerTransactionContext transaction,
-            IReadOnlyList<Guid> conversationHandles,
-            string messageTypeUri,
-            ReadOnlyMemory<byte> messageBody,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
-
-        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-            IBrokerTransactionContext transaction,
-            string schemaName,
-            string queueName,
-            int batchSize,
-            int waitTimeoutMs,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
-
-        public Task EndConversationAsync(
-            IBrokerTransactionContext transaction,
-            Guid conversationHandle,
-            int? errorCode = null,
-            string? errorDescription = null,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
-
-        public Task BeginConversationTimerAsync(
-            IBrokerTransactionContext transaction,
-            Guid conversationHandle,
-            int timeoutSeconds,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
     }
 }

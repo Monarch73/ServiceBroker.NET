@@ -28,8 +28,8 @@ public interface IBrokerTransactionFactory
 
     /// <summary>
     /// Opens a connection and begins an autonomous <c>ReadCommitted</c> transaction while suppressing any ambient
-    /// <see cref="System.Transactions.TransactionScope"/> with <see cref="System.Transactions.TransactionScopeAsyncFlowOption.Enabled"/>,
-    /// owning both the connection and transaction and completing any suppressed scope on commit.
+    /// <see cref="System.Transactions.TransactionScope"/> with <see cref="System.Transactions.TransactionScopeAsyncFlowOption.Enabled"/>
+    /// during connection open and local transaction creation in the same async frame, returning a context that owns both the connection and transaction.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel opening the connection or beginning the transaction.</param>
     /// <returns>An owning autonomous <see cref="IBrokerTransactionContext"/>.</returns>

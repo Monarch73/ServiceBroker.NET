@@ -7,7 +7,7 @@ namespace ServiceBroker.Net.Service.Transport;
 public interface IBrokerTransactionContext : IAsyncDisposable
 {
     /// <summary>
-    /// Asynchronously commits the underlying transaction and any associated autonomous scope.
+    /// Asynchronously commits the underlying transaction.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the commit operation.</param>
     Task CommitAsync(CancellationToken cancellationToken = default);

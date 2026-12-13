@@ -18,8 +18,6 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class DialogPoolManager : IDisposable
 {
-    private const byte ActiveDialogState = 1;
-
     private readonly IDialogPoolStore _store;
     private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly IServiceBrokerTransport _transport;
@@ -381,7 +379,6 @@ public sealed partial class DialogPoolManager : IDisposable
                     now.UtcDateTime,
                     expiresAt.UtcDateTime,
                     messageCount: 0,
-                    activeState: ActiveDialogState,
                     cancellationToken: ct).ConfigureAwait(false);
 
                 // Gracefully retire old dialog using standard END CONVERSATION (never WITH CLEANUP; ADR-003)

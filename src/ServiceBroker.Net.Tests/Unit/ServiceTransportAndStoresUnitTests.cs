@@ -833,7 +833,6 @@ public sealed class ServiceTransportAndStoresUnitTests
             DateTime createdAtUtc,
             DateTime expiresAtUtc,
             int messageCount,
-            int activeState,
             CancellationToken cancellationToken = default)
         {
             UpsertCount++;

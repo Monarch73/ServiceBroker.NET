@@ -60,6 +60,13 @@ public static class SqlTransientErrorDetector
     }
 
     /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> is a <see cref="SqlException"/> indicating a
+    /// closed, errored, or unknown Service Broker conversation handle.
+    /// </summary>
+    public static bool IsDialogStateError(Exception exception) =>
+        exception is SqlException sqlEx && IsDialogStateError(sqlEx);
+
+    /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a closed, errored, or unknown
     /// Service Broker conversation handle.
     /// </summary>

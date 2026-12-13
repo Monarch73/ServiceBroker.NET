@@ -1,11 +1,10 @@
-using System.Transactions;
 using Microsoft.Data.SqlClient;
 
 namespace ServiceBroker.Net.Service.Transport;
 
 /// <summary>
 /// SQL Server implementation of <see cref="IBrokerTransactionContext"/> wrapping a <see cref="SqlConnection"/>
-/// and <see cref="SqlTransaction"/> with configurable ownership and optional <see cref="TransactionScope"/> completion.
+/// and <see cref="SqlTransaction"/> with configurable ownership.
 /// </summary>
 internal sealed class SqlBrokerTransactionContext : IBrokerTransactionContext
 {
@@ -13,15 +12,13 @@ internal sealed class SqlBrokerTransactionContext : IBrokerTransactionContext
     private readonly SqlTransaction _transaction;
     private readonly bool _ownsConnection;
     private readonly bool _ownsTransaction;
-    private readonly TransactionScope? _suppressedScope;
     private int _disposed;
 
     internal SqlBrokerTransactionContext(
         SqlConnection connection,
         SqlTransaction transaction,
         bool ownsConnection = false,
-        bool ownsTransaction = true,
-        TransactionScope? suppressedScope = null)
+        bool ownsTransaction = true)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
@@ -30,7 +27,6 @@ internal sealed class SqlBrokerTransactionContext : IBrokerTransactionContext
         _transaction = transaction;
         _ownsConnection = ownsConnection;
         _ownsTransaction = ownsTransaction;
-        _suppressedScope = suppressedScope;
     }
 
     internal SqlConnection Connection => _connection;
@@ -38,7 +34,7 @@ internal sealed class SqlBrokerTransactionContext : IBrokerTransactionContext
     internal SqlTransaction Transaction => _transaction;
 
     internal static SqlBrokerTransactionContext Wrap(SqlConnection connection, SqlTransaction transaction) =>
-        new(connection, transaction, ownsConnection: false, ownsTransaction: false, suppressedScope: null);
+        new(connection, transaction, ownsConnection: false, ownsTransaction: false);
 
     internal static SqlBrokerTransactionContext Unwrap(IBrokerTransactionContext transaction)
     {
@@ -49,11 +45,8 @@ internal sealed class SqlBrokerTransactionContext : IBrokerTransactionContext
                 nameof(transaction));
     }
 
-    public async Task CommitAsync(CancellationToken cancellationToken = default)
-    {
-        await _transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        _suppressedScope?.Complete();
-    }
+    public Task CommitAsync(CancellationToken cancellationToken = default) =>
+        _transaction.CommitAsync(cancellationToken);
 
     public Task RollbackAsync(CancellationToken cancellationToken = default) =>
         _transaction.RollbackAsync(cancellationToken);
@@ -92,7 +85,5 @@ internal sealed class SqlBrokerTransactionContext : IBrokerTransactionContext
         {
             await _connection.DisposeAsync().ConfigureAwait(false);
         }
-
-        _suppressedScope?.Dispose();
     }
 }

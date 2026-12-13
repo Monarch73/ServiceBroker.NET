@@ -117,8 +117,7 @@ internal sealed class SqlBrokerTransactionFactory : IBrokerTransactionFactory
             connection,
             transaction,
             ownsConnection: false,
-            ownsTransaction: false,
-            suppressedScope: null);
+            ownsTransaction: false);
 
         try
         {
