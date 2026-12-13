@@ -227,6 +227,59 @@ public static class TopologyScriptGenerator
         return statements;
     }
 
+    /// <summary>
+    /// Generates the T-SQL DDL statements required to create a dynamic per-instance reply queue and service.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="queueName">The reply queue object name.</param>
+    /// <param name="serviceUri">The reply Service Broker service URI.</param>
+    /// <param name="contractUri">The Service Broker messaging contract URI.</param>
+    /// <returns>An ordered two-element list containing the <c>CREATE QUEUE</c> and <c>CREATE SERVICE</c> statements.</returns>
+    public static IReadOnlyList<string> GenerateDynamicReplyCreateStatements(
+        string schemaName,
+        string queueName,
+        string serviceUri,
+        string contractUri)
+    {
+        string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, queueName);
+        string escapedService = SqlIdentifierValidator.EscapeBracketIdentifier(serviceUri);
+        string escapedContract = SqlIdentifierValidator.EscapeBracketIdentifier(contractUri);
+
+        return
+        [
+            $"CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = ON);",
+            $"CREATE SERVICE {escapedService} ON QUEUE {qualifiedQueue} ({escapedContract});",
+        ];
+    }
+
+    /// <summary>
+    /// Generates an idempotent guarded T-SQL script that drops a dynamic reply service and queue if they exist.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="queueName">The reply queue object name.</param>
+    /// <param name="serviceUri">The reply Service Broker service URI.</param>
+    /// <returns>An idempotent <c>IF EXISTS ... DROP SERVICE / DROP QUEUE</c> script.</returns>
+    public static string GenerateDynamicReplyDropStatement(
+        string schemaName,
+        string queueName,
+        string serviceUri)
+    {
+        string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
+        string validQueue = SqlIdentifierValidator.ValidateSqlObjectName(queueName);
+        string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, validQueue);
+        string escapedService = SqlIdentifierValidator.EscapeBracketIdentifier(serviceUri);
+        string escapedSchemaLit = EscapeSqlStringLiteral(validSchema);
+        string escapedQueueLit = EscapeSqlStringLiteral(validQueue);
+        string escapedServiceLit = EscapeSqlStringLiteral(serviceUri);
+
+        return $"""
+            IF EXISTS (SELECT 1 FROM sys.services WHERE name = N'{escapedServiceLit}')
+                DROP SERVICE {escapedService};
+            IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{escapedSchemaLit}' AND q.name = N'{escapedQueueLit}')
+                DROP QUEUE {qualifiedQueue};
+            """;
+    }
+
     private static string BuildSchemaVersionsTableSql(string schemaName)
     {
         string schemaLiteral = EscapeSqlStringLiteral(schemaName);

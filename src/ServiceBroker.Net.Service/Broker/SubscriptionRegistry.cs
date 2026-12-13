@@ -1,11 +1,8 @@
-using System.Data;
-using System.Transactions;
-using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
-using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Persistence;
 
 namespace ServiceBroker.Net.Service.Broker;
 
@@ -15,7 +12,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed class SubscriptionRegistry : IDisposable
 {
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly ISubscriptionStore _store;
     private readonly SqlServerTransportOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
@@ -26,14 +23,14 @@ public sealed class SubscriptionRegistry : IDisposable
     /// Initializes a new instance of the <see cref="SubscriptionRegistry"/> class.
     /// </summary>
     public SubscriptionRegistry(
-        ISqlConnectionFactory connectionFactory,
+        ISubscriptionStore store,
         SqlServerTransportOptions options,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(options);
 
-        _connectionFactory = connectionFactory;
+        _store = store;
         _options = options;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -71,49 +68,10 @@ public sealed class SubscriptionRegistry : IDisposable
             return;
         }
 
-        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, TopologyModel.SubscriptionsTableName);
         DateTime utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-
-        // Autonomous upsert outside any caller transaction so subscription writes never collide with receive rollbacks
-        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-        await using SqlConnection conn = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
+        await _store
+            .UpsertSubscriptionsAsync(validSchema, validEndpoint, validServiceUri, distinctUrns, utcNow, cancellationToken)
             .ConfigureAwait(false);
-        await using var tx = (SqlTransaction)await conn
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (string urn in distinctUrns)
-        {
-            await using var cmd = new SqlCommand(
-                $"""
-                 UPDATE {tableName} WITH (UPDLOCK, HOLDLOCK)
-                 SET [EndpointName]  = @endpointName,
-                     [LastSeenAtUtc] = @nowUtc
-                 WHERE [MessageType]       = @messageType
-                   AND [SubscriberService] = @subscriberService;
-
-                 IF @@ROWCOUNT = 0
-                 BEGIN
-                     INSERT INTO {tableName}
-                         ([MessageType], [SubscriberService], [EndpointName], [RegisteredAtUtc], [LastSeenAtUtc])
-                     VALUES
-                         (@messageType, @subscriberService, @endpointName, @nowUtc, @nowUtc);
-                 END
-                 """,
-                conn,
-                tx);
-
-            cmd.Parameters.Add(new SqlParameter("@messageType", SqlDbType.NVarChar, 256) { Value = urn });
-            cmd.Parameters.Add(new SqlParameter("@subscriberService", SqlDbType.NVarChar, 256) { Value = validServiceUri });
-            cmd.Parameters.Add(new SqlParameter("@endpointName", SqlDbType.NVarChar, 128) { Value = validEndpoint });
-            cmd.Parameters.Add(new SqlParameter("@nowUtc", SqlDbType.DateTime2, 3) { Value = utcNow });
-
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        suppress.Complete();
 
         InvalidateCache();
     }
@@ -145,37 +103,12 @@ public sealed class SubscriptionRegistry : IDisposable
     /// <summary>
     /// Lists all durable rows currently stored in <c>[sb].[Subscriptions]</c> (<c>FR-049</c>).
     /// </summary>
-    public async Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(
+    public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(
         string schemaName,
         CancellationToken cancellationToken = default)
     {
         string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
-        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, TopologyModel.SubscriptionsTableName);
-
-        var rows = new List<SubscriptionDto>();
-        await using SqlConnection conn = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var cmd = new SqlCommand(
-            $"""
-             SELECT [MessageType], [SubscriberService], [EndpointName], [RegisteredAtUtc], [LastSeenAtUtc]
-             FROM {tableName}
-             ORDER BY [MessageType] ASC, [EndpointName] ASC, [SubscriberService] ASC;
-             """,
-            conn);
-
-        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            rows.Add(new SubscriptionDto(
-                MessageType: reader.GetString(0),
-                SubscriberService: reader.GetString(1),
-                EndpointName: reader.GetString(2),
-                RegisteredAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc)),
-                LastSeenAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc))));
-        }
-
-        return rows;
+        return _store.ListSubscriptionsAsync(validSchema, cancellationToken);
     }
 
     /// <summary>
@@ -191,31 +124,17 @@ public sealed class SubscriptionRegistry : IDisposable
         string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
         DefaultMessageTypeNameFormatter.ValidateUrn(messageType, requireCanonicalMessageFormat: false);
         string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberService);
-        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, TopologyModel.SubscriptionsTableName);
 
-        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-        await using SqlConnection conn = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
+        bool deleted = await _store
+            .DeleteSubscriptionAsync(validSchema, messageType, validServiceUri, cancellationToken)
             .ConfigureAwait(false);
-        await using var cmd = new SqlCommand(
-            $"""
-             DELETE FROM {tableName}
-             WHERE [MessageType]       = @messageType
-               AND [SubscriberService] = @subscriberService;
-             """,
-            conn);
-        cmd.Parameters.Add(new SqlParameter("@messageType", SqlDbType.NVarChar, 256) { Value = messageType });
-        cmd.Parameters.Add(new SqlParameter("@subscriberService", SqlDbType.NVarChar, 256) { Value = validServiceUri });
 
-        int affected = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        suppress.Complete();
-
-        if (affected > 0)
+        if (deleted)
         {
             InvalidateCache();
         }
 
-        return affected > 0;
+        return deleted;
     }
 
     /// <summary>
@@ -271,23 +190,13 @@ public sealed class SubscriptionRegistry : IDisposable
                 return current;
             }
 
-            Dictionary<string, List<string>> map = new(StringComparer.Ordinal);
-            string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.SubscriptionsTableName);
-
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _connectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
+            IReadOnlyList<(string MessageType, string SubscriberService)> pairs = await _store
+                .LoadSubscriptionIndexAsync(schemaName, cancellationToken)
                 .ConfigureAwait(false);
 
-            await using var cmd = new SqlCommand(
-                $"SELECT [MessageType], [SubscriberService] FROM {tableName};",
-                conn);
-
-            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            var map = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach ((string messageType, string subscriberService) in pairs)
             {
-                string messageType = reader.GetString(0);
-                string subscriberService = reader.GetString(1);
                 if (!map.TryGetValue(messageType, out List<string>? list))
                 {
                     list = [];
@@ -296,8 +205,6 @@ public sealed class SubscriptionRegistry : IDisposable
 
                 list.Add(subscriberService);
             }
-
-            suppress.Complete();
 
             var frozen = new Dictionary<string, IReadOnlyList<string>>(map.Count, StringComparer.Ordinal);
             foreach (KeyValuePair<string, List<string>> kvp in map)

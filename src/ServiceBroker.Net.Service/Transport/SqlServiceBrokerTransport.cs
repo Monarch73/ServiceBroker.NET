@@ -26,8 +26,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
     /// <inheritdoc />
     public async Task<Guid> BeginDialogAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         string fromServiceUri,
         string toServiceUri,
         string contractUri,
@@ -37,7 +36,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         Guid? relatedConversationGroupId = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
         string validFromService = SqlIdentifierValidator.ValidateServiceBrokerUri(fromServiceUri);
         string validToService = SqlIdentifierValidator.ValidateServiceBrokerUri(toServiceUri);
         string validContract = SqlIdentifierValidator.ValidateServiceBrokerUri(contractUri);
@@ -80,7 +79,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         sql.AppendLine(";");
         sql.AppendLine("SELECT @Handle;");
 
-        await using var command = new SqlCommand(sql.ToString(), connection, transaction);
+        await using var command = new SqlCommand(sql.ToString(), sqlContext.Connection, sqlContext.Transaction);
         command.Parameters.Add("@ToService", SqlDbType.NVarChar, 256).Value = validToService;
 
         if (!string.IsNullOrWhiteSpace(brokerInstanceSpecifier))
@@ -106,19 +105,18 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
     /// <inheritdoc />
     public async Task SendAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         Guid conversationHandle,
         string messageTypeUri,
         ReadOnlyMemory<byte> messageBody,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
         string validMessageType = SqlIdentifierValidator.ValidateServiceBrokerUri(messageTypeUri);
         string escapedMessageType = SqlIdentifierValidator.EscapeBracketIdentifier(validMessageType);
 
         string sql = $"SEND ON CONVERSATION (@Handle) MESSAGE TYPE {escapedMessageType} (@Body);";
-        await using var command = new SqlCommand(sql, connection, transaction);
+        await using var command = new SqlCommand(sql, sqlContext.Connection, sqlContext.Transaction);
         command.Parameters.Add("@Handle", SqlDbType.UniqueIdentifier).Value = conversationHandle;
         command.Parameters.Add("@Body", SqlDbType.VarBinary, -1).Value = messageBody.ToArray();
 
@@ -127,14 +125,13 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
     /// <inheritdoc />
     public async Task SendMulticastAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         IReadOnlyList<Guid> conversationHandles,
         string messageTypeUri,
         ReadOnlyMemory<byte> messageBody,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
         ArgumentNullException.ThrowIfNull(conversationHandles);
 
         if (conversationHandles.Count == 0)
@@ -144,7 +141,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
         if (conversationHandles.Count == 1)
         {
-            await SendAsync(connection, transaction, conversationHandles[0], messageTypeUri, messageBody, cancellationToken)
+            await SendAsync(transaction, conversationHandles[0], messageTypeUri, messageBody, cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -159,7 +156,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         }
 
         string sql = $"SEND ON CONVERSATION ({string.Join(", ", handleParams)}) MESSAGE TYPE {escapedMessageType} (@Body);";
-        await using var command = new SqlCommand(sql, connection, transaction);
+        await using var command = new SqlCommand(sql, sqlContext.Connection, sqlContext.Transaction);
         for (int i = 0; i < conversationHandles.Count; i++)
         {
             command.Parameters.Add(handleParams[i], SqlDbType.UniqueIdentifier).Value = conversationHandles[i];
@@ -171,16 +168,14 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         string schemaName,
         string queueName,
         int batchSize,
         int waitTimeoutMs,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
-        ArgumentNullException.ThrowIfNull(transaction);
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(batchSize, MaxReceiveBatchSize);
         ArgumentOutOfRangeException.ThrowIfNegative(waitTimeoutMs);
@@ -202,7 +197,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
             ), TIMEOUT @WaitTimeoutMs;
             """;
 
-        await using var command = new SqlCommand(sql, connection, transaction)
+        await using var command = new SqlCommand(sql, sqlContext.Connection, sqlContext.Transaction)
         {
             // Strictly greater than WAITFOR timeout per SPEC-09 Section 4
             CommandTimeout = Math.Max(MinReceiveCommandTimeoutSeconds, (waitTimeoutMs / 1000) + ReceiveCommandTimeoutGraceSeconds),
@@ -235,20 +230,19 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
     /// <inheritdoc />
     public async Task EndConversationAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         Guid conversationHandle,
         int? errorCode = null,
         string? errorDescription = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
 
         string sql = errorCode.HasValue
             ? "END CONVERSATION @Handle WITH ERROR = @ErrorCode DESCRIPTION = @ErrorDescription;"
             : "END CONVERSATION @Handle;";
 
-        await using var command = new SqlCommand(sql, connection, transaction);
+        await using var command = new SqlCommand(sql, sqlContext.Connection, sqlContext.Transaction);
         command.Parameters.Add("@Handle", SqlDbType.UniqueIdentifier).Value = conversationHandle;
 
         if (errorCode.HasValue)
@@ -263,20 +257,21 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
     /// <inheritdoc />
     public async Task BeginConversationTimerAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         Guid conversationHandle,
         int timeoutSeconds,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
-        ArgumentNullException.ThrowIfNull(transaction);
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
         ArgumentOutOfRangeException.ThrowIfLessThan(timeoutSeconds, 1);
 
-        await using var command = new SqlCommand(BeginConversationTimerSql, connection, transaction);
+        await using var command = new SqlCommand(BeginConversationTimerSql, sqlContext.Connection, sqlContext.Transaction);
         command.Parameters.Add("@Handle", SqlDbType.UniqueIdentifier).Value = conversationHandle;
         command.Parameters.Add("@TimeoutSeconds", SqlDbType.Int).Value = timeoutSeconds;
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    private static SqlBrokerTransactionContext UnwrapContext(IBrokerTransactionContext transaction) =>
+        SqlBrokerTransactionContext.Unwrap(transaction);
 }

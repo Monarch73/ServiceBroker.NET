@@ -441,8 +441,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
     private sealed class NoOpTransport : IServiceBrokerTransport
     {
         public Task<Guid> BeginDialogAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             string fromServiceUri,
             string toServiceUri,
             string contractUri,
@@ -454,8 +453,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
             Task.FromResult(Guid.Empty);
 
         public Task SendAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -463,8 +461,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
             Task.CompletedTask;
 
         public Task SendMulticastAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             IReadOnlyList<Guid> conversationHandles,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -472,8 +469,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
             Task.CompletedTask;
 
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             string schemaName,
             string queueName,
             int batchSize,
@@ -482,8 +478,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
             Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
 
         public Task EndConversationAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int? errorCode = null,
             string? errorDescription = null,
@@ -491,8 +486,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
             Task.CompletedTask;
 
         public Task BeginConversationTimerAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int timeoutSeconds,
             CancellationToken cancellationToken = default) =>

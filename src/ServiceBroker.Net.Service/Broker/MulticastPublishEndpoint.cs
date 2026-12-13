@@ -1,11 +1,9 @@
-using System.Data;
-using System.Globalization;
-using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -18,7 +16,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class MulticastPublishEndpoint
 {
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IDialogPoolStore _dialogPoolStore;
     private readonly IServiceBrokerTransport _transport;
     private readonly SubscriptionRegistry _subscriptionRegistry;
     private readonly DialogPoolManager _dialogPool;
@@ -33,20 +31,20 @@ public sealed partial class MulticastPublishEndpoint
     /// Initializes a new instance of the <see cref="MulticastPublishEndpoint"/> class.
     /// </summary>
     public MulticastPublishEndpoint(
-        ISqlConnectionFactory connectionFactory,
+        IDialogPoolStore dialogPoolStore,
         IServiceBrokerTransport transport,
         SubscriptionRegistry subscriptionRegistry,
         DialogPoolManager dialogPool,
         SqlServerTransportOptions options,
         ILogger<MulticastPublishEndpoint>? logger = null)
     {
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(dialogPoolStore);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(subscriptionRegistry);
         ArgumentNullException.ThrowIfNull(dialogPool);
         ArgumentNullException.ThrowIfNull(options);
 
-        _connectionFactory = connectionFactory;
+        _dialogPoolStore = dialogPoolStore;
         _transport = transport;
         _subscriptionRegistry = subscriptionRegistry;
         _dialogPool = dialogPool;
@@ -70,15 +68,13 @@ public sealed partial class MulticastPublishEndpoint
     /// <returns>The number of unique subscriber endpoints delivered to (0 if unsubscribed).</returns>
     public async Task<int> PublishOnTransactionAsync(
         TopologyModel model,
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(messageTypes);
 
@@ -124,7 +120,6 @@ public sealed partial class MulticastPublishEndpoint
             try
             {
                 await _transport.SendMulticastAsync(
-                    connection,
                     transaction,
                     handles,
                     model.EnvelopeMessageTypeUri,
@@ -134,7 +129,8 @@ public sealed partial class MulticastPublishEndpoint
             catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
             {
                 // Probe which handle(s) in the chunk are invalid/closed/errored and refresh ONLY broken slots autonomously (ADR-007)
-                HashSet<Guid> healthyHandles = await ProbeHealthyHandlesAsync(handles, cancellationToken)
+                IReadOnlySet<Guid> healthyHandles = await _dialogPoolStore
+                    .GetHealthyConversationHandlesAsync(handles, cancellationToken)
                     .ConfigureAwait(false);
 
                 int refreshedCount = 0;
@@ -167,7 +163,6 @@ public sealed partial class MulticastPublishEndpoint
                 Interlocked.Increment(ref _brokenMulticastRecoveryCount);
 
                 await _transport.SendMulticastAsync(
-                    connection,
                     transaction,
                     handles,
                     model.EnvelopeMessageTypeUri,
@@ -183,58 +178,6 @@ public sealed partial class MulticastPublishEndpoint
         }
 
         return subscribers.Count;
-    }
-
-    private async Task<HashSet<Guid>> ProbeHealthyHandlesAsync(Guid[] handles, CancellationToken cancellationToken)
-    {
-        var healthy = new HashSet<Guid>();
-        if (handles.Length == 0)
-        {
-            return healthy;
-        }
-
-        try
-        {
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _connectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            string[] paramNames = new string[handles.Length];
-            for (int i = 0; i < handles.Length; i++)
-            {
-                paramNames[i] = string.Create(CultureInfo.InvariantCulture, $"@h{i}");
-            }
-
-            await using var cmd = new SqlCommand(
-                $"""
-                 SELECT [conversation_handle]
-                 FROM sys.conversation_endpoints
-                 WHERE [conversation_handle] IN ({string.Join(", ", paramNames)})
-                   AND [state] IN ('SO', 'CO');
-                 """,
-                conn);
-
-            for (int i = 0; i < handles.Length; i++)
-            {
-                cmd.Parameters.Add(new SqlParameter(paramNames[i], SqlDbType.UniqueIdentifier) { Value = handles[i] });
-            }
-
-            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                healthy.Add(reader.GetGuid(0));
-            }
-
-            suppress.Complete();
-        }
-        catch (SqlException)
-        {
-            // Graceful least-privilege degradation if VIEW DATABASE STATE is not granted: caller refreshes chunk handles safely.
-            healthy.Clear();
-        }
-
-        return healthy;
     }
 
     [LoggerMessage(

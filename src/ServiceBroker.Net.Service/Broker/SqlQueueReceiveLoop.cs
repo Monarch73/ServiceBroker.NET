@@ -1,4 +1,3 @@
-using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Service.Configuration;
@@ -21,7 +20,7 @@ internal static class SqlQueueReceiveLoop
         TimeProvider timeProvider,
         Action<ILogger> logRecovered,
         Action<ILogger, int, Exception> logError,
-        Func<SqlConnection, SqlTransaction, IReadOnlyList<ReceivedBrokerMessage>, List<Action>, CancellationToken, Task> processBatchAsync,
+        Func<IBrokerTransactionContext, IReadOnlyList<ReceivedBrokerMessage>, List<Action>, CancellationToken, Task> processBatchAsync,
         CancellationToken stoppingToken)
     {
         ArgumentNullException.ThrowIfNull(engine);
@@ -40,33 +39,19 @@ internal static class SqlQueueReceiveLoop
         int batchSize = engine.Options.SystemWorkerReceiveBatchSize;
 
         return RunCoreAsync(
-            openConnectionAsync: ct => engine.ConnectionFactory.CreateOpenConnectionAsync(ct).AsTask(),
-            beginTransactionAsync: static async (conn, ct) =>
-                (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct).ConfigureAwait(false),
-            receiveBatchAsync: (conn, tx, ct) => engine.Transport.ReceiveBatchAsync(
-                conn,
+            openConnectionAsync: ct => engine.TransactionFactory.OpenSessionAsync(ensureXactAbortOff: false, ct).AsTask(),
+            beginTransactionAsync: static (session, ct) => session.BeginTransactionAsync(ct).AsTask(),
+            receiveBatchAsync: (_, tx, ct) => engine.Transport.ReceiveBatchAsync(
                 tx,
                 schemaName,
                 queueName,
                 batchSize: batchSize,
                 waitTimeoutMs: waitTimeoutMs,
                 cancellationToken: ct),
-            processBatchAsync: processBatchAsync,
+            processBatchAsync: (_, tx, batch, postCommitActions, ct) =>
+                processBatchAsync(tx, batch, postCommitActions, ct),
             commitTransactionAsync: static (tx, ct) => tx.CommitAsync(ct),
-            clearPool: static (conn, ex) =>
-            {
-                if (SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
-                {
-                    try
-                    {
-                        SqlConnection.ClearPool(conn);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        // Best-effort pool clear.
-                    }
-                }
-            },
+            clearPool: static (session, ex) => session.ClearPoolOnTransientError(ex),
             reconnectMinDelay: engine.Options.SqlReconnectMinDelay,
             reconnectMaxDelay: engine.Options.SqlReconnectMaxDelay,
             logger: logger,

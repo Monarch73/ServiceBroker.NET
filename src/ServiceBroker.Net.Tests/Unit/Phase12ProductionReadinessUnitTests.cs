@@ -9,6 +9,7 @@ using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Tests.Unit;
@@ -137,7 +138,8 @@ public sealed class Phase12ProductionReadinessUnitTests
             RelatedConversationGroupId = groupGuid,
         };
 
-        using var pool = new DialogPoolManager(new DummySqlFactory(), new DummySqlTransport(), options);
+        var txFactory = new SqlBrokerTransactionFactory(new DummySqlFactory());
+        using var pool = new DialogPoolManager(new SqlDialogPoolStore(txFactory), txFactory, new DummySqlTransport(), options);
 
         EndpointRoutingOptions? bySlug = pool.ResolveRoutingOptions("partner-orders");
         EndpointRoutingOptions? byUri = pool.ResolveRoutingOptions("//servicebroker.net/services/partner-orders");
@@ -260,12 +262,12 @@ public sealed class Phase12ProductionReadinessUnitTests
 
     private sealed class DummySqlTransport : IServiceBrokerTransport
     {
-        public Task<Guid> BeginDialogAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, string initiatorServiceUri, string targetServiceUri, string contractUri, bool encryption = false, int? lifetimeSeconds = null, string? targetBrokerInstance = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
+        public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string initiatorServiceUri, string targetServiceUri, string contractUri, bool encryption = false, int? lifetimeSeconds = null, string? targetBrokerInstance = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(Guid.NewGuid());
-        public Task SendAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task SendMulticastAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction transaction, string schemaName, string queueName, int batchSize = 1, int waitTimeoutMs = 5_000, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
-        public Task EndConversationAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task BeginConversationTimerAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize = 1, int waitTimeoutMs = 5_000, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
+        public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 }

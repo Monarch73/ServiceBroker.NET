@@ -56,17 +56,16 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
         await using (SqlConnection sendConn = await factory.CreateOpenConnectionAsync(TestContext.CancellationToken))
         await using (var sendTx = (SqlTransaction)await sendConn.BeginTransactionAsync(TestContext.CancellationToken))
         {
+            SqlBrokerTransactionContext sendCtx = SqlBrokerTransactionContext.Wrap(sendConn, sendTx);
             dialogHandle = await transport.BeginDialogAsync(
-                sendConn,
-                sendTx,
+                sendCtx,
                 model.BusInitiatorServiceUri,
                 model.Endpoints[0].ServiceUri,
                 model.MessagingContractUri,
                 cancellationToken: TestContext.CancellationToken);
 
             await transport.SendAsync(
-                sendConn,
-                sendTx,
+                sendCtx,
                 dialogHandle,
                 model.EnvelopeMessageTypeUri,
                 outgoingBytes,
@@ -81,8 +80,7 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
             await using (var rolledBackTx = (SqlTransaction)await recvConn.BeginTransactionAsync(TestContext.CancellationToken))
             {
                 IReadOnlyList<ReceivedBrokerMessage> firstAttempt = await transport.ReceiveBatchAsync(
-                    recvConn,
-                    rolledBackTx,
+                    SqlBrokerTransactionContext.Wrap(recvConn, rolledBackTx),
                     model.SchemaName,
                     model.Endpoints[0].QueueName,
                     batchSize: 1,
@@ -97,8 +95,7 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
             await using (var commitTx = (SqlTransaction)await recvConn.BeginTransactionAsync(TestContext.CancellationToken))
             {
                 IReadOnlyList<ReceivedBrokerMessage> batch = await transport.ReceiveBatchAsync(
-                    recvConn,
-                    commitTx,
+                    SqlBrokerTransactionContext.Wrap(recvConn, commitTx),
                     model.SchemaName,
                     model.Endpoints[0].QueueName,
                     batchSize: 1,
@@ -130,8 +127,7 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
             await using (var emptyTx = (SqlTransaction)await recvConn.BeginTransactionAsync(TestContext.CancellationToken))
             {
                 IReadOnlyList<ReceivedBrokerMessage> emptyBatch = await transport.ReceiveBatchAsync(
-                    recvConn,
-                    emptyTx,
+                    SqlBrokerTransactionContext.Wrap(recvConn, emptyTx),
                     model.SchemaName,
                     model.Endpoints[0].QueueName,
                     batchSize: 1,
@@ -159,30 +155,30 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
         {
             await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
             {
+                SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
                 Guid h = await transport.BeginDialogAsync(
-                    conn,
-                    tx,
+                    txCtx,
                     model.BusInitiatorServiceUri,
                     model.Endpoints[0].ServiceUri,
                     model.MessagingContractUri,
                     cancellationToken: TestContext.CancellationToken);
 
-                await transport.SendAsync(conn, tx, h, model.ControlMessageTypeUri, "{\"op\":\"ping\"}"u8.ToArray(), TestContext.CancellationToken);
-                await transport.EndConversationAsync(conn, tx, h, cancellationToken: TestContext.CancellationToken);
+                await transport.SendAsync(txCtx, h, model.ControlMessageTypeUri, "{\"op\":\"ping\"}"u8.ToArray(), TestContext.CancellationToken);
+                await transport.EndConversationAsync(txCtx, h, cancellationToken: TestContext.CancellationToken);
                 await tx.CommitAsync(TestContext.CancellationToken);
             }
 
             bool endDialogHandled = false;
             await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
             {
+                SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
                 IReadOnlyList<ReceivedBrokerMessage> msgs = await transport.ReceiveBatchAsync(
-                    conn, tx, model.SchemaName, model.Endpoints[0].QueueName, batchSize: 10, waitTimeoutMs: 5_000, TestContext.CancellationToken);
+                    txCtx, model.SchemaName, model.Endpoints[0].QueueName, batchSize: 10, waitTimeoutMs: 5_000, TestContext.CancellationToken);
 
                 Assert.AreEqual(2, msgs.Count);
-                Assert.IsFalse(await handler.TryHandleAsync(conn, tx, msgs[0], cancellationToken: TestContext.CancellationToken));
+                Assert.IsFalse(await handler.TryHandleAsync(txCtx, msgs[0], cancellationToken: TestContext.CancellationToken));
                 Assert.IsTrue(await handler.TryHandleAsync(
-                    conn,
-                    tx,
+                    txCtx,
                     msgs[1],
                     onEndDialog: (_, _) => { endDialogHandled = true; return Task.CompletedTask; },
                     cancellationToken: TestContext.CancellationToken));
@@ -202,18 +198,17 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
             // B. Error system message XML parsing & closure (FR-012)
             await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
             {
+                SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
                 Guid errHandle = await transport.BeginDialogAsync(
-                    conn,
-                    tx,
+                    txCtx,
                     model.BusInitiatorServiceUri,
                     model.Endpoints[0].ServiceUri,
                     model.MessagingContractUri,
                     cancellationToken: TestContext.CancellationToken);
 
-                await transport.SendAsync(conn, tx, errHandle, model.ControlMessageTypeUri, "{\"op\":\"before-error\"}"u8.ToArray(), TestContext.CancellationToken);
+                await transport.SendAsync(txCtx, errHandle, model.ControlMessageTypeUri, "{\"op\":\"before-error\"}"u8.ToArray(), TestContext.CancellationToken);
                 await transport.EndConversationAsync(
-                    conn,
-                    tx,
+                    txCtx,
                     errHandle,
                     errorCode: 5001,
                     errorDescription: "Simulated protocol fault",
@@ -224,15 +219,15 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
             ServiceBrokerErrorInfo? capturedError = null;
             await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
             {
+                SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
                 IReadOnlyList<ReceivedBrokerMessage> msgs = await transport.ReceiveBatchAsync(
-                    conn, tx, model.SchemaName, model.Endpoints[0].QueueName, batchSize: 10, waitTimeoutMs: 5_000, TestContext.CancellationToken);
+                    txCtx, model.SchemaName, model.Endpoints[0].QueueName, batchSize: 10, waitTimeoutMs: 5_000, TestContext.CancellationToken);
 
                 Assert.IsTrue(msgs.Any(static m => m.MessageTypeName == ServiceBrokerSystemMessageTypes.Error));
                 foreach (ReceivedBrokerMessage msg in msgs)
                 {
                     await handler.TryHandleAsync(
-                        conn,
-                        tx,
+                        txCtx,
                         msg,
                         onDialogError: (_, err, _) => { capturedError = err; return Task.CompletedTask; },
                         cancellationToken: TestContext.CancellationToken);
@@ -249,37 +244,37 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
             Guid timerHandle;
             await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
             {
+                SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
                 timerHandle = await transport.BeginDialogAsync(
-                    conn,
-                    tx,
+                    txCtx,
                     model.RetryServiceUri,
                     model.RetryServiceUri,
                     model.RetryContractUri,
                     brokerInstanceSpecifier: "CURRENT DATABASE",
                     cancellationToken: TestContext.CancellationToken);
 
-                await transport.BeginConversationTimerAsync(conn, tx, timerHandle, timeoutSeconds: 1, TestContext.CancellationToken);
+                await transport.BeginConversationTimerAsync(txCtx, timerHandle, timeoutSeconds: 1, TestContext.CancellationToken);
                 await tx.CommitAsync(TestContext.CancellationToken);
             }
 
             Guid? firedTimerHandle = null;
             await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
             {
+                SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
                 IReadOnlyList<ReceivedBrokerMessage> timerMsgs = await transport.ReceiveBatchAsync(
-                    conn, tx, model.SchemaName, model.RetryQueueName, batchSize: 1, waitTimeoutMs: 10_000, TestContext.CancellationToken);
+                    txCtx, model.SchemaName, model.RetryQueueName, batchSize: 1, waitTimeoutMs: 10_000, TestContext.CancellationToken);
 
                 Assert.AreEqual(1, timerMsgs.Count);
                 Assert.AreEqual(ServiceBrokerSystemMessageTypes.DialogTimer, timerMsgs[0].MessageTypeName);
 
                 bool handled = await handler.TryHandleAsync(
-                    conn,
-                    tx,
+                    txCtx,
                     timerMsgs[0],
                     onDialogTimer: (h, _) => { firedTimerHandle = h; return Task.CompletedTask; },
                     cancellationToken: TestContext.CancellationToken);
 
                 Assert.IsTrue(handled);
-                await transport.EndConversationAsync(conn, tx, timerHandle, cancellationToken: TestContext.CancellationToken);
+                await transport.EndConversationAsync(txCtx, timerHandle, cancellationToken: TestContext.CancellationToken);
                 await tx.CommitAsync(TestContext.CancellationToken);
             }
 
@@ -300,12 +295,13 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
         await using SqlConnection conn = await factory.CreateOpenConnectionAsync(TestContext.CancellationToken);
         await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken))
         {
+            SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
             Guid h1 = await transport.BeginDialogAsync(
-                conn, tx, model.BusInitiatorServiceUri, model.Endpoints[0].ServiceUri, model.MessagingContractUri, cancellationToken: TestContext.CancellationToken);
+                txCtx, model.BusInitiatorServiceUri, model.Endpoints[0].ServiceUri, model.MessagingContractUri, cancellationToken: TestContext.CancellationToken);
             Guid h2 = await transport.BeginDialogAsync(
-                conn, tx, model.BusInitiatorServiceUri, model.Endpoints[1].ServiceUri, model.MessagingContractUri, cancellationToken: TestContext.CancellationToken);
+                txCtx, model.BusInitiatorServiceUri, model.Endpoints[1].ServiceUri, model.MessagingContractUri, cancellationToken: TestContext.CancellationToken);
 
-            await transport.SendMulticastAsync(conn, tx, [h1, h2], model.EnvelopeMessageTypeUri, payload, TestContext.CancellationToken);
+            await transport.SendMulticastAsync(txCtx, [h1, h2], model.EnvelopeMessageTypeUri, payload, TestContext.CancellationToken);
             await tx.CommitAsync(TestContext.CancellationToken);
         }
 
@@ -313,7 +309,7 @@ public sealed class SqlServiceBrokerTransportIntegrationTests
         {
             await using var rxTx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken);
             IReadOnlyList<ReceivedBrokerMessage> received = await transport.ReceiveBatchAsync(
-                conn, rxTx, model.SchemaName, endpoint.QueueName, batchSize: 1, waitTimeoutMs: 5_000, TestContext.CancellationToken);
+                SqlBrokerTransactionContext.Wrap(conn, rxTx), model.SchemaName, endpoint.QueueName, batchSize: 1, waitTimeoutMs: 5_000, TestContext.CancellationToken);
 
             Assert.AreEqual(1, received.Count);
             Assert.AreEqual("{\"event\":\"order-placed\"}", Encoding.UTF8.GetString(received[0].MessageBody.Span));

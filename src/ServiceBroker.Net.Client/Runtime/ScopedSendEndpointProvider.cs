@@ -9,17 +9,10 @@ namespace ServiceBroker.Net.Client.Runtime;
 internal sealed class ScopedSendEndpointProvider(
     IServiceProvider scopedProvider,
     ConsumeContextAccessor accessor,
-    IBus bus) : ISendEndpointProvider
+    IScopedClientDispatcher dispatcher) : ISendEndpointProvider
 {
-    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default)
-    {
-        if (accessor.Current is not null)
-        {
-            return accessor.Current.GetSendEndpointAsync(endpointName, cancellationToken);
-        }
-
-        return bus is ClientBus clientBus
-            ? clientBus.GetSendEndpointForScopeAsync(endpointName, scopedProvider, cancellationToken)
-            : bus.GetSendEndpointAsync(endpointName, cancellationToken);
-    }
+    public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default) =>
+        accessor.Current is { } current
+            ? current.GetSendEndpointAsync(endpointName, cancellationToken)
+            : dispatcher.GetSendEndpointAsync(endpointName, activeScopeProvider: scopedProvider, cancellationToken);
 }

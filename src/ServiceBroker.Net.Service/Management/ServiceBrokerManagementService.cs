@@ -412,6 +412,7 @@ public sealed partial class ServiceBrokerManagementService
         await using var transaction = (SqlTransaction)await connection
             .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
             .ConfigureAwait(false);
+        SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
 
         int scanned = 0;
         int maxScan = Math.Min(clampedMax * ReplayScanMultiplier, MaxReplayScanCount);
@@ -419,8 +420,7 @@ public sealed partial class ServiceBrokerManagementService
         while (replayedIds.Count < clampedMax && scanned < maxScan)
         {
             IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
-                connection,
-                transaction,
+                txContext,
                 model.SchemaName,
                 dlqQueueName,
                 batchSize: 1,
@@ -435,7 +435,7 @@ public sealed partial class ServiceBrokerManagementService
             scanned++;
             ReceivedBrokerMessage raw = batch[0];
 
-            if (await _systemHandler.TryHandleAsync(connection, transaction, raw, cancellationToken: cancellationToken)
+            if (await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
                 .ConfigureAwait(false))
             {
                 continue;
@@ -460,8 +460,7 @@ public sealed partial class ServiceBrokerManagementService
             cleanEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
 
             await _engine.SendOnTransactionAsync(
-                connection,
-                transaction,
+                txContext,
                 targetServiceUri,
                 replayedBytes,
                 partitionKey,
@@ -476,8 +475,7 @@ public sealed partial class ServiceBrokerManagementService
             await _deadLetterRouter.RequeueRawDeadLetterAsync(
                 model,
                 endpointModel,
-                connection,
-                transaction,
+                txContext,
                 rawBody,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -520,13 +518,13 @@ public sealed partial class ServiceBrokerManagementService
         await using var transaction = (SqlTransaction)await connection
             .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
             .ConfigureAwait(false);
+        SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
 
         while (purged < clampedMax)
         {
             int take = Math.Min(DeadLetterPurgeBatchSize, clampedMax - purged);
             IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
-                connection,
-                transaction,
+                txContext,
                 model.SchemaName,
                 dlqQueueName,
                 batchSize: take,
@@ -540,7 +538,7 @@ public sealed partial class ServiceBrokerManagementService
 
             foreach (ReceivedBrokerMessage msg in batch)
             {
-                if (!await _systemHandler.TryHandleAsync(connection, transaction, msg, cancellationToken: cancellationToken)
+                if (!await _systemHandler.TryHandleAsync(txContext, msg, cancellationToken: cancellationToken)
                     .ConfigureAwait(false))
                 {
                     purged++;
@@ -673,10 +671,11 @@ public sealed partial class ServiceBrokerManagementService
             }
         }
 
+        SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
         foreach (Guid handle in cleanedHandles)
         {
             await _engine.DialogPool
-                .InvalidateHandleAsync(_engine.CurrentModel.SchemaName, handle, connection, transaction, cancellationToken)
+                .InvalidateHandleAsync(_engine.CurrentModel.SchemaName, handle, txContext, cancellationToken)
                 .ConfigureAwait(false);
         }
 

@@ -1,0 +1,1025 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Service.Broker;
+using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
+
+namespace ServiceBroker.Net.Tests.Unit;
+
+/// <summary>
+/// Pure in-memory unit tests verifying Wave 2 persistence stores, <see cref="TopologyScriptGenerator"/>
+/// dynamic reply DDL, <see cref="BrokerEngine"/>/<c>Broker/</c> decoupling, and cleanliness invariants
+/// with zero SQL Server dependency.
+/// </summary>
+[TestClass]
+[TestCategory(TestCategories.Unit)]
+public sealed class ServiceTransportAndStoresUnitTests
+{
+    private static readonly string[] ProhibitedBrokerSqlIdentifiers =
+    [
+        "SqlCommand",
+        "SqlConnection",
+        "SqlTransaction",
+        "TransactionScope",
+        "CREATE QUEUE",
+        "DROP QUEUE",
+        "SqlDialogPoolStore",
+        "SqlSubscriptionStore",
+        "SqlDelayedRetryStore",
+        "SqlDynamicReplyTopologyStore",
+        "SqlBrokerTransactionContext",
+        "SqlBrokerTransactionFactory",
+        "SqlBrokerConnectionSession",
+    ];
+
+    private static readonly string[] ExpectedBillingSubscriber = ["//servicebroker.net/services/billing"];
+    private static readonly string[] ExpectedAuditAndBillingSubscribers = ["//servicebroker.net/services/audit", "//servicebroker.net/services/billing"];
+    private static readonly string[] ExpectedAuditSubscriber = ["//servicebroker.net/services/audit"];
+
+    public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    public async Task DialogPoolManager_SlotCreationRotationAndCommitAtomicity_UsesSingleAutonomousTransaction()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var store = new InMemoryDialogPoolStore();
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            MaxDialogAge = TimeSpan.FromMinutes(10),
+            MaxMessagesPerDialog = 5,
+            DialogPoolSize = 4,
+        };
+        TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
+
+        using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
+
+        // 1. First acquire creates a new dialog inside a single autonomous transaction.
+        DialogPoolManager.CachedDialogSlot created = await pool.AcquireSlotAsync(
+            model,
+            model.Endpoints.Count > 0 ? model.Endpoints[0].ServiceUri : "//servicebroker.net/services/orders",
+            slotIndex: 0,
+            TestContext.CancellationToken);
+
+        Assert.AreNotEqual(Guid.Empty, created.ConversationHandle);
+        Assert.AreEqual(1, txFactory.AutonomousExecutions);
+        Assert.AreEqual(1, txFactory.CommittedCount);
+        Assert.AreEqual(0, txFactory.RolledBackCount);
+        Assert.AreEqual(1, store.TryReadCount);
+        Assert.AreEqual(1, store.UpsertCount);
+        Assert.AreEqual(1, transport.BeginDialogCalls.Count);
+        Assert.AreEqual(0, transport.EndConversationCalls.Count);
+
+        // 2. Subsequent acquire before expiry reuses cached slot without touching DB/transaction factory.
+        DialogPoolManager.CachedDialogSlot reused = await pool.AcquireSlotAsync(
+            model,
+            "//servicebroker.net/services/orders",
+            slotIndex: 0,
+            TestContext.CancellationToken);
+        Assert.AreEqual(created.ConversationHandle, reused.ConversationHandle);
+        Assert.AreEqual(1, txFactory.AutonomousExecutions);
+
+        // 3. Advance past MaxDialogAge -> rotates in one atomic autonomous tx (TryRead -> BeginDialog -> Upsert -> EndConversation -> Commit).
+        timeProvider.Advance(TimeSpan.FromMinutes(11));
+        DialogPoolManager.CachedDialogSlot rotated = await pool.AcquireSlotAsync(
+            model,
+            "//servicebroker.net/services/orders",
+            slotIndex: 0,
+            TestContext.CancellationToken);
+
+        Assert.AreNotEqual(created.ConversationHandle, rotated.ConversationHandle);
+        Assert.AreEqual(1L, pool.RotationCount);
+        Assert.AreEqual(2, txFactory.AutonomousExecutions);
+        Assert.AreEqual(2, txFactory.CommittedCount);
+        Assert.AreEqual(2, store.TryReadCount);
+        Assert.AreEqual(2, store.UpsertCount);
+        Assert.AreEqual(1, transport.EndConversationCalls.Count);
+        Assert.AreEqual(created.ConversationHandle, transport.EndConversationCalls[0]);
+
+        // 4. Commit failure during rotation rolls back and preserves previously committed slot in memory & store.
+        timeProvider.Advance(TimeSpan.FromMinutes(11));
+        txFactory.ThrowOnNextCommit = new InvalidOperationException("Simulated commit failure");
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            pool.AcquireSlotAsync(
+                model,
+                "//servicebroker.net/services/orders",
+                slotIndex: 0,
+                TestContext.CancellationToken));
+
+        Assert.AreEqual(1, txFactory.RolledBackCount);
+        Assert.AreEqual(1L, pool.RotationCount);
+
+        // Advancing time back inside rotated slot's lifetime confirms cache was not poisoned by failed commit.
+        timeProvider.SetUtcNow(rotated.ExpiresAtUtc.AddMinutes(-1));
+        DialogPoolManager.CachedDialogSlot stillValid = await pool.AcquireSlotAsync(
+            model,
+            "//servicebroker.net/services/orders",
+            slotIndex: 0,
+            TestContext.CancellationToken);
+        Assert.AreEqual(rotated.ConversationHandle, stillValid.ConversationHandle);
+    }
+
+    [TestMethod]
+    public async Task DialogPoolManager_NewBrokerGuidChange_PurgesAllSlotsAndRebuilds()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        Guid initialBrokerGuid = Guid.NewGuid();
+        var store = new InMemoryDialogPoolStore { ServiceBrokerGuid = initialBrokerGuid };
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+        };
+        TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
+
+        using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
+        await pool.CaptureServiceBrokerGuidAsync(TestContext.CancellationToken);
+
+        DialogPoolManager.CachedDialogSlot slot0 = await pool.AcquireSlotAsync(
+            model,
+            "//servicebroker.net/services/orders",
+            slotIndex: 0,
+            TestContext.CancellationToken);
+        DialogPoolManager.CachedDialogSlot slot1 = await pool.AcquireSlotAsync(
+            model,
+            "//servicebroker.net/services/billing",
+            slotIndex: 1,
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(2, store.SlotCount);
+
+        // Simulate database restore with SET NEW_BROKER
+        store.ServiceBrokerGuid = Guid.NewGuid();
+        DialogPoolManager.CachedDialogSlot rebuilt = await pool.RecoverBrokenSlotAsync(
+            model,
+            "//servicebroker.net/services/orders",
+            slotIndex: 0,
+            slot0.ConversationHandle,
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(1L, pool.NewBrokerRecoveryCount);
+        Assert.AreEqual(1, store.DeleteByInitiatorCount);
+        Assert.AreEqual(0, store.DeleteSlotIfHandleMatchesCount);
+        Assert.AreNotEqual(slot0.ConversationHandle, rebuilt.ConversationHandle);
+        Assert.AreEqual(1, store.SlotCount);
+
+        // Verify slot1 was also purged from in-memory cache so next acquire creates a fresh handle
+        DialogPoolManager.CachedDialogSlot rebuiltSlot1 = await pool.AcquireSlotAsync(
+            model,
+            "//servicebroker.net/services/billing",
+            slotIndex: 1,
+            TestContext.CancellationToken);
+        Assert.AreNotEqual(slot1.ConversationHandle, rebuiltSlot1.ConversationHandle);
+    }
+
+    [TestMethod]
+    public async Task SubscriptionRegistry_TtlCacheHitRefreshAndMutationInvalidations_UseStoreCleanly()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
+        var store = new InMemorySubscriptionStore();
+        store.Seed("urn:message:orders:placed:v1", "//servicebroker.net/services/billing", "billing");
+
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SubscriptionCacheTtl = TimeSpan.FromSeconds(30),
+        };
+
+        using var registry = new SubscriptionRegistry(store, options, timeProvider);
+
+        // 1. Initial resolve loads from store.
+        IReadOnlyList<string> first = await registry.ResolveSubscriberServicesAsync(
+            "sb",
+            ["urn:message:orders:placed:v1"],
+            TestContext.CancellationToken);
+        CollectionAssert.AreEqual(ExpectedBillingSubscriber, first.ToArray());
+        Assert.AreEqual(1, store.LoadIndexCount);
+
+        // 2. Subsequent resolve within TTL hits cache without querying store.
+        timeProvider.Advance(TimeSpan.FromSeconds(15));
+        IReadOnlyList<string> cached = await registry.ResolveSubscriberServicesAsync(
+            "sb",
+            ["urn:message:orders:placed:v1"],
+            TestContext.CancellationToken);
+        CollectionAssert.AreEqual(ExpectedBillingSubscriber, cached.ToArray());
+        Assert.AreEqual(1, store.LoadIndexCount);
+
+        // 3. Advancing past TTL refreshes from store.
+        timeProvider.Advance(TimeSpan.FromSeconds(20));
+        _ = await registry.ResolveSubscriberServicesAsync(
+            "sb",
+            ["urn:message:orders:placed:v1"],
+            TestContext.CancellationToken);
+        Assert.AreEqual(2, store.LoadIndexCount);
+
+        // 4. Upsert invalidates cache immediately even before TTL expires.
+        await registry.UpsertSubscriptionsAsync(
+            "sb",
+            "//servicebroker.net/services/audit",
+            "audit",
+            ["urn:message:orders:placed:v1"],
+            TestContext.CancellationToken);
+
+        IReadOnlyList<string> afterUpsert = await registry.ResolveSubscriberServicesAsync(
+            "sb",
+            ["urn:message:orders:placed:v1"],
+            TestContext.CancellationToken);
+        CollectionAssert.AreEquivalent(
+            ExpectedAuditAndBillingSubscribers,
+            afterUpsert.ToArray());
+        Assert.AreEqual(3, store.LoadIndexCount);
+
+        // 5. Delete invalidates cache immediately when a row is deleted.
+        bool deleted = await registry.DeleteSubscriptionAsync(
+            "sb",
+            "urn:message:orders:placed:v1",
+            "//servicebroker.net/services/billing",
+            TestContext.CancellationToken);
+        Assert.IsTrue(deleted);
+
+        IReadOnlyList<string> afterDelete = await registry.ResolveSubscriberServicesAsync(
+            "sb",
+            ["urn:message:orders:placed:v1"],
+            TestContext.CancellationToken);
+        CollectionAssert.AreEqual(ExpectedAuditSubscriber, afterDelete.ToArray());
+        Assert.AreEqual(4, store.LoadIndexCount);
+    }
+
+    [TestMethod]
+    public async Task DelayedRetrySchedulerAndWorker_EndToEndFlow_CallsExpectedTransportAndStoreSequence()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var callLog = new List<string>();
+        var transport = new RecordingServiceBrokerTransport(callLog);
+        var delayedStore = new InMemoryDelayedRetryStore(callLog);
+        var dialogPoolStore = new InMemoryDialogPoolStore();
+        var subscriptionStore = new InMemorySubscriptionStore();
+        var serializer = new SystemTextJsonMessageSerializer();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SchemaName = "sb",
+            Endpoints = { new EndpointTopologyDefinition("orders") },
+        });
+
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value, timeProvider: timeProvider);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value, timeProvider);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
+        using var engine = new BrokerEngine(
+            new DummySqlConnectionFactory(),
+            transport,
+            txFactory,
+            new TopologyProvisioner(new DummySqlConnectionFactory()),
+            dialogPool,
+            subscriptions,
+            multicast,
+            options);
+
+        // Mark initialized so DelayedRetryWorker enters SqlQueueReceiveLoop without real SQL Server.
+        FieldInfo initializedField = typeof(BrokerEngine).GetField("_initialized", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        initializedField.SetValue(engine, true);
+
+        TopologyModel model = engine.CurrentModel;
+        EndpointTopologyModel endpoint = model.Endpoints[0];
+        var scheduler = new DelayedRetryScheduler(delayedStore, transport, serializer, timeProvider: timeProvider);
+        var originalEnvelope = new MessageEnvelope
+        {
+            EnvelopeVersion = "1.0",
+            MessageId = Guid.CreateVersion7(),
+            MessageType = "urn:message:ut:order:v1",
+            MessageTypes = ["urn:message:ut:order:v1"],
+            SchemaVersion = 1,
+            SentAt = timeProvider.GetUtcNow(),
+            SourceService = model.BusInitiatorServiceUri,
+            DestinationService = endpoint.ServiceUri,
+            Payload = serializer.SerializePayload(new TestOrder(42), typeof(TestOrder)),
+            Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [ServiceBrokerHeaders.PartitionKey] = "cust-42",
+            },
+        };
+
+        await using IBrokerTransactionContext receiveTx = await txFactory.BeginTransactionAsync(TestContext.CancellationToken);
+        Guid timerHandle = await scheduler.ScheduleAsync(
+            model,
+            endpoint,
+            receiveTx,
+            originalEnvelope,
+            delaySeconds: 15,
+            immediateRetryAttempts: 2,
+            TestContext.CancellationToken);
+        await receiveTx.CommitAsync(TestContext.CancellationToken);
+
+        Assert.AreEqual(1L, scheduler.ScheduledCount);
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                $"BeginDialog:{model.RetryServiceUri}->{model.RetryServiceUri}",
+                $"Insert:{timerHandle}",
+                $"BeginTimer:{timerHandle}:15",
+            },
+            callLog);
+
+        // Now drive DelayedRetryWorker with a DialogTimer wakeup for that handle.
+        using var workerCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        transport.EnqueueReceiveBatch(
+        [
+            new ReceivedBrokerMessage(
+                ConversationGroupId: Guid.NewGuid(),
+                ConversationHandle: timerHandle,
+                MessageSequenceNumber: 1,
+                MessageTypeName: ServiceBrokerSystemMessageTypes.DialogTimer,
+                MessageBody: ReadOnlyMemory<byte>.Empty,
+                ServiceName: model.RetryServiceUri,
+                ContractName: model.RetryContractUri,
+                QueuingOrder: 1),
+        ]);
+
+        // Cancel worker cleanly once the redelivery completes and transport ends the timer conversation.
+        transport.OnEndConversation = handle =>
+        {
+            if (handle == timerHandle)
+            {
+                workerCts.Cancel();
+            }
+        };
+
+        var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
+        using var worker = new DelayedRetryWorker(
+            engine,
+            delayedStore,
+            systemHandler,
+            NullLogger<DelayedRetryWorker>.Instance,
+            timeProvider);
+
+        await worker.StartAsync(workerCts.Token);
+        try
+        {
+            await (worker.ExecuteTask ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected cancellation once timer batch finishes.
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        Assert.AreEqual(1L, worker.RedeliveredCount);
+        Assert.AreEqual(1, delayedStore.DeletedHandles.Count);
+        Assert.AreEqual(timerHandle, delayedStore.DeletedHandles[0]);
+        Assert.IsGreaterThanOrEqualTo(1, transport.SentMessages.Count);
+        Assert.IsTrue(transport.EndConversationCalls.Contains(timerHandle));
+    }
+
+    [TestMethod]
+    public async Task ReplyEndpointManager_DynamicReplyLifecycle_DelegatesCreateAndDropToTopologyStore()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var dynamicReplyStore = new FakeDynamicReplyTopologyStore();
+        var dialogPoolStore = new InMemoryDialogPoolStore();
+        var subscriptionStore = new InMemorySubscriptionStore();
+        var serializer = new SystemTextJsonMessageSerializer();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SchemaName = "sb",
+            ProvisioningMode = ProvisioningMode.AutoCreate,
+            Endpoints = { new EndpointTopologyDefinition("orders") },
+        });
+
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value, timeProvider: timeProvider);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value, timeProvider);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
+        using var engine = new BrokerEngine(
+            new DummySqlConnectionFactory(),
+            transport,
+            txFactory,
+            new TopologyProvisioner(new DummySqlConnectionFactory()),
+            dialogPool,
+            subscriptions,
+            multicast,
+            options);
+
+        FieldInfo initializedField = typeof(BrokerEngine).GetField("_initialized", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        initializedField.SetValue(engine, true);
+
+        using var replyManager = new ReplyEndpointManager(
+            engine,
+            dynamicReplyStore,
+            serializer,
+            new ServiceBrokerSystemMessageHandler(transport),
+            NullLogger<ReplyEndpointManager>.Instance,
+            timeProvider);
+
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        transport.OnBeginDialog = () => requestCts.Cancel();
+
+        var requestEnvelope = new MessageEnvelope
+        {
+            EnvelopeVersion = "1.0",
+            MessageId = Guid.CreateVersion7(),
+            MessageType = "urn:message:ut:ping:v1",
+            MessageTypes = ["urn:message:ut:ping:v1"],
+            SchemaVersion = 1,
+            SentAt = timeProvider.GetUtcNow(),
+            SourceService = engine.CurrentModel.BusInitiatorServiceUri,
+            Payload = serializer.SerializePayload(new TestOrder(7), typeof(TestOrder)),
+        };
+
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
+            replyManager.SendRequestAsync(
+                "orders",
+                serializer.SerializeEnvelope(requestEnvelope),
+                TimeSpan.FromSeconds(5),
+                requestCts.Token));
+
+        Assert.AreEqual(1, dynamicReplyStore.CreatedEndpoints.Count);
+        Assert.IsTrue(replyManager.IsDynamicReplyEndpoint);
+        Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].QueueName, replyManager.ReplyQueueName);
+        Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].ServiceUri, replyManager.ReplyServiceUri);
+        Assert.AreEqual(engine.CurrentModel.MessagingContractUri, dynamicReplyStore.CreatedEndpoints[0].ContractUri);
+
+        await replyManager.StopAsync(TestContext.CancellationToken);
+
+        Assert.AreEqual(1, dynamicReplyStore.DroppedEndpoints.Count);
+        Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].SchemaName, dynamicReplyStore.DroppedEndpoints[0].SchemaName);
+        Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].QueueName, dynamicReplyStore.DroppedEndpoints[0].QueueName);
+        Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].ServiceUri, dynamicReplyStore.DroppedEndpoints[0].ServiceUri);
+    }
+
+    [TestMethod]
+    public void TopologyScriptGenerator_DynamicReplyDdl_GeneratesValidAndEscapedStatements()
+    {
+        IReadOnlyList<string> createStatements = TopologyScriptGenerator.GenerateDynamicReplyCreateStatements(
+            "sb",
+            "q_reply_abc123",
+            "//servicebroker.net/services/reply/abc'123]test",
+            "//servicebroker.net/contracts/messaging/v1");
+
+        Assert.AreEqual(2, createStatements.Count);
+        Assert.AreEqual(
+            "CREATE QUEUE [sb].[q_reply_abc123] WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = ON);",
+            createStatements[0]);
+        Assert.AreEqual(
+            "CREATE SERVICE [//servicebroker.net/services/reply/abc'123]]test] ON QUEUE [sb].[q_reply_abc123] ([//servicebroker.net/contracts/messaging/v1]);",
+            createStatements[1]);
+
+        string dropScript = TopologyScriptGenerator.GenerateDynamicReplyDropStatement(
+            "sb",
+            "q_reply_abc123",
+            "//servicebroker.net/services/reply/abc'123]test");
+
+        StringAssert.Contains(
+            dropScript,
+            "IF EXISTS (SELECT 1 FROM sys.services WHERE name = N'//servicebroker.net/services/reply/abc''123]test')",
+            StringComparison.Ordinal);
+        StringAssert.Contains(
+            dropScript,
+            "DROP SERVICE [//servicebroker.net/services/reply/abc'123]]test];",
+            StringComparison.Ordinal);
+        StringAssert.Contains(
+            dropScript,
+            "WHERE s.name = N'sb' AND q.name = N'q_reply_abc123'",
+            StringComparison.Ordinal);
+        StringAssert.Contains(
+            dropScript,
+            "DROP QUEUE [sb].[q_reply_abc123];",
+            StringComparison.Ordinal);
+
+        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
+            TopologyScriptGenerator.GenerateDynamicReplyCreateStatements(
+                "sb];DROP TABLE x--",
+                "q_reply_abc123",
+                "//servicebroker.net/services/reply/abc",
+                "//servicebroker.net/contracts/messaging/v1"));
+
+        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
+            TopologyScriptGenerator.GenerateDynamicReplyDropStatement(
+                "sb",
+                "bad-queue-name!",
+                "//servicebroker.net/services/reply/abc"));
+    }
+
+    [TestMethod]
+    public void BrokerDirectory_ContainsZeroRawSqlDdlOrTransactionScopeReferences()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string brokerDir = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Broker");
+        Assert.IsTrue(Directory.Exists(brokerDir), $"Expected Broker directory at '{brokerDir}'.");
+
+        var violations = new List<string>();
+        foreach (string filePath in Directory.EnumerateFiles(brokerDir, "*.cs", SearchOption.AllDirectories))
+        {
+            string source = File.ReadAllText(filePath);
+            foreach (string prohibited in ProhibitedBrokerSqlIdentifiers)
+            {
+                if (Regex.IsMatch(source, $@"\b{Regex.Escape(prohibited)}\b", RegexOptions.CultureInvariant))
+                {
+                    violations.Add($"{Path.GetFileName(filePath)} contains '{prohibited}'");
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Prohibited SQL/DDL/TransactionScope references found in ServiceBroker.Net.Service/Broker/: {string.Join("; ", violations)}");
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "ServiceBroker.Net.slnx")))
+            {
+                return dir.FullName;
+            }
+
+            dir = dir.Parent;
+        }
+
+        throw new InvalidOperationException("Could not locate ServiceBroker.Net.slnx repository root.");
+    }
+
+    private sealed record TestOrder(int OrderId);
+
+    private sealed class MutableTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        private DateTimeOffset _utcNow = utcNow;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
+
+        public void SetUtcNow(DateTimeOffset value) => _utcNow = value;
+    }
+
+    private sealed class DummySqlConnectionFactory : ISqlConnectionFactory
+    {
+        public string DescribeTarget() => "localhost/sb_ut";
+
+        public ValueTask<SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("Unit test must not open real SQL connections.");
+    }
+
+    private sealed class FakeBrokerTransactionContext(FakeBrokerTransactionFactory factory) : IBrokerTransactionContext
+    {
+        public Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            if (factory.ThrowOnNextCommit is not null)
+            {
+                Exception ex = factory.ThrowOnNextCommit;
+                factory.ThrowOnNextCommit = null;
+                throw ex;
+            }
+
+            factory.CommittedCount++;
+            return Task.CompletedTask;
+        }
+
+        public Task RollbackAsync(CancellationToken cancellationToken = default)
+        {
+            factory.RolledBackCount++;
+            return Task.CompletedTask;
+        }
+
+        public Task SafeRollbackAsync()
+        {
+            factory.RolledBackCount++;
+            return Task.CompletedTask;
+        }
+
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(true);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class FakeBrokerConnectionSession(FakeBrokerTransactionFactory factory) : IBrokerConnectionSession
+    {
+        public bool IsOpen => true;
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(factory));
+
+        public void ClearPoolOnTransientError(Exception exception)
+        {
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class FakeBrokerTransactionFactory : IBrokerTransactionFactory
+    {
+        public int AutonomousExecutions { get; private set; }
+
+        public int CommittedCount { get; set; }
+
+        public int RolledBackCount { get; set; }
+
+        public Exception? ThrowOnNextCommit { get; set; }
+
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(
+            bool ensureXactAbortOff = false,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession(this));
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
+
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
+
+        public Task ExecuteAutonomousAsync(
+            Func<IBrokerTransactionContext, CancellationToken, Task> action,
+            CancellationToken cancellationToken = default) =>
+            ExecuteAutonomousAsync(
+                async (tx, ct) =>
+                {
+                    await action(tx, ct).ConfigureAwait(false);
+                    return 0;
+                },
+                cancellationToken);
+
+        public async Task<TResult> ExecuteAutonomousAsync<TResult>(
+            Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action,
+            CancellationToken cancellationToken = default)
+        {
+            AutonomousExecutions++;
+            await using var context = new FakeBrokerTransactionContext(this);
+            try
+            {
+                TResult result = await action(context, cancellationToken).ConfigureAwait(false);
+                await context.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return result;
+            }
+            catch
+            {
+                await context.SafeRollbackAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+    }
+
+    private sealed class RecordingServiceBrokerTransport(List<string>? callLog = null) : IServiceBrokerTransport
+    {
+        private readonly ConcurrentQueue<IReadOnlyList<ReceivedBrokerMessage>> _batches = new();
+
+        public List<string> BeginDialogCalls { get; } = [];
+
+        public List<Guid> EndConversationCalls { get; } = [];
+
+        public List<(Guid Handle, string MessageType, ReadOnlyMemory<byte> Body)> SentMessages { get; } = [];
+
+        public Action<Guid>? OnEndConversation { get; set; }
+
+        public Action? OnBeginDialog { get; set; }
+
+        public void EnqueueReceiveBatch(IReadOnlyList<ReceivedBrokerMessage> batch) => _batches.Enqueue(batch);
+
+        public Task<Guid> BeginDialogAsync(
+            IBrokerTransactionContext transaction,
+            string fromServiceUri,
+            string toServiceUri,
+            string contractUri,
+            bool enableEncryption = false,
+            int? lifetimeSeconds = null,
+            string? brokerInstanceSpecifier = null,
+            Guid? relatedConversationGroupId = null,
+            CancellationToken cancellationToken = default)
+        {
+            OnBeginDialog?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            Guid handle = Guid.NewGuid();
+            BeginDialogCalls.Add(toServiceUri);
+            callLog?.Add($"BeginDialog:{fromServiceUri}->{toServiceUri}");
+            return Task.FromResult(handle);
+        }
+
+        public Task SendAsync(
+            IBrokerTransactionContext transaction,
+            Guid conversationHandle,
+            string messageTypeUri,
+            ReadOnlyMemory<byte> body,
+            CancellationToken cancellationToken = default)
+        {
+            SentMessages.Add((conversationHandle, messageTypeUri, body));
+            return Task.CompletedTask;
+        }
+
+        public Task SendMulticastAsync(
+            IBrokerTransactionContext transaction,
+            IReadOnlyList<Guid> conversationHandles,
+            string messageTypeUri,
+            ReadOnlyMemory<byte> body,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            string queueName,
+            int batchSize = SqlServiceBrokerTransport.MaxReceiveBatchSize,
+            int waitTimeoutMs = 5_000,
+            CancellationToken cancellationToken = default)
+        {
+            if (_batches.TryDequeue(out IReadOnlyList<ReceivedBrokerMessage>? batch))
+            {
+                return batch;
+            }
+
+            await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+            return [];
+        }
+
+        public Task EndConversationAsync(
+            IBrokerTransactionContext transaction,
+            Guid conversationHandle,
+            int? errorCode = null,
+            string? errorDescription = null,
+            CancellationToken cancellationToken = default)
+        {
+            EndConversationCalls.Add(conversationHandle);
+            OnEndConversation?.Invoke(conversationHandle);
+            return Task.CompletedTask;
+        }
+
+        public Task BeginConversationTimerAsync(
+            IBrokerTransactionContext transaction,
+            Guid conversationHandle,
+            int timeoutSeconds,
+            CancellationToken cancellationToken = default)
+        {
+            callLog?.Add(string.Create(CultureInfo.InvariantCulture, $"BeginTimer:{conversationHandle}:{timeoutSeconds}"));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class InMemoryDialogPoolStore : IDialogPoolStore
+    {
+        private readonly Dictionary<(string Initiator, string Target, int Slot), PersistedDialogSlot> _slots = [];
+
+        public Guid ServiceBrokerGuid { get; set; } = Guid.NewGuid();
+
+        public int TryReadCount { get; private set; }
+
+        public int UpsertCount { get; private set; }
+
+        public int DeleteByInitiatorCount { get; private set; }
+
+        public int DeleteSlotIfHandleMatchesCount { get; private set; }
+
+        public int SlotCount => _slots.Count;
+
+        public Task DeleteByConversationHandleAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            Guid conversationHandle,
+            CancellationToken cancellationToken = default)
+        {
+            foreach (KeyValuePair<(string, string, int), PersistedDialogSlot> kvp in _slots.ToArray())
+            {
+                if (kvp.Value.ConversationHandle == conversationHandle)
+                {
+                    _slots.Remove(kvp.Key);
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<PersistedDialogSlot?> TryReadActiveSlotForUpdateAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            string initiatorService,
+            string targetService,
+            int slotIndex,
+            CancellationToken cancellationToken = default)
+        {
+            TryReadCount++;
+            _slots.TryGetValue((initiatorService, targetService, slotIndex), out PersistedDialogSlot? slot);
+            return Task.FromResult(slot);
+        }
+
+        public Task UpsertSlotAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            string initiatorService,
+            string targetService,
+            int slotIndex,
+            Guid conversationHandle,
+            DateTime createdAtUtc,
+            DateTime expiresAtUtc,
+            int messageCount,
+            int activeState,
+            CancellationToken cancellationToken = default)
+        {
+            UpsertCount++;
+            _slots[(initiatorService, targetService, slotIndex)] = new PersistedDialogSlot(
+                conversationHandle,
+                new DateTimeOffset(DateTime.SpecifyKind(createdAtUtc, DateTimeKind.Utc)),
+                new DateTimeOffset(DateTime.SpecifyKind(expiresAtUtc, DateTimeKind.Utc)),
+                messageCount);
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteByInitiatorAsync(
+            string schemaName,
+            string initiatorService,
+            CancellationToken cancellationToken = default)
+        {
+            DeleteByInitiatorCount++;
+            foreach ((string Initiator, string Target, int Slot) key in _slots.Keys.Where(k => k.Initiator == initiatorService).ToArray())
+            {
+                _slots.Remove(key);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteSlotIfHandleMatchesAsync(
+            string schemaName,
+            string initiatorService,
+            string targetService,
+            int slotIndex,
+            Guid conversationHandle,
+            CancellationToken cancellationToken = default)
+        {
+            DeleteSlotIfHandleMatchesCount++;
+            if (_slots.TryGetValue((initiatorService, targetService, slotIndex), out PersistedDialogSlot? existing)
+                && existing.ConversationHandle == conversationHandle)
+            {
+                _slots.Remove((initiatorService, targetService, slotIndex));
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(ServiceBrokerGuid);
+
+        public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(
+            IReadOnlyList<Guid> conversationHandles,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>(conversationHandles));
+    }
+
+    private sealed class InMemorySubscriptionStore : ISubscriptionStore
+    {
+        private readonly List<(string MessageType, string SubscriberService, string EndpointName, DateTime RegisteredAt, DateTime LastSeenAt)> _rows = [];
+
+        public int LoadIndexCount { get; private set; }
+
+        public void Seed(string messageType, string subscriberService, string endpointName)
+        {
+            DateTime now = DateTime.UtcNow;
+            _rows.Add((messageType, subscriberService, endpointName, now, now));
+        }
+
+        public Task UpsertSubscriptionsAsync(
+            string schemaName,
+            string endpointName,
+            string subscriberService,
+            IReadOnlyList<string> messageTypes,
+            DateTime nowUtc,
+            CancellationToken cancellationToken = default)
+        {
+            foreach (string messageType in messageTypes)
+            {
+                int idx = _rows.FindIndex(r => r.MessageType == messageType && r.SubscriberService == subscriberService);
+                if (idx >= 0)
+                {
+                    _rows[idx] = (messageType, subscriberService, endpointName, _rows[idx].RegisteredAt, nowUtc);
+                }
+                else
+                {
+                    _rows.Add((messageType, subscriberService, endpointName, nowUtc, nowUtc));
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(
+            string schemaName,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<SubscriptionDto>>(
+                _rows.Select(r => new SubscriptionDto(
+                    r.MessageType,
+                    r.SubscriberService,
+                    r.EndpointName,
+                    new DateTimeOffset(DateTime.SpecifyKind(r.RegisteredAt, DateTimeKind.Utc)),
+                    new DateTimeOffset(DateTime.SpecifyKind(r.LastSeenAt, DateTimeKind.Utc))))
+                .ToArray());
+
+        public Task<bool> DeleteSubscriptionAsync(
+            string schemaName,
+            string messageType,
+            string subscriberService,
+            CancellationToken cancellationToken = default)
+        {
+            int removed = _rows.RemoveAll(r => r.MessageType == messageType && r.SubscriberService == subscriberService);
+            return Task.FromResult(removed > 0);
+        }
+
+        public Task<IReadOnlyList<(string MessageType, string SubscriberService)>> LoadSubscriptionIndexAsync(
+            string schemaName,
+            CancellationToken cancellationToken = default)
+        {
+            LoadIndexCount++;
+            IReadOnlyList<(string, string)> pairs = _rows
+                .Select(r => (r.MessageType, r.SubscriberService))
+                .ToArray();
+            return Task.FromResult(pairs);
+        }
+    }
+
+    private sealed class InMemoryDelayedRetryStore(List<string>? callLog = null) : IDelayedRetryStore
+    {
+        private readonly Dictionary<Guid, DelayedRetryEntry> _entries = [];
+
+        public List<Guid> DeletedHandles { get; } = [];
+
+        public Task InsertAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            Guid conversationHandle,
+            string targetService,
+            string? partitionKey,
+            ReadOnlyMemory<byte> envelopeBody,
+            DateTime scheduledAtUtc,
+            DateTime dueAtUtc,
+            int attemptNumber,
+            CancellationToken cancellationToken = default)
+        {
+            _entries[conversationHandle] = new DelayedRetryEntry(targetService, partitionKey, envelopeBody);
+            callLog?.Add($"Insert:{conversationHandle}");
+            return Task.CompletedTask;
+        }
+
+        public Task<DelayedRetryEntry?> DeleteAndReturnAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            Guid conversationHandle,
+            CancellationToken cancellationToken = default)
+        {
+            DeletedHandles.Add(conversationHandle);
+            if (_entries.Remove(conversationHandle, out DelayedRetryEntry? entry))
+            {
+                return Task.FromResult<DelayedRetryEntry?>(entry);
+            }
+
+            return Task.FromResult<DelayedRetryEntry?>(null);
+        }
+    }
+
+    private sealed class FakeDynamicReplyTopologyStore : IDynamicReplyTopologyStore
+    {
+        public List<(string SchemaName, string QueueName, string ServiceUri, string ContractUri)> CreatedEndpoints { get; } = [];
+
+        public List<(string SchemaName, string QueueName, string ServiceUri)> DroppedEndpoints { get; } = [];
+
+        public Task CreateDynamicReplyEndpointAsync(
+            string schemaName,
+            string queueName,
+            string serviceUri,
+            string contractUri,
+            CancellationToken cancellationToken = default)
+        {
+            CreatedEndpoints.Add((schemaName, queueName, serviceUri, contractUri));
+            return Task.CompletedTask;
+        }
+
+        public Task TryDropDynamicReplyEndpointAsync(
+            string schemaName,
+            string queueName,
+            string serviceUri,
+            CancellationToken cancellationToken = default)
+        {
+            DroppedEndpoints.Add((schemaName, queueName, serviceUri));
+            return Task.CompletedTask;
+        }
+    }
+}

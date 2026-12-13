@@ -1,8 +1,8 @@
-using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -15,6 +15,7 @@ namespace ServiceBroker.Net.Service.Broker;
 public sealed partial class DelayedRetryWorker : BackgroundService
 {
     private readonly BrokerEngine _engine;
+    private readonly IDelayedRetryStore _store;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly ILogger<DelayedRetryWorker> _logger;
     private readonly TimeProvider _timeProvider;
@@ -25,15 +26,18 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     /// </summary>
     public DelayedRetryWorker(
         BrokerEngine engine,
+        IDelayedRetryStore store,
         ServiceBrokerSystemMessageHandler systemHandler,
         ILogger<DelayedRetryWorker> logger,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(logger);
 
         _engine = engine;
+        _store = store;
         _systemHandler = systemHandler;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -59,7 +63,6 @@ public sealed partial class DelayedRetryWorker : BackgroundService
         }
 
         TopologyModel model = _engine.CurrentModel;
-        string stateTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DelayedRetryStateTableName);
 
         await SqlQueueReceiveLoop.RunAsync(
             _engine,
@@ -69,15 +72,14 @@ public sealed partial class DelayedRetryWorker : BackgroundService
             _timeProvider,
             static logger => LogWorkerRecovered(logger),
             static (logger, delayMs, ex) => LogWorkerError(logger, delayMs, ex),
-            (connection, transaction, batch, _, ct) =>
-                ProcessRetryBatchAsync(connection, transaction, stateTable, batch, ct),
+            (transaction, batch, _, ct) =>
+                ProcessRetryBatchAsync(transaction, model.SchemaName, batch, ct),
             stoppingToken).ConfigureAwait(false);
     }
 
     private async Task ProcessRetryBatchAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
-        string stateTable,
+        IBrokerTransactionContext transaction,
+        string schemaName,
         IReadOnlyList<ReceivedBrokerMessage> batch,
         CancellationToken cancellationToken)
     {
@@ -91,14 +93,13 @@ public sealed partial class DelayedRetryWorker : BackgroundService
 
             if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.DialogTimer, StringComparison.Ordinal))
             {
-                await ProcessDialogTimerAsync(connection, transaction, stateTable, message.ConversationHandle, cancellationToken)
+                await ProcessDialogTimerAsync(transaction, schemaName, message.ConversationHandle, cancellationToken)
                     .ConfigureAwait(false);
                 endedHandles.Add(message.ConversationHandle);
                 continue;
             }
 
             if (await _systemHandler.TryHandleAsync(
-                    connection,
                     transaction,
                     message,
                     cancellationToken: cancellationToken).ConfigureAwait(false))
@@ -109,50 +110,29 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     }
 
     private async Task ProcessDialogTimerAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
-        string stateTable,
+        IBrokerTransactionContext transaction,
+        string schemaName,
         Guid timerHandle,
         CancellationToken cancellationToken)
     {
-        string? targetService = null;
-        string? partitionKey = null;
-        byte[]? envelopeBody = null;
+        DelayedRetryEntry? entry = await _store
+            .DeleteAndReturnAsync(transaction, schemaName, timerHandle, cancellationToken)
+            .ConfigureAwait(false);
 
-        await using (var deleteCmd = new SqlCommand(
-            $"""
-             DELETE FROM {stateTable}
-             OUTPUT DELETED.[TargetService], DELETED.[PartitionKey], DELETED.[EnvelopeBody]
-             WHERE [ConversationHandle] = @handle;
-             """,
-            connection,
-            transaction))
-        {
-            deleteCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = timerHandle });
-            await using SqlDataReader reader = await deleteCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                targetService = reader.GetString(0);
-                partitionKey = await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(1);
-                envelopeBody = reader.GetFieldValue<byte[]>(2);
-            }
-        }
-
-        if (targetService is not null && envelopeBody is not null)
+        if (entry is not null)
         {
             await _engine.SendOnTransactionAsync(
-                connection,
                 transaction,
-                targetService,
-                envelopeBody,
-                partitionKey,
+                entry.TargetService,
+                entry.EnvelopeBody,
+                entry.PartitionKey,
                 cancellationToken).ConfigureAwait(false);
             Interlocked.Increment(ref _redeliveredCount);
         }
 
         try
         {
-            await _engine.Transport.EndConversationAsync(connection, transaction, timerHandle, cancellationToken: cancellationToken)
+            await _engine.Transport.EndConversationAsync(transaction, timerHandle, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))

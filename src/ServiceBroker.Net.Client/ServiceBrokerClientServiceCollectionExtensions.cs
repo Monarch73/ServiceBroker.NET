@@ -87,6 +87,7 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetRequiredService<ServiceBrokerClientOptions>(),
             sp.GetService<TimeProvider>()));
         services.AddScoped<ConsumeContextAccessor>();
+        services.TryAddSingleton<IScopedClientDispatcher, OutgoingMessageDispatcher>();
         services.AddSingleton<IBus, ClientBus>();
         services.AddScoped<ISendEndpointProvider, ScopedSendEndpointProvider>();
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();

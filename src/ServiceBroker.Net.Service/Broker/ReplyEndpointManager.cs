@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -8,6 +7,7 @@ using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -28,6 +28,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     private const int DynamicReplySlugLength = 12;
 
     private readonly BrokerEngine _engine;
+    private readonly IDynamicReplyTopologyStore _topologyStore;
     private readonly IMessageSerializer _serializer;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly ILogger<ReplyEndpointManager> _logger;
@@ -49,17 +50,20 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     /// </summary>
     public ReplyEndpointManager(
         BrokerEngine engine,
+        IDynamicReplyTopologyStore topologyStore,
         IMessageSerializer serializer,
         ServiceBrokerSystemMessageHandler systemHandler,
         ILogger<ReplyEndpointManager> logger,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStore);
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(logger);
 
         _engine = engine;
+        _topologyStore = topologyStore;
         _serializer = serializer;
         _systemHandler = systemHandler;
         _logger = logger;
@@ -139,7 +143,8 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
         if (isDynamic && replyQueueName is not null && replyServiceUri is not null)
         {
-            await TryDropDynamicReplyEndpointAsync(_engine.CurrentModel.SchemaName, replyQueueName, replyServiceUri, cancellationToken)
+            await _topologyStore
+                .TryDropDynamicReplyEndpointAsync(_engine.CurrentModel.SchemaName, replyQueueName, replyServiceUri, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
@@ -198,16 +203,12 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             new TaskCompletionSource<BrokerRequestResult>(TaskCreationOptions.RunContinuationsAsynchronously));
 
         Guid conversationHandle;
-        await using (SqlConnection conn = await _engine.ConnectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false))
-        await using (var tx = (SqlTransaction)await conn
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+        await using (IBrokerTransactionContext tx = await _engine.TransactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false))
         {
             Configuration.EndpointRoutingOptions? route = _engine.DialogPool.ResolveRoutingOptions(targetServiceUri);
             conversationHandle = await _engine.Transport.BeginDialogAsync(
-                conn,
                 tx,
                 _replyServiceUri!,
                 targetServiceUri,
@@ -224,7 +225,6 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             try
             {
                 await _engine.Transport.SendAsync(
-                    conn,
                     tx,
                     conversationHandle,
                     model.EnvelopeMessageTypeUri,
@@ -301,7 +301,8 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                 string queueName = TopologyModel.FormatReplyQueueName(slug);
                 string serviceUri = TopologyModel.FormatReplyServiceUri(model.ServicePrefix, model.BrokerServiceName, slug);
 
-                await CreateDynamicReplyEndpointAsync(model, queueName, serviceUri, cancellationToken)
+                await _topologyStore
+                    .CreateDynamicReplyEndpointAsync(model.SchemaName, queueName, serviceUri, model.MessagingContractUri, cancellationToken)
                     .ConfigureAwait(false);
 
                 _replyQueueName = queueName;
@@ -356,80 +357,6 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             $"Ambiguous destination for request: {subscribers.Count} endpoints subscribe to this request type. Specify an explicit destinationEndpoint in CreateRequestClient<TRequest>(destinationEndpoint).");
     }
 
-    private async Task CreateDynamicReplyEndpointAsync(
-        TopologyModel model,
-        string queueName,
-        string serviceUri,
-        CancellationToken cancellationToken)
-    {
-        string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, queueName);
-        string escapedService = SqlIdentifierValidator.EscapeBracketIdentifier(serviceUri);
-        string escapedContract = SqlIdentifierValidator.EscapeBracketIdentifier(model.MessagingContractUri);
-
-        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-        await using SqlConnection conn = await _engine.ConnectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var tx = (SqlTransaction)await conn
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-
-        await using (var createQueueCmd = new SqlCommand(
-            $"CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = ON);",
-            conn,
-            tx))
-        {
-            await createQueueCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        await using (var createServiceCmd = new SqlCommand(
-            $"CREATE SERVICE {escapedService} ON QUEUE {qualifiedQueue} ({escapedContract});",
-            conn,
-            tx))
-        {
-            await createServiceCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        suppress.Complete();
-    }
-
-    private async Task TryDropDynamicReplyEndpointAsync(
-        string schemaName,
-        string queueName,
-        string serviceUri,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, queueName);
-            string escapedService = SqlIdentifierValidator.EscapeBracketIdentifier(serviceUri);
-            string escapedSchemaLit = schemaName.Replace("'", "''", StringComparison.Ordinal);
-            string escapedQueueLit = queueName.Replace("'", "''", StringComparison.Ordinal);
-            string escapedServiceLit = serviceUri.Replace("'", "''", StringComparison.Ordinal);
-
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _engine.ConnectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            await using var cmd = new SqlCommand(
-                $"""
-                 IF EXISTS (SELECT 1 FROM sys.services WHERE name = N'{escapedServiceLit}')
-                     DROP SERVICE {escapedService};
-                 IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{escapedSchemaLit}' AND q.name = N'{escapedQueueLit}')
-                     DROP QUEUE {qualifiedQueue};
-                 """,
-                conn);
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            suppress.Complete();
-        }
-        catch (Exception ex) when (ex is SqlException or InvalidOperationException or OperationCanceledException)
-        {
-            // Best-effort cleanup on host shutdown.
-        }
-    }
-
     private Task RunReplyReceiveLoopAsync(string schemaName, string queueName, CancellationToken stoppingToken) =>
         SqlQueueReceiveLoop.RunAsync(
             _engine,
@@ -443,8 +370,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             stoppingToken);
 
     private async Task ProcessReplyBatchAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         IReadOnlyList<ReceivedBrokerMessage> batch,
         List<Action> postCommitActions,
         CancellationToken cancellationToken)
@@ -460,7 +386,6 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             }
 
             if (await _systemHandler.TryHandleAsync(
-                    connection,
                     transaction,
                     message,
                     onEndDialog: (handle, _) =>
@@ -518,7 +443,6 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             try
             {
                 await _engine.Transport.EndConversationAsync(
-                    connection,
                     transaction,
                     message.ConversationHandle,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -560,18 +484,9 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     {
         try
         {
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _engine.ConnectionFactory
-                .CreateOpenConnectionAsync(CancellationToken.None)
-                .ConfigureAwait(false);
-            await using var tx = (SqlTransaction)await conn
-                .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, CancellationToken.None)
-                .ConfigureAwait(false);
-
-            await _engine.Transport.EndConversationAsync(conn, tx, conversationHandle, cancellationToken: CancellationToken.None)
-                .ConfigureAwait(false);
-            await tx.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-            suppress.Complete();
+            await _engine.TransactionFactory.ExecuteAutonomousAsync(
+                (tx, ct) => _engine.Transport.EndConversationAsync(tx, conversationHandle, cancellationToken: ct),
+                CancellationToken.None).ConfigureAwait(false);
         }
         catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {

@@ -1,0 +1,115 @@
+using ServiceBroker.Net.Service.Transport;
+
+namespace ServiceBroker.Net.Service.Persistence;
+
+/// <summary>
+/// Persistence abstraction for SQL Server Service Broker dialog pool state (<c>[sb].[DialogPool]</c>)
+/// and database broker instance identity (<c>ADR-003</c>, <c>ADR-004</c>, <c>ADR-011</c>).
+/// </summary>
+public interface IDialogPoolStore
+{
+    /// <summary>
+    /// Deletes any persisted dialog pool row matching <paramref name="conversationHandle"/> inside the caller's active transaction.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction.</param>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="conversationHandle">The conversation handle to remove.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    Task DeleteByConversationHandleAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        Guid conversationHandle,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads an active persisted dialog slot using <c>UPDLOCK, HOLDLOCK</c> inside the caller's transaction.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction.</param>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="initiatorService">The initiator Service Broker service URI.</param>
+    /// <param name="targetService">The target Service Broker service URI.</param>
+    /// <param name="slotIndex">The zero-based dialog pool slot index.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The persisted active slot if found; otherwise <see langword="null"/>.</returns>
+    Task<PersistedDialogSlot?> TryReadActiveSlotForUpdateAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        string initiatorService,
+        string targetService,
+        int slotIndex,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Upserts a dialog slot assignment inside the caller's transaction.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction.</param>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="initiatorService">The initiator Service Broker service URI.</param>
+    /// <param name="targetService">The target Service Broker service URI.</param>
+    /// <param name="slotIndex">The zero-based dialog pool slot index.</param>
+    /// <param name="conversationHandle">The newly assigned conversation handle.</param>
+    /// <param name="createdAtUtc">The UTC creation timestamp.</param>
+    /// <param name="expiresAtUtc">The UTC expiration timestamp.</param>
+    /// <param name="messageCount">The initial message count to persist.</param>
+    /// <param name="activeState">The numeric active state flag.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    Task UpsertSlotAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        string initiatorService,
+        string targetService,
+        int slotIndex,
+        Guid conversationHandle,
+        DateTime createdAtUtc,
+        DateTime expiresAtUtc,
+        int messageCount,
+        int activeState,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Autonomously deletes all persisted dialog pool rows belonging to <paramref name="initiatorService"/>.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="initiatorService">The initiator Service Broker service URI.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    Task DeleteByInitiatorAsync(
+        string schemaName,
+        string initiatorService,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Autonomously deletes a persisted dialog slot if its stored handle still matches <paramref name="conversationHandle"/>.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="initiatorService">The initiator Service Broker service URI.</param>
+    /// <param name="targetService">The target Service Broker service URI.</param>
+    /// <param name="slotIndex">The zero-based dialog pool slot index.</param>
+    /// <param name="conversationHandle">The conversation handle expected in the row.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    Task DeleteSlotIfHandleMatchesAsync(
+        string schemaName,
+        string initiatorService,
+        string targetService,
+        int slotIndex,
+        Guid conversationHandle,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Autonomously queries the current database's <c>service_broker_guid</c> from <c>sys.databases</c>.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The current <c>service_broker_guid</c>, or <see cref="Guid.Empty"/> if unavailable.</returns>
+    Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Autonomously probes <c>sys.conversation_endpoints</c> and returns the subset of
+    /// <paramref name="conversationHandles"/> currently in <c>SO</c> or <c>CO</c> state.
+    /// Returns an empty set when <c>VIEW DATABASE STATE</c> permission is denied.
+    /// </summary>
+    /// <param name="conversationHandles">The conversation handles to probe.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The set of healthy conversation handles.</returns>
+    Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(
+        IReadOnlyList<Guid> conversationHandles,
+        CancellationToken cancellationToken = default);
+}

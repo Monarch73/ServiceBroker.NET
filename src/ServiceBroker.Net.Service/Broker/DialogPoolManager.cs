@@ -1,10 +1,9 @@
 using System.Collections.Concurrent;
-using System.Data;
-using System.Transactions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -21,7 +20,8 @@ public sealed partial class DialogPoolManager : IDisposable
 {
     private const byte ActiveDialogState = 1;
 
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IDialogPoolStore _store;
+    private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly IServiceBrokerTransport _transport;
     private readonly SqlServerTransportOptions _options;
     private readonly TimeProvider _timeProvider;
@@ -41,17 +41,20 @@ public sealed partial class DialogPoolManager : IDisposable
     /// Initializes a new instance of the <see cref="DialogPoolManager"/> class.
     /// </summary>
     public DialogPoolManager(
-        ISqlConnectionFactory connectionFactory,
+        IDialogPoolStore store,
+        IBrokerTransactionFactory transactionFactory,
         IServiceBrokerTransport transport,
         SqlServerTransportOptions options,
         ILogger<DialogPoolManager>? logger = null,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(options);
 
-        _connectionFactory = connectionFactory;
+        _store = store;
+        _transactionFactory = transactionFactory;
         _transport = transport;
         _options = options;
         _logger = logger;
@@ -240,8 +243,7 @@ public sealed partial class DialogPoolManager : IDisposable
     /// </summary>
     public async Task SendWithRecoveryAsync(
         TopologyModel model,
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         string targetServiceUri,
         int slotIndex,
         string messageTypeUri,
@@ -250,7 +252,6 @@ public sealed partial class DialogPoolManager : IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
         ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
@@ -266,7 +267,7 @@ public sealed partial class DialogPoolManager : IDisposable
         try
         {
             await _transport
-                .SendAsync(connection, transaction, slot.ConversationHandle, messageTypeUri, messageBody, cancellationToken)
+                .SendAsync(transaction, slot.ConversationHandle, messageTypeUri, messageBody, cancellationToken)
                 .ConfigureAwait(false);
 
             slot.IncrementMessageCount();
@@ -282,7 +283,7 @@ public sealed partial class DialogPoolManager : IDisposable
                 cancellationToken).ConfigureAwait(false);
 
             await _transport
-                .SendAsync(connection, transaction, replacement.ConversationHandle, messageTypeUri, messageBody, cancellationToken)
+                .SendAsync(transaction, replacement.ConversationHandle, messageTypeUri, messageBody, cancellationToken)
                 .ConfigureAwait(false);
 
             replacement.IncrementMessageCount();
@@ -296,8 +297,7 @@ public sealed partial class DialogPoolManager : IDisposable
     public async Task InvalidateHandleAsync(
         string schemaName,
         Guid conversationHandle,
-        SqlConnection? connection = null,
-        SqlTransaction? transaction = null,
+        IBrokerTransactionContext? transaction = null,
         CancellationToken cancellationToken = default)
     {
         foreach (KeyValuePair<DialogSlotKey, CachedDialogSlot> kvp in _slots)
@@ -308,15 +308,10 @@ public sealed partial class DialogPoolManager : IDisposable
             }
         }
 
-        if (connection is not null && transaction is not null)
+        if (transaction is not null)
         {
-            string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.DialogPoolTableName);
-            await using var cmd = new SqlCommand(
-                $"DELETE FROM {tableName} WHERE [ConversationHandle] = @handle;",
-                connection,
-                transaction);
-            cmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = conversationHandle });
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await _store.DeleteByConversationHandleAsync(transaction, schemaName, conversationHandle, cancellationToken)
+                .ConfigureAwait(false);
         }
     }
 
@@ -331,134 +326,92 @@ public sealed partial class DialogPoolManager : IDisposable
         CancellationToken cancellationToken)
     {
         // Autonomous connection + transaction outside any caller SQL transaction (ADR-011 / SPEC-07)
-        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-        await using SqlConnection conn = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var tx = (SqlTransaction)await conn
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-
-        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DialogPoolTableName);
-        DateTimeOffset now = _timeProvider.GetUtcNow();
-
-        Guid? persistedHandle = null;
-        DateTimeOffset persistedCreated = default;
-        DateTimeOffset persistedExpires = default;
-        long persistedCount = 0;
-
-        await using (var selectCmd = new SqlCommand(
-            $"""
-             SELECT [ConversationHandle], [CreatedAtUtc], [ExpiresAtUtc], [MessageCount]
-             FROM {tableName} WITH (UPDLOCK, HOLDLOCK)
-             WHERE [InitiatorService] = @initiator
-               AND [TargetService] = @target
-               AND [SlotIndex] = @slotIndex
-               AND [State] = @activeState;
-             """,
-            conn,
-            tx))
-        {
-            selectCmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = key.InitiatorService });
-            selectCmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = key.TargetService });
-            selectCmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = key.SlotIndex });
-            selectCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = ActiveDialogState });
-
-            await using SqlDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        (CachedDialogSlot slot, bool rotated) = await _transactionFactory.ExecuteAutonomousAsync(
+            async (tx, ct) =>
             {
-                persistedHandle = reader.GetGuid(0);
-                persistedCreated = new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc));
-                persistedExpires = new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc));
-                persistedCount = reader.GetInt64(3);
-            }
-        }
+                DateTimeOffset now = _timeProvider.GetUtcNow();
 
-        // Adopt persisted handle if it exists, is not the retiring handle, and is still fresh
-        bool isRetiringPersisted = retiringSlot is not null && persistedHandle == retiringSlot.ConversationHandle;
-        if (persistedHandle.HasValue
-            && !isRetiringPersisted
-            && now < persistedExpires
-            && persistedCount < _options.MaxMessagesPerDialog)
+                PersistedDialogSlot? persisted = await _store.TryReadActiveSlotForUpdateAsync(
+                    tx,
+                    model.SchemaName,
+                    key.InitiatorService,
+                    key.TargetService,
+                    key.SlotIndex,
+                    ct).ConfigureAwait(false);
+
+                // Adopt persisted handle if it exists, is not the retiring handle, and is still fresh
+                bool isRetiringPersisted = retiringSlot is not null
+                    && persisted is not null
+                    && persisted.ConversationHandle == retiringSlot.ConversationHandle;
+                if (persisted is not null
+                    && !isRetiringPersisted
+                    && now < persisted.ExpiresAtUtc
+                    && persisted.MessageCount < _options.MaxMessagesPerDialog)
+                {
+                    return (
+                        new CachedDialogSlot(
+                            persisted.ConversationHandle,
+                            persisted.CreatedAtUtc,
+                            persisted.ExpiresAtUtc,
+                            persisted.MessageCount),
+                        false);
+                }
+
+                // Create a brand-new independent dialog honoring any per-destination FR-044 routing/encryption options
+                EndpointRoutingOptions? route = ResolveRoutingOptions(key.TargetService);
+                Guid newHandle = await _transport.BeginDialogAsync(
+                    tx,
+                    key.InitiatorService,
+                    key.TargetService,
+                    contractUri ?? model.MessagingContractUri,
+                    enableEncryption: route?.EnableDialogEncryption ?? false,
+                    brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
+                    relatedConversationGroupId: route?.RelatedConversationGroupId,
+                    cancellationToken: ct).ConfigureAwait(false);
+
+                DateTimeOffset expiresAt = now.Add(_options.MaxDialogAge);
+
+                await _store.UpsertSlotAsync(
+                    tx,
+                    model.SchemaName,
+                    key.InitiatorService,
+                    key.TargetService,
+                    key.SlotIndex,
+                    newHandle,
+                    now.UtcDateTime,
+                    expiresAt.UtcDateTime,
+                    messageCount: 0,
+                    activeState: ActiveDialogState,
+                    cancellationToken: ct).ConfigureAwait(false);
+
+                // Gracefully retire old dialog using standard END CONVERSATION (never WITH CLEANUP; ADR-003)
+                bool didRotate = false;
+                Guid? handleToRetire = retiringSlot?.ConversationHandle ?? persisted?.ConversationHandle;
+                if (handleToRetire.HasValue && handleToRetire.Value != newHandle)
+                {
+                    try
+                    {
+                        await _transport.EndConversationAsync(tx, handleToRetire.Value, cancellationToken: ct)
+                            .ConfigureAwait(false);
+                        didRotate = true;
+                    }
+                    catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+                    {
+                        // Already closed or errored by target/SQL Server.
+                    }
+                }
+
+                return (new CachedDialogSlot(newHandle, now, expiresAt, 0), didRotate);
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        if (rotated)
         {
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            suppress.Complete();
-
-            var adopted = new CachedDialogSlot(persistedHandle.Value, persistedCreated, persistedExpires, persistedCount);
-            _slots[key] = adopted;
-            return adopted;
+            Interlocked.Increment(ref _rotationCount);
         }
 
-        // Create a brand-new independent dialog honoring any per-destination FR-044 routing/encryption options
-        EndpointRoutingOptions? route = ResolveRoutingOptions(key.TargetService);
-        Guid newHandle = await _transport.BeginDialogAsync(
-            conn,
-            tx,
-            key.InitiatorService,
-            key.TargetService,
-            contractUri ?? model.MessagingContractUri,
-            enableEncryption: route?.EnableDialogEncryption ?? false,
-            brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
-            relatedConversationGroupId: route?.RelatedConversationGroupId,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        DateTimeOffset expiresAt = now.Add(_options.MaxDialogAge);
-
-        await using (var upsertCmd = new SqlCommand(
-            $"""
-             UPDATE {tableName}
-             SET [ConversationHandle] = @handle,
-                 [CreatedAtUtc]       = @createdAt,
-                 [ExpiresAtUtc]       = @expiresAt,
-                 [MessageCount]       = 0,
-                 [State]              = @activeState
-             WHERE [InitiatorService] = @initiator
-               AND [TargetService]    = @target
-               AND [SlotIndex]        = @slotIndex;
-
-             IF @@ROWCOUNT = 0
-             BEGIN
-                 INSERT INTO {tableName}
-                     ([InitiatorService], [TargetService], [SlotIndex], [ConversationHandle], [CreatedAtUtc], [ExpiresAtUtc], [MessageCount], [State])
-                 VALUES
-                     (@initiator, @target, @slotIndex, @handle, @createdAt, @expiresAt, 0, @activeState);
-             END
-             """,
-            conn,
-            tx))
-        {
-            upsertCmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = key.InitiatorService });
-            upsertCmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = key.TargetService });
-            upsertCmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = key.SlotIndex });
-            upsertCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = newHandle });
-            upsertCmd.Parameters.Add(new SqlParameter("@createdAt", SqlDbType.DateTime2, 3) { Value = now.UtcDateTime });
-            upsertCmd.Parameters.Add(new SqlParameter("@expiresAt", SqlDbType.DateTime2, 3) { Value = expiresAt.UtcDateTime });
-            upsertCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = ActiveDialogState });
-            await upsertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        // Gracefully retire old dialog using standard END CONVERSATION (never WITH CLEANUP; ADR-003)
-        Guid? handleToRetire = retiringSlot?.ConversationHandle ?? persistedHandle;
-        if (handleToRetire.HasValue && handleToRetire.Value != newHandle)
-        {
-            try
-            {
-                await _transport.EndConversationAsync(conn, tx, handleToRetire.Value, cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-                Interlocked.Increment(ref _rotationCount);
-            }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-            {
-                // Already closed or errored by target/SQL Server.
-            }
-        }
-
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        suppress.Complete();
-
-        var freshSlot = new CachedDialogSlot(newHandle, now, expiresAt, 0);
-        _slots[key] = freshSlot;
-        return freshSlot;
+        _slots[key] = slot;
+        return slot;
     }
 
     private async Task<bool> CheckAndHandleNewBrokerAsync(TopologyModel model, CancellationToken cancellationToken)
@@ -490,24 +443,8 @@ public sealed partial class DialogPoolManager : IDisposable
                 return false;
             }
 
-            using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-            await using SqlConnection conn = await _connectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
+            await _store.DeleteByInitiatorAsync(model.SchemaName, model.BusInitiatorServiceUri, cancellationToken)
                 .ConfigureAwait(false);
-            await using var tx = (SqlTransaction)await conn
-                .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-                .ConfigureAwait(false);
-
-            string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DialogPoolTableName);
-            await using var deleteCmd = new SqlCommand(
-                $"DELETE FROM {tableName} WHERE [InitiatorService] = @initiator;",
-                conn,
-                tx);
-            deleteCmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = model.BusInitiatorServiceUri });
-            await deleteCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-            suppress.Complete();
 
             _slots.Clear();
             SetKnownBrokerGuid(currentGuid);
@@ -526,54 +463,21 @@ public sealed partial class DialogPoolManager : IDisposable
         }
     }
 
-    private async Task DeletePersistedSlotIfHandleMatchesAsync(
+    private Task DeletePersistedSlotIfHandleMatchesAsync(
         string schemaName,
         DialogSlotKey key,
         Guid failedHandle,
-        CancellationToken cancellationToken)
-    {
-        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-        await using SqlConnection conn = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var tx = (SqlTransaction)await conn
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
+        CancellationToken cancellationToken) =>
+        _store.DeleteSlotIfHandleMatchesAsync(
+            schemaName,
+            key.InitiatorService,
+            key.TargetService,
+            key.SlotIndex,
+            failedHandle,
+            cancellationToken);
 
-        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.DialogPoolTableName);
-        await using var cmd = new SqlCommand(
-            $"""
-             DELETE FROM {tableName}
-             WHERE [InitiatorService]   = @initiator
-               AND [TargetService]      = @target
-               AND [SlotIndex]          = @slotIndex
-               AND [ConversationHandle] = @handle;
-             """,
-            conn,
-            tx);
-        cmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = key.InitiatorService });
-        cmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = key.TargetService });
-        cmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = key.SlotIndex });
-        cmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = failedHandle });
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        suppress.Complete();
-    }
-
-    private async Task<Guid> QueryServiceBrokerGuidAsync(CancellationToken cancellationToken)
-    {
-        using var suppress = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
-        await using SqlConnection conn = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var cmd = new SqlCommand(
-            "SELECT [service_broker_guid] FROM sys.databases WHERE [database_id] = DB_ID();",
-            conn);
-        object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        suppress.Complete();
-        return result is Guid guid ? guid : Guid.Empty;
-    }
+    private Task<Guid> QueryServiceBrokerGuidAsync(CancellationToken cancellationToken) =>
+        _store.GetServiceBrokerGuidAsync(cancellationToken);
 
     private Guid GetKnownBrokerGuid()
     {

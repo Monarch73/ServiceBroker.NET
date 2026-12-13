@@ -68,8 +68,7 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
     }
 
     private async Task ProcessBusCleanerBatchAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         IReadOnlyList<ReceivedBrokerMessage> batch,
         List<Action> postCommitActions,
         CancellationToken cancellationToken)
@@ -77,13 +76,12 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
         foreach (ReceivedBrokerMessage message in batch)
         {
             await _systemHandler.TryHandleAsync(
-                connection,
                 transaction,
                 message,
                 onEndDialog: (handle, ct) =>
-                    _engine.InvalidateDialogHandleAsync(handle, connection, transaction, ct),
+                    _engine.InvalidateDialogHandleAsync(handle, transaction, ct),
                 onDialogError: (handle, _, ct) =>
-                    _engine.InvalidateDialogHandleAsync(handle, connection, transaction, ct),
+                    _engine.InvalidateDialogHandleAsync(handle, transaction, ct),
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
     }

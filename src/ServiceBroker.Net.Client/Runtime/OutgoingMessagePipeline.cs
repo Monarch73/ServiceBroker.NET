@@ -12,7 +12,7 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// <summary>
 /// Shared outgoing message pipeline unifying ambient correlation propagation, filter execution,
 /// Producer <see cref="Activity"/> lifecycle, envelope creation, and size enforcement across
-/// <c>ClientBus</c>, <c>GrpcSendEndpoint</c>, <c>ClientConsumeContext&lt;T&gt;</c>,
+/// <c>OutgoingMessageDispatcher</c>, <c>GrpcSendEndpoint</c>, <c>ClientConsumeContext&lt;T&gt;</c>,
 /// <c>BufferedSendEndpoint</c>, and <c>ClientRequestClient&lt;T&gt;</c>.
 /// </summary>
 internal static class OutgoingMessagePipeline

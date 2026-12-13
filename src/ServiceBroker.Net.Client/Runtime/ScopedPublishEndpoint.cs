@@ -10,43 +10,24 @@ namespace ServiceBroker.Net.Client.Runtime;
 internal sealed class ScopedPublishEndpoint(
     IServiceProvider scopedProvider,
     ConsumeContextAccessor accessor,
-    IBus bus) : IPublishEndpoint
+    IScopedClientDispatcher dispatcher) : IPublishEndpoint
 {
-    public Task PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default) where TMessage : class
-    {
-        if (accessor.Current is not null)
-        {
-            return accessor.Current.PublishAsync(message, cancellationToken);
-        }
-
-        return bus is ClientBus clientBus
-            ? clientBus.PublishForScopeAsync(message, scopedProvider, configure: null, cancellationToken)
-            : bus.PublishAsync(message, cancellationToken);
-    }
+    public Task PublishAsync<TMessage>(TMessage message, CancellationToken cancellationToken = default) where TMessage : class =>
+        accessor.Current is { } current
+            ? current.PublishAsync(message, cancellationToken)
+            : dispatcher.PublishAsync(message, configure: null, activeScopeProvider: scopedProvider, cancellationToken);
 
     public Task PublishAsync<TMessage>(TMessage message, Action<PublishContext<TMessage>> configure, CancellationToken cancellationToken = default) where TMessage : class
     {
         ArgumentNullException.ThrowIfNull(configure);
 
-        if (accessor.Current is not null)
-        {
-            return accessor.Current.PublishAsync(message, configure, cancellationToken);
-        }
-
-        return bus is ClientBus clientBus
-            ? clientBus.PublishForScopeAsync(message, scopedProvider, configure, cancellationToken)
-            : bus.PublishAsync(message, configure, cancellationToken);
+        return accessor.Current is { } current
+            ? current.PublishAsync(message, configure, cancellationToken)
+            : dispatcher.PublishAsync(message, configure, activeScopeProvider: scopedProvider, cancellationToken);
     }
 
-    public Task PublishBatchAsync<TMessage>(IEnumerable<TMessage> messages, Action<PublishContext<TMessage>>? configureEach = null, CancellationToken cancellationToken = default) where TMessage : class
-    {
-        if (accessor.Current is not null)
-        {
-            return accessor.Current.PublishBatchAsync(messages, configureEach, cancellationToken);
-        }
-
-        return bus is ClientBus clientBus
-            ? clientBus.PublishBatchForScopeAsync(messages, scopedProvider, configureEach, cancellationToken)
-            : bus.PublishBatchAsync(messages, configureEach, cancellationToken);
-    }
+    public Task PublishBatchAsync<TMessage>(IEnumerable<TMessage> messages, Action<PublishContext<TMessage>>? configureEach = null, CancellationToken cancellationToken = default) where TMessage : class =>
+        accessor.Current is { } current
+            ? current.PublishBatchAsync(messages, configureEach, cancellationToken)
+            : dispatcher.PublishBatchAsync(messages, configureEach, activeScopeProvider: scopedProvider, cancellationToken);
 }

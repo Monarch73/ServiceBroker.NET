@@ -16,6 +16,7 @@ using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 using ServiceBroker.Net.TestBench.Configuration;
@@ -44,13 +45,17 @@ public sealed class ServiceEngineMajorUnitTests
             ProvisioningMode = ProvisioningMode.AutoCreate,
         });
 
-        using var dialogPool = new DialogPoolManager(connectionFactory, transport, options.Value);
-        using var subscriptions = new SubscriptionRegistry(connectionFactory, options.Value);
-        var multicast = new MulticastPublishEndpoint(connectionFactory, transport, subscriptions, dialogPool, options.Value);
+        var txFactory = new SqlBrokerTransactionFactory(connectionFactory);
+        var dialogPoolStore = new SqlDialogPoolStore(txFactory);
+        var subscriptionStore = new SqlSubscriptionStore(txFactory);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
         var provisioner = new TopologyProvisioner(connectionFactory);
         using var engine = new BrokerEngine(
             connectionFactory,
             transport,
+            txFactory,
             provisioner,
             dialogPool,
             subscriptions,
@@ -173,12 +178,17 @@ public sealed class ServiceEngineMajorUnitTests
             ProvisioningMode = ProvisioningMode.AutoCreate,
         });
 
-        using var dialogPool = new DialogPoolManager(connectionFactory, transport, options.Value);
-        using var subscriptions = new SubscriptionRegistry(connectionFactory, options.Value);
-        var multicast = new MulticastPublishEndpoint(connectionFactory, transport, subscriptions, dialogPool, options.Value);
+        var txFactory = new SqlBrokerTransactionFactory(connectionFactory);
+        var dialogPoolStore = new SqlDialogPoolStore(txFactory);
+        var subscriptionStore = new SqlSubscriptionStore(txFactory);
+        var dynamicReplyStore = new SqlDynamicReplyTopologyStore(txFactory);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
         using var engine = new BrokerEngine(
             connectionFactory,
             transport,
+            txFactory,
             new TopologyProvisioner(connectionFactory),
             dialogPool,
             subscriptions,
@@ -188,6 +198,7 @@ public sealed class ServiceEngineMajorUnitTests
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         using var replyManager = new ReplyEndpointManager(
             engine,
+            dynamicReplyStore,
             serializer,
             systemHandler,
             NullLogger<ReplyEndpointManager>.Instance);
@@ -355,8 +366,7 @@ public sealed class ServiceEngineMajorUnitTests
     private sealed class NoOpServiceBrokerTransport : IServiceBrokerTransport
     {
         public Task<Guid> BeginDialogAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             string fromServiceUri,
             string toServiceUri,
             string contractUri,
@@ -368,8 +378,7 @@ public sealed class ServiceEngineMajorUnitTests
             Task.FromResult(Guid.NewGuid());
 
         public Task SendAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -377,8 +386,7 @@ public sealed class ServiceEngineMajorUnitTests
             Task.CompletedTask;
 
         public Task SendMulticastAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             IReadOnlyList<Guid> conversationHandles,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -386,8 +394,7 @@ public sealed class ServiceEngineMajorUnitTests
             Task.CompletedTask;
 
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             string schemaName,
             string queueName,
             int batchSize,
@@ -396,8 +403,7 @@ public sealed class ServiceEngineMajorUnitTests
             Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
 
         public Task EndConversationAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int? errorCode = null,
             string? errorDescription = null,
@@ -405,8 +411,7 @@ public sealed class ServiceEngineMajorUnitTests
             Task.CompletedTask;
 
         public Task BeginConversationTimerAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int timeoutSeconds,
             CancellationToken cancellationToken = default) =>

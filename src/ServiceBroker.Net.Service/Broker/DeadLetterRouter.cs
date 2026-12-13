@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -66,8 +65,7 @@ public sealed partial class DeadLetterRouter
     public async Task SendToDeadLetterAsync(
         TopologyModel model,
         EndpointTopologyModel endpoint,
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         ReceivedBrokerMessage receivedMessage,
         MessageEnvelope? parsedEnvelope,
         DeadLetterReason reason,
@@ -76,7 +74,6 @@ public sealed partial class DeadLetterRouter
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(receivedMessage);
         ArgumentNullException.ThrowIfNull(fault);
@@ -105,7 +102,7 @@ public sealed partial class DeadLetterRouter
 
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnvelope, DlqJsonOptions);
 
-        await SendRawToDlqDialogAsync(model, endpoint, connection, transaction, dlqBytes, cancellationToken)
+        await SendRawToDlqDialogAsync(model, endpoint, transaction, dlqBytes, cancellationToken)
             .ConfigureAwait(false);
 
         Interlocked.Increment(ref _deadLetteredCount);
@@ -124,30 +121,26 @@ public sealed partial class DeadLetterRouter
     public async Task RequeueRawDeadLetterAsync(
         TopologyModel model,
         EndpointTopologyModel endpoint,
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         ReadOnlyMemory<byte> rawDlqBody,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
 
-        await SendRawToDlqDialogAsync(model, endpoint, connection, transaction, rawDlqBody, cancellationToken)
+        await SendRawToDlqDialogAsync(model, endpoint, transaction, rawDlqBody, cancellationToken)
             .ConfigureAwait(false);
     }
 
     private Task SendRawToDlqDialogAsync(
         TopologyModel model,
         EndpointTopologyModel endpoint,
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         ReadOnlyMemory<byte> dlqBytes,
         CancellationToken cancellationToken) =>
         _dialogPool.SendWithRecoveryAsync(
             model,
-            connection,
             transaction,
             endpoint.DeadLetterServiceUri,
             DlqDialogSlotIndex,

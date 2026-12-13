@@ -1,5 +1,3 @@
-using Microsoft.Data.SqlClient;
-
 namespace ServiceBroker.Net.Service.Transport;
 
 /// <summary>
@@ -10,11 +8,20 @@ namespace ServiceBroker.Net.Service.Transport;
 public interface IServiceBrokerTransport
 {
     /// <summary>
-    /// Opens a new SQL Server Service Broker dialog conversation.
+    /// Opens a new SQL Server Service Broker dialog conversation within <paramref name="transaction"/>.
     /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="fromServiceUri">The initiating Service Broker service URI.</param>
+    /// <param name="toServiceUri">The target Service Broker service URI.</param>
+    /// <param name="contractUri">The Service Broker contract URI.</param>
+    /// <param name="enableEncryption">Whether dialog encryption is enabled.</param>
+    /// <param name="lifetimeSeconds">Optional dialog lifetime in seconds.</param>
+    /// <param name="brokerInstanceSpecifier">Optional target broker instance specifier (e.g., <c>'CURRENT DATABASE'</c> or remote broker GUID).</param>
+    /// <param name="relatedConversationGroupId">Optional related conversation group identifier.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The created Service Broker conversation handle.</returns>
     Task<Guid> BeginDialogAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         string fromServiceUri,
         string toServiceUri,
         string contractUri,
@@ -25,11 +32,15 @@ public interface IServiceBrokerTransport
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Sends a single message payload over an existing Service Broker dialog handle.
+    /// Sends a single message payload over an existing Service Broker dialog handle within <paramref name="transaction"/>.
     /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="conversationHandle">The target conversation handle.</param>
+    /// <param name="messageTypeUri">The Service Broker message type URI.</param>
+    /// <param name="messageBody">The UTF-8 serialized message payload.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task SendAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         Guid conversationHandle,
         string messageTypeUri,
         ReadOnlyMemory<byte> messageBody,
@@ -38,9 +49,13 @@ public interface IServiceBrokerTransport
     /// <summary>
     /// Sends a single payload atomically across multiple 1-to-1 dialog handles using native SQL Server multicast <c>SEND</c> (<c>ADR-007</c>).
     /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="conversationHandles">The conversation handles to target atomically.</param>
+    /// <param name="messageTypeUri">The Service Broker message type URI.</param>
+    /// <param name="messageBody">The UTF-8 serialized message payload.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task SendMulticastAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         IReadOnlyList<Guid> conversationHandles,
         string messageTypeUri,
         ReadOnlyMemory<byte> messageBody,
@@ -48,11 +63,17 @@ public interface IServiceBrokerTransport
 
     /// <summary>
     /// Executes native <c>WAITFOR (RECEIVE TOP (@BatchSize) ... FROM [schema].[queue]), TIMEOUT @WaitTimeoutMs</c>
-    /// within an active <see cref="SqlTransaction"/> (<c>FR-011</c>, <c>FR-032</c>).
+    /// within an active <see cref="IBrokerTransactionContext"/> (<c>FR-011</c>, <c>FR-032</c>).
     /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="schemaName">The SQL schema containing the target queue.</param>
+    /// <param name="queueName">The target queue name.</param>
+    /// <param name="batchSize">The maximum number of messages to receive.</param>
+    /// <param name="waitTimeoutMs">The <c>WAITFOR</c> timeout in milliseconds.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The batch of received broker messages.</returns>
     Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         string schemaName,
         string queueName,
         int batchSize,
@@ -63,9 +84,13 @@ public interface IServiceBrokerTransport
     /// Gracefully ends a Service Broker conversation using standard <c>END CONVERSATION</c>
     /// (optionally <c>WITH ERROR</c>). Strictly NEVER uses <c>WITH CLEANUP</c> (<c>ADR-003</c>).
     /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="conversationHandle">The conversation handle to end.</param>
+    /// <param name="errorCode">Optional Service Broker error code when ending <c>WITH ERROR</c>.</param>
+    /// <param name="errorDescription">Optional error description when ending <c>WITH ERROR</c>.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task EndConversationAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
+        IBrokerTransactionContext transaction,
         Guid conversationHandle,
         int? errorCode = null,
         string? errorDescription = null,
@@ -74,9 +99,12 @@ public interface IServiceBrokerTransport
     /// <summary>
     /// Schedules a durable native SQL Server <c>BEGIN CONVERSATION TIMER</c> on an existing dialog handle (<c>FR-037</c>).
     /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="conversationHandle">The conversation handle to schedule the timer on.</param>
+    /// <param name="timeoutSeconds">The timer delay in seconds.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task BeginConversationTimerAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         Guid conversationHandle,
         int timeoutSeconds,
         CancellationToken cancellationToken = default);

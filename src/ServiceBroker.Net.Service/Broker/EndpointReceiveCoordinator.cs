@@ -389,7 +389,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             ServiceBrokerServiceDefaults.MinReceiveWaitTimeoutMs,
             ServiceBrokerServiceDefaults.MaxReceiveWaitTimeoutMs);
         string schemaName = _engine.CurrentModel.SchemaName;
-        SqlConnection? connection = null;
+        IBrokerConnectionSession? session = null;
         int outageAttempt = 0;
 
         try
@@ -416,23 +416,21 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                 int deliveredAppMessages = 0;
                 try
                 {
-                    if (connection is null || connection.State != System.Data.ConnectionState.Open)
+                    if (session is null || !session.IsOpen)
                     {
-                        if (connection is not null)
+                        if (session is not null)
                         {
-                            await connection.DisposeAsync().ConfigureAwait(false);
-                            connection = null;
+                            await session.DisposeAsync().ConfigureAwait(false);
+                            session = null;
                         }
 
-                        connection = await _engine.ConnectionFactory
-                            .CreateOpenConnectionAsync(stopAcceptingToken)
-                            .ConfigureAwait(false);
-                        await SavepointTransactionManager.EnsureXactAbortOffAsync(connection, stopAcceptingToken)
+                        session = await _engine.TransactionFactory
+                            .OpenSessionAsync(ensureXactAbortOff: true, stopAcceptingToken)
                             .ConfigureAwait(false);
                     }
 
-                    await using var transaction = (SqlTransaction)await connection
-                        .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stopAcceptingToken)
+                    await using IBrokerTransactionContext transaction = await session
+                        .BeginTransactionAsync(stopAcceptingToken)
                         .ConfigureAwait(false);
 
                     IReadOnlyList<ReceivedBrokerMessage> batch;
@@ -440,7 +438,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     {
                         Interlocked.Increment(ref _totalSqlReceiveRoundTrips);
                         batch = await _engine.Transport.ReceiveBatchAsync(
-                            connection,
                             transaction,
                             schemaName,
                             endpoint.QueueName,
@@ -450,12 +447,12 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     }
                     catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
                     {
-                        await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                        await transaction.SafeRollbackAsync().ConfigureAwait(false);
                         break;
                     }
                     catch (SqlException) when (stopAcceptingToken.IsCancellationRequested)
                     {
-                        await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                        await transaction.SafeRollbackAsync().ConfigureAwait(false);
                         break;
                     }
 
@@ -493,7 +490,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         }
 
                         if (await _systemHandler.TryHandleAsync(
-                                connection,
                                 transaction,
                                 message,
                                 cancellationToken: abortToken).ConfigureAwait(false))
@@ -535,7 +531,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             await _deadLetterRouter.SendToDeadLetterAsync(
                                 _engine.CurrentModel,
                                 endpoint,
-                                connection,
                                 transaction,
                                 message,
                                 parsedEnvelope,
@@ -552,8 +547,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                         // Establish per-message savepoint sb_msg_i so NACK routing commits with 0 SQL rollbacks (SPEC-07 §4)
                         string savepointName = string.Create(CultureInfo.InvariantCulture, $"{SavepointNamePrefix}{appMessageIndex++}");
-                        await SavepointTransactionManager.SaveAsync(connection, transaction, savepointName, abortToken)
-                            .ConfigureAwait(false);
+                        await transaction.SavepointAsync(savepointName, abortToken).ConfigureAwait(false);
 
                         deliveredAppMessages++;
                         creditWindow.MarkDelivered();
@@ -633,7 +627,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         ? null
                                         : downstream.PartitionKey;
                                     await _engine.SendOnTransactionAsync(
-                                        connection,
                                         transaction,
                                         targetServiceUri,
                                         downstream.EnvelopeJsonUtf8.Memory,
@@ -647,7 +640,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                         ? null
                                         : downstreamPublish.PartitionKey;
                                     await _engine.PublishOnTransactionAsync(
-                                        connection,
                                         transaction,
                                         downstreamPublish.MessageTypes,
                                         downstreamPublish.EnvelopeJsonUtf8.Memory,
@@ -661,7 +653,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     try
                                     {
                                         await _engine.Transport.SendAsync(
-                                            connection,
                                             transaction,
                                             message.ConversationHandle,
                                             _engine.CurrentModel.EnvelopeMessageTypeUri,
@@ -676,7 +667,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     try
                                     {
                                         await _engine.Transport.EndConversationAsync(
-                                            connection,
                                             transaction,
                                             message.ConversationHandle,
                                             cancellationToken: abortToken).ConfigureAwait(false);
@@ -700,7 +690,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 }
                                 else if (settlement.Nack.Action == NackAction.RequestFault && expectsResponse)
                                 {
-                                    if (!await SavepointTransactionManager.TryRollbackToSavepointAsync(connection, transaction, savepointName, abortToken).ConfigureAwait(false))
+                                    if (!await transaction.TryRollbackToSavepointAsync(savepointName, abortToken).ConfigureAwait(false))
                                     {
                                         _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, "Doomed SQL transaction during RequestFault handling.");
                                         shouldRollbackOuter = true;
@@ -720,7 +710,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     try
                                     {
                                         await _engine.Transport.SendAsync(
-                                            connection,
                                             transaction,
                                             message.ConversationHandle,
                                             _engine.CurrentModel.EnvelopeMessageTypeUri,
@@ -735,7 +724,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     try
                                     {
                                         await _engine.Transport.EndConversationAsync(
-                                            connection,
                                             transaction,
                                             message.ConversationHandle,
                                             cancellationToken: abortToken).ConfigureAwait(false);
@@ -752,7 +740,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 else if (settlement.Nack.Action == NackAction.DelayedRedelivery && parsedEnvelope is not null)
                                 {
                                     // Tier 2: Roll back savepoint -> schedule native BEGIN CONVERSATION TIMER -> commit outer tx (0 SQL rollbacks; FR-037)
-                                    if (!await SavepointTransactionManager.TryRollbackToSavepointAsync(connection, transaction, savepointName, abortToken).ConfigureAwait(false))
+                                    if (!await transaction.TryRollbackToSavepointAsync(savepointName, abortToken).ConfigureAwait(false))
                                     {
                                         _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, "Doomed SQL transaction during DelayedRedelivery scheduling.");
                                         shouldRollbackOuter = true;
@@ -762,7 +750,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     await _delayedRetryScheduler.ScheduleAsync(
                                         _engine.CurrentModel,
                                         endpoint,
-                                        connection,
                                         transaction,
                                         parsedEnvelope,
                                         settlement.Nack.DelaySeconds,
@@ -774,7 +761,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 else
                                 {
                                     // Tier 4: Roll back savepoint -> route structured DeadLetterEnvelope to native DLQ -> commit outer tx (0 SQL rollbacks; FR-038)
-                                    if (!await SavepointTransactionManager.TryRollbackToSavepointAsync(connection, transaction, savepointName, abortToken).ConfigureAwait(false))
+                                    if (!await transaction.TryRollbackToSavepointAsync(savepointName, abortToken).ConfigureAwait(false))
                                     {
                                         _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, "Doomed SQL transaction during DeadLetter routing.");
                                         shouldRollbackOuter = true;
@@ -802,7 +789,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     await _deadLetterRouter.SendToDeadLetterAsync(
                                         _engine.CurrentModel,
                                         endpoint,
-                                        connection,
                                         transaction,
                                         message,
                                         parsedEnvelope,
@@ -867,7 +853,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                     if (shouldRollbackOuter)
                     {
-                        await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                        await transaction.SafeRollbackAsync().ConfigureAwait(false);
                     }
                     else
                     {
@@ -899,22 +885,11 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         LogQueueDisabledDetected(_logger, endpoint.EndpointName, endpoint.QueueName);
                     }
 
-                    if (connection is not null)
+                    if (session is not null)
                     {
-                        if (SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
-                        {
-                            try
-                            {
-                                SqlConnection.ClearPool(connection);
-                            }
-                            catch (InvalidOperationException)
-                            {
-                                // Best-effort pool scrub on broken socket.
-                            }
-                        }
-
-                        await connection.DisposeAsync().ConfigureAwait(false);
-                        connection = null;
+                        session.ClearPoolOnTransientError(ex);
+                        await session.DisposeAsync().ConfigureAwait(false);
+                        session = null;
                     }
 
                     TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
@@ -951,9 +926,9 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         }
         finally
         {
-            if (connection is not null)
+            if (session is not null)
             {
-                await connection.DisposeAsync().ConfigureAwait(false);
+                await session.DisposeAsync().ConfigureAwait(false);
             }
 
             if (acquiredGlobalSlot)
@@ -1046,18 +1021,6 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         }
 
         return hasParsedEnvelope ? DeadLetterReason.NonRetryableException : DeadLetterReason.DeserializationFailed;
-    }
-
-    private static async Task SafeRollbackAsync(SqlTransaction transaction)
-    {
-        try
-        {
-            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (InvalidOperationException)
-        {
-            // Already rolled back or connection closed.
-        }
     }
 
     /// <inheritdoc />

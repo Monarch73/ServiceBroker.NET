@@ -18,6 +18,7 @@ using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -325,15 +326,19 @@ public sealed class Phase10ObservabilityUnitTests
             SchemaName = "sb",
         });
         var transport = new NoOpSqlTransport();
+        var txFactory = new SqlBrokerTransactionFactory(failingFactory);
+        var dialogPoolStore = new SqlDialogPoolStore(txFactory);
+        var subscriptionStore = new SqlSubscriptionStore(txFactory);
+        var delayedRetryStore = new SqlDelayedRetryStore();
         var provisioner = new TopologyProvisioner(failingFactory);
-        using var dialogPool = new DialogPoolManager(failingFactory, transport, opts.Value);
-        using var subscriptions = new SubscriptionRegistry(failingFactory, opts.Value);
-        var multicast = new MulticastPublishEndpoint(failingFactory, transport, subscriptions, dialogPool, opts.Value);
-        using var engine = new BrokerEngine(failingFactory, transport, provisioner, dialogPool, subscriptions, multicast, opts);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, opts.Value);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, opts.Value);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, opts.Value);
+        using var engine = new BrokerEngine(failingFactory, transport, txFactory, provisioner, dialogPool, subscriptions, multicast, opts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         var dlqRouter = new DeadLetterRouter(failingFactory, transport, dialogPool: dialogPool);
-        var delayedScheduler = new DelayedRetryScheduler(transport, serializer);
+        var delayedScheduler = new DelayedRetryScheduler(delayedRetryStore, transport, serializer);
         var poisonGuard = new PoisonMessageGuard();
         var lifetime = new FakeHostApplicationLifetime();
         using var coordinator = new EndpointReceiveCoordinator(
@@ -453,17 +458,17 @@ public sealed class Phase10ObservabilityUnitTests
 
     private sealed class NoOpSqlTransport : IServiceBrokerTransport
     {
-        public Task<Guid> BeginDialogAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, string initiatorServiceUri, string targetServiceUri, string contractUri, bool encryption = false, int? lifetimeSeconds = null, string? targetBrokerInstance = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
+        public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string initiatorServiceUri, string targetServiceUri, string contractUri, bool encryption = false, int? lifetimeSeconds = null, string? targetBrokerInstance = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(Guid.NewGuid());
-        public Task SendAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+        public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
-        public Task SendMulticastAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+        public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
-        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction transaction, string schemaName, string queueName, int batchSize = 1, int waitTimeoutMs = 5_000, CancellationToken cancellationToken = default) =>
+        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize = 1, int waitTimeoutMs = 5_000, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
-        public Task EndConversationAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction? transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) =>
+        public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
-        public Task BeginConversationTimerAsync(Microsoft.Data.SqlClient.SqlConnection connection, Microsoft.Data.SqlClient.SqlTransaction transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
+        public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
     }
 

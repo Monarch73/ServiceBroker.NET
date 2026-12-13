@@ -6,6 +6,7 @@ using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Management;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -71,20 +72,26 @@ public static class ServiceBrokerServiceExtensions
         });
 
         services.AddSingleton<IServiceBrokerTransport, SqlServiceBrokerTransport>();
+        services.AddSingleton<IBrokerTransactionFactory, SqlBrokerTransactionFactory>();
+        services.AddSingleton<IDialogPoolStore, SqlDialogPoolStore>();
+        services.AddSingleton<ISubscriptionStore, SqlSubscriptionStore>();
+        services.AddSingleton<IDelayedRetryStore, SqlDelayedRetryStore>();
+        services.AddSingleton<IDynamicReplyTopologyStore, SqlDynamicReplyTopologyStore>();
         services.AddSingleton<TopologyProvisioner>();
         services.AddSingleton<ServiceBrokerSystemMessageHandler>();
         services.AddSingleton<DialogPoolManager>(sp => new DialogPoolManager(
-            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<IDialogPoolStore>(),
+            sp.GetRequiredService<IBrokerTransactionFactory>(),
             sp.GetRequiredService<IServiceBrokerTransport>(),
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<ILogger<DialogPoolManager>>(),
             sp.GetService<TimeProvider>()));
         services.AddSingleton<SubscriptionRegistry>(sp => new SubscriptionRegistry(
-            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<ISubscriptionStore>(),
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<TimeProvider>()));
         services.AddSingleton<MulticastPublishEndpoint>(sp => new MulticastPublishEndpoint(
-            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<IDialogPoolStore>(),
             sp.GetRequiredService<IServiceBrokerTransport>(),
             sp.GetRequiredService<SubscriptionRegistry>(),
             sp.GetRequiredService<DialogPoolManager>(),
@@ -98,6 +105,7 @@ public static class ServiceBrokerServiceExtensions
             sp.GetService<TimeProvider>(),
             sp.GetRequiredService<DialogPoolManager>()));
         services.AddSingleton<DelayedRetryScheduler>(sp => new DelayedRetryScheduler(
+            sp.GetRequiredService<IDelayedRetryStore>(),
             sp.GetRequiredService<IServiceBrokerTransport>(),
             sp.GetRequiredService<IMessageSerializer>(),
             sp.GetService<ILogger<DelayedRetryScheduler>>(),

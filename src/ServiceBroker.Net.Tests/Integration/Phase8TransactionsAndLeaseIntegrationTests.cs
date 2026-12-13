@@ -138,7 +138,11 @@ public sealed class Phase8TransactionsAndLeaseIntegrationTests
         await using (SqlConnection conn = await engine.ConnectionFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
         await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, TestContext.CancellationToken))
         {
-            await engine.SendOnTransactionAsync(conn, tx, targetUri, rolledBackBody, cancellationToken: TestContext.CancellationToken);
+            await engine.SendOnTransactionAsync(
+                ServiceBroker.Net.Service.Transport.SqlBrokerTransactionContext.Wrap(conn, tx),
+                targetUri,
+                rolledBackBody,
+                cancellationToken: TestContext.CancellationToken);
             await tx.RollbackAsync(TestContext.CancellationToken);
         }
 

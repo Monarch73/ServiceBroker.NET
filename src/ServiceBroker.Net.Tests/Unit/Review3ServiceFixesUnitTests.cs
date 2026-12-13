@@ -25,6 +25,7 @@ using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -141,9 +142,9 @@ public sealed class Review3ServiceFixesUnitTests
             ContractName: "//servicebroker.net/v1/contracts/messaging",
             QueuingOrder: 1);
 
+        await using var fakeTx = new FakeTransactionContext();
         bool handledEnd = await handler.TryHandleAsync(
-            connection: null!,
-            transaction: null!,
+            fakeTx,
             endDialogMsg,
             onEndDialog: (h, _) =>
             {
@@ -169,8 +170,7 @@ public sealed class Review3ServiceFixesUnitTests
             QueuingOrder: 2);
 
         bool handledError = await handler.TryHandleAsync(
-            connection: null!,
-            transaction: null!,
+            fakeTx,
             errorMsg,
             onDialogError: (h, info, _) =>
             {
@@ -219,12 +219,18 @@ public sealed class Review3ServiceFixesUnitTests
             ProvisioningMode = ProvisioningMode.AutoCreate,
         });
 
-        using var dialogPool = new DialogPoolManager(connectionFactory, transport, options.Value);
-        using var subscriptions = new SubscriptionRegistry(connectionFactory, options.Value);
-        var multicast = new MulticastPublishEndpoint(connectionFactory, transport, subscriptions, dialogPool, options.Value);
+        var txFactory = new SqlBrokerTransactionFactory(connectionFactory);
+        var dialogPoolStore = new SqlDialogPoolStore(txFactory);
+        var subscriptionStore = new SqlSubscriptionStore(txFactory);
+        var delayedRetryStore = new SqlDelayedRetryStore();
+        var dynamicReplyStore = new SqlDynamicReplyTopologyStore(txFactory);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
         using var engine = new BrokerEngine(
             connectionFactory,
             transport,
+            txFactory,
             new TopologyProvisioner(connectionFactory),
             dialogPool,
             subscriptions,
@@ -238,12 +244,13 @@ public sealed class Review3ServiceFixesUnitTests
             serializer,
             systemHandler,
             new DeadLetterRouter(connectionFactory, transport, dialogPool: dialogPool),
-            new DelayedRetryScheduler(transport, serializer),
+            new DelayedRetryScheduler(delayedRetryStore, transport, serializer),
             new PoisonMessageGuard(),
             lifetime,
             NullLogger<EndpointReceiveCoordinator>.Instance);
         using var replyManager = new ReplyEndpointManager(
             engine,
+            dynamicReplyStore,
             serializer,
             systemHandler,
             NullLogger<ReplyEndpointManager>.Instance);
@@ -382,8 +389,7 @@ public sealed class Review3ServiceFixesUnitTests
         public int EndConversationAttempts => Volatile.Read(ref _endAttempts);
 
         public Task<Guid> BeginDialogAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             string fromServiceUri,
             string toServiceUri,
             string contractUri,
@@ -395,8 +401,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.FromResult(Guid.NewGuid());
 
         public Task SendAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -404,8 +409,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.CompletedTask;
 
         public Task SendMulticastAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             IReadOnlyList<Guid> conversationHandles,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -413,8 +417,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.CompletedTask;
 
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             string schemaName,
             string queueName,
             int batchSize,
@@ -423,8 +426,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
 
         public Task EndConversationAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int? errorCode = null,
             string? errorDescription = null,
@@ -436,8 +438,7 @@ public sealed class Review3ServiceFixesUnitTests
         }
 
         public Task BeginConversationTimerAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int timeoutSeconds,
             CancellationToken cancellationToken = default) =>
@@ -455,8 +456,7 @@ public sealed class Review3ServiceFixesUnitTests
     private sealed class NoOpTransport : IServiceBrokerTransport
     {
         public Task<Guid> BeginDialogAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             string fromServiceUri,
             string toServiceUri,
             string contractUri,
@@ -468,8 +468,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.FromResult(Guid.NewGuid());
 
         public Task SendAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -477,8 +476,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.CompletedTask;
 
         public Task SendMulticastAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             IReadOnlyList<Guid> conversationHandles,
             string messageTypeUri,
             ReadOnlyMemory<byte> messageBody,
@@ -486,8 +484,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.CompletedTask;
 
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             string schemaName,
             string queueName,
             int batchSize,
@@ -496,8 +493,7 @@ public sealed class Review3ServiceFixesUnitTests
             Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
 
         public Task EndConversationAsync(
-            SqlConnection connection,
-            SqlTransaction? transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int? errorCode = null,
             string? errorDescription = null,
@@ -505,12 +501,21 @@ public sealed class Review3ServiceFixesUnitTests
             Task.CompletedTask;
 
         public Task BeginConversationTimerAsync(
-            SqlConnection connection,
-            SqlTransaction transaction,
+            IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int timeoutSeconds,
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+    }
+
+    private sealed class FakeTransactionContext : IBrokerTransactionContext
+    {
+        public Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SafeRollbackAsync() => Task.CompletedTask;
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class TestHostApplicationLifetime : IHostApplicationLifetime, IDisposable

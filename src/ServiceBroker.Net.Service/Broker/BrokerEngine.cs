@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Exceptions;
@@ -20,6 +19,7 @@ public sealed partial class BrokerEngine : IDisposable
 
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly IServiceBrokerTransport _transport;
+    private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly TopologyProvisioner _provisioner;
     private readonly DialogPoolManager _dialogPool;
     private readonly SubscriptionRegistry _subscriptionRegistry;
@@ -37,6 +37,7 @@ public sealed partial class BrokerEngine : IDisposable
     public BrokerEngine(
         ISqlConnectionFactory connectionFactory,
         IServiceBrokerTransport transport,
+        IBrokerTransactionFactory transactionFactory,
         TopologyProvisioner provisioner,
         DialogPoolManager dialogPool,
         SubscriptionRegistry subscriptionRegistry,
@@ -46,6 +47,7 @@ public sealed partial class BrokerEngine : IDisposable
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
         ArgumentNullException.ThrowIfNull(provisioner);
         ArgumentNullException.ThrowIfNull(dialogPool);
         ArgumentNullException.ThrowIfNull(subscriptionRegistry);
@@ -54,6 +56,7 @@ public sealed partial class BrokerEngine : IDisposable
 
         _connectionFactory = connectionFactory;
         _transport = transport;
+        _transactionFactory = transactionFactory;
         _provisioner = provisioner;
         _dialogPool = dialogPool;
         _subscriptionRegistry = subscriptionRegistry;
@@ -84,6 +87,9 @@ public sealed partial class BrokerEngine : IDisposable
 
     /// <summary>Gets the low-level <see cref="IServiceBrokerTransport"/>.</summary>
     public IServiceBrokerTransport Transport => _transport;
+
+    /// <summary>Gets the Service Broker <see cref="IBrokerTransactionFactory"/>.</summary>
+    public IBrokerTransactionFactory TransactionFactory => _transactionFactory;
 
     /// <summary>Gets the persistent pooled dialog manager.</summary>
     public DialogPoolManager DialogPool => _dialogPool;
@@ -217,32 +223,27 @@ public sealed partial class BrokerEngine : IDisposable
 
         string targetServiceUri = ResolveTargetServiceUri(endpointName);
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+        await using IBrokerTransactionContext transaction = await _transactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        await SendOnTransactionAsync(connection, transaction, targetServiceUri, envelopeUtf8Bytes, partitionKey, cancellationToken)
+        await SendOnTransactionAsync(transaction, targetServiceUri, envelopeUtf8Bytes, partitionKey, cancellationToken)
             .ConfigureAwait(false);
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Executes a native SQL Service Broker <c>SEND</c> on an already-open caller/receive <see cref="SqlTransaction"/>
+    /// Executes a native SQL Service Broker <c>SEND</c> on an already-open caller/receive <see cref="IBrokerTransactionContext"/>
     /// using <see cref="DialogPoolManager"/> with transparent broken-handle and <c>NEW_BROKER</c> recovery.
     /// </summary>
     public Task SendOnTransactionAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         string targetServiceUri,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
@@ -250,7 +251,6 @@ public sealed partial class BrokerEngine : IDisposable
         int slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
         return _dialogPool.SendWithRecoveryAsync(
             model,
-            connection,
             transaction,
             targetServiceUri,
             slotIndex,
@@ -274,15 +274,11 @@ public sealed partial class BrokerEngine : IDisposable
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+        await using IBrokerTransactionContext transaction = await _transactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
         int count = await PublishOnTransactionAsync(
-            connection,
             transaction,
             messageTypes,
             envelopeUtf8Bytes,
@@ -294,24 +290,21 @@ public sealed partial class BrokerEngine : IDisposable
     }
 
     /// <summary>
-    /// Executes a native SQL Service Broker multicast <c>SEND</c> on an already-open caller/receive <see cref="SqlTransaction"/>.
+    /// Executes a native SQL Service Broker multicast <c>SEND</c> on an already-open caller/receive <see cref="IBrokerTransactionContext"/>.
     /// </summary>
     public Task<int> PublishOnTransactionAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(messageTypes);
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
         return _multicastPublish.PublishOnTransactionAsync(
             _currentModel,
-            connection,
             transaction,
             messageTypes,
             envelopeUtf8Bytes,
@@ -329,10 +322,10 @@ public sealed partial class BrokerEngine : IDisposable
         ExecuteBatchInTransactionAsync(
             messages,
             static m => m.EnvelopeUtf8Bytes.Length,
-            (connection, transaction, item, ct) =>
+            (transaction, item, ct) =>
             {
                 string targetServiceUri = ResolveTargetServiceUri(item.EndpointName);
-                return SendOnTransactionAsync(connection, transaction, targetServiceUri, item.EnvelopeUtf8Bytes, item.PartitionKey, ct);
+                return SendOnTransactionAsync(transaction, targetServiceUri, item.EnvelopeUtf8Bytes, item.PartitionKey, ct);
             },
             cancellationToken);
 
@@ -346,14 +339,14 @@ public sealed partial class BrokerEngine : IDisposable
         ExecuteBatchInTransactionAsync(
             messages,
             static m => m.EnvelopeUtf8Bytes.Length,
-            (connection, transaction, item, ct) =>
-                PublishOnTransactionAsync(connection, transaction, item.MessageTypes, item.EnvelopeUtf8Bytes, item.PartitionKey, ct),
+            (transaction, item, ct) =>
+                PublishOnTransactionAsync(transaction, item.MessageTypes, item.EnvelopeUtf8Bytes, item.PartitionKey, ct),
             cancellationToken);
 
     private async Task ExecuteBatchInTransactionAsync<TItem>(
         IReadOnlyList<TItem> items,
         Func<TItem, long> getPayloadLength,
-        Func<SqlConnection, SqlTransaction, TItem, CancellationToken, Task> processItemAsync,
+        Func<IBrokerTransactionContext, TItem, CancellationToken, Task> processItemAsync,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(items);
@@ -365,33 +358,22 @@ public sealed partial class BrokerEngine : IDisposable
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         EnforceBatchPayloadSize(items.Sum(getPayloadLength));
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
+        await using IBrokerTransactionContext transaction = await _transactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
         try
         {
             foreach (TItem item in items)
             {
-                await processItemAsync(connection, transaction, item, cancellationToken).ConfigureAwait(false);
+                await processItemAsync(transaction, item, cancellationToken).ConfigureAwait(false);
             }
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            try
-            {
-                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (InvalidOperationException)
-            {
-                // Already rolled back.
-            }
-
+            await transaction.SafeRollbackAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -401,10 +383,9 @@ public sealed partial class BrokerEngine : IDisposable
     /// </summary>
     public Task InvalidateDialogHandleAsync(
         Guid handle,
-        SqlConnection? connection = null,
-        SqlTransaction? transaction = null,
+        IBrokerTransactionContext? transaction = null,
         CancellationToken cancellationToken = default) =>
-        _dialogPool.InvalidateHandleAsync(_currentModel.SchemaName, handle, connection, transaction, cancellationToken);
+        _dialogPool.InvalidateHandleAsync(_currentModel.SchemaName, handle, transaction, cancellationToken);
 
     private void EnforcePayloadSize(int length)
     {

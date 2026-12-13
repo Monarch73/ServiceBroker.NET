@@ -32,8 +32,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
     /// <summary>
     /// Inspects <paramref name="message"/> and handles it if it is a native Service Broker system message.
     /// </summary>
-    /// <param name="connection">The active receive SQL connection.</param>
-    /// <param name="transaction">The active receive SQL transaction.</param>
+    /// <param name="transaction">The active receive transaction context.</param>
     /// <param name="message">The received queue message.</param>
     /// <param name="onEndDialog">Optional callback invoked when an <c>EndDialog</c> message is handled.</param>
     /// <param name="onDialogError">Optional callback invoked with parsed error info when an <c>Error</c> message is handled.</param>
@@ -41,14 +40,14 @@ public sealed partial class ServiceBrokerSystemMessageHandler
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns><see langword="true"/> if handled as a system message; <see langword="false"/> if it is an application message.</returns>
     public async Task<bool> TryHandleAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
         Func<Guid, CancellationToken, Task>? onEndDialog = null,
         Func<Guid, ServiceBrokerErrorInfo, CancellationToken, Task>? onDialogError = null,
         Func<Guid, CancellationToken, Task>? onDialogTimer = null,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(message);
 
         if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal))
@@ -56,7 +55,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
             try
             {
                 await _transport
-                    .EndConversationAsync(connection, transaction, message.ConversationHandle, cancellationToken: cancellationToken)
+                    .EndConversationAsync(transaction, message.ConversationHandle, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
@@ -98,7 +97,7 @@ public sealed partial class ServiceBrokerSystemMessageHandler
             try
             {
                 await _transport
-                    .EndConversationAsync(connection, transaction, message.ConversationHandle, cancellationToken: cancellationToken)
+                    .EndConversationAsync(transaction, message.ConversationHandle, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))

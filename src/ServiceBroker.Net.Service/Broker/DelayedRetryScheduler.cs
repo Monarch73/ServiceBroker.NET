@@ -1,10 +1,9 @@
-using System.Data;
 using System.Globalization;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -21,6 +20,7 @@ public sealed partial class DelayedRetryScheduler
     private const int MinDelaySeconds = 1;
     private const string CurrentDatabaseBrokerInstance = "CURRENT DATABASE";
 
+    private readonly IDelayedRetryStore _store;
     private readonly IServiceBrokerTransport _transport;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
@@ -31,14 +31,17 @@ public sealed partial class DelayedRetryScheduler
     /// Initializes a new instance of the <see cref="DelayedRetryScheduler"/> class.
     /// </summary>
     public DelayedRetryScheduler(
+        IDelayedRetryStore store,
         IServiceBrokerTransport transport,
         IMessageSerializer serializer,
         ILogger<DelayedRetryScheduler>? logger = null,
         TimeProvider? timeProvider = null)
     {
+        ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(serializer);
 
+        _store = store;
         _transport = transport;
         _serializer = serializer;
         _logger = logger;
@@ -54,8 +57,7 @@ public sealed partial class DelayedRetryScheduler
     public async Task<Guid> ScheduleAsync(
         TopologyModel model,
         EndpointTopologyModel endpoint,
-        SqlConnection connection,
-        SqlTransaction transaction,
+        IBrokerTransactionContext transaction,
         MessageEnvelope originalEnvelope,
         int delaySeconds,
         int immediateRetryAttempts,
@@ -63,7 +65,6 @@ public sealed partial class DelayedRetryScheduler
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(originalEnvelope);
 
@@ -94,7 +95,6 @@ public sealed partial class DelayedRetryScheduler
 
         // Open self-dialog on retry service targeting 'CURRENT DATABASE' (OQ-04, ADR-008)
         Guid timerHandle = await _transport.BeginDialogAsync(
-            connection,
             transaction,
             model.RetryServiceUri,
             model.RetryServiceUri,
@@ -104,30 +104,19 @@ public sealed partial class DelayedRetryScheduler
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
         DateTimeOffset dueAt = now.AddSeconds(clampedDelaySeconds);
-        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DelayedRetryStateTableName);
-
-        await using (var insertCmd = new SqlCommand(
-            $"""
-             INSERT INTO {tableName}
-                 ([ConversationHandle], [TargetService], [PartitionKey], [EnvelopeBody], [ScheduledAtUtc], [DueAtUtc], [AttemptNumber])
-             VALUES
-                 (@handle, @targetService, @partitionKey, @envelopeBody, @scheduledAt, @dueAt, @attemptNumber);
-             """,
-            connection,
-            transaction))
-        {
-            insertCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = timerHandle });
-            insertCmd.Parameters.Add(new SqlParameter("@targetService", SqlDbType.NVarChar, 256) { Value = endpoint.ServiceUri });
-            insertCmd.Parameters.Add(new SqlParameter("@partitionKey", SqlDbType.NVarChar, 256) { Value = (object?)partitionKey ?? DBNull.Value });
-            insertCmd.Parameters.Add(new SqlParameter("@envelopeBody", SqlDbType.VarBinary, -1) { Value = updatedBytes.ToArray() });
-            insertCmd.Parameters.Add(new SqlParameter("@scheduledAt", SqlDbType.DateTime2, 3) { Value = now.UtcDateTime });
-            insertCmd.Parameters.Add(new SqlParameter("@dueAt", SqlDbType.DateTime2, 3) { Value = dueAt.UtcDateTime });
-            insertCmd.Parameters.Add(new SqlParameter("@attemptNumber", SqlDbType.Int) { Value = nextRedelivery });
-            await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
+        await _store.InsertAsync(
+            transaction,
+            model.SchemaName,
+            timerHandle,
+            endpoint.ServiceUri,
+            partitionKey,
+            updatedBytes,
+            now.UtcDateTime,
+            dueAt.UtcDateTime,
+            nextRedelivery,
+            cancellationToken).ConfigureAwait(false);
 
         await _transport.BeginConversationTimerAsync(
-            connection,
             transaction,
             timerHandle,
             clampedDelaySeconds,

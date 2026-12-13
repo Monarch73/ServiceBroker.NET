@@ -367,13 +367,13 @@ public sealed partial class Phase11ManagementIntegrationTests
             await conn.OpenAsync(TestContext.CancellationToken);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken);
 
+            SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
             foreach (byte[] body in new[] { rawCorruptDlqBytes, deserFailedBytes, unselectedBytes, selectedBytes })
             {
                 await dlqRouter.RequeueRawDeadLetterAsync(
                     engine.CurrentModel,
                     endpoint,
-                    conn,
-                    tx,
+                    txCtx,
                     body,
                     TestContext.CancellationToken);
             }
@@ -428,8 +428,7 @@ public sealed partial class Phase11ManagementIntegrationTests
             await conn.OpenAsync(TestContext.CancellationToken);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken);
             IReadOnlyList<ReceivedBrokerMessage> replayedMsgs = await engine.Transport.ReceiveBatchAsync(
-                conn,
-                tx,
+                SqlBrokerTransactionContext.Wrap(conn, tx),
                 engine.CurrentModel.SchemaName,
                 endpoint.QueueName,
                 batchSize: 5,
