@@ -1,6 +1,8 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
@@ -14,8 +16,12 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class DelayedRetryWorker : BackgroundService
 {
-    private readonly BrokerEngine _engine;
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly IBrokerMessageDispatcher _dispatcher;
     private readonly IDelayedRetryStore _store;
+    private readonly IBrokerTransactionFactory _transactionFactory;
+    private readonly IServiceBrokerTransport _transport;
+    private readonly SqlServerTransportOptions _options;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly ILogger<DelayedRetryWorker> _logger;
     private readonly TimeProvider _timeProvider;
@@ -25,19 +31,31 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     /// Initializes a new instance of the <see cref="DelayedRetryWorker"/> class.
     /// </summary>
     public DelayedRetryWorker(
-        BrokerEngine engine,
+        ITopologyStateProvider topologyStateProvider,
+        IBrokerMessageDispatcher dispatcher,
         IDelayedRetryStore store,
+        IBrokerTransactionFactory transactionFactory,
+        IServiceBrokerTransport transport,
+        IOptions<SqlServerTransportOptions> options,
         ServiceBrokerSystemMessageHandler systemHandler,
         ILogger<DelayedRetryWorker> logger,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(logger);
 
-        _engine = engine;
+        _topologyStateProvider = topologyStateProvider;
+        _dispatcher = dispatcher;
         _store = store;
+        _transactionFactory = transactionFactory;
+        _transport = transport;
+        _options = options.Value;
         _systemHandler = systemHandler;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -51,7 +69,7 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     {
         try
         {
-            await _engine.InitializeAsync(stoppingToken).ConfigureAwait(false);
+            await _topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -62,10 +80,12 @@ public sealed partial class DelayedRetryWorker : BackgroundService
             return;
         }
 
-        TopologyModel model = _engine.CurrentModel;
+        TopologyModel model = _topologyStateProvider.CurrentModel;
 
         await SqlQueueReceiveLoop.RunAsync(
-            _engine,
+            _transactionFactory,
+            _transport,
+            _options,
             model.SchemaName,
             model.RetryQueueName,
             _logger,
@@ -121,7 +141,7 @@ public sealed partial class DelayedRetryWorker : BackgroundService
 
         if (entry is not null)
         {
-            await _engine.SendOnTransactionAsync(
+            await _dispatcher.SendOnTransactionAsync(
                 transaction,
                 entry.TargetService,
                 entry.EnvelopeBody,
@@ -132,7 +152,7 @@ public sealed partial class DelayedRetryWorker : BackgroundService
 
         try
         {
-            await _engine.Transport.EndConversationAsync(transaction, timerHandle, cancellationToken: cancellationToken)
+            await _transport.EndConversationAsync(transaction, timerHandle, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))

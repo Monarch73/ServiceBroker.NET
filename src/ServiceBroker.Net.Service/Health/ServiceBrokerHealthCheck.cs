@@ -31,7 +31,8 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
     private const string ErrorTypeDataKey = "errorType";
     private const string SkippedInsufficientPermissionsValue = "skipped_insufficient_permissions";
 
-    private readonly BrokerEngine _engine;
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly ISqlConnectionFactory _connectionFactory;
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly ServiceBrokerHealthCheckOptions _options;
@@ -40,16 +41,19 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
     /// Initializes a new instance of the <see cref="ServiceBrokerHealthCheck"/> class.
     /// </summary>
     public ServiceBrokerHealthCheck(
-        BrokerEngine engine,
+        ITopologyStateProvider topologyStateProvider,
+        ISqlConnectionFactory connectionFactory,
         EndpointReceiveCoordinator receiveCoordinator,
         IHostApplicationLifetime hostLifetime,
         IOptions<ServiceBrokerHealthCheckOptions>? options = null)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
         ArgumentNullException.ThrowIfNull(hostLifetime);
 
-        _engine = engine;
+        _topologyStateProvider = topologyStateProvider;
+        _connectionFactory = connectionFactory;
         _receiveCoordinator = receiveCoordinator;
         _hostLifetime = hostLifetime;
         _options = options?.Value ?? new ServiceBrokerHealthCheckOptions();
@@ -60,14 +64,14 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         HealthCheckContext context,
         CancellationToken cancellationToken = default)
     {
-        string target = _engine.ConnectionFactory.DescribeTarget();
-        TopologyModel model = _engine.CurrentModel;
+        string target = _connectionFactory.DescribeTarget();
+        TopologyModel model = _topologyStateProvider.CurrentModel;
 
         var data = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             [SqlTargetDataKey] = target,
             [SchemaDataKey] = model.SchemaName,
-            [ServiceInstanceIdDataKey] = _engine.ServiceInstanceId,
+            [ServiceInstanceIdDataKey] = _topologyStateProvider.ServiceInstanceId,
             [ConfiguredEndpointsDataKey] = model.Endpoints.Count,
             [ActiveGrpcStreamsDataKey] = _receiveCoordinator.ActiveStreamCount,
             [ActiveSqlWorkersDataKey] = _receiveCoordinator.ActiveSqlWorkerCount,
@@ -88,7 +92,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
 
         try
         {
-            await using SqlConnection connection = await _engine.ConnectionFactory
+            await using SqlConnection connection = await _connectionFactory
                 .CreateOpenConnectionAsync(cancellationToken)
                 .ConfigureAwait(false);
 

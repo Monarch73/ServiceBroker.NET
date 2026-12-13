@@ -13,16 +13,14 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Core server-side Service Broker engine inside <c>ServiceBroker.Net.Service</c> coordinating
 /// topology readiness/registration, connection pool guardrails, pooled dialog management, and point-to-point SQL <c>SEND</c>.
 /// </summary>
-public sealed partial class BrokerEngine : IDisposable
+public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessageDispatcher, IDisposable
 {
     private const int MaxServiceInstanceIdLength = 48;
 
     private readonly ISqlConnectionFactory _connectionFactory;
-    private readonly IServiceBrokerTransport _transport;
     private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly TopologyProvisioner _provisioner;
-    private readonly DialogPoolManager _dialogPool;
-    private readonly SubscriptionRegistry _subscriptionRegistry;
+    private readonly IDialogPool _dialogPool;
     private readonly MulticastPublishEndpoint _multicastPublish;
     private readonly SqlServerTransportOptions _options;
     private readonly SemaphoreSlim _topologyGate = new(1, 1);
@@ -36,30 +34,24 @@ public sealed partial class BrokerEngine : IDisposable
     /// </summary>
     public BrokerEngine(
         ISqlConnectionFactory connectionFactory,
-        IServiceBrokerTransport transport,
         IBrokerTransactionFactory transactionFactory,
         TopologyProvisioner provisioner,
-        DialogPoolManager dialogPool,
-        SubscriptionRegistry subscriptionRegistry,
+        IDialogPool dialogPool,
         MulticastPublishEndpoint multicastPublish,
         IOptions<SqlServerTransportOptions> options,
         ILogger<BrokerEngine>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
-        ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(transactionFactory);
         ArgumentNullException.ThrowIfNull(provisioner);
         ArgumentNullException.ThrowIfNull(dialogPool);
-        ArgumentNullException.ThrowIfNull(subscriptionRegistry);
         ArgumentNullException.ThrowIfNull(multicastPublish);
         ArgumentNullException.ThrowIfNull(options);
 
         _connectionFactory = connectionFactory;
-        _transport = transport;
         _transactionFactory = transactionFactory;
         _provisioner = provisioner;
         _dialogPool = dialogPool;
-        _subscriptionRegistry = subscriptionRegistry;
         _multicastPublish = multicastPublish;
         _options = options.Value;
         _logger = logger;
@@ -78,27 +70,6 @@ public sealed partial class BrokerEngine : IDisposable
 
     /// <summary>Gets the current validated immutable <see cref="TopologyModel"/>.</summary>
     public TopologyModel CurrentModel => _currentModel;
-
-    /// <summary>Gets the configured <see cref="SqlServerTransportOptions"/>.</summary>
-    public SqlServerTransportOptions Options => _options;
-
-    /// <summary>Gets the configured <see cref="ISqlConnectionFactory"/>.</summary>
-    public ISqlConnectionFactory ConnectionFactory => _connectionFactory;
-
-    /// <summary>Gets the low-level <see cref="IServiceBrokerTransport"/>.</summary>
-    public IServiceBrokerTransport Transport => _transport;
-
-    /// <summary>Gets the Service Broker <see cref="IBrokerTransactionFactory"/>.</summary>
-    public IBrokerTransactionFactory TransactionFactory => _transactionFactory;
-
-    /// <summary>Gets the persistent pooled dialog manager.</summary>
-    public DialogPoolManager DialogPool => _dialogPool;
-
-    /// <summary>Gets the durable Publish/Subscribe registry.</summary>
-    public SubscriptionRegistry Subscriptions => _subscriptionRegistry;
-
-    /// <summary>Gets the native SQL multicast publish engine.</summary>
-    public MulticastPublishEndpoint MulticastPublish => _multicastPublish;
 
     /// <summary>
     /// Ensures connection pool guardrails, startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.
@@ -235,7 +206,7 @@ public sealed partial class BrokerEngine : IDisposable
 
     /// <summary>
     /// Executes a native SQL Service Broker <c>SEND</c> on an already-open caller/receive <see cref="IBrokerTransactionContext"/>
-    /// using <see cref="DialogPoolManager"/> with transparent broken-handle and <c>NEW_BROKER</c> recovery.
+    /// using <see cref="IDialogPool"/> with transparent broken-handle and <c>NEW_BROKER</c> recovery.
     /// </summary>
     public Task SendOnTransactionAsync(
         IBrokerTransactionContext transaction,
@@ -377,15 +348,6 @@ public sealed partial class BrokerEngine : IDisposable
             throw;
         }
     }
-
-    /// <summary>
-    /// Invalidates a closed or errored conversation handle from <see cref="DialogPoolManager"/> and <c>[sb].[DialogPool]</c>.
-    /// </summary>
-    public Task InvalidateDialogHandleAsync(
-        Guid handle,
-        IBrokerTransactionContext? transaction = null,
-        CancellationToken cancellationToken = default) =>
-        _dialogPool.InvalidateHandleAsync(_currentModel.SchemaName, handle, transaction, cancellationToken);
 
     private void EnforcePayloadSize(int length)
     {

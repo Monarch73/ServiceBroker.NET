@@ -10,7 +10,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Manages the durable <c>[sb].[Subscriptions]</c> registry with TTL-cached polymorphic subscriber lookup,
 /// per-service deduplication, and idempotent startup upserts (<c>FR-026</c>, <c>FR-028</c>, <c>ADR-007</c>).
 /// </summary>
-public sealed class SubscriptionRegistry : IDisposable
+public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
 {
     private readonly ISubscriptionStore _store;
     private readonly SqlServerTransportOptions _options;

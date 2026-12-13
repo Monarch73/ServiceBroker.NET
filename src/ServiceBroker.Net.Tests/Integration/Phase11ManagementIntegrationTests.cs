@@ -423,11 +423,12 @@ public sealed partial class Phase11ManagementIntegrationTests
         Assert.IsTrue(remainingBodies.Any(b => b.AsSpan().SequenceEqual(unselectedBytes)), "Unselected valid DLQ entry must be preserved verbatim.");
 
         // Also confirm the selected message arrived on the target queue cleanly
+        IServiceBrokerTransport transport = server.Services.GetRequiredService<IServiceBrokerTransport>();
         await using (var conn = new SqlConnection(testDb.ConnectionString))
         {
             await conn.OpenAsync(TestContext.CancellationToken);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(TestContext.CancellationToken);
-            IReadOnlyList<ReceivedBrokerMessage> replayedMsgs = await engine.Transport.ReceiveBatchAsync(
+            IReadOnlyList<ReceivedBrokerMessage> replayedMsgs = await transport.ReceiveBatchAsync(
                 SqlBrokerTransactionContext.Wrap(conn, tx),
                 engine.CurrentModel.SchemaName,
                 endpoint.QueueName,

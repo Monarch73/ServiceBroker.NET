@@ -54,11 +54,9 @@ public sealed class ServiceEngineMajorUnitTests
         var provisioner = new TopologyProvisioner(connectionFactory);
         using var engine = new BrokerEngine(
             connectionFactory,
-            transport,
             txFactory,
             provisioner,
             dialogPool,
-            subscriptions,
             multicast,
             options);
 
@@ -187,18 +185,21 @@ public sealed class ServiceEngineMajorUnitTests
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
         using var engine = new BrokerEngine(
             connectionFactory,
-            transport,
             txFactory,
             new TopologyProvisioner(connectionFactory),
             dialogPool,
-            subscriptions,
             multicast,
             options);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         using var replyManager = new ReplyEndpointManager(
             engine,
+            dialogPool,
+            subscriptions,
             dynamicReplyStore,
+            txFactory,
+            transport,
+            options,
             serializer,
             systemHandler,
             NullLogger<ReplyEndpointManager>.Instance);

@@ -15,7 +15,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Tier 4 native Service Broker Dead-Letter Queue router (<c>FR-038</c>, <c>ADR-008</c>).
 /// Sends structured <see cref="DeadLetterEnvelope"/> payloads onto each endpoint's paired native DLQ service
 /// (<c>//servicebroker.net/services/{endpoint}/dlq</c>) inside the active <c>RECEIVE</c> transaction using pooled
-/// DLQ dialogs managed by <see cref="DialogPoolManager"/> (zero <c>WITH CLEANUP</c>, zero table queues).
+/// DLQ dialogs managed by <see cref="IDialogPool"/> (zero <c>WITH CLEANUP</c>, zero table queues).
 /// </summary>
 public sealed partial class DeadLetterRouter
 {
@@ -33,17 +33,17 @@ public sealed partial class DeadLetterRouter
 
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeadLetterRouter>? _logger;
-    private readonly DialogPoolManager _dialogPool;
+    private readonly IDialogPool _dialogPool;
     private long _deadLetteredCount;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DeadLetterRouter"/> class.
     /// </summary>
-    /// <param name="dialogPool">The dialog pool manager used to send messages onto native DLQ dialogs.</param>
+    /// <param name="dialogPool">The dialog pool used to send messages onto native DLQ dialogs.</param>
     /// <param name="logger">Optional logger for structured dead-letter diagnostics.</param>
     /// <param name="timeProvider">Optional time provider for deterministic UTC timestamps.</param>
     public DeadLetterRouter(
-        DialogPoolManager dialogPool,
+        IDialogPool dialogPool,
         ILogger<DeadLetterRouter>? logger = null,
         TimeProvider? timeProvider = null)
     {

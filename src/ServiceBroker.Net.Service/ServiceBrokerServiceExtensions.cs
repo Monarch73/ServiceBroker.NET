@@ -86,20 +86,24 @@ public static class ServiceBrokerServiceExtensions
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<ILogger<DialogPoolManager>>(),
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<IDialogPool>(sp => sp.GetRequiredService<DialogPoolManager>());
         services.AddSingleton<SubscriptionRegistry>(sp => new SubscriptionRegistry(
             sp.GetRequiredService<ISubscriptionStore>(),
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<TimeProvider>()));
+        services.AddSingleton<ISubscriptionRegistry>(sp => sp.GetRequiredService<SubscriptionRegistry>());
         services.AddSingleton<MulticastPublishEndpoint>(sp => new MulticastPublishEndpoint(
             sp.GetRequiredService<IDialogPoolStore>(),
             sp.GetRequiredService<IServiceBrokerTransport>(),
-            sp.GetRequiredService<SubscriptionRegistry>(),
-            sp.GetRequiredService<DialogPoolManager>(),
+            sp.GetRequiredService<ISubscriptionRegistry>(),
+            sp.GetRequiredService<IDialogPool>(),
             sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
             sp.GetService<ILogger<MulticastPublishEndpoint>>()));
         services.AddSingleton<BrokerEngine>();
+        services.AddSingleton<ITopologyStateProvider>(sp => sp.GetRequiredService<BrokerEngine>());
+        services.AddSingleton<IBrokerMessageDispatcher>(sp => sp.GetRequiredService<BrokerEngine>());
         services.AddSingleton<DeadLetterRouter>(sp => new DeadLetterRouter(
-            sp.GetRequiredService<DialogPoolManager>(),
+            sp.GetRequiredService<IDialogPool>(),
             sp.GetService<ILogger<DeadLetterRouter>>(),
             sp.GetService<TimeProvider>()));
         services.AddSingleton<DelayedRetryScheduler>(sp => new DelayedRetryScheduler(
@@ -111,6 +115,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<PoisonMessageGuard>();
         services.AddSingleton<EndpointReceiveCoordinator>();
         services.AddSingleton<ReplyEndpointManager>();
+        services.AddSingleton<IRequestCoordinator>(sp => sp.GetRequiredService<ReplyEndpointManager>());
         services.AddSingleton<DelayedRetryWorker>();
         services.AddSingleton<ServiceBrokerManagementService>();
         services.AddHostedService<InitiatorBusCleanerWorker>();

@@ -17,17 +17,17 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
     private const string EndpointKeyPrefix = "endpoint:";
 
     private readonly ClientConfigurationSnapshot _config;
-    private readonly ServiceBrokerClientHostedService _hostedService;
+    private readonly IEndpointStreamStateProvider _stateProvider;
 
     public ServiceBrokerClientHealthCheck(
         ClientConfigurationSnapshot config,
-        ServiceBrokerClientHostedService hostedService)
+        IEndpointStreamStateProvider stateProvider)
     {
         ArgumentNullException.ThrowIfNull(config);
-        ArgumentNullException.ThrowIfNull(hostedService);
+        ArgumentNullException.ThrowIfNull(stateProvider);
 
         _config = config;
-        _hostedService = hostedService;
+        _stateProvider = stateProvider;
     }
 
     public Task<HealthCheckResult> CheckHealthAsync(
@@ -50,7 +50,7 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
                 data));
         }
 
-        IReadOnlyDictionary<string, EndpointStreamState> states = _hostedService.GetEndpointStates();
+        IReadOnlyDictionary<string, EndpointStreamState> states = _stateProvider.GetEndpointStates();
         int connected = 0;
         int reconnecting = 0;
         int stopped = 0;

@@ -254,7 +254,7 @@ public sealed class Phase10ObservabilityUnitTests
         });
 
         await using ServiceProvider sp = services.BuildServiceProvider();
-        ServiceBrokerClientHostedService hosted = sp.GetRequiredService<ServiceBrokerClientHostedService>();
+        ServiceBrokerClientHostedService hosted = sp.GetServices<IHostedService>().OfType<ServiceBrokerClientHostedService>().Single();
         await hosted.StartAsync(TestContext.CancellationToken);
         await hosted.StopAsync(TestContext.CancellationToken);
 
@@ -288,7 +288,7 @@ public sealed class Phase10ObservabilityUnitTests
 
         await using ServiceProvider sp = services.BuildServiceProvider();
         HealthCheckService healthCheckService = sp.GetRequiredService<HealthCheckService>();
-        ServiceBrokerClientHostedService hosted = sp.GetRequiredService<ServiceBrokerClientHostedService>();
+        ServiceBrokerClientHostedService hosted = sp.GetServices<IHostedService>().OfType<ServiceBrokerClientHostedService>().Single();
 
         // Before StartAsync -> streams are Stopped -> Unhealthy
         HealthReport beforeStart = await healthCheckService.CheckHealthAsync(TestContext.CancellationToken);
@@ -334,7 +334,7 @@ public sealed class Phase10ObservabilityUnitTests
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, opts.Value);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, opts.Value);
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, opts.Value);
-        using var engine = new BrokerEngine(failingFactory, transport, txFactory, provisioner, dialogPool, subscriptions, multicast, opts);
+        using var engine = new BrokerEngine(failingFactory, txFactory, provisioner, dialogPool, multicast, opts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         var dlqRouter = new DeadLetterRouter(dialogPool);
@@ -343,6 +343,10 @@ public sealed class Phase10ObservabilityUnitTests
         var lifetime = new FakeHostApplicationLifetime();
         using var coordinator = new EndpointReceiveCoordinator(
             engine,
+            engine,
+            txFactory,
+            transport,
+            opts,
             serializer,
             systemHandler,
             dlqRouter,
@@ -351,7 +355,7 @@ public sealed class Phase10ObservabilityUnitTests
             lifetime,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
 
-        var healthCheck = new ServiceBrokerHealthCheck(engine, coordinator, lifetime);
+        var healthCheck = new ServiceBrokerHealthCheck(engine, failingFactory, coordinator, lifetime);
 
         // 1. Failing SQL connection -> Unhealthy with zero password leakage
         HealthCheckResult failed = await healthCheck.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);

@@ -68,7 +68,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
 
         // 1. First acquire creates a new dialog inside a single autonomous transaction.
-        DialogPoolManager.CachedDialogSlot created = await pool.AcquireSlotAsync(
+        CachedDialogSlot created = await pool.AcquireSlotAsync(
             model,
             model.Endpoints.Count > 0 ? model.Endpoints[0].ServiceUri : "//servicebroker.net/services/orders",
             slotIndex: 0,
@@ -84,7 +84,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         Assert.AreEqual(0, transport.EndConversationCalls.Count);
 
         // 2. Subsequent acquire before expiry reuses cached slot without touching DB/transaction factory.
-        DialogPoolManager.CachedDialogSlot reused = await pool.AcquireSlotAsync(
+        CachedDialogSlot reused = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
@@ -94,7 +94,7 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         // 3. Advance past MaxDialogAge -> rotates in one atomic autonomous tx (TryRead -> BeginDialog -> Upsert -> EndConversation -> Commit).
         timeProvider.Advance(TimeSpan.FromMinutes(11));
-        DialogPoolManager.CachedDialogSlot rotated = await pool.AcquireSlotAsync(
+        CachedDialogSlot rotated = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
@@ -125,7 +125,7 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         // Advancing time back inside rotated slot's lifetime confirms cache was not poisoned by failed commit.
         timeProvider.SetUtcNow(rotated.ExpiresAtUtc.AddMinutes(-1));
-        DialogPoolManager.CachedDialogSlot stillValid = await pool.AcquireSlotAsync(
+        CachedDialogSlot stillValid = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
@@ -150,12 +150,12 @@ public sealed class ServiceTransportAndStoresUnitTests
         using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
         await pool.CaptureServiceBrokerGuidAsync(TestContext.CancellationToken);
 
-        DialogPoolManager.CachedDialogSlot slot0 = await pool.AcquireSlotAsync(
+        CachedDialogSlot slot0 = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
             TestContext.CancellationToken);
-        DialogPoolManager.CachedDialogSlot slot1 = await pool.AcquireSlotAsync(
+        CachedDialogSlot slot1 = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/billing",
             slotIndex: 1,
@@ -165,7 +165,7 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         // Simulate database restore with SET NEW_BROKER
         store.ServiceBrokerGuid = Guid.NewGuid();
-        DialogPoolManager.CachedDialogSlot rebuilt = await pool.RecoverBrokenSlotAsync(
+        CachedDialogSlot rebuilt = await pool.RecoverBrokenSlotAsync(
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
@@ -179,7 +179,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         Assert.AreEqual(1, store.SlotCount);
 
         // Verify slot1 was also purged from in-memory cache so next acquire creates a fresh handle
-        DialogPoolManager.CachedDialogSlot rebuiltSlot1 = await pool.AcquireSlotAsync(
+        CachedDialogSlot rebuiltSlot1 = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/billing",
             slotIndex: 1,
@@ -278,24 +278,11 @@ public sealed class ServiceTransportAndStoresUnitTests
             Endpoints = { new EndpointTopologyDefinition("orders") },
         });
 
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value, timeProvider: timeProvider);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value, timeProvider);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
-        using var engine = new BrokerEngine(
-            new DummySqlConnectionFactory(),
-            transport,
-            txFactory,
-            new TopologyProvisioner(new DummySqlConnectionFactory()),
-            dialogPool,
-            subscriptions,
-            multicast,
-            options);
+        var topologyProvider = new FakeTopologyStateProvider(model);
+        var dispatcher = new FakeBrokerMessageDispatcher(dialogPool, model);
 
-        // Mark initialized so DelayedRetryWorker enters SqlQueueReceiveLoop without real SQL Server.
-        FieldInfo initializedField = typeof(BrokerEngine).GetField("_initialized", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        initializedField.SetValue(engine, true);
-
-        TopologyModel model = engine.CurrentModel;
         EndpointTopologyModel endpoint = model.Endpoints[0];
         var scheduler = new DelayedRetryScheduler(delayedStore, transport, serializer, timeProvider: timeProvider);
         var originalEnvelope = new MessageEnvelope
@@ -362,8 +349,12 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         using var worker = new DelayedRetryWorker(
-            engine,
+            topologyProvider,
+            dispatcher,
             delayedStore,
+            txFactory,
+            transport,
+            options,
             systemHandler,
             NullLogger<DelayedRetryWorker>.Instance,
             timeProvider);
@@ -407,25 +398,19 @@ public sealed class ServiceTransportAndStoresUnitTests
             Endpoints = { new EndpointTopologyDefinition("orders") },
         });
 
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
+        var topologyProvider = new FakeTopologyStateProvider(model);
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value, timeProvider: timeProvider);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value, timeProvider);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
-        using var engine = new BrokerEngine(
-            new DummySqlConnectionFactory(),
-            transport,
-            txFactory,
-            new TopologyProvisioner(new DummySqlConnectionFactory()),
-            dialogPool,
-            subscriptions,
-            multicast,
-            options);
-
-        FieldInfo initializedField = typeof(BrokerEngine).GetField("_initialized", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        initializedField.SetValue(engine, true);
 
         using var replyManager = new ReplyEndpointManager(
-            engine,
+            topologyProvider,
+            dialogPool,
+            subscriptions,
             dynamicReplyStore,
+            txFactory,
+            transport,
+            options,
             serializer,
             new ServiceBrokerSystemMessageHandler(transport),
             NullLogger<ReplyEndpointManager>.Instance,
@@ -442,7 +427,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             MessageTypes = ["urn:message:ut:ping:v1"],
             SchemaVersion = 1,
             SentAt = timeProvider.GetUtcNow(),
-            SourceService = engine.CurrentModel.BusInitiatorServiceUri,
+            SourceService = model.BusInitiatorServiceUri,
             Payload = serializer.SerializePayload(new TestOrder(7), typeof(TestOrder)),
         };
 
@@ -457,7 +442,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         Assert.IsTrue(replyManager.IsDynamicReplyEndpoint);
         Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].QueueName, replyManager.ReplyQueueName);
         Assert.AreEqual(dynamicReplyStore.CreatedEndpoints[0].ServiceUri, replyManager.ReplyServiceUri);
-        Assert.AreEqual(engine.CurrentModel.MessagingContractUri, dynamicReplyStore.CreatedEndpoints[0].ContractUri);
+        Assert.AreEqual(model.MessagingContractUri, dynamicReplyStore.CreatedEndpoints[0].ContractUri);
 
         await replyManager.StopAsync(TestContext.CancellationToken);
 
@@ -1020,5 +1005,76 @@ public sealed class ServiceTransportAndStoresUnitTests
             DroppedEndpoints.Add((schemaName, queueName, serviceUri));
             return Task.CompletedTask;
         }
+    }
+
+    private sealed class FakeTopologyStateProvider(TopologyModel model) : ITopologyStateProvider
+    {
+        public string ServiceInstanceId => "ut-fake-instance";
+
+        public TopologyModel CurrentModel => model;
+
+        public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<EndpointTopologyModel> RegisterEndpointAsync(
+            string endpointName,
+            bool enableNativePoisonHandling = true,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(TopologyModel.BuildEndpointModel(model.ServicePrefix, endpointName, enableNativePoisonHandling));
+
+        public string ResolveTargetServiceUri(string endpointName) =>
+            TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, endpointName);
+    }
+
+    private sealed class FakeBrokerMessageDispatcher(IDialogPool dialogPool, TopologyModel model) : IBrokerMessageDispatcher
+    {
+        public Task SendAsync(
+            string endpointName,
+            ReadOnlyMemory<byte> envelopeUtf8Bytes,
+            string? partitionKey = null,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task SendBatchAsync(
+            IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task SendOnTransactionAsync(
+            IBrokerTransactionContext transaction,
+            string targetServiceUri,
+            ReadOnlyMemory<byte> envelopeUtf8Bytes,
+            string? partitionKey = null,
+            CancellationToken cancellationToken = default)
+        {
+            int slotIndex = dialogPool.SelectSlot(partitionKey, targetServiceUri);
+            return dialogPool.SendWithRecoveryAsync(
+                model,
+                transaction,
+                targetServiceUri,
+                slotIndex,
+                model.EnvelopeMessageTypeUri,
+                envelopeUtf8Bytes,
+                cancellationToken: cancellationToken);
+        }
+
+        public Task<int> PublishAsync(
+            IReadOnlyList<string> messageTypes,
+            ReadOnlyMemory<byte> envelopeUtf8Bytes,
+            string? partitionKey = null,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task PublishBatchAsync(
+            IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<int> PublishOnTransactionAsync(
+            IBrokerTransactionContext transaction,
+            IReadOnlyList<string> messageTypes,
+            ReadOnlyMemory<byte> envelopeUtf8Bytes,
+            string? partitionKey = null,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
     }
 }

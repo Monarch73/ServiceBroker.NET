@@ -205,7 +205,7 @@ public sealed class MinorItemsRegressionUnitTests
 
         ClientConfigurationSnapshot config = sp.GetRequiredService<ClientConfigurationSnapshot>();
         ServiceBrokerClientHostedService hosted = sp.GetServices<IHostedService>().OfType<ServiceBrokerClientHostedService>().Single();
-        var check = new ServiceBrokerClientHealthCheck(config, hosted);
+        var check = new ServiceBrokerClientHealthCheck(config, sp.GetRequiredService<IEndpointStreamStateProvider>());
 
         // Before StartAsync -> all stopped (Unhealthy with stopped count)
         HealthCheckResult allStopped = await check.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);

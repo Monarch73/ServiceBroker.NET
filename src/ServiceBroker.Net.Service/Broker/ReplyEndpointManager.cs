@@ -3,6 +3,8 @@ using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
@@ -18,7 +20,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// (dynamic <c>AutoCreate</c> queue/service OR pre-provisioned static <c>ReplyEndpointName</c> for least-privilege
 /// <c>ValidateOnly</c>/<c>None</c> deployments; <c>ADR-009</c>, <c>OQ-03</c>, <c>FR-029</c>–<c>FR-031</c>).
 /// </summary>
-public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
+public sealed partial class ReplyEndpointManager : IRequestCoordinator, IHostedService, IDisposable
 {
     /// <summary>Canonical logical message type URN for Request/Response remote fault replies (<c>SPEC-05</c> Section 5.2).</summary>
     public const string RequestFaultMessageTypeUrn = RequestFaultPayload.MessageTypeUrn;
@@ -27,11 +29,16 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     private const int RequestDialogLifetimeGraceSeconds = 5;
     private const int DynamicReplySlugLength = 12;
 
-    private readonly BrokerEngine _engine;
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly IDialogPool _dialogPool;
+    private readonly ISubscriptionRegistry _subscriptionRegistry;
     private readonly IDynamicReplyTopologyStore _topologyStore;
+    private readonly IBrokerTransactionFactory _transactionFactory;
+    private readonly IServiceBrokerTransport _transport;
+    private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
-    private readonly ILogger<ReplyEndpointManager> _logger;
+    private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
 
     private readonly ConcurrentDictionary<Guid, PendingRequest> _pending = new();
@@ -49,24 +56,38 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     /// Initializes a new instance of the <see cref="ReplyEndpointManager"/> class.
     /// </summary>
     public ReplyEndpointManager(
-        BrokerEngine engine,
+        ITopologyStateProvider topologyStateProvider,
+        IDialogPool dialogPool,
+        ISubscriptionRegistry subscriptionRegistry,
         IDynamicReplyTopologyStore topologyStore,
+        IBrokerTransactionFactory transactionFactory,
+        IServiceBrokerTransport transport,
+        IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         ServiceBrokerSystemMessageHandler systemHandler,
-        ILogger<ReplyEndpointManager> logger,
+        ILogger<ReplyEndpointManager>? logger = null,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(dialogPool);
+        ArgumentNullException.ThrowIfNull(subscriptionRegistry);
         ArgumentNullException.ThrowIfNull(topologyStore);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(systemHandler);
-        ArgumentNullException.ThrowIfNull(logger);
 
-        _engine = engine;
+        _topologyStateProvider = topologyStateProvider;
+        _dialogPool = dialogPool;
+        _subscriptionRegistry = subscriptionRegistry;
         _topologyStore = topologyStore;
+        _transactionFactory = transactionFactory;
+        _transport = transport;
+        _options = options.Value;
         _serializer = serializer;
         _systemHandler = systemHandler;
-        _logger = logger;
+        _logger = logger ?? (ILogger)NullLogger<ReplyEndpointManager>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -84,7 +105,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     {
         // Eagerly attach to pre-provisioned static reply endpoint when configured (zero DDL, OQ-03);
         // dynamic reply endpoints initialize lazily on first Request to avoid unnecessary DDL/connections when unused.
-        if (!string.IsNullOrWhiteSpace(_engine.Options.ReplyEndpointName))
+        if (!string.IsNullOrWhiteSpace(_options.ReplyEndpointName))
         {
             await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -144,7 +165,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
         if (isDynamic && replyQueueName is not null && replyServiceUri is not null)
         {
             await _topologyStore
-                .TryDropDynamicReplyEndpointAsync(_engine.CurrentModel.SchemaName, replyQueueName, replyServiceUri, cancellationToken)
+                .TryDropDynamicReplyEndpointAsync(_topologyStateProvider.CurrentModel.SchemaName, replyQueueName, replyServiceUri, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
@@ -166,13 +187,13 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
 
-        if (requestEnvelopeJsonUtf8.Length > _engine.Options.MaxMessageSizeBytes)
+        if (requestEnvelopeJsonUtf8.Length > _options.MaxMessageSizeBytes)
         {
-            throw new MessageTooLargeException(requestEnvelopeJsonUtf8.Length, _engine.Options.MaxMessageSizeBytes);
+            throw new MessageTooLargeException(requestEnvelopeJsonUtf8.Length, _options.MaxMessageSizeBytes);
         }
 
         MessageEnvelope incomingEnvelope = _serializer.DeserializeEnvelope(requestEnvelopeJsonUtf8);
-        TopologyModel model = _engine.CurrentModel;
+        TopologyModel model = _topologyStateProvider.CurrentModel;
 
         string targetServiceUri = await ResolveRequestTargetServiceUriAsync(
             model,
@@ -203,12 +224,12 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             new TaskCompletionSource<BrokerRequestResult>(TaskCreationOptions.RunContinuationsAsynchronously));
 
         Guid conversationHandle;
-        await using (IBrokerTransactionContext tx = await _engine.TransactionFactory
+        await using (IBrokerTransactionContext tx = await _transactionFactory
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false))
         {
-            Configuration.EndpointRoutingOptions? route = _engine.DialogPool.ResolveRoutingOptions(targetServiceUri);
-            conversationHandle = await _engine.Transport.BeginDialogAsync(
+            Configuration.EndpointRoutingOptions? route = _dialogPool.ResolveRoutingOptions(targetServiceUri);
+            conversationHandle = await _transport.BeginDialogAsync(
                 tx,
                 _replyServiceUri!,
                 targetServiceUri,
@@ -224,7 +245,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
             try
             {
-                await _engine.Transport.SendAsync(
+                await _transport.SendAsync(
                     tx,
                     conversationHandle,
                     model.EnvelopeMessageTypeUri,
@@ -285,8 +306,8 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                 return;
             }
 
-            await _engine.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            TopologyModel model = _engine.CurrentModel;
+            await _topologyStateProvider.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            TopologyModel model = _topologyStateProvider.CurrentModel;
 
             if (!string.IsNullOrWhiteSpace(model.StaticReplyQueueName)
                 && !string.IsNullOrWhiteSpace(model.StaticReplyServiceUri))
@@ -295,7 +316,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
                 _replyServiceUri = model.StaticReplyServiceUri;
                 _isDynamicReplyEndpoint = false;
             }
-            else if (_engine.Options.ProvisioningMode == ProvisioningMode.AutoCreate)
+            else if (_options.ProvisioningMode == ProvisioningMode.AutoCreate)
             {
                 string slug = Guid.NewGuid().ToString("N")[..DynamicReplySlugLength];
                 string queueName = TopologyModel.FormatReplyQueueName(slug);
@@ -312,7 +333,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
             else
             {
                 throw new ServiceBrokerConfigurationException(
-                    $"Request/Response requires SqlServerTransportOptions.ReplyEndpointName to be configured when ProvisioningMode is '{_engine.Options.ProvisioningMode}' (zero-DDL least-privilege mode; ADR-009, OQ-03).");
+                    $"Request/Response requires SqlServerTransportOptions.ReplyEndpointName to be configured when ProvisioningMode is '{_options.ProvisioningMode}' (zero-DDL least-privilege mode; ADR-009, OQ-03).");
             }
 
             _workerCts = new CancellationTokenSource();
@@ -334,10 +355,10 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     {
         if (!string.IsNullOrWhiteSpace(destinationEndpoint))
         {
-            return _engine.ResolveTargetServiceUri(destinationEndpoint);
+            return _topologyStateProvider.ResolveTargetServiceUri(destinationEndpoint);
         }
 
-        IReadOnlyList<string> subscribers = await _engine.Subscriptions
+        IReadOnlyList<string> subscribers = await _subscriptionRegistry
             .ResolveSubscriberServicesAsync(model.SchemaName, messageTypes, cancellationToken)
             .ConfigureAwait(false);
 
@@ -359,7 +380,9 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
     private Task RunReplyReceiveLoopAsync(string schemaName, string queueName, CancellationToken stoppingToken) =>
         SqlQueueReceiveLoop.RunAsync(
-            _engine,
+            _transactionFactory,
+            _transport,
+            _options,
             schemaName,
             queueName,
             _logger,
@@ -442,7 +465,7 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
 
             try
             {
-                await _engine.Transport.EndConversationAsync(
+                await _transport.EndConversationAsync(
                     transaction,
                     message.ConversationHandle,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -484,8 +507,8 @@ public sealed partial class ReplyEndpointManager : IHostedService, IDisposable
     {
         try
         {
-            await _engine.TransactionFactory.ExecuteAutonomousAsync(
-                (tx, ct) => _engine.Transport.EndConversationAsync(tx, conversationHandle, cancellationToken: ct),
+            await _transactionFactory.ExecuteAutonomousAsync(
+                (tx, ct) => _transport.EndConversationAsync(tx, conversationHandle, cancellationToken: ct),
                 CancellationToken.None).ConfigureAwait(false);
         }
         catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))

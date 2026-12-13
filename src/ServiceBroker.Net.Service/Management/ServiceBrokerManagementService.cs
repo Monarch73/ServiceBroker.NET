@@ -64,12 +64,18 @@ public sealed partial class ServiceBrokerManagementService
         "token",
     ];
 
-    private readonly BrokerEngine _engine;
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IServiceBrokerTransport _transport;
+    private readonly IDialogPool _dialogPool;
+    private readonly ISubscriptionRegistry _subscriptions;
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
     private readonly TopologyProvisioner _provisioner;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly DeadLetterRouter _deadLetterRouter;
     private readonly IMessageSerializer _serializer;
+    private readonly SqlServerTransportOptions _transportOptions;
     private readonly ManagementOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<ServiceBrokerManagementService>? _logger;
@@ -78,30 +84,48 @@ public sealed partial class ServiceBrokerManagementService
     /// Initializes a new instance of the <see cref="ServiceBrokerManagementService"/> class.
     /// </summary>
     public ServiceBrokerManagementService(
-        BrokerEngine engine,
+        ITopologyStateProvider topologyStateProvider,
+        IBrokerMessageDispatcher dispatcher,
+        ISqlConnectionFactory connectionFactory,
+        IServiceBrokerTransport transport,
+        IDialogPool dialogPool,
+        ISubscriptionRegistry subscriptions,
         EndpointReceiveCoordinator receiveCoordinator,
         TopologyProvisioner provisioner,
         ServiceBrokerSystemMessageHandler systemHandler,
         DeadLetterRouter deadLetterRouter,
         IMessageSerializer serializer,
+        IOptions<SqlServerTransportOptions> transportOptions,
         IOptions<ManagementOptions>? options = null,
         IHostEnvironment? hostEnvironment = null,
         ILogger<ServiceBrokerManagementService>? logger = null,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(dialogPool);
+        ArgumentNullException.ThrowIfNull(subscriptions);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
         ArgumentNullException.ThrowIfNull(provisioner);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(deadLetterRouter);
         ArgumentNullException.ThrowIfNull(serializer);
+        ArgumentNullException.ThrowIfNull(transportOptions);
 
-        _engine = engine;
+        _topologyStateProvider = topologyStateProvider;
+        _dispatcher = dispatcher;
+        _connectionFactory = connectionFactory;
+        _transport = transport;
+        _dialogPool = dialogPool;
+        _subscriptions = subscriptions;
         _receiveCoordinator = receiveCoordinator;
         _provisioner = provisioner;
         _systemHandler = systemHandler;
         _deadLetterRouter = deadLetterRouter;
         _serializer = serializer;
+        _transportOptions = transportOptions.Value;
         _options = options?.Value ?? new ManagementOptions();
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -121,7 +145,7 @@ public sealed partial class ServiceBrokerManagementService
     /// </summary>
     public TopologyScriptResponse GenerateTopologyScript(string? grantRole = null)
     {
-        TopologyModel model = _engine.CurrentModel;
+        TopologyModel model = _topologyStateProvider.CurrentModel;
         string? normalizedRole = string.IsNullOrWhiteSpace(grantRole) ? null : grantRole.Trim();
         string script = TopologyScriptGenerator.GenerateProvisioningScript(model, normalizedRole);
         return new TopologyScriptResponse(
@@ -136,9 +160,9 @@ public sealed partial class ServiceBrokerManagementService
     /// </summary>
     public async Task<TopologyValidationReport> ValidateTopologyAsync(CancellationToken cancellationToken = default)
     {
-        TopologyModel model = _engine.CurrentModel;
-        string target = _engine.ConnectionFactory.DescribeTarget();
-        TopologyOptions validateOptions = _engine.Options.ToTopologyOptions(
+        TopologyModel model = _topologyStateProvider.CurrentModel;
+        string target = _connectionFactory.DescribeTarget();
+        TopologyOptions validateOptions = _transportOptions.ToTopologyOptions(
             model.Endpoints.Select(static e => new EndpointTopologyDefinition(e.EndpointName, e.EnableNativePoisonMessageHandling)));
         validateOptions.ProvisioningMode = ProvisioningMode.ValidateOnly;
 
@@ -188,11 +212,11 @@ public sealed partial class ServiceBrokerManagementService
     /// </summary>
     public async Task<PipelineOverviewDto> GetOverviewAsync(CancellationToken cancellationToken = default)
     {
-        TopologyModel model = _engine.CurrentModel;
-        string target = _engine.ConnectionFactory.DescribeTarget();
+        TopologyModel model = _topologyStateProvider.CurrentModel;
+        string target = _connectionFactory.DescribeTarget();
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
-        await using SqlConnection connection = await _engine.ConnectionFactory
+        await using SqlConnection connection = await _connectionFactory
             .CreateOpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
 
@@ -295,7 +319,7 @@ public sealed partial class ServiceBrokerManagementService
             : txErrors.Count > 0 ? HealthStatusDegraded : HealthStatusHealthy;
 
         return new PipelineOverviewDto(
-            ServiceInstanceId: _engine.ServiceInstanceId,
+            ServiceInstanceId: _topologyStateProvider.ServiceInstanceId,
             SqlTarget: target,
             SchemaName: model.SchemaName,
             GeneratedAtUtc: now,
@@ -328,11 +352,12 @@ public sealed partial class ServiceBrokerManagementService
         int requestedCount = maxCount ?? _options.DefaultDeadLetterPeekCount;
         int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxDeadLetterPeekCount);
         string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
-        string qualifiedDlq = SqlIdentifierValidator.FormatSchemaQualifiedObject(_engine.CurrentModel.SchemaName, dlqQueueName);
+        TopologyModel model = _topologyStateProvider.CurrentModel;
+        string qualifiedDlq = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, dlqQueueName);
 
         var items = new List<DeadLetterSummaryDto>();
 
-        await using SqlConnection connection = await _engine.ConnectionFactory
+        await using SqlConnection connection = await _connectionFactory
             .CreateOpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
         await using var cmd = new SqlCommand(
@@ -350,7 +375,7 @@ public sealed partial class ServiceBrokerManagementService
         cmd.Parameters.Add(new SqlParameter("@maxCount", SqlDbType.Int) { Value = clampedMax });
         cmd.Parameters.Add(new SqlParameter("@dlqMessageType", SqlDbType.NVarChar, 256)
         {
-            Value = _engine.CurrentModel.DlqMessageTypeUri,
+            Value = model.DlqMessageTypeUri,
         });
 
         await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -361,7 +386,7 @@ public sealed partial class ServiceBrokerManagementService
             string msgTypeName = reader.GetString(2);
             byte[] body = reader.IsDBNull(3) ? [] : reader.GetFieldValue<byte[]>(3);
 
-            if (!string.Equals(msgTypeName, _engine.CurrentModel.DlqMessageTypeUri, StringComparison.Ordinal))
+            if (!string.Equals(msgTypeName, model.DlqMessageTypeUri, StringComparison.Ordinal))
             {
                 continue;
             }
@@ -392,8 +417,8 @@ public sealed partial class ServiceBrokerManagementService
         int clampedMax = Math.Clamp(request.MaxCount, 1, _options.MaxDeadLetterReplayCount);
         HashSet<Guid>? filterIds = request.MessageIds is { Count: > 0 } ? [.. request.MessageIds] : null;
 
-        await _engine.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        TopologyModel model = _engine.CurrentModel;
+        await _topologyStateProvider.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        TopologyModel model = _topologyStateProvider.CurrentModel;
         EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
             model.ServicePrefix,
             validEndpoint,
@@ -406,7 +431,7 @@ public sealed partial class ServiceBrokerManagementService
         var preservedRawBodies = new List<ReadOnlyMemory<byte>>();
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
-        await using SqlConnection connection = await _engine.ConnectionFactory
+        await using SqlConnection connection = await _connectionFactory
             .CreateOpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection
@@ -419,7 +444,7 @@ public sealed partial class ServiceBrokerManagementService
 
         while (replayedIds.Count < clampedMax && scanned < maxScan)
         {
-            IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
+            IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
                 txContext,
                 model.SchemaName,
                 dlqQueueName,
@@ -459,7 +484,7 @@ public sealed partial class ServiceBrokerManagementService
             ReadOnlyMemory<byte> replayedBytes = _serializer.SerializeEnvelope(cleanEnvelope);
             cleanEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
 
-            await _engine.SendOnTransactionAsync(
+            await _dispatcher.SendOnTransactionAsync(
                 txContext,
                 targetServiceUri,
                 replayedBytes,
@@ -508,11 +533,11 @@ public sealed partial class ServiceBrokerManagementService
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
         int clampedMax = Math.Clamp(request.MaxCount, 1, _options.MaxDeadLetterPurgeCount);
         string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
-        TopologyModel model = _engine.CurrentModel;
+        TopologyModel model = _topologyStateProvider.CurrentModel;
 
         int purged = 0;
 
-        await using SqlConnection connection = await _engine.ConnectionFactory
+        await using SqlConnection connection = await _connectionFactory
             .CreateOpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection
@@ -523,7 +548,7 @@ public sealed partial class ServiceBrokerManagementService
         while (purged < clampedMax)
         {
             int take = Math.Min(DeadLetterPurgeBatchSize, clampedMax - purged);
-            IReadOnlyList<ReceivedBrokerMessage> batch = await _engine.Transport.ReceiveBatchAsync(
+            IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
                 txContext,
                 model.SchemaName,
                 dlqQueueName,
@@ -552,7 +577,7 @@ public sealed partial class ServiceBrokerManagementService
 
     /// <summary>Lists all durable rows in <c>[sb].[Subscriptions]</c> (<c>FR-049</c>).</summary>
     public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(CancellationToken cancellationToken = default) =>
-        _engine.Subscriptions.ListSubscriptionsAsync(_engine.CurrentModel.SchemaName, cancellationToken);
+        _subscriptions.ListSubscriptionsAsync(_topologyStateProvider.CurrentModel.SchemaName, cancellationToken);
 
     /// <summary>Permanently retires a subscription row in <c>[sb].[Subscriptions]</c> (<c>FR-049</c>).</summary>
     public Task<bool> DeleteSubscriptionAsync(DeleteSubscriptionRequest request, CancellationToken cancellationToken = default)
@@ -565,8 +590,8 @@ public sealed partial class ServiceBrokerManagementService
             throw new ManagementOperationValidationException("Both messageType and subscriberService are required.");
         }
 
-        return _engine.Subscriptions.DeleteSubscriptionAsync(
-            _engine.CurrentModel.SchemaName,
+        return _subscriptions.DeleteSubscriptionAsync(
+            _topologyStateProvider.CurrentModel.SchemaName,
             request.MessageType,
             request.SubscriberService,
             cancellationToken);
@@ -605,13 +630,14 @@ public sealed partial class ServiceBrokerManagementService
         }
 
         int maxDialogs = Math.Clamp(request.MaxDialogs, 1, _options.MaxDialogCleanupCount);
-        string servicePrefix = $"{_engine.CurrentModel.ServicePrefix}/";
+        TopologyModel model = _topologyStateProvider.CurrentModel;
+        string servicePrefix = $"{model.ServicePrefix}/";
         string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
-            _engine.CurrentModel.SchemaName,
+            model.SchemaName,
             TopologyModel.DialogPoolTableName);
         var staleHandles = new List<Guid>();
 
-        await using SqlConnection connection = await _engine.ConnectionFactory
+        await using SqlConnection connection = await _connectionFactory
             .CreateOpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection
@@ -674,8 +700,8 @@ public sealed partial class ServiceBrokerManagementService
         SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
         foreach (Guid handle in cleanedHandles)
         {
-            await _engine.DialogPool
-                .InvalidateHandleAsync(_engine.CurrentModel.SchemaName, handle, txContext, cancellationToken)
+            await _dialogPool
+                .InvalidateHandleAsync(model.SchemaName, handle, txContext, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -817,7 +843,7 @@ public sealed partial class ServiceBrokerManagementService
     {
         try
         {
-            return await _engine.Subscriptions.ListSubscriptionsAsync(schemaName, ct).ConfigureAwait(false);
+            return await _subscriptions.ListSubscriptionsAsync(schemaName, ct).ConfigureAwait(false);
         }
         catch (SqlException ex) when (ex.Number is SqlErrorNumbers.InvalidObjectName or SqlErrorNumbers.ObjectPermissionDenied)
         {

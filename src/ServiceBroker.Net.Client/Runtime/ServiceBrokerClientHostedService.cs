@@ -25,6 +25,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
     private readonly ClientConfigurationSnapshot _config;
     private readonly IBrokerGrpcTransport _transport;
     private readonly MessageDispatcher _dispatcher;
+    private readonly EndpointStreamStateTracker _stateTracker;
     private readonly ILogger<ServiceBrokerClientHostedService> _logger;
     private readonly TimeProvider _timeProvider;
 
@@ -36,31 +37,29 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         ClientConfigurationSnapshot config,
         IBrokerGrpcTransport transport,
         MessageDispatcher dispatcher,
+        EndpointStreamStateTracker stateTracker,
         ILogger<ServiceBrokerClientHostedService> logger,
         TimeProvider? timeProvider = null)
     {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(stateTracker);
+        ArgumentNullException.ThrowIfNull(logger);
+
         _config = config;
         _transport = transport;
         _dispatcher = dispatcher;
+        _stateTracker = stateTracker;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public EndpointStreamState GetEndpointState(string endpointName) =>
-        _sessions.TryGetValue(endpointName, out EndpointStreamSession? session)
-            ? session.State
-            : EndpointStreamState.Stopped;
+        _stateTracker.GetEndpointState(endpointName);
 
-    public IReadOnlyDictionary<string, EndpointStreamState> GetEndpointStates()
-    {
-        var result = new Dictionary<string, EndpointStreamState>(StringComparer.OrdinalIgnoreCase);
-        foreach (EndpointStreamSession session in _sessions.Values)
-        {
-            result[session.Endpoint.EndpointName] = session.State;
-        }
-
-        return result;
-    }
+    public IReadOnlyDictionary<string, EndpointStreamState> GetEndpointStates() =>
+        _stateTracker.GetEndpointStates();
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -104,7 +103,8 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                 EndpointStreamState initialState = initialStream is not null
                     ? EndpointStreamState.Connected
                     : EndpointStreamState.Reconnecting;
-                var session = new EndpointStreamSession(endpoint, initialStream, initialState);
+                _stateTracker.SetInitialState(endpoint.EndpointName, initialState);
+                var session = new EndpointStreamSession(endpoint, initialStream);
                 if (initialState == EndpointStreamState.Connected)
                 {
                     ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
@@ -260,6 +260,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         }
 
         _sessions.Clear();
+        _stateTracker.Clear();
         Dispose();
     }
 
@@ -313,7 +314,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                     }
 
                     if (stopAcceptingToken.IsCancellationRequested ||
-                        !session.TryTransitionState(EndpointStreamState.Reconnecting, EndpointStreamState.Connected))
+                        !_stateTracker.TryTransitionState(session.Endpoint.EndpointName, EndpointStreamState.Reconnecting, EndpointStreamState.Connected))
                     {
                         await reconnected.DisposeAsync().ConfigureAwait(false);
                         break;
@@ -729,9 +730,9 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         Message = "Extended delivery lease for '{DeliveryId}' on endpoint '{EndpointName}' until {NewLeaseExpiresAt:O}.")]
     private static partial void LogDeliveryLeaseExtended(ILogger logger, string endpointName, string deliveryId, DateTimeOffset newLeaseExpiresAt);
 
-    private static void TransitionAndUpdateMetrics(EndpointStreamSession session, EndpointStreamState next)
+    private void TransitionAndUpdateMetrics(EndpointStreamSession session, EndpointStreamState next)
     {
-        EndpointStreamState previous = session.TransitionState(next);
+        EndpointStreamState previous = _stateTracker.TransitionState(session.Endpoint.EndpointName, next);
         if (previous == EndpointStreamState.Connected && next != EndpointStreamState.Connected)
         {
             ServiceBrokerMetrics.AdjustActiveGrpcStreams(session.Endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, -1);
@@ -740,23 +741,14 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
 
     private sealed class EndpointStreamSession(
         ClientEndpointRegistration endpoint,
-        IBrokerConsumeStream? initialStream,
-        EndpointStreamState initialState)
+        IBrokerConsumeStream? initialStream)
     {
         private IBrokerConsumeStream? _currentStream = initialStream;
-        private int _state = (int)initialState;
 
         public ClientEndpointRegistration Endpoint { get; } = endpoint;
         public IBrokerConsumeStream? CurrentStream => Volatile.Read(ref _currentStream);
-        public EndpointStreamState State => (EndpointStreamState)Volatile.Read(ref _state);
         public ConcurrentDictionary<string, Task> InFlightTasks { get; } = new(StringComparer.Ordinal);
         public Task? PumpTask { get; set; }
-
-        public EndpointStreamState TransitionState(EndpointStreamState next) =>
-            (EndpointStreamState)Interlocked.Exchange(ref _state, (int)next);
-
-        public bool TryTransitionState(EndpointStreamState expected, EndpointStreamState next) =>
-            Interlocked.CompareExchange(ref _state, (int)next, (int)expected) == (int)expected;
 
         public IBrokerConsumeStream? SwapStream(IBrokerConsumeStream? replacement) =>
             Interlocked.Exchange(ref _currentStream, replacement);

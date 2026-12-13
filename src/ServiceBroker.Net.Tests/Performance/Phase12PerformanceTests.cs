@@ -472,7 +472,7 @@ public sealed class Phase12PerformanceTests
                 openEndpoints = Convert.ToInt32(await cmd.ExecuteScalarAsync(TestContext.CancellationToken), CultureInfo.InvariantCulture);
             }
 
-            long rotations = server.Services.GetRequiredService<BrokerEngine>().DialogPool.RotationCount;
+            long rotations = server.Services.GetRequiredService<IDialogPool>().RotationCount;
             TestContext.WriteLine(
                 $"[PERF-07] Soak {soakCount} msgs in {sw.Elapsed.TotalSeconds:F2}s ({soakCount / sw.Elapsed.TotalSeconds:F1} msg/s) | rotations={rotations} | open sys.conversation_endpoints={openEndpoints} | heap delta={memDeltaMb:F2} MiB");
 

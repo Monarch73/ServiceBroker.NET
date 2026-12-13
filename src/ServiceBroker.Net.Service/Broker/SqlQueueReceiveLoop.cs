@@ -13,7 +13,9 @@ namespace ServiceBroker.Net.Service.Broker;
 internal static class SqlQueueReceiveLoop
 {
     public static Task RunAsync(
-        BrokerEngine engine,
+        IBrokerTransactionFactory transactionFactory,
+        IServiceBrokerTransport transport,
+        SqlServerTransportOptions options,
         string schemaName,
         string queueName,
         ILogger logger,
@@ -23,7 +25,9 @@ internal static class SqlQueueReceiveLoop
         Func<IBrokerTransactionContext, IReadOnlyList<ReceivedBrokerMessage>, List<Action>, CancellationToken, Task> processBatchAsync,
         CancellationToken stoppingToken)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(schemaName);
         ArgumentException.ThrowIfNullOrWhiteSpace(queueName);
         ArgumentNullException.ThrowIfNull(logger);
@@ -33,15 +37,15 @@ internal static class SqlQueueReceiveLoop
         ArgumentNullException.ThrowIfNull(processBatchAsync);
 
         int waitTimeoutMs = Math.Clamp(
-            (int)engine.Options.ReceiveWaitTimeout.TotalMilliseconds,
+            (int)options.ReceiveWaitTimeout.TotalMilliseconds,
             ServiceBrokerServiceDefaults.MinReceiveWaitTimeoutMs,
             ServiceBrokerServiceDefaults.MaxReceiveWaitTimeoutMs);
-        int batchSize = engine.Options.SystemWorkerReceiveBatchSize;
+        int batchSize = options.SystemWorkerReceiveBatchSize;
 
         return RunCoreAsync(
-            openConnectionAsync: ct => engine.TransactionFactory.OpenSessionAsync(ensureXactAbortOff: false, ct).AsTask(),
+            openConnectionAsync: ct => transactionFactory.OpenSessionAsync(ensureXactAbortOff: false, ct).AsTask(),
             beginTransactionAsync: static (session, ct) => session.BeginTransactionAsync(ct).AsTask(),
-            receiveBatchAsync: (_, tx, ct) => engine.Transport.ReceiveBatchAsync(
+            receiveBatchAsync: (_, tx, ct) => transport.ReceiveBatchAsync(
                 tx,
                 schemaName,
                 queueName,
@@ -52,8 +56,8 @@ internal static class SqlQueueReceiveLoop
                 processBatchAsync(tx, batch, postCommitActions, ct),
             commitTransactionAsync: static (tx, ct) => tx.CommitAsync(ct),
             clearPool: static (session, ex) => session.ClearPoolOnTransientError(ex),
-            reconnectMinDelay: engine.Options.SqlReconnectMinDelay,
-            reconnectMaxDelay: engine.Options.SqlReconnectMaxDelay,
+            reconnectMinDelay: options.SqlReconnectMinDelay,
+            reconnectMaxDelay: options.SqlReconnectMaxDelay,
             logger: logger,
             timeProvider: timeProvider,
             logRecovered: logRecovered,

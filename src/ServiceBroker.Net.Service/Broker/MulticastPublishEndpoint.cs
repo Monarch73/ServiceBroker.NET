@@ -10,16 +10,16 @@ using ServiceBroker.Net.Service.Transport;
 namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
-/// Executes 1-to-many Publish/Subscribe fan-out using <see cref="SubscriptionRegistry"/>, per-subscriber 1-to-1
-/// <see cref="DialogPoolManager"/> handles, and SQL Server native multi-handle multicast <c>SEND ON CONVERSATION (@h0, @h1, ...)</c>
+/// Executes 1-to-many Publish/Subscribe fan-out using <see cref="ISubscriptionRegistry"/>, per-subscriber 1-to-1
+/// <see cref="IDialogPool"/> handles, and SQL Server native multi-handle multicast <c>SEND ON CONVERSATION (@h0, @h1, ...)</c>
 /// with transparent broken-handle refresh and retry (<c>FR-025</c>, <c>FR-027</c>, <c>FR-028</c>, <c>ADR-007</c>).
 /// </summary>
 public sealed partial class MulticastPublishEndpoint
 {
     private readonly IDialogPoolStore _dialogPoolStore;
     private readonly IServiceBrokerTransport _transport;
-    private readonly SubscriptionRegistry _subscriptionRegistry;
-    private readonly DialogPoolManager _dialogPool;
+    private readonly ISubscriptionRegistry _subscriptionRegistry;
+    private readonly IDialogPool _dialogPool;
     private readonly SqlServerTransportOptions _options;
     private readonly ILogger<MulticastPublishEndpoint>? _logger;
 
@@ -33,8 +33,8 @@ public sealed partial class MulticastPublishEndpoint
     public MulticastPublishEndpoint(
         IDialogPoolStore dialogPoolStore,
         IServiceBrokerTransport transport,
-        SubscriptionRegistry subscriptionRegistry,
-        DialogPoolManager dialogPool,
+        ISubscriptionRegistry subscriptionRegistry,
+        IDialogPool dialogPool,
         SqlServerTransportOptions options,
         ILogger<MulticastPublishEndpoint>? logger = null)
     {
@@ -110,7 +110,7 @@ public sealed partial class MulticastPublishEndpoint
             {
                 string targetServiceUri = subscribers[offset + i];
                 int slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
-                DialogPoolManager.CachedDialogSlot slot = await _dialogPool
+                CachedDialogSlot slot = await _dialogPool
                     .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken)
                     .ConfigureAwait(false);
                 targets[i] = new TargetSlot(targetServiceUri, slotIndex, slot);
@@ -138,7 +138,7 @@ public sealed partial class MulticastPublishEndpoint
                 {
                     if (!healthyHandles.Contains(handles[i]))
                     {
-                        DialogPoolManager.CachedDialogSlot replacement = await _dialogPool
+                        CachedDialogSlot replacement = await _dialogPool
                             .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken)
                             .ConfigureAwait(false);
                         targets[i] = targets[i] with { Slot = replacement };
@@ -152,7 +152,7 @@ public sealed partial class MulticastPublishEndpoint
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        DialogPoolManager.CachedDialogSlot replacement = await _dialogPool
+                        CachedDialogSlot replacement = await _dialogPool
                             .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken)
                             .ConfigureAwait(false);
                         targets[i] = targets[i] with { Slot = replacement };
@@ -186,5 +186,5 @@ public sealed partial class MulticastPublishEndpoint
         Message = "Published event of type '{MessageType}' matched 0 subscribers; completing cleanly without SQL SEND.")]
     private static partial void LogUnsubscribedPublish(ILogger logger, string messageType);
 
-    private readonly record struct TargetSlot(string ServiceUri, int SlotIndex, DialogPoolManager.CachedDialogSlot Slot);
+    private readonly record struct TargetSlot(string ServiceUri, int SlotIndex, CachedDialogSlot Slot);
 }

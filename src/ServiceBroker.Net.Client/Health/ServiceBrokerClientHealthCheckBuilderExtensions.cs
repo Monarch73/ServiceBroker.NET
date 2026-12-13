@@ -33,7 +33,7 @@ public static class ServiceBrokerClientHealthCheckBuilderExtensions
             name,
             sp => new ServiceBrokerClientHealthCheck(
                 sp.GetRequiredService<ClientConfigurationSnapshot>(),
-                sp.GetRequiredService<ServiceBrokerClientHostedService>()),
+                sp.GetRequiredService<IEndpointStreamStateProvider>()),
             failureStatus,
             tags,
             timeout));

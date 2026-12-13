@@ -16,7 +16,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// graceful dialog rotation via standard <c>END CONVERSATION</c> (strictly zero <c>WITH CLEANUP</c>),
 /// and transparent recovery from broken handles and <c>NEW_BROKER</c> restores.
 /// </summary>
-public sealed partial class DialogPoolManager : IDisposable
+public sealed partial class DialogPoolManager : IDialogPool, IDisposable
 {
     private readonly IDialogPoolStore _store;
     private readonly IBrokerTransactionFactory _transactionFactory;
@@ -512,31 +512,4 @@ public sealed partial class DialogPoolManager : IDisposable
     private static partial void LogNewBrokerDetected(ILogger logger, Guid previousGuid, Guid currentGuid);
 
     private readonly record struct DialogSlotKey(string InitiatorService, string TargetService, int SlotIndex);
-
-    /// <summary>
-    /// Cached active dialog handle and rotation counters for a single pool slot.
-    /// </summary>
-    public sealed class CachedDialogSlot(
-        Guid conversationHandle,
-        DateTimeOffset createdAtUtc,
-        DateTimeOffset expiresAtUtc,
-        long initialMessageCount)
-    {
-        private long _messageCount = initialMessageCount;
-
-        /// <summary>Gets the SQL Server Service Broker conversation handle.</summary>
-        public Guid ConversationHandle { get; } = conversationHandle;
-
-        /// <summary>Gets the UTC creation timestamp of this dialog.</summary>
-        public DateTimeOffset CreatedAtUtc { get; } = createdAtUtc;
-
-        /// <summary>Gets the UTC expiration timestamp after which this dialog rotates gracefully.</summary>
-        public DateTimeOffset ExpiresAtUtc { get; } = expiresAtUtc;
-
-        /// <summary>Gets the number of messages sent on this dialog handle so far.</summary>
-        public long MessageCount => Volatile.Read(ref _messageCount);
-
-        /// <summary>Atomically increments the sent message count for this slot.</summary>
-        public long IncrementMessageCount() => Interlocked.Increment(ref _messageCount);
-    }
 }

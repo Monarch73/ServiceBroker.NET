@@ -32,8 +32,18 @@ public sealed class BrokerTransactionTriadUnitTests
         IBrokerTransactionFactory factory = provider.GetRequiredService<IBrokerTransactionFactory>();
         Assert.IsInstanceOfType<SqlBrokerTransactionFactory>(factory);
 
+        IDialogPool dialogPool = provider.GetRequiredService<IDialogPool>();
+        Assert.AreSame(provider.GetRequiredService<DialogPoolManager>(), dialogPool);
+
+        ISubscriptionRegistry subscriptions = provider.GetRequiredService<ISubscriptionRegistry>();
+        Assert.AreSame(provider.GetRequiredService<SubscriptionRegistry>(), subscriptions);
+
+        IRequestCoordinator requestCoordinator = provider.GetRequiredService<IRequestCoordinator>();
+        Assert.AreSame(provider.GetRequiredService<ReplyEndpointManager>(), requestCoordinator);
+
         BrokerEngine engine = provider.GetRequiredService<BrokerEngine>();
-        Assert.AreSame(factory, engine.TransactionFactory);
+        Assert.AreSame(engine, provider.GetRequiredService<ITopologyStateProvider>());
+        Assert.AreSame(engine, provider.GetRequiredService<IBrokerMessageDispatcher>());
     }
 
     [TestMethod]

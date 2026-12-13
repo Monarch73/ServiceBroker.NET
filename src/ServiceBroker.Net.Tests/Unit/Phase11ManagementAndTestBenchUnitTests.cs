@@ -255,7 +255,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, sqlOpts.Value);
         var subscriptions = new SubscriptionRegistry(subscriptionStore, sqlOpts.Value);
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, sqlOpts.Value);
-        var engine = new BrokerEngine(factory, transport, txFactory, provisioner, dialogPool, subscriptions, multicast, sqlOpts);
+        var engine = new BrokerEngine(factory, txFactory, provisioner, dialogPool, multicast, sqlOpts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         var dlqRouter = new DeadLetterRouter(dialogPool);
@@ -264,6 +264,10 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var lifetime = new DummyLifetime();
         var coordinator = new EndpointReceiveCoordinator(
             engine,
+            engine,
+            txFactory,
+            transport,
+            sqlOpts,
             serializer,
             systemHandler,
             dlqRouter,
@@ -274,11 +278,17 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
 
         var service = new ServiceBrokerManagementService(
             engine,
+            engine,
+            factory,
+            transport,
+            dialogPool,
+            subscriptions,
             coordinator,
             provisioner,
             systemHandler,
             dlqRouter,
             serializer,
+            sqlOpts,
             Options.Create(managementOptions));
 
         return new DisposableManagementHarness(service, coordinator, engine, subscriptions, dialogPool);

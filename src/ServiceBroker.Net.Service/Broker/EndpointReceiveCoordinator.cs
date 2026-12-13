@@ -6,6 +6,8 @@ using Grpc.Core;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
@@ -28,7 +30,11 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 {
     private const string SavepointNamePrefix = "sb_msg_";
 
-    private readonly BrokerEngine _engine;
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly IBrokerTransactionFactory _transactionFactory;
+    private readonly IServiceBrokerTransport _transport;
+    private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly DeadLetterRouter _deadLetterRouter;
@@ -36,7 +42,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     private readonly PoisonMessageGuard _poisonGuard;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly TimeProvider _timeProvider;
-    private readonly ILogger<EndpointReceiveCoordinator> _logger;
+    private readonly ILogger _logger;
     private readonly SemaphoreSlim _globalWorkerSlots;
     private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _poisonThresholds = new(StringComparer.OrdinalIgnoreCase);
@@ -54,37 +60,48 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
     /// </summary>
     public EndpointReceiveCoordinator(
-        BrokerEngine engine,
+        ITopologyStateProvider topologyStateProvider,
+        IBrokerMessageDispatcher dispatcher,
+        IBrokerTransactionFactory transactionFactory,
+        IServiceBrokerTransport transport,
+        IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         ServiceBrokerSystemMessageHandler systemHandler,
         DeadLetterRouter deadLetterRouter,
         DelayedRetryScheduler delayedRetryScheduler,
         PoisonMessageGuard poisonGuard,
         IHostApplicationLifetime hostLifetime,
-        ILogger<EndpointReceiveCoordinator> logger,
+        ILogger<EndpointReceiveCoordinator>? logger = null,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(deadLetterRouter);
         ArgumentNullException.ThrowIfNull(delayedRetryScheduler);
         ArgumentNullException.ThrowIfNull(poisonGuard);
         ArgumentNullException.ThrowIfNull(hostLifetime);
-        ArgumentNullException.ThrowIfNull(logger);
 
-        _engine = engine;
+        _topologyStateProvider = topologyStateProvider;
+        _dispatcher = dispatcher;
+        _transactionFactory = transactionFactory;
+        _transport = transport;
+        _options = options.Value;
         _serializer = serializer;
         _systemHandler = systemHandler;
         _deadLetterRouter = deadLetterRouter;
         _delayedRetryScheduler = delayedRetryScheduler;
         _poisonGuard = poisonGuard;
         _hostLifetime = hostLifetime;
-        _logger = logger;
+        _logger = logger ?? (ILogger)NullLogger<EndpointReceiveCoordinator>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _globalWorkerSlots = new SemaphoreSlim(
-            Math.Max(1, engine.Options.MaxTotalSqlReceiveWorkers),
-            Math.Max(1, engine.Options.MaxTotalSqlReceiveWorkers));
+            Math.Max(1, _options.MaxTotalSqlReceiveWorkers),
+            Math.Max(1, _options.MaxTotalSqlReceiveWorkers));
     }
 
     /// <summary>
@@ -161,17 +178,17 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         }
 
         ConsumeStreamInit init = firstFrame.Init;
-        EndpointTopologyModel endpoint = await _engine
+        EndpointTopologyModel endpoint = await _topologyStateProvider
             .RegisterEndpointAsync(init.EndpointName, cancellationToken: callCancellationToken)
             .ConfigureAwait(false);
 
         int initialCredits = Math.Clamp(
             init.InitialCredits <= 0 ? 1 : init.InitialCredits,
             1,
-            _engine.Options.MaxClientCreditsPerStream);
+            _options.MaxClientCreditsPerStream);
         int batchSize = Math.Clamp(init.ReceiveBatchSize <= 0 ? 1 : init.ReceiveBatchSize, 1, SqlServiceBrokerTransport.MaxReceiveBatchSize);
         int effectiveBatchSize = Math.Min(batchSize, initialCredits);
-        int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _engine.Options.MaxTotalSqlReceiveWorkers));
+        int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _options.MaxTotalSqlReceiveWorkers));
 
         string streamId = Guid.CreateVersion7().ToString("N");
         _connectedStreams[streamId] = new ConnectedClientStreamDto(
@@ -240,7 +257,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                         case ConsumeClientFrame.FrameOneofCase.Heartbeat:
                             if (pending.TryGetValue(frame.Heartbeat.DeliveryId, out PendingDelivery? hbTarget))
                             {
-                                DateTimeOffset? extended = hbTarget.TryExtendLease(_timeProvider.GetUtcNow(), _engine.Options.DeliveryLeaseTimeout);
+                                DateTimeOffset? extended = hbTarget.TryExtendLease(_timeProvider.GetUtcNow(), _options.DeliveryLeaseTimeout);
                                 if (extended.HasValue)
                                 {
                                     Interlocked.Increment(ref _leaseExtensionCount);
@@ -314,7 +331,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
             {
                 try
                 {
-                    await allWorkers.WaitAsync(_engine.Options.ShutdownTimeout, _timeProvider, callCancellationToken).ConfigureAwait(false);
+                    await allWorkers.WaitAsync(_options.ShutdownTimeout, _timeProvider, callCancellationToken).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
@@ -385,10 +402,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
         }
 
         int waitTimeoutMs = Math.Clamp(
-            (int)_engine.Options.ReceiveWaitTimeout.TotalMilliseconds,
+            (int)_options.ReceiveWaitTimeout.TotalMilliseconds,
             ServiceBrokerServiceDefaults.MinReceiveWaitTimeoutMs,
             ServiceBrokerServiceDefaults.MaxReceiveWaitTimeoutMs);
-        string schemaName = _engine.CurrentModel.SchemaName;
+        string schemaName = _topologyStateProvider.CurrentModel.SchemaName;
         IBrokerConnectionSession? session = null;
         int outageAttempt = 0;
 
@@ -424,7 +441,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             session = null;
                         }
 
-                        session = await _engine.TransactionFactory
+                        session = await _transactionFactory
                             .OpenSessionAsync(ensureXactAbortOff: true, stopAcceptingToken)
                             .ConfigureAwait(false);
                     }
@@ -437,7 +454,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     try
                     {
                         Interlocked.Increment(ref _totalSqlReceiveRoundTrips);
-                        batch = await _engine.Transport.ReceiveBatchAsync(
+                        batch = await _transport.ReceiveBatchAsync(
                             transaction,
                             schemaName,
                             endpoint.QueueName,
@@ -475,7 +492,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                     bool shouldRollbackOuter = false;
                     int poisonThreshold = _poisonThresholds.TryGetValue(endpoint.EndpointName, out int configuredThreshold)
                         ? configuredThreshold
-                        : _engine.Options.DefaultPoisonRollbackThreshold;
+                        : _options.DefaultPoisonRollbackThreshold;
                     var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
                     var endedHandles = new HashSet<Guid>();
                     int appMessageIndex = 0;
@@ -529,7 +546,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 HostName: Environment.MachineName);
 
                             await _deadLetterRouter.SendToDeadLetterAsync(
-                                _engine.CurrentModel,
+                                _topologyStateProvider.CurrentModel,
                                 endpoint,
                                 transaction,
                                 message,
@@ -560,8 +577,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                         string deliveryId = Guid.CreateVersion7().ToString("N");
                         DateTimeOffset now = _timeProvider.GetUtcNow();
-                        DateTimeOffset initialLeaseExpiry = now.Add(_engine.Options.DeliveryLeaseTimeout);
-                        DateTimeOffset maxLeaseExpiry = now.Add(_engine.Options.MaxDeliveryLeaseDuration);
+                        DateTimeOffset initialLeaseExpiry = now.Add(_options.DeliveryLeaseTimeout);
+                        DateTimeOffset maxLeaseExpiry = now.Add(_options.MaxDeliveryLeaseDuration);
 
                         var delivery = new PendingDelivery(initialLeaseExpiry, maxLeaseExpiry);
                         pending[deliveryId] = delivery;
@@ -607,7 +624,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 .WaitForSettlementAsync(_timeProvider, abortToken)
                                 .ConfigureAwait(false);
 
-                            TimeSpan slowThreshold = _engine.Options.SlowConsumerWarningThreshold;
+                            TimeSpan slowThreshold = _options.SlowConsumerWarningThreshold;
                             if (slowThreshold > TimeSpan.Zero
                                 && (settlement.Kind == SettlementKind.Ack || settlement.Kind == SettlementKind.Nack))
                             {
@@ -622,11 +639,11 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                             {
                                 foreach (OutgoingMessage downstream in settlement.Ack.DownstreamSends)
                                 {
-                                    string targetServiceUri = _engine.ResolveTargetServiceUri(downstream.EndpointName);
+                                    string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(downstream.EndpointName);
                                     string? partitionKey = string.IsNullOrEmpty(downstream.PartitionKey)
                                         ? null
                                         : downstream.PartitionKey;
-                                    await _engine.SendOnTransactionAsync(
+                                    await _dispatcher.SendOnTransactionAsync(
                                         transaction,
                                         targetServiceUri,
                                         downstream.EnvelopeJsonUtf8.Memory,
@@ -639,7 +656,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     string? partitionKey = string.IsNullOrEmpty(downstreamPublish.PartitionKey)
                                         ? null
                                         : downstreamPublish.PartitionKey;
-                                    await _engine.PublishOnTransactionAsync(
+                                    await _dispatcher.PublishOnTransactionAsync(
                                         transaction,
                                         downstreamPublish.MessageTypes,
                                         downstreamPublish.EnvelopeJsonUtf8.Memory,
@@ -652,10 +669,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                 {
                                     try
                                     {
-                                        await _engine.Transport.SendAsync(
+                                        await _transport.SendAsync(
                                             transaction,
                                             message.ConversationHandle,
-                                            _engine.CurrentModel.EnvelopeMessageTypeUri,
+                                            _topologyStateProvider.CurrentModel.EnvelopeMessageTypeUri,
                                             settlement.Ack.ResponseEnvelopeJsonUtf8.Memory,
                                             abortToken).ConfigureAwait(false);
                                     }
@@ -666,7 +683,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                                     try
                                     {
-                                        await _engine.Transport.EndConversationAsync(
+                                        await _transport.EndConversationAsync(
                                             transaction,
                                             message.ConversationHandle,
                                             cancellationToken: abortToken).ConfigureAwait(false);
@@ -709,10 +726,10 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                                     try
                                     {
-                                        await _engine.Transport.SendAsync(
+                                        await _transport.SendAsync(
                                             transaction,
                                             message.ConversationHandle,
-                                            _engine.CurrentModel.EnvelopeMessageTypeUri,
+                                            _topologyStateProvider.CurrentModel.EnvelopeMessageTypeUri,
                                             faultBytes,
                                             abortToken).ConfigureAwait(false);
                                     }
@@ -723,7 +740,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                                     try
                                     {
-                                        await _engine.Transport.EndConversationAsync(
+                                        await _transport.EndConversationAsync(
                                             transaction,
                                             message.ConversationHandle,
                                             cancellationToken: abortToken).ConfigureAwait(false);
@@ -748,7 +765,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     }
 
                                     await _delayedRetryScheduler.ScheduleAsync(
-                                        _engine.CurrentModel,
+                                        _topologyStateProvider.CurrentModel,
                                         endpoint,
                                         transaction,
                                         parsedEnvelope,
@@ -787,7 +804,7 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                             : settlement.Nack.ClientHostName);
 
                                     await _deadLetterRouter.SendToDeadLetterAsync(
-                                        _engine.CurrentModel,
+                                        _topologyStateProvider.CurrentModel,
                                         endpoint,
                                         transaction,
                                         message,
@@ -809,8 +826,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
                                     message.ConversationHandle,
                                     message.MessageSequenceNumber,
                                     isDeadlock: false,
-                                    $"Delivery lease expired after {(int)_engine.Options.DeliveryLeaseTimeout.TotalSeconds}s without client settlement.");
-                                LogDeliveryLeaseExpired(_logger, endpoint.EndpointName, deliveryId, (int)_engine.Options.DeliveryLeaseTimeout.TotalSeconds);
+                                    $"Delivery lease expired after {(int)_options.DeliveryLeaseTimeout.TotalSeconds}s without client settlement.");
+                                LogDeliveryLeaseExpired(_logger, endpoint.EndpointName, deliveryId, (int)_options.DeliveryLeaseTimeout.TotalSeconds);
                                 shouldRollbackOuter = true;
                                 break;
                             }
@@ -894,8 +911,8 @@ public sealed partial class EndpointReceiveCoordinator : IDisposable
 
                     TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
                         outageAttempt,
-                        _engine.Options.SqlReconnectMinDelay,
-                        _engine.Options.SqlReconnectMaxDelay,
+                        _options.SqlReconnectMinDelay,
+                        _options.SqlReconnectMaxDelay,
                         isDeadlock);
                     outageAttempt++;
 

@@ -18,6 +18,7 @@ using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Tests.Fixtures;
 
 namespace ServiceBroker.Net.Tests.Integration;
@@ -134,8 +135,9 @@ public sealed class Phase8TransactionsAndLeaseIntegrationTests
             ((SystemTextJsonMessageSerializer)serializer).CreateEnvelope(new OrderCommand("ROLLED-BACK"), registry, "tx02"));
         string targetUri = engine.ResolveTargetServiceUri("auto-pool-target");
 
+        ISqlConnectionFactory connectionFactory = server.Services.GetRequiredService<ISqlConnectionFactory>();
         // Open outer SQL transaction, invoke SendOnTransactionAsync (triggers lazy autonomous dialog creation), then ROLLBACK!
-        await using (SqlConnection conn = await engine.ConnectionFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
+        await using (SqlConnection conn = await connectionFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
         await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, TestContext.CancellationToken))
         {
             await engine.SendOnTransactionAsync(

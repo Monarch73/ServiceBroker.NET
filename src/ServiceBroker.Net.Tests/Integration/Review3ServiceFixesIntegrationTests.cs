@@ -197,23 +197,24 @@ public sealed class Review3ServiceFixesIntegrationTests
             Payload = serializer.SerializePayload(new B2Ping("batch-test"), typeof(B2Ping)),
         };
 
+        IServiceBrokerTransport transport = server.Services.GetRequiredService<IServiceBrokerTransport>();
         await using (SqlConnection conn = await testDb.CreateConnectionFactory().CreateOpenConnectionAsync(TestContext.CancellationToken))
         await using (var tx = (SqlTransaction)await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, TestContext.CancellationToken))
         {
             SqlBrokerTransactionContext txCtx = SqlBrokerTransactionContext.Wrap(conn, tx);
-            Guid handle = await engine.Transport.BeginDialogAsync(
+            Guid handle = await transport.BeginDialogAsync(
                 txCtx,
                 engine.CurrentModel.BusInitiatorServiceUri,
                 endpoint.ServiceUri,
                 engine.CurrentModel.MessagingContractUri,
                 cancellationToken: TestContext.CancellationToken);
-            await engine.Transport.SendAsync(
+            await transport.SendAsync(
                 txCtx,
                 handle,
                 engine.CurrentModel.EnvelopeMessageTypeUri,
                 serializer.SerializeEnvelope(envelope),
                 TestContext.CancellationToken);
-            await engine.Transport.EndConversationAsync(txCtx, handle, cancellationToken: TestContext.CancellationToken);
+            await transport.EndConversationAsync(txCtx, handle, cancellationToken: TestContext.CancellationToken);
             await tx.CommitAsync(TestContext.CancellationToken);
         }
 
@@ -279,7 +280,7 @@ public sealed class Review3ServiceFixesIntegrationTests
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, transportOpts.Value);
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, transportOpts.Value);
         var provisioner = new TopologyProvisioner(factory);
-        using var engine = new BrokerEngine(factory, transport, txFactory, provisioner, dialogPool, subscriptions, multicast, transportOpts);
+        using var engine = new BrokerEngine(factory, txFactory, provisioner, dialogPool, multicast, transportOpts);
         await engine.InitializeAsync(TestContext.CancellationToken);
 
         var serializer = new SystemTextJsonMessageSerializer();
@@ -288,6 +289,10 @@ public sealed class Review3ServiceFixesIntegrationTests
         var dlqRouter = new DeadLetterRouter(dialogPool);
         using var coordinator = new EndpointReceiveCoordinator(
             engine,
+            engine,
+            txFactory,
+            transport,
+            transportOpts,
             serializer,
             sysHandler,
             dlqRouter,
@@ -297,11 +302,17 @@ public sealed class Review3ServiceFixesIntegrationTests
             Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
         var mgmt = new ServiceBrokerManagementService(
             engine,
+            engine,
+            factory,
+            transport,
+            dialogPool,
+            subscriptions,
             coordinator,
             provisioner,
             sysHandler,
             dlqRouter,
             serializer,
+            transportOpts,
             Options.Create(new ManagementOptions { AllowAdministrativeDialogCleanup = true }));
 
         ReadOnlyMemory<byte> payload = serializer.SerializeEnvelope(new MessageEnvelope
@@ -562,7 +573,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             using var lpSubs = new SubscriptionRegistry(lpSubscriptionStore, lpOpts.Value);
             var lpMulti = new MulticastPublishEndpoint(lpDialogPoolStore, transport, lpSubs, lpPool, lpOpts.Value);
             var lpProvisioner = new TopologyProvisioner(lpFactory);
-            using var lpEngine = new BrokerEngine(lpFactory, transport, lpTxFactory, lpProvisioner, lpPool, lpSubs, lpMulti, lpOpts);
+            using var lpEngine = new BrokerEngine(lpFactory, lpTxFactory, lpProvisioner, lpPool, lpMulti, lpOpts);
             await lpEngine.InitializeAsync(TestContext.CancellationToken);
 
             var serializer = new SystemTextJsonMessageSerializer();
@@ -571,6 +582,10 @@ public sealed class Review3ServiceFixesIntegrationTests
             var lpDlq = new DeadLetterRouter(lpPool);
             using var lpCoord = new EndpointReceiveCoordinator(
                 lpEngine,
+                lpEngine,
+                lpTxFactory,
+                transport,
+                lpOpts,
                 serializer,
                 sysHandler,
                 lpDlq,
@@ -580,11 +595,17 @@ public sealed class Review3ServiceFixesIntegrationTests
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
             var lpMgmt = new ServiceBrokerManagementService(
                 lpEngine,
+                lpEngine,
+                lpFactory,
+                transport,
+                lpPool,
+                lpSubs,
                 lpCoord,
                 lpProvisioner,
                 sysHandler,
                 lpDlq,
                 serializer,
+                lpOpts,
                 Options.Create(new ManagementOptions()));
 
             DeadLetterPeekResponse peeked = await lpMgmt.PeekDeadLettersAsync("m3-dlq", maxCount: 1, TestContext.CancellationToken);
@@ -681,7 +702,8 @@ public sealed class Review3ServiceFixesIntegrationTests
             }
 
             var lpHealth = new ServiceBrokerHealthCheck(
-                lpHost.Services.GetRequiredService<BrokerEngine>(),
+                lpHost.Services.GetRequiredService<ITopologyStateProvider>(),
+                lpHost.Services.GetRequiredService<ISqlConnectionFactory>(),
                 lpCoord,
                 lpHost.Services.GetRequiredService<IHostApplicationLifetime>());
 
@@ -736,7 +758,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             using var emptyPool = new DialogPoolManager(adminDialogPoolStore, adminTxFactory, transport, emptyEpOpts.Value);
             using var emptySubs = new SubscriptionRegistry(adminSubscriptionStore, emptyEpOpts.Value);
             var emptyMulti = new MulticastPublishEndpoint(adminDialogPoolStore, transport, emptySubs, emptyPool, emptyEpOpts.Value);
-            using var emptyEngine = new BrokerEngine(adminFactory, transport, adminTxFactory, new TopologyProvisioner(adminFactory), emptyPool, emptySubs, emptyMulti, emptyEpOpts);
+            using var emptyEngine = new BrokerEngine(adminFactory, adminTxFactory, new TopologyProvisioner(adminFactory), emptyPool, emptyMulti, emptyEpOpts);
             Assert.IsEmpty(emptyEngine.CurrentModel.Endpoints);
 
             var serializer = new SystemTextJsonMessageSerializer();
@@ -744,6 +766,10 @@ public sealed class Review3ServiceFixesIntegrationTests
             var emptyDlq = new DeadLetterRouter(emptyPool);
             using var emptyCoord = new EndpointReceiveCoordinator(
                 emptyEngine,
+                emptyEngine,
+                adminTxFactory,
+                transport,
+                emptyEpOpts,
                 serializer,
                 new ServiceBrokerSystemMessageHandler(transport),
                 emptyDlq,
@@ -754,6 +780,7 @@ public sealed class Review3ServiceFixesIntegrationTests
 
             var dlqHealthCheck = new ServiceBrokerHealthCheck(
                 emptyEngine,
+                adminFactory,
                 emptyCoord,
                 lifetime,
                 Options.Create(new ServiceBrokerHealthCheckOptions

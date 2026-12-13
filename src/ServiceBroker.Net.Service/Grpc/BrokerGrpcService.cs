@@ -2,11 +2,13 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using Grpc.Core;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
+using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Grpc;
@@ -16,27 +18,39 @@ namespace ServiceBroker.Net.Service.Grpc;
 /// </summary>
 internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 {
-    private readonly BrokerEngine _engine;
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly ISubscriptionRegistry _subscriptionRegistry;
+    private readonly IRequestCoordinator _requestCoordinator;
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
-    private readonly ReplyEndpointManager _replyManager;
+    private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
 
     public BrokerGrpcService(
-        BrokerEngine engine,
+        ITopologyStateProvider topologyStateProvider,
+        IBrokerMessageDispatcher dispatcher,
+        ISubscriptionRegistry subscriptionRegistry,
+        IRequestCoordinator requestCoordinator,
         EndpointReceiveCoordinator receiveCoordinator,
-        ReplyEndpointManager replyManager,
+        IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         TimeProvider? timeProvider = null)
     {
-        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(subscriptionRegistry);
+        ArgumentNullException.ThrowIfNull(requestCoordinator);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
-        ArgumentNullException.ThrowIfNull(replyManager);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
 
-        _engine = engine;
+        _topologyStateProvider = topologyStateProvider;
+        _dispatcher = dispatcher;
+        _subscriptionRegistry = subscriptionRegistry;
+        _requestCoordinator = requestCoordinator;
         _receiveCoordinator = receiveCoordinator;
-        _replyManager = replyManager;
+        _options = options.Value;
         _serializer = serializer;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -47,7 +61,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     {
         try
         {
-            Topology.EndpointTopologyModel endpoint = await _engine.RegisterEndpointAsync(
+            Topology.EndpointTopologyModel endpoint = await _topologyStateProvider.RegisterEndpointAsync(
                 request.EndpointName,
                 request.EnableNativePoisonHandling,
                 context.CancellationToken).ConfigureAwait(false);
@@ -59,8 +73,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
             if (request.SubscribedMessageTypes.Count > 0)
             {
-                await _engine.Subscriptions.UpsertSubscriptionsAsync(
-                    _engine.CurrentModel.SchemaName,
+                await _subscriptionRegistry.UpsertSubscriptionsAsync(
+                    _topologyStateProvider.CurrentModel.SchemaName,
                     endpoint.ServiceUri,
                     endpoint.EndpointName,
                     request.SubscribedMessageTypes,
@@ -70,7 +84,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             return new RegisterEndpointResponse
             {
                 ProvisionedOrValidated = true,
-                ServiceInstanceId = _engine.ServiceInstanceId,
+                ServiceInstanceId = _topologyStateProvider.ServiceInstanceId,
             };
         }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
@@ -102,7 +116,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ? null
                 : request.Message.PartitionKey;
 
-            await _engine.SendAsync(
+            await _dispatcher.SendAsync(
                 request.Message.EndpointName,
                 bytes,
                 partitionKey,
@@ -133,7 +147,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 response.MessageIds.Add(envelope.MessageId.ToString("D"));
             }
 
-            await _engine.SendBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            await _dispatcher.SendBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
             foreach ((string endpointName, _, _) in items)
             {
                 ServiceBrokerMetrics.RecordMessageSent(endpointName, ServiceBrokerDiagnostics.Components.Service);
@@ -173,7 +187,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ? null
                 : request.Message.PartitionKey;
 
-            int subscriberCount = await _engine.PublishAsync(
+            int subscriberCount = await _dispatcher.PublishAsync(
                 messageTypes,
                 bytes,
                 partitionKey,
@@ -209,7 +223,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 response.MessageIds.Add(envelope.MessageId.ToString("D"));
             }
 
-            await _engine.PublishBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            await _dispatcher.PublishBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
             foreach ((IReadOnlyList<string> messageTypes, _, _) in items)
             {
                 string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "unknown";
@@ -233,7 +247,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
         TimeSpan timeout = request.TimeoutMs > 0
             ? TimeSpan.FromMilliseconds(request.TimeoutMs)
-            : _engine.Options.DefaultRequestTimeout;
+            : _options.DefaultRequestTimeout;
 
         MessageEnvelope? requestEnvelope = null;
         try
@@ -250,7 +264,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 grpcParent,
                 request.EnvelopeJsonUtf8.Length);
 
-            BrokerRequestResult result = await _replyManager.SendRequestAsync(
+            BrokerRequestResult result = await _requestCoordinator.SendRequestAsync(
                 string.IsNullOrWhiteSpace(request.DestinationEndpoint) ? null : request.DestinationEndpoint,
                 request.EnvelopeJsonUtf8.Memory,
                 timeout,
@@ -314,7 +328,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 _serializer,
                 _timeProvider,
                 requestEnvelope,
-                _replyManager.ReplyServiceUri ?? _engine.CurrentModel.BusInitiatorServiceUri,
+                _requestCoordinator.ReplyServiceUri ?? _topologyStateProvider.CurrentModel.BusInitiatorServiceUri,
                 faultEx.RequestMessageId,
                 faultEx.RemoteExceptionType,
                 faultEx.RemoteMessage,

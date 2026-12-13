@@ -229,11 +229,9 @@ public sealed class Review3ServiceFixesUnitTests
         var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
         using var engine = new BrokerEngine(
             connectionFactory,
-            transport,
             txFactory,
             new TopologyProvisioner(connectionFactory),
             dialogPool,
-            subscriptions,
             multicast,
             options);
         var serializer = new SystemTextJsonMessageSerializer();
@@ -241,6 +239,10 @@ public sealed class Review3ServiceFixesUnitTests
         using var lifetime = new TestHostApplicationLifetime();
         using var coordinator = new EndpointReceiveCoordinator(
             engine,
+            engine,
+            txFactory,
+            transport,
+            options,
             serializer,
             systemHandler,
             new DeadLetterRouter(dialogPool),
@@ -250,12 +252,24 @@ public sealed class Review3ServiceFixesUnitTests
             NullLogger<EndpointReceiveCoordinator>.Instance);
         using var replyManager = new ReplyEndpointManager(
             engine,
+            dialogPool,
+            subscriptions,
             dynamicReplyStore,
+            txFactory,
+            transport,
+            options,
             serializer,
             systemHandler,
             NullLogger<ReplyEndpointManager>.Instance);
 
-        var grpcService = new BrokerGrpcService(engine, coordinator, replyManager, serializer);
+        var grpcService = new BrokerGrpcService(
+            engine,
+            engine,
+            subscriptions,
+            replyManager,
+            coordinator,
+            options,
+            serializer);
 
         Guid requestMessageId = Guid.CreateVersion7();
         Guid correlationId = Guid.CreateVersion7();
@@ -301,9 +315,12 @@ public sealed class Review3ServiceFixesUnitTests
             kestrel.Listen(IPAddress.Loopback, 0, static listen => listen.Protocols = HttpProtocols.Http2);
         });
         builder.Services.AddGrpc();
-        builder.Services.AddSingleton(engine);
+        builder.Services.AddSingleton<ITopologyStateProvider>(engine);
+        builder.Services.AddSingleton<IBrokerMessageDispatcher>(engine);
+        builder.Services.AddSingleton<ISubscriptionRegistry>(subscriptions);
+        builder.Services.AddSingleton<IRequestCoordinator>(replyManager);
         builder.Services.AddSingleton(coordinator);
-        builder.Services.AddSingleton(replyManager);
+        builder.Services.AddSingleton(options);
         builder.Services.AddSingleton<IMessageSerializer>(serializer);
         await using WebApplication testApp = builder.Build();
         testApp.MapServiceBrokerGrpc();
