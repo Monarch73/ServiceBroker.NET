@@ -101,6 +101,7 @@ dotnet_naming_style.underscore_camel_case.capitalization = camel_case
 dotnet_diagnostic.CA2007.severity = none
 dotnet_diagnostic.CA1848.severity = suggestion
 dotnet_diagnostic.CA2016.severity = warning
+dotnet_diagnostic.CA1050.severity = warning
 
 # Roslynator: opt-in only to single top-level type per file (RCS1060)
 dotnet_analyzer_diagnostic.category-roslynator.severity = none

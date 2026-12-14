@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service;
@@ -13,7 +14,7 @@ namespace ServiceBroker.Net.Tests.Unit;
 /// </summary>
 [TestClass]
 [TestCategory(TestCategories.Unit)]
-public sealed class ArchitectureGuardTests
+public sealed partial class ArchitectureGuardTests
 {
     [TestMethod]
     public void AbstractionsAssemblyHasZeroSqlClientAndZeroGrpcDependencies()
@@ -58,7 +59,7 @@ public sealed class ArchitectureGuardTests
     [TestMethod]
     public void ServiceAssemblyHasZeroTestBenchDependency()
     {
-        Assembly serviceAssembly = typeof(ServiceAssemblyMarker).Assembly;
+        Assembly serviceAssembly = typeof(ServiceBrokerServiceExtensions).Assembly;
         string[] referencedNames = serviceAssembly
             .GetReferencedAssemblies()
             .Select(static a => a.Name ?? string.Empty)
@@ -148,6 +149,219 @@ public sealed class ArchitectureGuardTests
             0,
             violations.Count,
             $"Found prohibited non-comment 'WITH CLEANUP' outside DialogMaintenanceService.cs: {string.Join(", ", violations)}");
+    }
+
+    [TestMethod]
+    public void SourceFilesHaveNoBlockScopedNamespacesOrTypesInTopLevelFiles()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string srcRoot = Path.Combine(repoRoot, "src");
+        var violations = new List<string>();
+
+        foreach (string filePath in Directory.EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string source = File.ReadAllText(filePath);
+            string cleaned = StripCommentsAndStrings(source);
+            string relativePath = Path.GetRelativePath(repoRoot, filePath);
+
+            if (BlockScopedNamespaceRegex().IsMatch(cleaned))
+            {
+                violations.Add($"{relativePath}: contains a block-scoped namespace declaration");
+            }
+
+            if (!FileScopedNamespaceRegex().IsMatch(cleaned) && TopLevelTypeDeclarationRegex().IsMatch(cleaned))
+            {
+                violations.Add($"{relativePath}: declares a type in a file without a file-scoped namespace (e.g., top-level-statements file)");
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found namespace/top-level file layout violations:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [GeneratedRegex(@"(?m)^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:\r?\n\s*)?\{")]
+    private static partial Regex BlockScopedNamespaceRegex();
+
+    [GeneratedRegex(@"(?m)^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*;")]
+    private static partial Regex FileScopedNamespaceRegex();
+
+    [GeneratedRegex(@"(?m)^\s*(?:(?:public|internal|private|protected|file|static|sealed|abstract|readonly|partial|ref|unsafe|new)\s+)*(?:class|interface|struct|record(?:\s+(?:class|struct))?|enum|delegate)\s+[A-Za-z_]")]
+    private static partial Regex TopLevelTypeDeclarationRegex();
+
+    private static string StripCommentsAndStrings(string source)
+    {
+        var sb = new StringBuilder(source.Length);
+        int i = 0;
+
+        while (i < source.Length)
+        {
+            char c = source[i];
+            char next = i + 1 < source.Length ? source[i + 1] : '\0';
+
+            if (c == '/' && next == '/')
+            {
+                i += 2;
+                while (i < source.Length && source[i] != '\n')
+                {
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (c == '/' && next == '*')
+            {
+                i += 2;
+                while (i < source.Length)
+                {
+                    if (source[i] == '\n')
+                    {
+                        sb.Append('\n');
+                    }
+
+                    if (source[i] == '*' && i + 1 < source.Length && source[i + 1] == '/')
+                    {
+                        i += 2;
+                        break;
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (c == '@' && next == '"')
+            {
+                i += 2;
+                while (i < source.Length)
+                {
+                    if (source[i] == '\n')
+                    {
+                        sb.Append('\n');
+                    }
+
+                    if (source[i] == '"')
+                    {
+                        if (i + 1 < source.Length && source[i + 1] == '"')
+                        {
+                            i += 2;
+                            continue;
+                        }
+
+                        i++;
+                        break;
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (c == '"')
+            {
+                int quoteCount = 0;
+                while (i + quoteCount < source.Length && source[i + quoteCount] == '"')
+                {
+                    quoteCount++;
+                }
+
+                if (quoteCount >= 3)
+                {
+                    i += quoteCount;
+                    while (i < source.Length)
+                    {
+                        if (source[i] == '\n')
+                        {
+                            sb.Append('\n');
+                            i++;
+                            continue;
+                        }
+
+                        if (source[i] == '"')
+                        {
+                            int closeCount = 0;
+                            while (i + closeCount < source.Length && source[i + closeCount] == '"')
+                            {
+                                closeCount++;
+                            }
+
+                            if (closeCount >= quoteCount)
+                            {
+                                i += quoteCount;
+                                break;
+                            }
+
+                            i += closeCount;
+                            continue;
+                        }
+
+                        i++;
+                    }
+
+                    continue;
+                }
+
+                i++;
+                while (i < source.Length)
+                {
+                    if (source[i] == '\\' && i + 1 < source.Length)
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    if (source[i] == '"')
+                    {
+                        i++;
+                        break;
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (c == '\'')
+            {
+                i++;
+                while (i < source.Length)
+                {
+                    if (source[i] == '\\' && i + 1 < source.Length)
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    if (source[i] == '\'')
+                    {
+                        i++;
+                        break;
+                    }
+
+                    i++;
+                }
+
+                continue;
+            }
+
+            sb.Append(c);
+            i++;
+        }
+
+        return sb.ToString();
     }
 
     private static string FindRepositoryRoot()

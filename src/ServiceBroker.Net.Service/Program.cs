@@ -112,11 +112,3 @@ if (!string.IsNullOrWhiteSpace(sqlConnection) && managementOptions.EnableWebUi)
 }
 
 app.Run();
-
-namespace ServiceBroker.Net.Service
-{
-    /// <summary>
-    /// Assembly marker type for <c>ServiceBroker.Net.Service</c>.
-    /// </summary>
-    public sealed class ServiceAssemblyMarker;
-}

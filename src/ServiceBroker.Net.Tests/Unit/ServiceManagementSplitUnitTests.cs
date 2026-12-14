@@ -124,7 +124,7 @@ public sealed class ServiceManagementSplitUnitTests
         Assert.IsNotNull(provider.GetRequiredService<SubscriptionManagementService>());
         Assert.IsNotNull(provider.GetRequiredService<DialogMaintenanceService>());
 
-        Type? legacyType = typeof(ServiceAssemblyMarker).Assembly.GetType("ServiceBroker.Net.Service.Management.ServiceBrokerManagementService");
+        Type? legacyType = typeof(ServiceBrokerServiceExtensions).Assembly.GetType("ServiceBroker.Net.Service.Management.ServiceBrokerManagementService");
         Assert.IsNull(legacyType, "Legacy ServiceBrokerManagementService God service must be deleted.");
     }
 

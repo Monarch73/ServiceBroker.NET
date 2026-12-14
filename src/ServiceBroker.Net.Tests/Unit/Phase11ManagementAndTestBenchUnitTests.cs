@@ -45,7 +45,7 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         // UT-10: ADR-011, NFR-009, NFR-022
         Assembly abstractionsAsm = typeof(IBus).Assembly;
         Assembly clientAsm = typeof(ServiceBrokerClientOptions).Assembly;
-        Assembly serviceAsm = typeof(ServiceAssemblyMarker).Assembly;
+        Assembly serviceAsm = typeof(ServiceBrokerServiceExtensions).Assembly;
 
         static string[] GetReferencedNames(Assembly asm) =>
             asm.GetReferencedAssemblies().Select(static a => a.Name ?? string.Empty).ToArray();
