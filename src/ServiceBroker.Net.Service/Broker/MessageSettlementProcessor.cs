@@ -1,0 +1,443 @@
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
+
+namespace ServiceBroker.Net.Service.Broker;
+
+/// <summary>
+/// Processes per-delivery settlement outcomes (ACK, NACK, lease expiration, abandonment)
+/// and Tier 3 poison-message quarantine inside the active SQL <c>RECEIVE</c> transaction.
+/// </summary>
+internal sealed partial class MessageSettlementProcessor
+{
+    private readonly IServiceBrokerTransport _transport;
+    private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly SqlServerTransportOptions _options;
+    private readonly IMessageSerializer _serializer;
+    private readonly DeadLetterRouter _deadLetterRouter;
+    private readonly DelayedRetryScheduler _delayedRetryScheduler;
+    private readonly PoisonMessageGuard _poisonGuard;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger _logger;
+    private readonly IReceiveCoordinatorCallbacks _callbacks;
+
+    public MessageSettlementProcessor(
+        IServiceBrokerTransport transport,
+        IBrokerMessageDispatcher dispatcher,
+        SqlServerTransportOptions options,
+        IMessageSerializer serializer,
+        DeadLetterRouter deadLetterRouter,
+        DelayedRetryScheduler delayedRetryScheduler,
+        PoisonMessageGuard poisonGuard,
+        TimeProvider timeProvider,
+        ILogger logger,
+        IReceiveCoordinatorCallbacks callbacks)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(serializer);
+        ArgumentNullException.ThrowIfNull(deadLetterRouter);
+        ArgumentNullException.ThrowIfNull(delayedRetryScheduler);
+        ArgumentNullException.ThrowIfNull(poisonGuard);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(callbacks);
+
+        _transport = transport;
+        _dispatcher = dispatcher;
+        _options = options;
+        _serializer = serializer;
+        _deadLetterRouter = deadLetterRouter;
+        _delayedRetryScheduler = delayedRetryScheduler;
+        _poisonGuard = poisonGuard;
+        _timeProvider = timeProvider;
+        _logger = logger;
+        _callbacks = callbacks;
+    }
+
+    public async Task QuarantinePoisonMessageAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        int rollbackCount,
+        string? poisonReason,
+        int redeliveryAttempt,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(message);
+
+        var poisonFault = new FaultMetadata(
+            ExceptionType: typeof(InvalidOperationException).FullName!,
+            Message: poisonReason ?? $"Message quarantined after {rollbackCount} consecutive outer rollbacks/client aborts.",
+            StackTrace: null,
+            RetryAttempts: rollbackCount,
+            RedeliveryAttempts: redeliveryAttempt,
+            HostName: Environment.MachineName);
+
+        await _deadLetterRouter.SendToDeadLetterAsync(
+            _callbacks.CurrentModel,
+            endpoint,
+            transaction,
+            message,
+            parsedEnvelope,
+            DeadLetterReason.PoisonMessageQuarantined,
+            poisonFault,
+            cancellationToken).ConfigureAwait(false);
+
+        _callbacks.IncrementQuarantinedPoison();
+        ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.EndpointName);
+        LogPoisonMessageQuarantined(_logger, endpoint.EndpointName, message.ConversationHandle, message.MessageSequenceNumber, rollbackCount);
+    }
+
+    public Task<SettlementOutcome> ProcessSettlementAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        int redeliveryAttempt,
+        string savepointName,
+        string deliveryId,
+        bool expectsResponse,
+        DeliverySettlement settlement,
+        CreditWindow creditWindow,
+        ISet<Guid> endedHandles,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentException.ThrowIfNullOrWhiteSpace(savepointName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
+        ArgumentNullException.ThrowIfNull(settlement);
+        ArgumentNullException.ThrowIfNull(creditWindow);
+        ArgumentNullException.ThrowIfNull(endedHandles);
+
+        return settlement.Kind switch
+        {
+            SettlementKind.Ack when settlement.Ack is not null =>
+                ProcessAckAsync(transaction, message, settlement.Ack, endedHandles, cancellationToken),
+            SettlementKind.Nack when settlement.Nack is not null =>
+                ProcessNackAsync(
+                    endpoint,
+                    transaction,
+                    message,
+                    parsedEnvelope,
+                    redeliveryAttempt,
+                    savepointName,
+                    expectsResponse,
+                    settlement.Nack,
+                    endedHandles,
+                    cancellationToken),
+            _ => Task.FromResult(ProcessExpiredOrAbandoned(endpoint, message, deliveryId, settlement.Kind, creditWindow)),
+        };
+    }
+
+    internal static DeadLetterReason ResolveDeadLetterReason(int rawReason, bool hasParsedEnvelope)
+    {
+        if (rawReason > 0 && Enum.IsDefined(typeof(DeadLetterReason), rawReason))
+        {
+            return (DeadLetterReason)rawReason;
+        }
+
+        return hasParsedEnvelope ? DeadLetterReason.NonRetryableException : DeadLetterReason.DeserializationFailed;
+    }
+
+    private async Task<SettlementOutcome> ProcessAckAsync(
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        DeliveryAckPayload ack,
+        ISet<Guid> endedHandles,
+        CancellationToken cancellationToken)
+    {
+        foreach (DownstreamSendItem downstream in ack.DownstreamSends)
+        {
+            string targetServiceUri = _callbacks.ResolveTargetServiceUri(downstream.EndpointName);
+            string? partitionKey = string.IsNullOrEmpty(downstream.PartitionKey)
+                ? null
+                : downstream.PartitionKey;
+            await _dispatcher.SendOnTransactionAsync(
+                transaction,
+                targetServiceUri,
+                downstream.EnvelopeJsonUtf8,
+                partitionKey,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (DownstreamPublishItem downstreamPublish in ack.DownstreamPublishes)
+        {
+            string? partitionKey = string.IsNullOrEmpty(downstreamPublish.PartitionKey)
+                ? null
+                : downstreamPublish.PartitionKey;
+            await _dispatcher.PublishOnTransactionAsync(
+                transaction,
+                downstreamPublish.MessageTypes,
+                downstreamPublish.EnvelopeJsonUtf8,
+                partitionKey,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        // Atomic Request/Response reply + graceful END CONVERSATION (ADR-009, FR-030)
+        if (ack.ResponseEnvelopeJsonUtf8.Length > 0)
+        {
+            await SendAndEndConversationIgnoringDialogErrorsAsync(
+                transaction,
+                message.ConversationHandle,
+                ack.ResponseEnvelopeJsonUtf8,
+                endedHandles,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
+    }
+
+    private Task<SettlementOutcome> ProcessNackAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        int redeliveryAttempt,
+        string savepointName,
+        bool expectsResponse,
+        DeliveryNackPayload nack,
+        ISet<Guid> endedHandles,
+        CancellationToken cancellationToken) => nack.Action switch
+        {
+            DeliveryNackAction.Discard =>
+                Task.FromResult(new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false)),
+            DeliveryNackAction.RequestFault when expectsResponse =>
+                ProcessRequestFaultAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, endedHandles, cancellationToken),
+            DeliveryNackAction.DelayedRedelivery when parsedEnvelope is not null =>
+                ProcessDelayedRedeliveryAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, cancellationToken),
+            _ =>
+                ProcessDeadLetterAsync(endpoint, transaction, message, parsedEnvelope, redeliveryAttempt, savepointName, nack, cancellationToken),
+        };
+
+    private async Task<SettlementOutcome> ProcessRequestFaultAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        string savepointName,
+        DeliveryNackPayload nack,
+        ISet<Guid> endedHandles,
+        CancellationToken cancellationToken)
+    {
+        if (!await TryRollbackToSavepointOrRecordFailureAsync(
+                transaction,
+                message,
+                savepointName,
+                "Doomed SQL transaction during RequestFault handling.",
+                cancellationToken).ConfigureAwait(false))
+        {
+            return new SettlementOutcome(CommitMessage: false, RollbackOuterTransaction: true);
+        }
+
+        ReadOnlyMemory<byte> faultBytes = RequestFaultEnvelopeFactory.CreateBytes(
+            _serializer,
+            _timeProvider,
+            parsedEnvelope,
+            endpoint.ServiceUri,
+            parsedEnvelope?.MessageId ?? Guid.Empty,
+            nack.ExceptionType,
+            nack.FaultMessage,
+            nack.FaultErrorCode);
+
+        await SendAndEndConversationIgnoringDialogErrorsAsync(
+            transaction,
+            message.ConversationHandle,
+            faultBytes,
+            endedHandles,
+            cancellationToken).ConfigureAwait(false);
+
+        return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
+    }
+
+    private async Task<SettlementOutcome> ProcessDelayedRedeliveryAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope parsedEnvelope,
+        string savepointName,
+        DeliveryNackPayload nack,
+        CancellationToken cancellationToken)
+    {
+        // Tier 2: Roll back savepoint -> schedule native BEGIN CONVERSATION TIMER -> commit outer tx (0 SQL rollbacks; FR-037)
+        if (!await TryRollbackToSavepointOrRecordFailureAsync(
+                transaction,
+                message,
+                savepointName,
+                "Doomed SQL transaction during DelayedRedelivery scheduling.",
+                cancellationToken).ConfigureAwait(false))
+        {
+            return new SettlementOutcome(CommitMessage: false, RollbackOuterTransaction: true);
+        }
+
+        await _delayedRetryScheduler.ScheduleAsync(
+            _callbacks.CurrentModel,
+            endpoint,
+            transaction,
+            parsedEnvelope,
+            nack.DelaySeconds,
+            nack.RetryAttempts,
+            cancellationToken).ConfigureAwait(false);
+
+        return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
+    }
+
+    private async Task<SettlementOutcome> ProcessDeadLetterAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        int redeliveryAttempt,
+        string savepointName,
+        DeliveryNackPayload nack,
+        CancellationToken cancellationToken)
+    {
+        // Tier 4: Roll back savepoint -> route structured DeadLetterEnvelope to native DLQ -> commit outer tx (0 SQL rollbacks; FR-038)
+        if (!await TryRollbackToSavepointOrRecordFailureAsync(
+                transaction,
+                message,
+                savepointName,
+                "Doomed SQL transaction during DeadLetter routing.",
+                cancellationToken).ConfigureAwait(false))
+        {
+            return new SettlementOutcome(CommitMessage: false, RollbackOuterTransaction: true);
+        }
+
+        DeadLetterReason dlqReason = ResolveDeadLetterReason(nack.DeadLetterReason, parsedEnvelope is not null);
+        var fault = new FaultMetadata(
+            ExceptionType: string.IsNullOrWhiteSpace(nack.ExceptionType)
+                ? typeof(InvalidOperationException).FullName!
+                : nack.ExceptionType,
+            Message: string.IsNullOrWhiteSpace(nack.FaultMessage)
+                ? "Consumer faulted message."
+                : nack.FaultMessage,
+            StackTrace: string.IsNullOrWhiteSpace(nack.StackTrace) ? null : nack.StackTrace,
+            RetryAttempts: nack.RetryAttempts,
+            RedeliveryAttempts: redeliveryAttempt,
+            HostName: string.IsNullOrWhiteSpace(nack.ClientHostName)
+                ? Environment.MachineName
+                : nack.ClientHostName);
+
+        await _deadLetterRouter.SendToDeadLetterAsync(
+            _callbacks.CurrentModel,
+            endpoint,
+            transaction,
+            message,
+            parsedEnvelope,
+            dlqReason,
+            fault,
+            cancellationToken).ConfigureAwait(false);
+
+        return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
+    }
+
+    private SettlementOutcome ProcessExpiredOrAbandoned(
+        EndpointTopologyModel endpoint,
+        ReceivedBrokerMessage message,
+        string deliveryId,
+        SettlementKind settlementKind,
+        CreditWindow creditWindow)
+    {
+        creditWindow.TryReclaimOne();
+
+        if (settlementKind == SettlementKind.LeaseExpired)
+        {
+            _callbacks.IncrementLeaseExpiration();
+            ServiceBrokerMetrics.RecordLeaseExpired(endpoint.EndpointName);
+            int leaseTimeoutSeconds = (int)_options.DeliveryLeaseTimeout.TotalSeconds;
+            _poisonGuard.RecordFailure(
+                message.ConversationHandle,
+                message.MessageSequenceNumber,
+                isDeadlock: false,
+                $"Delivery lease expired after {leaseTimeoutSeconds}s without client settlement.");
+            LogDeliveryLeaseExpired(_logger, endpoint.EndpointName, deliveryId, leaseTimeoutSeconds);
+        }
+        else
+        {
+            _poisonGuard.RecordFailure(
+                message.ConversationHandle,
+                message.MessageSequenceNumber,
+                isDeadlock: false,
+                "Client disconnected or aborted stream before settling delivery.");
+        }
+
+        return new SettlementOutcome(CommitMessage: false, RollbackOuterTransaction: true);
+    }
+
+    private async Task<bool> TryRollbackToSavepointOrRecordFailureAsync(
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        string savepointName,
+        string failureReason,
+        CancellationToken cancellationToken)
+    {
+        if (await transaction.TryRollbackToSavepointAsync(savepointName, cancellationToken).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        _poisonGuard.RecordFailure(message.ConversationHandle, message.MessageSequenceNumber, isDeadlock: false, failureReason);
+        return false;
+    }
+
+    private async Task SendAndEndConversationIgnoringDialogErrorsAsync(
+        IBrokerTransactionContext transaction,
+        Guid conversationHandle,
+        ReadOnlyMemory<byte> payloadBytes,
+        ISet<Guid> endedHandles,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _transport.SendAsync(
+                transaction,
+                conversationHandle,
+                _callbacks.CurrentModel.EnvelopeMessageTypeUri,
+                payloadBytes,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        {
+            // Caller timed out or cancelled and already closed its side (DI); still close responder side cleanly below.
+        }
+
+        try
+        {
+            await _transport.EndConversationAsync(
+                transaction,
+                conversationHandle,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        {
+            // Already closed.
+        }
+
+        endedHandles.Add(conversationHandle);
+    }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.DeliveryLeaseExpired,
+        EventName = "DeliveryLeaseExpired",
+        Level = LogLevel.Warning,
+        Message = "Delivery '{DeliveryId}' on endpoint '{EndpointName}' exceeded its delivery lease ({LeaseTimeoutSeconds}s); rolling back SQL transaction for redelivery.")]
+    private static partial void LogDeliveryLeaseExpired(ILogger logger, string endpointName, string deliveryId, int leaseTimeoutSeconds);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.PoisonMessageQuarantined,
+        EventName = "PoisonMessageQuarantined",
+        Level = LogLevel.Critical,
+        Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' to native DLQ after {RollbackCount} consecutive rollbacks.")]
+    private static partial void LogPoisonMessageQuarantined(ILogger logger, string endpointName, Guid conversationHandle, long messageSequenceNumber, int rollbackCount);
+}

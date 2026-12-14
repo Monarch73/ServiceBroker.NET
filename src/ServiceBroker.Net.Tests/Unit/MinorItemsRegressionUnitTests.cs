@@ -69,19 +69,19 @@ public sealed class MinorItemsRegressionUnitTests
     {
         Assert.AreEqual(
             DeadLetterReason.PoisonMessageQuarantined,
-            EndpointReceiveCoordinator.ResolveDeadLetterReason((int)DeadLetterReason.PoisonMessageQuarantined, hasParsedEnvelope: true));
+            MessageSettlementProcessor.ResolveDeadLetterReason((int)DeadLetterReason.PoisonMessageQuarantined, hasParsedEnvelope: true));
 
         Assert.AreEqual(
             DeadLetterReason.NonRetryableException,
-            EndpointReceiveCoordinator.ResolveDeadLetterReason(9999, hasParsedEnvelope: true));
+            MessageSettlementProcessor.ResolveDeadLetterReason(9999, hasParsedEnvelope: true));
 
         Assert.AreEqual(
             DeadLetterReason.DeserializationFailed,
-            EndpointReceiveCoordinator.ResolveDeadLetterReason(-1, hasParsedEnvelope: false));
+            MessageSettlementProcessor.ResolveDeadLetterReason(-1, hasParsedEnvelope: false));
 
         Assert.AreEqual(
             DeadLetterReason.NonRetryableException,
-            EndpointReceiveCoordinator.ResolveDeadLetterReason(0, hasParsedEnvelope: true));
+            MessageSettlementProcessor.ResolveDeadLetterReason(0, hasParsedEnvelope: true));
     }
 
     [TestMethod]

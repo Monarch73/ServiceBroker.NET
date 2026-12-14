@@ -9,7 +9,9 @@
   <ItemGroup>
     <ProjectReference Include="..\ServiceBroker.Net.Abstractions\ServiceBroker.Net.Abstractions.csproj" />
     <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj" />
-    <ProjectReference Include="..\ServiceBroker.Net.Service\ServiceBroker.Net.Service.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Service\ServiceBroker.Net.Service.csproj">
+      <Aliases>global,ServiceAsm</Aliases>
+    </ProjectReference>
     <ProjectReference Include="..\ServiceBroker.Net.TestBench\ServiceBroker.Net.TestBench.csproj" />
   </ItemGroup>
 

@@ -43,6 +43,17 @@ public sealed class ServiceTransportAndStoresUnitTests
         "SqlBrokerConnectionSession",
     ];
 
+    private static readonly string[] ProhibitedBrokerGrpcIdentifiers =
+    [
+        "Grpc.Core",
+        "Google.Protobuf",
+        "ServiceBroker.Net.Protocol.V1",
+        "RpcException",
+        "IAsyncStreamReader",
+        "IServerStreamWriter",
+        "ServerCallContext",
+    ];
+
     private static readonly string[] ExpectedBillingSubscriber = ["//servicebroker.net/services/billing"];
     private static readonly string[] ExpectedAuditAndBillingSubscribers = ["//servicebroker.net/services/audit", "//servicebroker.net/services/billing"];
     private static readonly string[] ExpectedAuditSubscriber = ["//servicebroker.net/services/audit"];
@@ -508,6 +519,25 @@ public sealed class ServiceTransportAndStoresUnitTests
     [TestMethod]
     public void BrokerDirectory_ContainsZeroRawSqlDdlOrTransactionScopeReferences()
     {
+        List<string> violations = FindProhibitedIdentifiersInBrokerDirectory(ProhibitedBrokerSqlIdentifiers);
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Prohibited SQL/DDL/TransactionScope references found in ServiceBroker.Net.Service/Broker/: {string.Join("; ", violations)}");
+    }
+
+    [TestMethod]
+    public void BrokerDirectory_ContainsZeroGrpcOrProtobufReferences()
+    {
+        List<string> violations = FindProhibitedIdentifiersInBrokerDirectory(ProhibitedBrokerGrpcIdentifiers);
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Prohibited gRPC/Protobuf references found in ServiceBroker.Net.Service/Broker/: {string.Join("; ", violations)}");
+    }
+
+    private static List<string> FindProhibitedIdentifiersInBrokerDirectory(string[] prohibitedIdentifiers)
+    {
         string repoRoot = FindRepositoryRoot();
         string brokerDir = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Broker");
         Assert.IsTrue(Directory.Exists(brokerDir), $"Expected Broker directory at '{brokerDir}'.");
@@ -516,7 +546,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         foreach (string filePath in Directory.EnumerateFiles(brokerDir, "*.cs", SearchOption.AllDirectories))
         {
             string source = File.ReadAllText(filePath);
-            foreach (string prohibited in ProhibitedBrokerSqlIdentifiers)
+            foreach (string prohibited in prohibitedIdentifiers)
             {
                 if (Regex.IsMatch(source, $@"\b{Regex.Escape(prohibited)}\b", RegexOptions.CultureInvariant))
                 {
@@ -525,10 +555,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             }
         }
 
-        Assert.AreEqual(
-            0,
-            violations.Count,
-            $"Prohibited SQL/DDL/TransactionScope references found in ServiceBroker.Net.Service/Broker/: {string.Join("; ", violations)}");
+        return violations;
     }
 
     private static string FindRepositoryRoot()

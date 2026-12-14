@@ -79,7 +79,7 @@ public sealed class ServiceEngineMajorUnitTests
     [TestMethod]
     public async Task CreditWindowClampsExcessClientGrantsAndReclaimsExpiredOrAbandonedCredits()
     {
-        using var window = new EndpointReceiveCoordinator.CreditWindow(initialCredits: 2);
+        using var window = new CreditWindow(initialCredits: 2);
 
         // Excess grants when nothing is outstanding are ignored cleanly.
         Assert.AreEqual(0, window.GrantFromClient(10));
@@ -121,8 +121,8 @@ public sealed class ServiceEngineMajorUnitTests
         DateTimeOffset maxExpiry = time.GetUtcNow().AddSeconds(25);
 
         // 1. Heartbeat before expiry extends lease up to maxExpiry and keeps delivery alive past initial expiry.
-        var extendedDelivery = new EndpointReceiveCoordinator.PendingDelivery(initialExpiry, maxExpiry);
-        Task<EndpointReceiveCoordinator.DeliverySettlement> extendedTask = extendedDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
+        var extendedDelivery = new PendingDelivery(initialExpiry, maxExpiry);
+        Task<DeliverySettlement> extendedTask = extendedDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
 
         time.Advance(TimeSpan.FromSeconds(6));
         DateTimeOffset? extendedTo = extendedDelivery.TryExtendLease(time.GetUtcNow(), TimeSpan.FromSeconds(10));
@@ -132,23 +132,60 @@ public sealed class ServiceEngineMajorUnitTests
         Assert.IsFalse(extendedTask.IsCompleted, "Extended lease must keep waiting past initial 10s deadline.");
 
         extendedDelivery.TrySetAbandoned();
-        EndpointReceiveCoordinator.DeliverySettlement settledAbandoned = await extendedTask;
-        Assert.AreEqual(EndpointReceiveCoordinator.SettlementKind.Abandoned, settledAbandoned.Kind);
+        DeliverySettlement settledAbandoned = await extendedTask;
+        Assert.AreEqual(SettlementKind.Abandoned, settledAbandoned.Kind);
 
         // 2. Lease expiry completes _tcs so subsequent TryExtendLease and TrySetAbandoned cannot override expiry.
-        var expiringDelivery = new EndpointReceiveCoordinator.PendingDelivery(
+        var expiringDelivery = new PendingDelivery(
             time.GetUtcNow().AddSeconds(10),
             time.GetUtcNow().AddSeconds(30));
-        Task<EndpointReceiveCoordinator.DeliverySettlement> expiringTask = expiringDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
+        Task<DeliverySettlement> expiringTask = expiringDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
 
         time.Advance(TimeSpan.FromSeconds(10));
-        EndpointReceiveCoordinator.DeliverySettlement expiredSettlement = await expiringTask;
-        Assert.AreEqual(EndpointReceiveCoordinator.SettlementKind.LeaseExpired, expiredSettlement.Kind);
+        DeliverySettlement expiredSettlement = await expiringTask;
+        Assert.AreEqual(SettlementKind.LeaseExpired, expiredSettlement.Kind);
         Assert.IsNull(expiringDelivery.TryExtendLease(time.GetUtcNow(), TimeSpan.FromSeconds(10)));
 
         expiringDelivery.TrySetAbandoned();
-        EndpointReceiveCoordinator.DeliverySettlement rechecked = await expiringDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
-        Assert.AreEqual(EndpointReceiveCoordinator.SettlementKind.LeaseExpired, rechecked.Kind);
+        DeliverySettlement rechecked = await expiringDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
+        Assert.AreEqual(SettlementKind.LeaseExpired, rechecked.Kind);
+    }
+
+    [TestMethod]
+    public async Task PendingDeliveryTrySetAckAndNackPropagateDomainPayloads()
+    {
+        var time = new ManualTimeProvider(new DateTimeOffset(2026, 12, 7, 8, 0, 0, TimeSpan.Zero));
+        DateTimeOffset expiry = time.GetUtcNow().AddSeconds(10);
+
+        var ackDelivery = new PendingDelivery(expiry, expiry.AddSeconds(20));
+        var ackPayload = new DeliveryAckPayload(
+            DeliveryId: "del-ack-1",
+            DownstreamSends: [new DownstreamSendItem("billing", "cust-1", new byte[] { 1, 2 })],
+            DownstreamPublishes: [new DownstreamPublishItem(["urn:message:orders:v1"], null, new byte[] { 3 })],
+            ResponseEnvelopeJsonUtf8: new byte[] { 4, 5 });
+        ackDelivery.TrySetAck(ackPayload);
+
+        DeliverySettlement ackResult = await ackDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
+        Assert.AreEqual(SettlementKind.Ack, ackResult.Kind);
+        Assert.AreSame(ackPayload, ackResult.Ack);
+
+        var nackDelivery = new PendingDelivery(expiry, expiry.AddSeconds(20));
+        var nackPayload = new DeliveryNackPayload(
+            DeliveryId: "del-nack-1",
+            Action: DeliveryNackAction.DelayedRedelivery,
+            ExceptionType: "System.InvalidOperationException",
+            FaultMessage: "transient",
+            FaultErrorCode: "E_TEMP",
+            DelaySeconds: 15,
+            RetryAttempts: 2,
+            DeadLetterReason: 0,
+            StackTrace: string.Empty,
+            ClientHostName: "worker-1");
+        nackDelivery.TrySetNack(nackPayload);
+
+        DeliverySettlement nackResult = await nackDelivery.WaitForSettlementAsync(time, TestContext.CancellationToken);
+        Assert.AreEqual(SettlementKind.Nack, nackResult.Kind);
+        Assert.AreSame(nackPayload, nackResult.Nack);
     }
 
     [TestMethod]

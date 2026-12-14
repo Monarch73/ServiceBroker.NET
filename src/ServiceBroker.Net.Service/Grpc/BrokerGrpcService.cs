@@ -299,8 +299,16 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     {
         try
         {
+            using GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession
+                .AcceptAsync(requestStream, responseStream, context.CancellationToken)
+                .ConfigureAwait(false);
+            if (session is null)
+            {
+                return;
+            }
+
             await _receiveCoordinator
-                .RunStreamSessionAsync(requestStream, responseStream, context.CancellationToken)
+                .RunStreamSessionAsync(session, context.CancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))

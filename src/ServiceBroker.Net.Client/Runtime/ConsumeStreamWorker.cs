@@ -1,0 +1,454 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
+
+namespace ServiceBroker.Net.Client.Runtime;
+
+/// <summary>
+/// Supervises a single endpoint's bidirectional gRPC <c>ConsumeStream</c> lifecycle, including
+/// initial connection, jittered reconnect backoff, event pumping, abrupt drop cancellation,
+/// graceful request half-closing, and stream disposal.
+/// </summary>
+internal sealed partial class ConsumeStreamWorker
+{
+    private static readonly TimeSpan StreamCloseGraceTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly ClientEndpointRegistration _endpoint;
+    private readonly IBrokerGrpcTransport _transport;
+    private readonly DeliveryExecutionCoordinator _deliveryCoordinator;
+    private readonly EndpointStreamStateTracker _stateTracker;
+    private readonly TimeSpan _reconnectMinDelay;
+    private readonly TimeSpan _reconnectMaxDelay;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger _logger;
+    private readonly ConcurrentDictionary<string, Task> _inFlightTasks = new(StringComparer.Ordinal);
+
+    private IBrokerConsumeStream? _currentStream;
+    private StreamDeliveryTracker? _activeTracker;
+
+    public ConsumeStreamWorker(
+        ClientEndpointRegistration endpoint,
+        IBrokerGrpcTransport transport,
+        DeliveryExecutionCoordinator deliveryCoordinator,
+        EndpointStreamStateTracker stateTracker,
+        TimeSpan reconnectMinDelay,
+        TimeSpan reconnectMaxDelay,
+        TimeProvider timeProvider,
+        ILogger logger)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(deliveryCoordinator);
+        ArgumentNullException.ThrowIfNull(stateTracker);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        _endpoint = endpoint;
+        _transport = transport;
+        _deliveryCoordinator = deliveryCoordinator;
+        _stateTracker = stateTracker;
+        _reconnectMinDelay = reconnectMinDelay;
+        _reconnectMaxDelay = reconnectMaxDelay;
+        _timeProvider = timeProvider;
+        _logger = logger;
+    }
+
+    public Task? PumpTask { get; private set; }
+
+    public async Task ConnectInitialAsync(CancellationToken abortExecutionToken, CancellationToken startupToken)
+    {
+        IBrokerConsumeStream? initialStream = null;
+        try
+        {
+            await _transport.RegisterEndpointAsync(_endpoint, startupToken).ConfigureAwait(false);
+            initialStream = await _transport
+                .OpenConsumeStreamAsync(_endpoint, abortExecutionToken, startupToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException and not ServiceBrokerConfigurationException)
+        {
+            LogStreamError(_logger, _endpoint.EndpointName, ex);
+        }
+
+        EndpointStreamState initialState = initialStream is not null
+            ? EndpointStreamState.Connected
+            : EndpointStreamState.Reconnecting;
+        _stateTracker.SetInitialState(_endpoint.EndpointName, initialState);
+        if (initialState == EndpointStreamState.Connected)
+        {
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
+            Interlocked.Exchange(ref _currentStream, initialStream);
+        }
+    }
+
+    public void StartSupervisor(CancellationToken stopAcceptingToken, CancellationToken abortExecutionToken)
+    {
+        PumpTask = RunSupervisorLoopAsync(stopAcceptingToken, abortExecutionToken);
+    }
+
+    public ICollection<Task> SnapshotInFlightTasks() => _inFlightTasks.Values;
+
+    public Task SendDrainAsync() => SafeSendDrainAsync(Volatile.Read(ref _currentStream));
+
+    public Task CompleteRequestsAsync()
+    {
+        Volatile.Read(ref _activeTracker)?.MarkRequestsClosing();
+        return SafeCompleteRequestsAsync(Volatile.Read(ref _currentStream));
+    }
+
+    public Task AwaitPumpExitAsync() => PumpTask ?? Task.CompletedTask;
+
+    public async Task FinalizeAsync()
+    {
+        TransitionState(EndpointStreamState.Stopped);
+
+        IBrokerConsumeStream? stream = Interlocked.Exchange(ref _currentStream, null);
+        if (stream is not null)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task RunSupervisorLoopAsync(CancellationToken stopAcceptingToken, CancellationToken abortExecutionToken)
+    {
+        int reconnectAttempt = 0;
+
+        while (!stopAcceptingToken.IsCancellationRequested)
+        {
+            IBrokerConsumeStream? activeStream = Volatile.Read(ref _currentStream);
+            if (activeStream is null)
+            {
+                TransitionState(EndpointStreamState.Reconnecting);
+                int attemptIndex = reconnectAttempt++;
+
+                (IBrokerConsumeStream? reconnected, bool shouldExit) = await TryReconnectStreamAsync(
+                    attemptIndex,
+                    stopAcceptingToken,
+                    abortExecutionToken).ConfigureAwait(false);
+
+                if (shouldExit)
+                {
+                    break;
+                }
+
+                if (reconnected is null)
+                {
+                    continue;
+                }
+
+                reconnectAttempt = 0;
+                LogConnectivityRecovered(_logger, _endpoint.EndpointName);
+                activeStream = reconnected;
+            }
+
+            bool shouldContinue = await PumpStreamEventsAsync(activeStream, stopAcceptingToken, abortExecutionToken)
+                .ConfigureAwait(false);
+            if (!shouldContinue)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task<(IBrokerConsumeStream? Stream, bool ShouldExit)> TryReconnectStreamAsync(
+        int attemptIndex,
+        CancellationToken stopAcceptingToken,
+        CancellationToken abortExecutionToken)
+    {
+        TimeSpan delay = ClientReconnectBackoff.ComputeDelay(attemptIndex, _reconnectMinDelay, _reconnectMaxDelay);
+        LogReconnectAttempt(_logger, _endpoint.EndpointName, attemptIndex + 1, (long)delay.TotalMilliseconds);
+
+        try
+        {
+            await Task.Delay(delay, _timeProvider, stopAcceptingToken).ConfigureAwait(false);
+
+            // Replay RegisterEndpoint idempotently and reopen ConsumeStream with fresh credits (SPEC-08 §7.2)
+            await _transport.RegisterEndpointAsync(_endpoint, stopAcceptingToken).ConfigureAwait(false);
+            Task<IBrokerConsumeStream> openTask = _transport.OpenConsumeStreamAsync(
+                _endpoint,
+                abortExecutionToken,
+                stopAcceptingToken);
+
+            IBrokerConsumeStream reconnected;
+            try
+            {
+                reconnected = await openTask.WaitAsync(stopAcceptingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
+            {
+                _ = ObserveAndDisposeLateOpenStreamAsync(openTask);
+                return (null, true);
+            }
+
+            if (stopAcceptingToken.IsCancellationRequested ||
+                !_stateTracker.TryTransitionState(_endpoint.EndpointName, EndpointStreamState.Reconnecting, EndpointStreamState.Connected))
+            {
+                await reconnected.DisposeAsync().ConfigureAwait(false);
+                return (null, true);
+            }
+
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
+            Interlocked.Exchange(ref _currentStream, reconnected);
+            if (stopAcceptingToken.IsCancellationRequested)
+            {
+                await SafeSendDrainAsync(reconnected).ConfigureAwait(false);
+                await CompleteRequestsAsync().ConfigureAwait(false);
+                return (null, true);
+            }
+
+            return (reconnected, false);
+        }
+        catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
+        {
+            return (null, true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogStreamError(_logger, _endpoint.EndpointName, ex);
+            return (null, false);
+        }
+    }
+
+    private async Task<bool> PumpStreamEventsAsync(
+        IBrokerConsumeStream activeStream,
+        CancellationToken stopAcceptingToken,
+        CancellationToken abortExecutionToken)
+    {
+        bool shouldExit = false;
+        var deliveryTracker = new StreamDeliveryTracker();
+        Interlocked.Exchange(ref _activeTracker, deliveryTracker);
+        using var streamAbortCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
+
+        try
+        {
+            await ReadStreamEventsAsync(activeStream, deliveryTracker, stopAcceptingToken, abortExecutionToken, streamAbortCts.Token)
+                .ConfigureAwait(false);
+
+            // Stream ended cleanly (e.g., server draining/restarting); reconnect unless client is stopping
+            if (stopAcceptingToken.IsCancellationRequested)
+            {
+                await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, abortExecutionToken).ConfigureAwait(false);
+                shouldExit = true;
+                return false;
+            }
+
+            LogStreamClosedByServer(_logger, _endpoint.EndpointName);
+        }
+        catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || abortExecutionToken.IsCancellationRequested)
+        {
+            await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, CancellationToken.None).ConfigureAwait(false);
+            shouldExit = true;
+            return false;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (stopAcceptingToken.IsCancellationRequested)
+            {
+                await streamAbortCts.CancelAsync().ConfigureAwait(false);
+                await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, CancellationToken.None).ConfigureAwait(false);
+                shouldExit = true;
+                return false;
+            }
+
+            LogStreamError(_logger, _endpoint.EndpointName, ex);
+        }
+        finally
+        {
+            if (!shouldExit)
+            {
+                await streamAbortCts.CancelAsync().ConfigureAwait(false);
+                await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            Interlocked.CompareExchange(ref _activeTracker, null, deliveryTracker);
+
+            if (!shouldExit)
+            {
+                TransitionState(EndpointStreamState.Reconnecting);
+
+                IBrokerConsumeStream? broken = Interlocked.Exchange(ref _currentStream, null);
+                if (broken is not null)
+                {
+                    await broken.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private async Task ReadStreamEventsAsync(
+        IBrokerConsumeStream activeStream,
+        StreamDeliveryTracker deliveryTracker,
+        CancellationToken stopAcceptingToken,
+        CancellationToken abortExecutionToken,
+        CancellationToken streamAbortToken)
+    {
+        await foreach (ConsumeServerEvent serverEvent in activeStream
+            .ReadEventsAsync(abortExecutionToken)
+            .ConfigureAwait(false))
+        {
+            switch (serverEvent.Kind)
+            {
+                case ConsumeServerEventKind.ServerDraining:
+                    deliveryTracker.MarkDraining();
+                    LogServerDrainingReceived(_logger, _endpoint.EndpointName, serverEvent.DrainingReason ?? string.Empty);
+                    break;
+
+                case ConsumeServerEventKind.LeaseExtended when serverEvent.DeliveryId is not null && serverEvent.NewLeaseExpiresAt is { } extendedAt:
+                    deliveryTracker.RecordLeaseExpiry(serverEvent.DeliveryId, extendedAt);
+                    LogDeliveryLeaseExtended(_logger, _endpoint.EndpointName, serverEvent.DeliveryId, extendedAt);
+                    break;
+
+                case ConsumeServerEventKind.Delivery when serverEvent.Delivery is { } delivery:
+                    if (deliveryTracker.IsRequestsClosing || abortExecutionToken.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+
+                    DispatchTrackedDelivery(activeStream, deliveryTracker, delivery, stopAcceptingToken, streamAbortToken);
+                    break;
+            }
+        }
+    }
+
+    private void DispatchTrackedDelivery(
+        IBrokerConsumeStream activeStream,
+        StreamDeliveryTracker deliveryTracker,
+        ReceivedClientDelivery delivery,
+        CancellationToken stopAcceptingToken,
+        CancellationToken streamAbortToken)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _inFlightTasks[delivery.DeliveryId] = completion.Task;
+        deliveryTracker.InFlightTasks[delivery.DeliveryId] = completion.Task;
+        _ = ExecuteDeliveryTrackedAsync(
+            activeStream,
+            deliveryTracker,
+            delivery,
+            completion,
+            stopAcceptingToken,
+            streamAbortToken);
+    }
+
+    private async Task ExecuteDeliveryTrackedAsync(
+        IBrokerConsumeStream stream,
+        StreamDeliveryTracker deliveryTracker,
+        ReceivedClientDelivery delivery,
+        TaskCompletionSource completion,
+        CancellationToken stopAcceptingToken,
+        CancellationToken streamAbortToken)
+    {
+        try
+        {
+            await _deliveryCoordinator
+                .ExecuteDeliveryAsync(_endpoint, stream, deliveryTracker, delivery, stopAcceptingToken, streamAbortToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _inFlightTasks.TryRemove(delivery.DeliveryId, out _);
+            deliveryTracker.InFlightTasks.TryRemove(delivery.DeliveryId, out _);
+            completion.TrySetResult();
+        }
+    }
+
+    private void TransitionState(EndpointStreamState next)
+    {
+        EndpointStreamState previous = _stateTracker.TransitionState(_endpoint.EndpointName, next);
+        if (previous == EndpointStreamState.Connected && next != EndpointStreamState.Connected)
+        {
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, -1);
+        }
+    }
+
+    private static async Task ObserveAndDisposeLateOpenStreamAsync(Task<IBrokerConsumeStream> openTask)
+    {
+        try
+        {
+            IBrokerConsumeStream lateStream = await openTask.ConfigureAwait(false);
+            await lateStream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Observed late failure after shutdown/cancellation.
+        }
+    }
+
+    private static async Task SafeSendDrainAsync(IBrokerConsumeStream? stream)
+    {
+        if (stream is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await stream.SendDrainAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Stream already closed or cancelled.
+        }
+    }
+
+    private static async Task SafeCompleteRequestsAsync(IBrokerConsumeStream? stream)
+    {
+        if (stream is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await stream.CompleteRequestsAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Stream already closed or cancelled.
+        }
+    }
+
+    [LoggerMessage(
+        EventId = 2006,
+        EventName = "DeliveryLeaseExtended",
+        Level = LogLevel.Debug,
+        Message = "Extended delivery lease for '{DeliveryId}' on endpoint '{EndpointName}' until {NewLeaseExpiresAt:O}.")]
+    private static partial void LogDeliveryLeaseExtended(ILogger logger, string endpointName, string deliveryId, DateTimeOffset newLeaseExpiresAt);
+
+    [LoggerMessage(
+        EventId = 4001,
+        EventName = "TransientOutageDetected",
+        Level = LogLevel.Warning,
+        Message = "gRPC ConsumeStream for endpoint '{EndpointName}' encountered a transport outage.")]
+    private static partial void LogStreamError(ILogger logger, string endpointName, Exception exception);
+
+    [LoggerMessage(
+        EventId = 4002,
+        EventName = "ConnectivityRecovered",
+        Level = LogLevel.Information,
+        Message = "gRPC ConsumeStream for endpoint '{EndpointName}' recovered connectivity cleanly.")]
+    private static partial void LogConnectivityRecovered(ILogger logger, string endpointName);
+
+    [LoggerMessage(
+        EventId = 4003,
+        Level = LogLevel.Warning,
+        Message = "gRPC ConsumeStream for endpoint '{EndpointName}' was closed by ServiceBroker.Net.Service; scheduling reconnect.")]
+    private static partial void LogStreamClosedByServer(ILogger logger, string endpointName);
+
+    [LoggerMessage(
+        EventId = 4004,
+        Level = LogLevel.Warning,
+        Message = "Reconnecting gRPC ConsumeStream for endpoint '{EndpointName}' (attempt {Attempt}) in {DelayMs} ms.")]
+    private static partial void LogReconnectAttempt(ILogger logger, string endpointName, int attempt, long delayMs);
+
+    [LoggerMessage(
+        EventId = 4005,
+        EventName = "ServerDrainingReceived",
+        Level = LogLevel.Warning,
+        Message = "Server signalled draining on endpoint '{EndpointName}' ({Reason}); pausing credit replenishment.")]
+    private static partial void LogServerDrainingReceived(ILogger logger, string endpointName, string reason);
+}
