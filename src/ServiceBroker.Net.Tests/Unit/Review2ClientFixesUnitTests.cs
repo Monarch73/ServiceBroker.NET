@@ -921,7 +921,7 @@ public sealed class Review2ClientFixesUnitTests
 
     private static IBrokerConsumeStream CreateGrpcConsumeStream(Func<Task> onWriteAsync, Action onDisposed)
     {
-        Type callType = typeof(GrpcBrokerTransport.GrpcBrokerConsumeStream)
+        Type callType = typeof(GrpcBrokerConsumeStream)
             .GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)[0]
             .GetParameters()[0]
             .ParameterType;
@@ -934,7 +934,7 @@ public sealed class Review2ClientFixesUnitTests
         return (IBrokerConsumeStream)genericFactory.Invoke(null, [onWriteAsync, onDisposed])!;
     }
 
-    private static GrpcBrokerTransport.GrpcBrokerConsumeStream CreateGrpcConsumeStreamCore<TReq, TRes>(
+    private static GrpcBrokerConsumeStream CreateGrpcConsumeStreamCore<TReq, TRes>(
         Func<Task> onWriteAsync,
         Action onDisposed)
     {
@@ -946,8 +946,8 @@ public sealed class Review2ClientFixesUnitTests
             static () => new Metadata(),
             onDisposed);
 
-        return (GrpcBrokerTransport.GrpcBrokerConsumeStream)Activator.CreateInstance(
-            typeof(GrpcBrokerTransport.GrpcBrokerConsumeStream),
+        return (GrpcBrokerConsumeStream)Activator.CreateInstance(
+            typeof(GrpcBrokerConsumeStream),
             call)!;
     }
 

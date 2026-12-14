@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <IsPackable>false</IsPackable>
@@ -8,7 +8,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ServiceBroker.Net.Abstractions\ServiceBroker.Net.Abstractions.csproj" />
-    <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj">
+      <Aliases>global,ClientAsm</Aliases>
+    </ProjectReference>
     <ProjectReference Include="..\ServiceBroker.Net.Service\ServiceBroker.Net.Service.csproj">
       <Aliases>global,ServiceAsm</Aliases>
     </ProjectReference>

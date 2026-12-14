@@ -1,10 +1,8 @@
 using System.Diagnostics;
-using Google.Protobuf;
 using Grpc.Core;
 using Grpc.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Exceptions;
-using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 
@@ -20,6 +18,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
 
     private readonly ServiceBrokerClientOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly string _clientHostName;
     private readonly GrpcChannel _channel;
     private readonly BrokerService.BrokerServiceClient _client;
     private int _disposed;
@@ -29,6 +28,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         ArgumentNullException.ThrowIfNull(options);
         _options = options;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _clientHostName = Environment.MachineName;
 
         int maxGrpcSize = Math.Max(options.MaxMessageSizeBytes, options.MaxBatchPayloadBytes) + ServiceBrokerClientDefaults.GrpcFramingHeadroomBytes;
         var channelOptions = new GrpcChannelOptions
@@ -54,170 +54,126 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         _client = new BrokerService.BrokerServiceClient(_channel);
     }
 
-    public async Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+    public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
     {
-        var request = new RegisterEndpointRequest
-        {
-            ClientInstanceId = _options.ClientInstanceId,
-            ApplicationName = _options.ApplicationName,
-            EndpointName = endpoint.EndpointName,
-            ConcurrencyLimit = endpoint.ConcurrencyLimit,
-            ReceiveBatchSize = endpoint.ReceiveBatchSize,
-            ReceiveWaitTimeoutMs = ComputeTimeoutMs(endpoint.ReceiveWaitTimeout),
-            EnableNativePoisonHandling = endpoint.EnableNativePoisonMessageHandling,
-            PoisonRollbackThreshold = endpoint.PoisonRollbackThreshold,
-        };
-        request.SubscribedMessageTypes.AddRange(
-            endpoint.ConsumerBindings.Select(static b => b.MessageTypeUrn).Distinct(StringComparer.Ordinal));
+        RegisterEndpointRequest request = GrpcProtoMapper.ToRegisterEndpointRequest(
+            _options,
+            endpoint,
+            ComputeTimeoutMs(endpoint.ReceiveWaitTimeout));
 
-        try
-        {
-            await _client.RegisterEndpointAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
-        catch (RpcException ex)
-        {
-            throw TranslateRpcException(ex, $"Failed to register endpoint '{endpoint.EndpointName}' with ServiceBroker.Net.Service.");
-        }
+        return ExecuteUnaryRpcAsync(
+            (Request: request, endpoint.EndpointName),
+            static (client, state, _, ct) => (Task)client.RegisterEndpointAsync(state.Request, cancellationToken: ct).ResponseAsync,
+            static state => $"Failed to register endpoint '{state.EndpointName}' with ServiceBroker.Net.Service.",
+            cancellationToken,
+            includeTraceMetadata: false);
     }
 
-    public async Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
+    public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
     {
         var request = new SendRequest
         {
-            Message = ToProtoOutgoing(message),
+            Message = GrpcProtoMapper.ToProtoOutgoing(message),
         };
 
-        try
-        {
-            await _client.SendAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
-        catch (RpcException ex)
-        {
-            throw TranslateRpcException(ex, $"Failed to send message to endpoint '{message.EndpointName}'.");
-        }
+        return ExecuteUnaryRpcAsync(
+            (Request: request, message.EndpointName),
+            static (client, state, headers, ct) => (Task)client.SendAsync(state.Request, headers: headers, cancellationToken: ct).ResponseAsync,
+            static state => $"Failed to send message to endpoint '{state.EndpointName}'.",
+            cancellationToken);
     }
 
-    public async Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+    public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(messages);
         if (messages.Count == 0)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         var request = new SendBatchRequest();
         foreach (OutgoingTransportMessage msg in messages)
         {
-            request.Messages.Add(ToProtoOutgoing(msg));
+            request.Messages.Add(GrpcProtoMapper.ToProtoOutgoing(msg));
         }
 
-        try
-        {
-            await _client.SendBatchAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
-        catch (RpcException ex)
-        {
-            throw TranslateRpcException(ex, $"Failed to send batch of {messages.Count} message(s).");
-        }
+        return ExecuteUnaryRpcAsync(
+            (Request: request, messages.Count),
+            static (client, state, headers, ct) => (Task)client.SendBatchAsync(state.Request, headers: headers, cancellationToken: ct).ResponseAsync,
+            static state => $"Failed to send batch of {state.Count} message(s).",
+            cancellationToken);
     }
 
-    public async Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
+    public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
     {
         var request = new PublishRequest
         {
-            Message = ToProtoOutgoing(message),
+            Message = GrpcProtoMapper.ToProtoOutgoing(message),
         };
 
-        try
-        {
-            PublishResponse response = await _client.PublishAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
-            return response.SubscriberCount;
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
-        catch (RpcException ex)
-        {
-            throw TranslateRpcException(ex, "Failed to publish event to ServiceBroker.Net.Service.");
-        }
+        return ExecuteUnaryRpcAsync(
+            request,
+            static async (client, req, headers, ct) =>
+            {
+                PublishResponse response = await client.PublishAsync(req, headers: headers, cancellationToken: ct).ConfigureAwait(false);
+                return response.SubscriberCount;
+            },
+            static _ => "Failed to publish event to ServiceBroker.Net.Service.",
+            cancellationToken);
     }
 
-    public async Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
+    public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(messages);
         if (messages.Count == 0)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         var request = new PublishBatchRequest();
         foreach (OutgoingTransportMessage msg in messages)
         {
-            request.Messages.Add(ToProtoOutgoing(msg));
+            request.Messages.Add(GrpcProtoMapper.ToProtoOutgoing(msg));
         }
 
-        try
-        {
-            await _client.PublishBatchAsync(request, headers: CreateTraceMetadata(), cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
-        catch (RpcException ex)
-        {
-            throw TranslateRpcException(ex, $"Failed to publish batch of {messages.Count} event(s).");
-        }
+        return ExecuteUnaryRpcAsync(
+            (Request: request, messages.Count),
+            static (client, state, headers, ct) => (Task)client.PublishBatchAsync(state.Request, headers: headers, cancellationToken: ct).ResponseAsync,
+            static state => $"Failed to publish batch of {state.Count} event(s).",
+            cancellationToken);
     }
 
-    public async Task<BrokerRequestTransportResponse> RequestAsync(
+    public Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,
         ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        var request = new BrokerRequestMessage
-        {
-            DestinationEndpoint = destinationEndpoint ?? string.Empty,
-            EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(requestEnvelopeJsonUtf8),
-            TimeoutMs = ComputeTimeoutMs(timeout),
-        };
+        BrokerRequestMessage request = GrpcProtoMapper.ToBrokerRequestMessage(
+            destinationEndpoint,
+            requestEnvelopeJsonUtf8,
+            ComputeTimeoutMs(timeout));
 
         // Give gRPC slightly more deadline headroom than SQL/Service timeout so Service's exact DeadlineExceeded surfaces cleanly
         DateTime grpcDeadline = ComputeGrpcDeadline(_timeProvider, timeout);
 
-        try
-        {
-            BrokerResponseMessage response = await _client
-                .RequestAsync(request, headers: CreateTraceMetadata(), deadline: grpcDeadline, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+        return ExecuteUnaryRpcAsync(
+            (Request: request, GrpcDeadline: grpcDeadline, DestinationEndpoint: destinationEndpoint, RequestMessageId: requestMessageId, Timeout: timeout),
+            static async (client, state, headers, ct) =>
+            {
+                BrokerResponseMessage response = await client
+                    .RequestAsync(state.Request, headers: headers, deadline: state.GrpcDeadline, cancellationToken: ct)
+                    .ConfigureAwait(false);
 
-            return new BrokerRequestTransportResponse(response.IsFault, response.EnvelopeJsonUtf8.Memory);
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded && !cancellationToken.IsCancellationRequested)
-        {
-            throw new RequestTimeoutException(requestMessageId, timeout);
-        }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
-        catch (RpcException ex)
-        {
-            throw TranslateRpcException(ex, $"Request '{requestMessageId}' to '{destinationEndpoint ?? "(auto)"}' failed.");
-        }
+                return GrpcProtoMapper.ToTransportResponse(response);
+            },
+            static state => $"Request '{state.RequestMessageId}' to '{state.DestinationEndpoint ?? "(auto)"}' failed.",
+            cancellationToken,
+            specialRpcExceptionMapper: static (ex, state) =>
+                ex.StatusCode == StatusCode.DeadlineExceeded
+                    ? new RequestTimeoutException(state.RequestMessageId, state.Timeout)
+                    : null);
     }
 
     public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
@@ -237,20 +193,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
 
             using var initCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, handshakeCancellationToken);
             await call.RequestStream.WriteAsync(
-                new ConsumeClientFrame
-                {
-                    Init = new ConsumeStreamInit
-                    {
-                        ClientInstanceId = _options.ClientInstanceId,
-                        ApplicationName = _options.ApplicationName,
-                        EndpointName = endpoint.EndpointName,
-                        InitialCredits = endpoint.ConcurrencyLimit,
-                        ReceiveBatchSize = endpoint.ReceiveBatchSize,
-                    },
-                },
+                GrpcProtoMapper.ToConsumeStreamInitFrame(_options, endpoint),
                 initCts.Token).ConfigureAwait(false);
 
-            return new GrpcBrokerConsumeStream(call);
+            return new GrpcBrokerConsumeStream(call, _clientHostName);
         }
         catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled
             && (cancellationToken.IsCancellationRequested || handshakeCancellationToken.IsCancellationRequested))
@@ -319,16 +265,54 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         return ValueTask.CompletedTask;
     }
 
-    internal static OutgoingMessage ToProtoOutgoing(OutgoingTransportMessage msg)
+    private async Task ExecuteUnaryRpcAsync<TState>(
+        TState state,
+        Func<BrokerService.BrokerServiceClient, TState, Metadata?, CancellationToken, Task> rpcCall,
+        Func<TState, string> errorContextFactory,
+        CancellationToken cancellationToken,
+        bool includeTraceMetadata = true)
     {
-        var proto = new OutgoingMessage
+        Metadata? headers = includeTraceMetadata ? CreateTraceMetadata() : null;
+        try
         {
-            EndpointName = msg.EndpointName ?? string.Empty,
-            PartitionKey = msg.PartitionKey ?? string.Empty,
-            EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(msg.EnvelopeJsonUtf8),
-        };
-        proto.MessageTypes.AddRange(msg.MessageTypes);
-        return proto;
+            await rpcCall(_client, state, headers, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (RpcException ex)
+        {
+            throw TranslateRpcException(ex, errorContextFactory(state));
+        }
+    }
+
+    private async Task<TResult> ExecuteUnaryRpcAsync<TState, TResult>(
+        TState state,
+        Func<BrokerService.BrokerServiceClient, TState, Metadata?, CancellationToken, Task<TResult>> rpcCall,
+        Func<TState, string> errorContextFactory,
+        CancellationToken cancellationToken,
+        bool includeTraceMetadata = true,
+        Func<RpcException, TState, Exception?>? specialRpcExceptionMapper = null)
+    {
+        Metadata? headers = includeTraceMetadata ? CreateTraceMetadata() : null;
+        try
+        {
+            return await rpcCall(_client, state, headers, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (RpcException ex)
+        {
+            if (!cancellationToken.IsCancellationRequested && specialRpcExceptionMapper?.Invoke(ex, state) is { } mappedException)
+            {
+                throw mappedException;
+            }
+
+            throw TranslateRpcException(ex, errorContextFactory(state));
+        }
     }
 
     private static Metadata? CreateTraceMetadata()
@@ -361,266 +345,4 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
                 new ServiceBrokerConfigurationException($"{contextMessage} ({ex.Status.Detail})", ex),
             _ => new BrokerUnavailableException($"{contextMessage} [gRPC {ex.StatusCode}: {ex.Status.Detail}]", ex),
         };
-
-    internal sealed class GrpcBrokerConsumeStream(AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame> call)
-        : IBrokerConsumeStream
-    {
-        private static readonly TimeSpan DisposeWriteLockTimeout = TimeSpan.FromMilliseconds(250);
-
-        private readonly SemaphoreSlim _writeLock = new(1, 1);
-        private readonly CancellationTokenSource _disposeCts = new();
-        private int _disposed;
-        private bool _requestsCompleted;
-
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            await foreach (ConsumeServerEvent serverEvent in ReadEventsAsync(cancellationToken).ConfigureAwait(false))
-            {
-                if (serverEvent.Kind == ConsumeServerEventKind.Delivery && serverEvent.Delivery is not null)
-                {
-                    yield return serverEvent.Delivery;
-                }
-            }
-        }
-
-        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            await foreach (ConsumeServerFrame frame in call.ResponseStream.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-            {
-                switch (frame.FrameCase)
-                {
-                    case ConsumeServerFrame.FrameOneofCase.Delivery when frame.Delivery is not null:
-                        {
-                            DeliveredMessage d = frame.Delivery;
-                            var info = new ServiceBrokerReceiveInfo(
-                                DeliveryId: d.DeliveryId,
-                                ConversationGroupId: Guid.TryParse(d.ConversationGroupId, out Guid cg) ? cg : Guid.Empty,
-                                ConversationHandle: Guid.TryParse(d.ConversationHandle, out Guid ch) ? ch : Guid.Empty,
-                                MessageSequenceNumber: d.MessageSequenceNumber,
-                                ServiceName: d.ServiceName,
-                                ContractName: d.ContractName,
-                                RetryAttempt: 0,
-                                RedeliveryAttempt: d.RedeliveryAttempt,
-                                LeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(d.LeaseExpiresUnixMs));
-
-                            yield return new ConsumeServerEvent(
-                                ConsumeServerEventKind.Delivery,
-                                Delivery: new ReceivedClientDelivery(
-                                    d.DeliveryId,
-                                    d.EnvelopeJsonUtf8.Memory,
-                                    info,
-                                    d.ExpectsResponse));
-                            break;
-                        }
-
-                    case ConsumeServerFrame.FrameOneofCase.Draining when frame.Draining is not null:
-                        yield return new ConsumeServerEvent(
-                            ConsumeServerEventKind.ServerDraining,
-                            DrainingReason: frame.Draining.Reason);
-                        break;
-
-                    case ConsumeServerFrame.FrameOneofCase.LeaseExtended when frame.LeaseExtended is not null:
-                        yield return new ConsumeServerEvent(
-                            ConsumeServerEventKind.LeaseExtended,
-                            DeliveryId: frame.LeaseExtended.DeliveryId,
-                            NewLeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(frame.LeaseExtended.NewLeaseExpiresUnixMs));
-                        break;
-                }
-            }
-        }
-
-        public async Task SendSettlementAsync(DeliverySettlementRequest settlement, CancellationToken cancellationToken)
-        {
-            ConsumeClientFrame frame;
-            if (settlement.IsAck)
-            {
-                var ack = new DeliveryAck { DeliveryId = settlement.DeliveryId };
-                if (settlement.DownstreamSends is not null)
-                {
-                    foreach (OutgoingTransportMessage send in settlement.DownstreamSends)
-                    {
-                        ack.DownstreamSends.Add(ToProtoOutgoing(send));
-                    }
-                }
-
-                if (settlement.DownstreamPublishes is not null)
-                {
-                    foreach (OutgoingTransportMessage pub in settlement.DownstreamPublishes)
-                    {
-                        ack.DownstreamPublishes.Add(ToProtoOutgoing(pub));
-                    }
-                }
-
-                if (settlement.ResponseEnvelopeBytes is { IsEmpty: false } resp)
-                {
-                    ack.ResponseEnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(resp);
-                }
-
-                frame = new ConsumeClientFrame { Ack = ack };
-            }
-            else
-            {
-                frame = new ConsumeClientFrame
-                {
-                    Nack = new DeliveryNack
-                    {
-                        DeliveryId = settlement.DeliveryId,
-                        Action = settlement.NackAction switch
-                        {
-                            ClientNackAction.DelayedRedelivery => NackAction.DelayedRedelivery,
-                            ClientNackAction.DeadLetter => NackAction.DeadLetter,
-                            ClientNackAction.RequestFault => NackAction.RequestFault,
-                            ClientNackAction.Discard => NackAction.Discard,
-                            _ => NackAction.Unspecified,
-                        },
-                        DeadLetterReason = (int)(settlement.DeadLetterReason ?? 0),
-                        ExceptionType = settlement.ExceptionType ?? string.Empty,
-                        FaultMessage = settlement.FaultMessage ?? string.Empty,
-                        StackTrace = settlement.StackTrace ?? string.Empty,
-                        RetryAttempts = settlement.RetryAttempts,
-                        ClientHostName = Environment.MachineName,
-                        FaultErrorCode = settlement.FaultErrorCode ?? string.Empty,
-                        DelaySeconds = settlement.DelaySeconds,
-                    },
-                };
-            }
-
-            await WriteFrameAsync(frame, cancellationToken).ConfigureAwait(false);
-        }
-
-        public Task GrantCreditsAsync(int additionalCredits, CancellationToken cancellationToken) =>
-            WriteFrameAsync(
-                new ConsumeClientFrame { Credits = new GrantCredits { AdditionalCredits = additionalCredits } },
-                cancellationToken);
-
-        public Task SendHeartbeatAsync(string deliveryId, CancellationToken cancellationToken) =>
-            WriteFrameAsync(
-                new ConsumeClientFrame { Heartbeat = new DeliveryHeartbeat { DeliveryId = deliveryId } },
-                cancellationToken);
-
-        public Task SendDrainAsync(CancellationToken cancellationToken) =>
-            WriteFrameAsync(new ConsumeClientFrame { Drain = new DrainRequest() }, cancellationToken);
-
-        public async Task CompleteRequestsAsync(CancellationToken cancellationToken)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                return;
-            }
-
-            CancellationTokenSource? linkedCts = null;
-            bool lockAcquired = false;
-            try
-            {
-                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
-                await _writeLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
-                lockAcquired = true;
-
-                if (Volatile.Read(ref _disposed) != 0 || _requestsCompleted)
-                {
-                    return;
-                }
-
-                await call.RequestStream.CompleteAsync().ConfigureAwait(false);
-                _requestsCompleted = true;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException or ObjectDisposedException)
-            {
-                // Stream already closed or disposed.
-            }
-            finally
-            {
-                if (lockAcquired)
-                {
-                    _writeLock.Release();
-                }
-
-                linkedCts?.Dispose();
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            {
-                return;
-            }
-
-            await _disposeCts.CancelAsync().ConfigureAwait(false);
-
-            bool lockAcquired = false;
-            try
-            {
-                lockAcquired = await _writeLock.WaitAsync(DisposeWriteLockTimeout).ConfigureAwait(false);
-                if (lockAcquired && !_requestsCompleted)
-                {
-                    await call.RequestStream.CompleteAsync().ConfigureAwait(false);
-                    _requestsCompleted = true;
-                }
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or RpcException or IOException or OperationCanceledException or ObjectDisposedException)
-            {
-                // Stream already closed.
-            }
-            finally
-            {
-                if (lockAcquired)
-                {
-                    _writeLock.Release();
-                }
-
-                call.Dispose();
-                _disposeCts.Dispose();
-            }
-        }
-
-        private async Task WriteFrameAsync(ConsumeClientFrame frame, CancellationToken cancellationToken)
-        {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            CancellationTokenSource? linkedCts = null;
-            bool lockAcquired = false;
-            try
-            {
-                try
-                {
-                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
-                }
-                catch (ObjectDisposedException)
-                {
-                    throw new ObjectDisposedException(nameof(GrpcBrokerConsumeStream));
-                }
-
-                await _writeLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
-                lockAcquired = true;
-
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                if (_requestsCompleted)
-                {
-                    throw new InvalidOperationException("ConsumeStream request stream has already been completed.");
-                }
-
-                await call.RequestStream.WriteAsync(frame, linkedCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0 && !cancellationToken.IsCancellationRequested)
-            {
-                throw new ObjectDisposedException(nameof(GrpcBrokerConsumeStream));
-            }
-            finally
-            {
-                if (lockAcquired)
-                {
-                    _writeLock.Release();
-                }
-
-                linkedCts?.Dispose();
-            }
-        }
-    }
 }

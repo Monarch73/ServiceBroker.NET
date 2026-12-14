@@ -1,0 +1,217 @@
+using System.Diagnostics.CodeAnalysis;
+using Google.Protobuf;
+using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol.V1;
+
+namespace ServiceBroker.Net.Client.Transport;
+
+/// <summary>
+/// Translates between internal client transport DTOs and generated <c>servicebroker.v1</c> Protobuf frames.
+/// </summary>
+internal static class GrpcProtoMapper
+{
+    internal static OutgoingMessage ToProtoOutgoing(OutgoingTransportMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        var proto = new OutgoingMessage
+        {
+            EndpointName = message.EndpointName ?? string.Empty,
+            PartitionKey = message.PartitionKey ?? string.Empty,
+            EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(message.EnvelopeJsonUtf8),
+        };
+        proto.MessageTypes.AddRange(message.MessageTypes);
+        return proto;
+    }
+
+    internal static RegisterEndpointRequest ToRegisterEndpointRequest(
+        ServiceBrokerClientOptions options,
+        ClientEndpointRegistration endpoint,
+        int receiveWaitTimeoutMs)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        var request = new RegisterEndpointRequest
+        {
+            ClientInstanceId = options.ClientInstanceId,
+            ApplicationName = options.ApplicationName,
+            EndpointName = endpoint.EndpointName,
+            ConcurrencyLimit = endpoint.ConcurrencyLimit,
+            ReceiveBatchSize = endpoint.ReceiveBatchSize,
+            ReceiveWaitTimeoutMs = receiveWaitTimeoutMs,
+            EnableNativePoisonHandling = endpoint.EnableNativePoisonMessageHandling,
+            PoisonRollbackThreshold = endpoint.PoisonRollbackThreshold,
+        };
+        request.SubscribedMessageTypes.AddRange(
+            endpoint.ConsumerBindings.Select(static b => b.MessageTypeUrn).Distinct(StringComparer.Ordinal));
+        return request;
+    }
+
+    internal static ConsumeClientFrame ToConsumeStreamInitFrame(
+        ServiceBrokerClientOptions options,
+        ClientEndpointRegistration endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        return new ConsumeClientFrame
+        {
+            Init = new ConsumeStreamInit
+            {
+                ClientInstanceId = options.ClientInstanceId,
+                ApplicationName = options.ApplicationName,
+                EndpointName = endpoint.EndpointName,
+                InitialCredits = endpoint.ConcurrencyLimit,
+                ReceiveBatchSize = endpoint.ReceiveBatchSize,
+            },
+        };
+    }
+
+    internal static BrokerRequestMessage ToBrokerRequestMessage(
+        string? destinationEndpoint,
+        ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
+        int timeoutMs) =>
+        new()
+        {
+            DestinationEndpoint = destinationEndpoint ?? string.Empty,
+            EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(requestEnvelopeJsonUtf8),
+            TimeoutMs = timeoutMs,
+        };
+
+    internal static BrokerRequestTransportResponse ToTransportResponse(BrokerResponseMessage response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        return new BrokerRequestTransportResponse(response.IsFault, response.EnvelopeJsonUtf8.Memory);
+    }
+
+    internal static ConsumeClientFrame ToSettlementFrame(DeliverySettlementRequest settlement, string clientHostName)
+    {
+        ArgumentNullException.ThrowIfNull(settlement);
+
+        if (settlement.IsAck)
+        {
+            var ack = new DeliveryAck { DeliveryId = settlement.DeliveryId };
+            if (settlement.DownstreamSends is not null)
+            {
+                foreach (OutgoingTransportMessage send in settlement.DownstreamSends)
+                {
+                    ack.DownstreamSends.Add(ToProtoOutgoing(send));
+                }
+            }
+
+            if (settlement.DownstreamPublishes is not null)
+            {
+                foreach (OutgoingTransportMessage pub in settlement.DownstreamPublishes)
+                {
+                    ack.DownstreamPublishes.Add(ToProtoOutgoing(pub));
+                }
+            }
+
+            if (settlement.ResponseEnvelopeBytes is { IsEmpty: false } responseBytes)
+            {
+                ack.ResponseEnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(responseBytes);
+            }
+
+            return new ConsumeClientFrame { Ack = ack };
+        }
+
+        return new ConsumeClientFrame
+        {
+            Nack = new DeliveryNack
+            {
+                DeliveryId = settlement.DeliveryId,
+                Action = MapNackAction(settlement.NackAction),
+                DeadLetterReason = (int)(settlement.DeadLetterReason ?? 0),
+                ExceptionType = settlement.ExceptionType ?? string.Empty,
+                FaultMessage = settlement.FaultMessage ?? string.Empty,
+                StackTrace = settlement.StackTrace ?? string.Empty,
+                RetryAttempts = settlement.RetryAttempts,
+                ClientHostName = clientHostName ?? string.Empty,
+                FaultErrorCode = settlement.FaultErrorCode ?? string.Empty,
+                DelaySeconds = settlement.DelaySeconds,
+            },
+        };
+    }
+
+    internal static ConsumeClientFrame ToGrantCreditsFrame(int additionalCredits) =>
+        new()
+        {
+            Credits = new GrantCredits { AdditionalCredits = additionalCredits },
+        };
+
+    internal static ConsumeClientFrame ToHeartbeatFrame(string deliveryId) =>
+        new()
+        {
+            Heartbeat = new DeliveryHeartbeat { DeliveryId = deliveryId },
+        };
+
+    internal static ConsumeClientFrame ToDrainFrame() =>
+        new()
+        {
+            Drain = new DrainRequest(),
+        };
+
+    internal static bool TryToConsumeServerEvent(
+        ConsumeServerFrame frame,
+        [NotNullWhen(true)] out ConsumeServerEvent? serverEvent)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+
+        switch (frame.FrameCase)
+        {
+            case ConsumeServerFrame.FrameOneofCase.Delivery when frame.Delivery is not null:
+                {
+                    DeliveredMessage delivery = frame.Delivery;
+                    var info = new ServiceBrokerReceiveInfo(
+                        DeliveryId: delivery.DeliveryId,
+                        ConversationGroupId: Guid.TryParse(delivery.ConversationGroupId, out Guid cg) ? cg : Guid.Empty,
+                        ConversationHandle: Guid.TryParse(delivery.ConversationHandle, out Guid ch) ? ch : Guid.Empty,
+                        MessageSequenceNumber: delivery.MessageSequenceNumber,
+                        ServiceName: delivery.ServiceName,
+                        ContractName: delivery.ContractName,
+                        RetryAttempt: 0,
+                        RedeliveryAttempt: delivery.RedeliveryAttempt,
+                        LeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(delivery.LeaseExpiresUnixMs));
+
+                    serverEvent = new ConsumeServerEvent(
+                        ConsumeServerEventKind.Delivery,
+                        Delivery: new ReceivedClientDelivery(
+                            delivery.DeliveryId,
+                            delivery.EnvelopeJsonUtf8.Memory,
+                            info,
+                            delivery.ExpectsResponse));
+                    return true;
+                }
+
+            case ConsumeServerFrame.FrameOneofCase.Draining when frame.Draining is not null:
+                serverEvent = new ConsumeServerEvent(
+                    ConsumeServerEventKind.ServerDraining,
+                    DrainingReason: frame.Draining.Reason);
+                return true;
+
+            case ConsumeServerFrame.FrameOneofCase.LeaseExtended when frame.LeaseExtended is not null:
+                serverEvent = new ConsumeServerEvent(
+                    ConsumeServerEventKind.LeaseExtended,
+                    DeliveryId: frame.LeaseExtended.DeliveryId,
+                    NewLeaseExpiresAt: DateTimeOffset.FromUnixTimeMilliseconds(frame.LeaseExtended.NewLeaseExpiresUnixMs));
+                return true;
+
+            default:
+                serverEvent = null;
+                return false;
+        }
+    }
+
+    private static NackAction MapNackAction(ClientNackAction action) =>
+        action switch
+        {
+            ClientNackAction.DelayedRedelivery => NackAction.DelayedRedelivery,
+            ClientNackAction.DeadLetter => NackAction.DeadLetter,
+            ClientNackAction.RequestFault => NackAction.RequestFault,
+            ClientNackAction.Discard => NackAction.Discard,
+            _ => NackAction.Unspecified,
+        };
+}

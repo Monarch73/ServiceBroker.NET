@@ -1,19 +1,13 @@
 using System.Reflection;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
-internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerClientConfigurator
+internal sealed class ServiceBrokerClientConfigurator : IServiceBrokerClientConfigurator
 {
-    private const string EndpointNamePattern = "^[a-z0-9][a-z0-9\\-_]{0,63}$";
-
-    [GeneratedRegex(EndpointNamePattern, RegexOptions.CultureInvariant)]
-    private static partial Regex EndpointNameRegex();
-
     private readonly List<Action<ServiceBrokerClientOptions>> _optionCallbacks = [];
     private readonly List<Action<JsonSerializerOptions>> _jsonCallbacks = [];
     private readonly List<Type> _registeredConsumerTypes = [];
@@ -22,7 +16,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     private readonly List<Type> _globalConsumeFilters = [];
     private readonly List<Type> _globalSendFilters = [];
     private readonly List<Type> _globalPublishFilters = [];
-    private readonly Dictionary<string, ReceiveEndpointConfiguratorImpl> _endpoints = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ReceiveEndpointConfigurator> _endpoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Type, RequestClientRegistration> _requestClients = [];
     private bool _configureEndpointsInvoked;
     private RetryPolicyDefinition _globalImmediateRetry = RetryPolicyDefinition.Disabled;
@@ -118,7 +112,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
             foreach (Type type in assembly.GetTypes())
             {
                 if (type is { IsClass: true, IsAbstract: false, IsGenericTypeDefinition: false }
-                    && GetConsumedMessageTypes(type).Count > 0)
+                    && ClientConfigurationValidator.GetConsumedMessageTypes(type).Count > 0)
                 {
                     RegisterConsumerType(type);
                 }
@@ -131,7 +125,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     public IServiceBrokerClientConfigurator ReceiveEndpoint(string endpointName, Action<IReceiveEndpointConfigurator> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        ValidateEndpointName(endpointName);
+        ClientConfigurationValidator.ValidateEndpointName(endpointName);
 
         if (_endpoints.ContainsKey(endpointName))
         {
@@ -139,7 +133,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
                 $"Duplicate receive endpoint '{endpointName}' configured on ServiceBroker.Net.Client.");
         }
 
-        var endpointCfg = new ReceiveEndpointConfiguratorImpl(endpointName, RegisterConsumerType);
+        var endpointCfg = new ReceiveEndpointConfigurator(endpointName, RegisterConsumerType);
         configure(endpointCfg);
         _endpoints[endpointName] = endpointCfg;
         return this;
@@ -175,7 +169,7 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
     {
         if (destinationEndpoint is not null)
         {
-            ValidateEndpointName(destinationEndpoint);
+            ClientConfigurationValidator.ValidateEndpointName(destinationEndpoint);
         }
 
         if (timeout is { } t && t <= TimeSpan.Zero)
@@ -199,46 +193,37 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
         MessageTypeRegistry registry,
         IEndpointNameFormatter endpointNameFormatter)
     {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(endpointNameFormatter);
+
+        ServiceBrokerClientOptions options = BuildAndValidateOptions();
+        RegisterExplicitMessageTypes(registry);
+        Dictionary<string, ReceiveEndpointConfigurator> effectiveEndpoints = ResolveEffectiveEndpoints(endpointNameFormatter);
+
+        var builtEndpoints = new List<ClientEndpointRegistration>(effectiveEndpoints.Count);
+        foreach (ReceiveEndpointConfigurator ep in effectiveEndpoints.Values.OrderBy(static e => e.EndpointName, StringComparer.Ordinal))
+        {
+            builtEndpoints.Add(CompileEndpointRegistration(ep, registry));
+        }
+
+        return new ClientConfigurationSnapshot(
+            options,
+            builtEndpoints,
+            [.. _globalConsumeFilters],
+            [.. _globalSendFilters],
+            [.. _globalPublishFilters],
+            new Dictionary<Type, RequestClientRegistration>(_requestClients));
+    }
+
+    private ServiceBrokerClientOptions BuildAndValidateOptions()
+    {
         var options = new ServiceBrokerClientOptions();
         foreach (Action<ServiceBrokerClientOptions> cb in _optionCallbacks)
         {
             cb(options);
         }
 
-        if (options.ServiceAddress is null)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.ServiceAddress is required.");
-        }
-
-        if (options.MaxMessageSizeBytes <= 0)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.MaxMessageSizeBytes must be greater than zero.");
-        }
-
-        if (options.MaxBatchPayloadBytes <= 0)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.MaxBatchPayloadBytes must be greater than zero.");
-        }
-
-        if (options.ShutdownTimeout <= TimeSpan.Zero)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.ShutdownTimeout must be greater than zero.");
-        }
-
-        if (options.DefaultRequestTimeout <= TimeSpan.Zero)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.DefaultRequestTimeout must be greater than zero.");
-        }
-
-        if (options.GrpcKeepAlivePingDelay <= TimeSpan.Zero)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.GrpcKeepAlivePingDelay must be greater than zero.");
-        }
-
-        if (options.GrpcKeepAlivePingTimeout <= TimeSpan.Zero)
-        {
-            throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.GrpcKeepAlivePingTimeout must be greater than zero.");
-        }
+        ClientConfigurationValidator.ValidateOptions(options);
 
         if (string.IsNullOrWhiteSpace(options.ApplicationName))
         {
@@ -246,182 +231,91 @@ internal sealed partial class ServiceBrokerClientConfigurator : IServiceBrokerCl
                 ?? ServiceBrokerClientDefaults.DefaultApplicationName;
         }
 
+        return options;
+    }
+
+    private void RegisterExplicitMessageTypes(MessageTypeRegistry registry)
+    {
         foreach (Type explicitMessageType in _registeredMessageTypes)
         {
             registry.Register(explicitMessageType);
         }
+    }
 
-        if (_configureEndpointsInvoked)
+    private Dictionary<string, ReceiveEndpointConfigurator> ResolveEffectiveEndpoints(IEndpointNameFormatter endpointNameFormatter)
+    {
+        var effectiveEndpoints = new Dictionary<string, ReceiveEndpointConfigurator>(_endpoints.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
         {
-            var explicitlyBoundConsumers = new HashSet<Type>(
-                _endpoints.Values.SelectMany(static e => e.ConsumerTypes));
+            effectiveEndpoints[kvp.Key] = kvp.Value.Clone();
+        }
 
-            foreach (Type consumerType in _registeredConsumerTypes)
+        if (!_configureEndpointsInvoked)
+        {
+            return effectiveEndpoints;
+        }
+
+        var explicitlyBoundConsumers = new HashSet<Type>(
+            effectiveEndpoints.Values.SelectMany(static e => e.ConsumerTypes));
+
+        foreach (Type consumerType in _registeredConsumerTypes)
+        {
+            if (explicitlyBoundConsumers.Contains(consumerType))
             {
-                if (explicitlyBoundConsumers.Contains(consumerType))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                string conventionName = endpointNameFormatter.FormatEndpointName(consumerType);
-                ValidateEndpointName(conventionName);
+            string conventionName = endpointNameFormatter.FormatEndpointName(consumerType);
+            ClientConfigurationValidator.ValidateEndpointName(conventionName);
 
-                if (!_endpoints.TryGetValue(conventionName, out ReceiveEndpointConfiguratorImpl? endpointCfg))
-                {
-                    endpointCfg = new ReceiveEndpointConfiguratorImpl(conventionName, RegisterConsumerType);
-                    _endpoints[conventionName] = endpointCfg;
-                }
+            if (!effectiveEndpoints.TryGetValue(conventionName, out ReceiveEndpointConfigurator? endpointCfg))
+            {
+                endpointCfg = new ReceiveEndpointConfigurator(conventionName, RegisterConsumerType);
+                effectiveEndpoints[conventionName] = endpointCfg;
+            }
 
-                endpointCfg.AddConsumerType(consumerType);
+            endpointCfg.AddConsumerType(consumerType);
+        }
+
+        return effectiveEndpoints;
+    }
+
+    private ClientEndpointRegistration CompileEndpointRegistration(ReceiveEndpointConfigurator ep, MessageTypeRegistry registry)
+    {
+        ClientConfigurationValidator.ValidateEndpoint(ep);
+
+        var bindings = new List<ConsumerMessageBinding>();
+        foreach (Type consumerType in ep.ConsumerTypes)
+        {
+            foreach (Type messageType in ClientConfigurationValidator.GetConsumedMessageTypes(consumerType))
+            {
+                RegisteredMessageType reg = registry.Register(messageType);
+                bindings.Add(new ConsumerMessageBinding(consumerType, messageType, reg.PrimaryUrn));
             }
         }
 
-        var builtEndpoints = new List<ClientEndpointRegistration>(_endpoints.Count);
-        foreach (ReceiveEndpointConfiguratorImpl ep in _endpoints.Values.OrderBy(static e => e.EndpointName, StringComparer.Ordinal))
-        {
-            if (ep.ConcurrencyLimit < 1)
-            {
-                throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{ep.EndpointName}' ConcurrencyLimit must be >= 1.");
-            }
-
-            if (ep.ReceiveBatchSize < 1 || ep.ReceiveBatchSize > ServiceBrokerClientDefaults.MaxReceiveBatchSize)
-            {
-                throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{ep.EndpointName}' ReceiveBatchSize must be between 1 and {ServiceBrokerClientDefaults.MaxReceiveBatchSize}.");
-            }
-
-            if (ep.PoisonRollbackThreshold < 1 || ep.PoisonRollbackThreshold >= ServiceBrokerClientDefaults.SqlServerPoisonRollbackLimit)
-            {
-                throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{ep.EndpointName}' PoisonRollbackThreshold must be between 1 and {ServiceBrokerClientDefaults.MaxPoisonRollbackThreshold} (strictly below SQL Server's {ServiceBrokerClientDefaults.SqlServerPoisonRollbackLimit}-rollback queue shutdown threshold).");
-            }
-
-            if (ep.ReceiveWaitTimeout <= TimeSpan.Zero)
-            {
-                throw new ServiceBrokerConfigurationException(
-                    $"Endpoint '{ep.EndpointName}' ReceiveWaitTimeout must be greater than zero.");
-            }
-
-            var bindings = new List<ConsumerMessageBinding>();
-            foreach (Type consumerType in ep.ConsumerTypes)
-            {
-                foreach (Type messageType in GetConsumedMessageTypes(consumerType))
-                {
-                    RegisteredMessageType reg = registry.Register(messageType);
-                    bindings.Add(new ConsumerMessageBinding(consumerType, messageType, reg.PrimaryUrn));
-                }
-            }
-
-            builtEndpoints.Add(new ClientEndpointRegistration(
-                ep.EndpointName,
-                ep.ConcurrencyLimit,
-                ep.ReceiveBatchSize,
-                ep.ReceiveWaitTimeout,
-                ep.EnableNativePoisonMessageHandling,
-                ep.PoisonRollbackThreshold,
-                ep.UnhandledMessagePolicy,
-                ep.ExpiredMessagePolicy,
-                bindings,
-                ep.ConsumeFilterTypes.ToArray(),
-                ep.ImmediateRetryPolicy ?? _globalImmediateRetry,
-                ep.DelayedRedeliveryPolicy ?? _globalDelayedRedelivery));
-        }
-
-        return new ClientConfigurationSnapshot(
-            options,
-            builtEndpoints,
-            _globalConsumeFilters.ToArray(),
-            _globalSendFilters.ToArray(),
-            _globalPublishFilters.ToArray(),
-            new Dictionary<Type, RequestClientRegistration>(_requestClients));
+        return new ClientEndpointRegistration(
+            ep.EndpointName,
+            ep.ConcurrencyLimit,
+            ep.ReceiveBatchSize,
+            ep.ReceiveWaitTimeout,
+            ep.EnableNativePoisonMessageHandling,
+            ep.PoisonRollbackThreshold,
+            ep.UnhandledMessagePolicy,
+            ep.ExpiredMessagePolicy,
+            bindings,
+            [.. ep.ConsumeFilterTypes],
+            ep.ImmediateRetryPolicy ?? _globalImmediateRetry,
+            ep.DelayedRedeliveryPolicy ?? _globalDelayedRedelivery);
     }
 
     private void RegisterConsumerType(Type consumerType)
     {
-        ArgumentNullException.ThrowIfNull(consumerType);
-        if (consumerType.IsAbstract || consumerType.IsInterface || GetConsumedMessageTypes(consumerType).Count == 0)
-        {
-            throw new ServiceBrokerConfigurationException(
-                $"Type '{consumerType.FullName}' must be a concrete class implementing at least one IConsumer<TMessage> interface.");
-        }
+        ClientConfigurationValidator.ValidateAndGetConsumedMessageTypes(consumerType);
 
         if (!_registeredConsumerTypes.Contains(consumerType))
         {
             _registeredConsumerTypes.Add(consumerType);
-        }
-    }
-
-    private static List<Type> GetConsumedMessageTypes(Type consumerType) =>
-        consumerType.GetInterfaces()
-            .Where(static i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IConsumer<>))
-            .Select(static i => i.GetGenericArguments()[0])
-            .ToList();
-
-    private static void ValidateEndpointName(string? endpointName)
-    {
-        if (string.IsNullOrWhiteSpace(endpointName) || !EndpointNameRegex().IsMatch(endpointName))
-        {
-            throw new ServiceBrokerConfigurationException(
-                $"Invalid receive endpoint name '{endpointName}'. Endpoint names must match '{EndpointNamePattern}'.");
-        }
-    }
-
-    private sealed class ReceiveEndpointConfiguratorImpl(string endpointName, Action<Type> registerConsumer) : IReceiveEndpointConfigurator
-    {
-        private readonly List<Type> _consumerTypes = [];
-        private readonly List<Type> _consumeFilterTypes = [];
-
-        public string EndpointName { get; } = endpointName;
-        public int ConcurrencyLimit { get; set; } = ServiceBrokerClientDefaults.DefaultConcurrencyLimit;
-        public int ReceiveBatchSize { get; set; } = ServiceBrokerClientDefaults.DefaultReceiveBatchSize;
-        public TimeSpan ReceiveWaitTimeout { get; set; } = ServiceBrokerClientDefaults.DefaultReceiveWaitTimeout;
-        public bool EnableNativePoisonMessageHandling { get; set; } = true;
-        public int PoisonRollbackThreshold { get; set; } = ServiceBrokerClientDefaults.DefaultPoisonRollbackThreshold;
-        public UnhandledMessagePolicy UnhandledMessagePolicy { get; set; } = UnhandledMessagePolicy.MoveToDeadLetter;
-        public ExpiredMessagePolicy ExpiredMessagePolicy { get; set; } = ExpiredMessagePolicy.Discard;
-        public IReadOnlyList<Type> ConsumerTypes => _consumerTypes;
-        public IReadOnlyList<Type> ConsumeFilterTypes => _consumeFilterTypes;
-        public RetryPolicyDefinition? ImmediateRetryPolicy { get; private set; }
-        public RetryPolicyDefinition? DelayedRedeliveryPolicy { get; private set; }
-
-        public IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class
-        {
-            registerConsumer(typeof(TConsumer));
-            AddConsumerType(typeof(TConsumer));
-            return this;
-        }
-
-        public IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure)
-        {
-            ArgumentNullException.ThrowIfNull(configure);
-            var impl = new RetryConfiguratorImpl();
-            configure(impl);
-            ImmediateRetryPolicy = impl.Build();
-            return this;
-        }
-
-        public IReceiveEndpointConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
-        {
-            ArgumentNullException.ThrowIfNull(configure);
-            var impl = new DelayedRedeliveryConfiguratorImpl();
-            configure(impl);
-            DelayedRedeliveryPolicy = impl.Build();
-            return this;
-        }
-
-        public IReceiveEndpointConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter
-        {
-            _consumeFilterTypes.Add(typeof(TFilter));
-            return this;
-        }
-
-        public void AddConsumerType(Type consumerType)
-        {
-            if (!_consumerTypes.Contains(consumerType))
-            {
-                _consumerTypes.Add(consumerType);
-            }
         }
     }
 }
