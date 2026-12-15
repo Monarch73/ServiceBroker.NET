@@ -3,9 +3,10 @@ using System.Globalization;
 using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 
-namespace ServiceBroker.Net.Service.Infrastructure;
+namespace ServiceBroker.Net.Service.Persistence;
 
 /// <summary>
 /// Shared SQL Server catalog and DMV reader consolidating broker readiness, queue status/depth,
@@ -64,7 +65,7 @@ internal static class SqlBrokerCatalogReader
         INNER JOIN sys.partitions AS p ON p.object_id = it.object_id AND p.index_id IN (0, 1)
         WHERE s.name = @schemaName
           AND q.is_ms_shipped = 0
-          AND q.name LIKE N'%\_dlq' ESCAPE N'\';
+          AND q.name LIKE @deadLetterQueuePattern ESCAPE N'\';
         """;
 
     private const string ConversationStatesSql = """
@@ -86,6 +87,9 @@ internal static class SqlBrokerCatalogReader
           AND LEN(transmission_status) > 0
         ORDER BY enqueue_time DESC;
         """;
+
+    private static readonly string DeadLetterQueueLikePattern =
+        $"%{EscapeSqlLikeLiteral(TopologyModel.DeadLetterQueueSuffix)}";
 
     public static async Task<bool> QueryIsBrokerEnabledAsync(
         SqlConnection connection,
@@ -222,6 +226,7 @@ internal static class SqlBrokerCatalogReader
         {
             await using var cmd = new SqlCommand(DeadLetterDepthSql, connection);
             cmd.Parameters.Add(new SqlParameter("@schemaName", SqlDbType.NVarChar, SchemaNameMaxLength) { Value = schemaName });
+            cmd.Parameters.Add(new SqlParameter("@deadLetterQueuePattern", SqlDbType.NVarChar, SchemaNameMaxLength) { Value = DeadLetterQueueLikePattern });
             object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
             return scalar is null or DBNull
                 ? 0L
@@ -289,4 +294,11 @@ internal static class SqlBrokerCatalogReader
 
         return errors;
     }
+
+    private static string EscapeSqlLikeLiteral(string value) =>
+        value
+            .Replace(@"\", @"\\", StringComparison.Ordinal)
+            .Replace("%", @"\%", StringComparison.Ordinal)
+            .Replace("_", @"\_", StringComparison.Ordinal)
+            .Replace("[", @"\[", StringComparison.Ordinal);
 }

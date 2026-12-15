@@ -77,6 +77,9 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<ISubscriptionStore, SqlSubscriptionStore>();
         services.AddSingleton<IDelayedRetryStore, SqlDelayedRetryStore>();
         services.AddSingleton<IDynamicReplyTopologyStore, SqlDynamicReplyTopologyStore>();
+        services.AddSingleton<IDeadLetterQueueStore, SqlDeadLetterQueueStore>();
+        services.AddSingleton<IDialogMaintenanceStore, SqlDialogMaintenanceStore>();
+        services.AddSingleton<IBrokerCatalogStore, SqlBrokerCatalogStore>();
         services.AddSingleton<TopologyProvisioner>();
         services.AddSingleton<ServiceBrokerSystemMessageHandler>();
         services.AddSingleton<DialogPoolManager>(sp => new DialogPoolManager(

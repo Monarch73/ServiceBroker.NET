@@ -54,6 +54,23 @@ public sealed class ServiceTransportAndStoresUnitTests
         "ServerCallContext",
     ];
 
+    private static readonly string[] ProhibitedSqlClientIdentifiers =
+    [
+        "Microsoft.Data.SqlClient",
+        "SqlException",
+        "SqlConnection",
+        "SqlTransaction",
+        "SqlCommand",
+        "SqlDataReader",
+        "SqlParameter",
+        "SqlBrokerTransactionContext",
+        "SqlBrokerTransactionFactory",
+        "SqlBrokerConnectionSession",
+        "SqlDeadLetterQueueStore",
+        "SqlDialogMaintenanceStore",
+        "SqlBrokerCatalogStore",
+    ];
+
     private static readonly string[] ExpectedBillingSubscriber = ["//servicebroker.net/services/billing"];
     private static readonly string[] ExpectedAuditAndBillingSubscribers = ["//servicebroker.net/services/audit", "//servicebroker.net/services/billing"];
     private static readonly string[] ExpectedAuditSubscriber = ["//servicebroker.net/services/audit"];
@@ -534,6 +551,37 @@ public sealed class ServiceTransportAndStoresUnitTests
             0,
             violations.Count,
             $"Prohibited gRPC/Protobuf references found in ServiceBroker.Net.Service/Broker/: {string.Join("; ", violations)}");
+    }
+
+    [TestMethod]
+    public void BrokerGrpcAndManagement_ContainZeroSqlClientReferences()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string[] subDirectories = ["Broker", "Grpc", "Management"];
+        var violations = new List<string>();
+
+        foreach (string subDir in subDirectories)
+        {
+            string fullDir = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", subDir);
+            Assert.IsTrue(Directory.Exists(fullDir), $"Expected directory at '{fullDir}'.");
+
+            foreach (string filePath in Directory.EnumerateFiles(fullDir, "*.cs", SearchOption.AllDirectories))
+            {
+                string source = File.ReadAllText(filePath);
+                foreach (string prohibited in ProhibitedSqlClientIdentifiers)
+                {
+                    if (Regex.IsMatch(source, $@"\b{Regex.Escape(prohibited)}\b", RegexOptions.CultureInvariant))
+                    {
+                        violations.Add($"{subDir}/{Path.GetFileName(filePath)} contains '{prohibited}'");
+                    }
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Prohibited SqlClient/store references found in Broker/, Grpc/, or Management/: {string.Join("; ", violations)}");
     }
 
     private static List<string> FindProhibitedIdentifiersInBrokerDirectory(string[] prohibitedIdentifiers)

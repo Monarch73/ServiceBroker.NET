@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Transport;
@@ -16,7 +17,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
     /// <summary>
     /// Maximum hard upper bound for <c>RECEIVE TOP (@BatchSize)</c> per <c>SPEC-09</c> Section 2.2.
     /// </summary>
-    public const int MaxReceiveBatchSize = 1_000;
+    public const int MaxReceiveBatchSize = ServiceBrokerServiceDefaults.MaxReceiveBatchSize;
 
     private const int BeginDialogSqlInitialCapacity = 256;
     private const int MinReceiveCommandTimeoutSeconds = 30;

@@ -1,5 +1,3 @@
-using ServiceBroker.Net.Service.Topology;
-
 namespace ServiceBroker.Net.Service.Configuration;
 
 /// <summary>
@@ -10,17 +8,17 @@ public sealed class TopologyOptions
     /// <summary>
     /// Gets or sets the SQL Server schema owning Service Broker queues and metadata tables (default <c>sb</c>).
     /// </summary>
-    public string SchemaName { get; set; } = TopologyModel.DefaultSchemaName;
+    public string SchemaName { get; set; } = ServiceBrokerServiceDefaults.DefaultSchemaName;
 
     /// <summary>
     /// Gets or sets the Service Broker URI prefix (default <c>//servicebroker.net</c>).
     /// </summary>
-    public string ServicePrefix { get; set; } = TopologyModel.DefaultServicePrefix;
+    public string ServicePrefix { get; set; } = ServiceBrokerServiceDefaults.DefaultServicePrefix;
 
     /// <summary>
     /// Gets or sets the logical broker service name used for the initiator bus queue and reply services (default <c>broker</c>).
     /// </summary>
-    public string BrokerServiceName { get; set; } = TopologyModel.DefaultBrokerServiceName;
+    public string BrokerServiceName { get; set; } = ServiceBrokerServiceDefaults.DefaultBrokerServiceName;
 
     /// <summary>
     /// Gets or sets an optional static pre-provisioned reply endpoint slug for least-privilege Request/Response deployments (<c>OQ-03</c>).

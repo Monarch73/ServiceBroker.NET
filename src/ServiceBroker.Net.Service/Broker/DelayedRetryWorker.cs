@@ -1,4 +1,3 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -75,7 +74,7 @@ public sealed partial class DelayedRetryWorker : BackgroundService
         {
             return;
         }
-        catch (SqlException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
         {
             return;
         }
@@ -155,7 +154,7 @@ public sealed partial class DelayedRetryWorker : BackgroundService
             await _transport.EndConversationAsync(transaction, timerHandle, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
             // Already ended.
         }

@@ -5,6 +5,7 @@ using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 
 namespace ServiceBroker.Net.Service.Health;

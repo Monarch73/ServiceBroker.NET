@@ -37,57 +37,62 @@ public static class SqlTransientErrorDetector
             or SqlErrorNumbers.ObjectPermissionDenied;
 
     /// <summary>
-    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a SQL Server object or DMV permission denial
-    /// (<c>229</c>, <c>297</c>, <c>300</c>).
+    /// Returns <see langword="true"/> if <paramref name="exception"/> is a SQL Server exception
+    /// (<see cref="SqlException"/> or <see cref="ISqlErrorCodeProvider"/>).
     /// </summary>
-    public static bool IsPermissionDenied(SqlException exception)
+    public static bool IsSqlException(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        if (IsPermissionDeniedErrorNumber(exception.Number))
-        {
-            return true;
-        }
-
-        foreach (SqlError error in exception.Errors)
-        {
-            if (IsPermissionDeniedErrorNumber(error.Number))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return exception is SqlException or ISqlErrorCodeProvider;
     }
 
     /// <summary>
-    /// Returns <see langword="true"/> if <paramref name="exception"/> is a <see cref="SqlException"/> indicating a
+    /// Attempts to extract the primary SQL Server error number from <paramref name="exception"/>.
+    /// </summary>
+    public static bool TryGetSqlErrorNumber(Exception exception, out int sqlErrorNumber)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        switch (exception)
+        {
+            case SqlException sqlEx:
+                sqlErrorNumber = sqlEx.Number;
+                return true;
+            case ISqlErrorCodeProvider errorProvider:
+                sqlErrorNumber = errorProvider.SqlErrorNumber;
+                return true;
+            default:
+                sqlErrorNumber = 0;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a SQL Server object or DMV permission denial
+    /// (<c>229</c>, <c>297</c>, <c>300</c>).
+    /// </summary>
+    public static bool IsPermissionDenied(Exception exception) =>
+        MatchesSqlErrorNumber(exception, IsPermissionDeniedErrorNumber);
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a SQL Server object or DMV permission denial
+    /// (<c>229</c>, <c>297</c>, <c>300</c>).
+    /// </summary>
+    public static bool IsPermissionDenied(SqlException exception) =>
+        MatchesSqlErrorNumber(exception, IsPermissionDeniedErrorNumber);
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a
     /// closed, errored, or unknown Service Broker conversation handle.
     /// </summary>
     public static bool IsDialogStateError(Exception exception) =>
-        exception is SqlException sqlEx && IsDialogStateError(sqlEx);
+        MatchesSqlErrorNumber(exception, IsDialogStateError);
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a closed, errored, or unknown
     /// Service Broker conversation handle.
     /// </summary>
-    public static bool IsDialogStateError(SqlException exception)
-    {
-        ArgumentNullException.ThrowIfNull(exception);
-        if (IsDialogStateError(exception.Number))
-        {
-            return true;
-        }
-
-        foreach (SqlError error in exception.Errors)
-        {
-            if (IsDialogStateError(error.Number))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    public static bool IsDialogStateError(SqlException exception) =>
+        MatchesSqlErrorNumber(exception, IsDialogStateError);
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="sqlErrorNumber"/> represents a transient connectivity,
@@ -109,46 +114,38 @@ public static class SqlTransientErrorDetector
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> represents a transient SQL error.
     /// </summary>
-    public static bool IsTransient(SqlException exception)
-    {
-        ArgumentNullException.ThrowIfNull(exception);
-        if (IsTransientErrorNumber(exception.Number))
-        {
-            return true;
-        }
+    public static bool IsTransient(Exception exception) =>
+        MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
 
-        foreach (SqlError error in exception.Errors)
-        {
-            if (IsTransientErrorNumber(error.Number))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> represents a transient SQL error.
+    /// </summary>
+    public static bool IsTransient(SqlException exception) =>
+        MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> is a SQL deadlock victim (<c>1205</c>).
     /// </summary>
-    public static bool IsDeadlock(SqlException exception)
-    {
-        ArgumentNullException.ThrowIfNull(exception);
-        if (exception.Number == DeadlockErrorNumber)
-        {
-            return true;
-        }
+    public static bool IsDeadlock(Exception exception) =>
+        MatchesSqlErrorNumber(exception, static errorNumber => errorNumber == DeadlockErrorNumber);
 
-        foreach (SqlError error in exception.Errors)
-        {
-            if (error.Number == DeadlockErrorNumber)
-            {
-                return true;
-            }
-        }
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> is a SQL deadlock victim (<c>1205</c>).
+    /// </summary>
+    public static bool IsDeadlock(SqlException exception) =>
+        MatchesSqlErrorNumber(exception, static errorNumber => errorNumber == DeadlockErrorNumber);
 
-        return false;
-    }
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a disabled Service Broker queue (<c>9617</c>).
+    /// </summary>
+    public static bool IsQueueDisabled(Exception exception) =>
+        MatchesSqlErrorNumber(exception, static errorNumber => errorNumber == QueueDisabledErrorNumber);
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a missing SQL object (<c>208</c>).
+    /// </summary>
+    public static bool IsInvalidObjectName(Exception exception) =>
+        MatchesSqlErrorNumber(exception, static errorNumber => errorNumber == SqlErrorNumbers.InvalidObjectName);
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="exception"/> indicates a broken or transient SQL transport failure
@@ -159,7 +156,37 @@ public static class SqlTransientErrorDetector
     public static bool ShouldClearConnectionPool(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return exception is SqlException sqlEx && IsTransient(sqlEx) && !IsDeadlock(sqlEx);
+        return IsTransient(exception) && !IsDeadlock(exception);
+    }
+
+    private static bool MatchesSqlErrorNumber(Exception exception, Func<int, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        return exception switch
+        {
+            SqlException sqlEx => MatchesSqlErrorNumber(sqlEx, predicate),
+            ISqlErrorCodeProvider errorProvider => predicate(errorProvider.SqlErrorNumber),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesSqlErrorNumber(SqlException exception, Func<int, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (predicate(exception.Number))
+        {
+            return true;
+        }
+
+        foreach (SqlError error in exception.Errors)
+        {
+            if (predicate(error.Number))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

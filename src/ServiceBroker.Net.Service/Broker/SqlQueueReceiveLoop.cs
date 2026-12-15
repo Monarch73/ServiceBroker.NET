@@ -1,4 +1,3 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -128,13 +127,13 @@ internal static class SqlQueueReceiveLoop
             {
                 break;
             }
-            catch (SqlException) when (stoppingToken.IsCancellationRequested)
+            catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
             {
                 break;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
+                bool isDeadlock = SqlTransientErrorDetector.IsDeadlock(ex);
                 if (connection is not null && clearPool is not null)
                 {
                     clearPool(connection, ex);

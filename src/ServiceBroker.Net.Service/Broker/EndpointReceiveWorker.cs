@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Globalization;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -160,7 +159,7 @@ internal sealed partial class EndpointReceiveWorker
                 {
                     break;
                 }
-                catch (SqlException) when (stopAcceptingToken.IsCancellationRequested)
+                catch (Exception ex) when (stopAcceptingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
                 {
                     break;
                 }
@@ -281,7 +280,7 @@ internal sealed partial class EndpointReceiveWorker
             await transaction.SafeRollbackAsync().ConfigureAwait(false);
             return null;
         }
-        catch (SqlException) when (stopAcceptingToken.IsCancellationRequested)
+        catch (Exception ex) when (stopAcceptingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
         {
             await transaction.SafeRollbackAsync().ConfigureAwait(false);
             return null;
@@ -498,13 +497,13 @@ internal sealed partial class EndpointReceiveWorker
                 endedHandles,
                 abortToken).ConfigureAwait(false);
         }
-        catch (SqlException sqlEx)
+        catch (Exception ex) when (SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out int sqlErrorNumber))
         {
             _poisonGuard.RecordFailure(
                 message.ConversationHandle,
                 message.MessageSequenceNumber,
-                isDeadlock: SqlTransientErrorDetector.IsDeadlock(sqlEx),
-                $"SQL error {sqlEx.Number}: {sqlEx.Message}");
+                isDeadlock: SqlTransientErrorDetector.IsDeadlock(ex),
+                $"SQL error {sqlErrorNumber}: {ex.Message}");
             throw;
         }
         catch (Exception ex) when (deliverySent && ex is not OutOfMemoryException and not OperationCanceledException)
@@ -529,8 +528,8 @@ internal sealed partial class EndpointReceiveWorker
         Exception ex,
         CancellationToken stopAcceptingToken)
     {
-        bool isQueueDisabled = ex is SqlException qdEx && qdEx.Number == SqlTransientErrorDetector.QueueDisabledErrorNumber;
-        bool isDeadlock = ex is SqlException sqlEx && SqlTransientErrorDetector.IsDeadlock(sqlEx);
+        bool isQueueDisabled = SqlTransientErrorDetector.IsQueueDisabled(ex);
+        bool isDeadlock = SqlTransientErrorDetector.IsDeadlock(ex);
 
         if (isQueueDisabled)
         {

@@ -89,8 +89,6 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
                 return;
             }
 
-            ConnectionPoolGuard.Validate(_options, _logger);
-
             TopologyOptions topoOptions = _options.ToTopologyOptions(_registeredEndpoints.Values);
             TopologyModel model = TopologyModel.Build(topoOptions);
             await _provisioner.ProvisionAsync(model, topoOptions, cancellationToken).ConfigureAwait(false);

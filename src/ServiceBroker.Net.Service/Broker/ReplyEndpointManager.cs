@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -470,7 +469,7 @@ public sealed partial class ReplyEndpointManager : IRequestCoordinator, IHostedS
                     message.ConversationHandle,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
             {
                 // Already closed.
             }
@@ -511,11 +510,11 @@ public sealed partial class ReplyEndpointManager : IRequestCoordinator, IHostedS
                 (tx, ct) => _transport.EndConversationAsync(tx, conversationHandle, cancellationToken: ct),
                 CancellationToken.None).ConfigureAwait(false);
         }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
             // Already closed.
         }
-        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException || SqlTransientErrorDetector.IsSqlException(ex))
         {
             // Best-effort cleanup on timeout/cancellation.
         }

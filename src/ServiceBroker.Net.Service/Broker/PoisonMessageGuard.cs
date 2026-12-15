@@ -1,3 +1,5 @@
+using ServiceBroker.Net.Service.Configuration;
+
 namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
@@ -10,13 +12,13 @@ namespace ServiceBroker.Net.Service.Broker;
 public sealed class PoisonMessageGuard
 {
     /// <summary>Minimum allowed consecutive rollback threshold before quarantine (<c>SPEC-08</c> §4.3).</summary>
-    public const int MinRollbackThreshold = 1;
+    public const int MinRollbackThreshold = ServiceBrokerServiceDefaults.MinPoisonRollbackThreshold;
 
     /// <summary>Default consecutive rollback threshold before quarantine (<c>SPEC-08</c> §4.3).</summary>
-    public const int DefaultRollbackThreshold = 3;
+    public const int DefaultRollbackThreshold = ServiceBrokerServiceDefaults.DefaultPoisonRollbackThreshold;
 
     /// <summary>Maximum allowed consecutive rollback threshold before SQL Server's 5-rollback queue disable (<c>SPEC-08</c> §4.3).</summary>
-    public const int MaxRollbackThreshold = 4;
+    public const int MaxRollbackThreshold = ServiceBrokerServiceDefaults.MaxPoisonRollbackThreshold;
 
     /// <summary>Default maximum LRU entry capacity (<c>SPEC-08</c> §4.3, <c>SPEC-09</c> §6.2).</summary>
     public const int DefaultMaxEntries = 10_000;

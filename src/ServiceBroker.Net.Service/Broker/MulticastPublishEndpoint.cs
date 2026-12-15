@@ -1,4 +1,3 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Configuration;
@@ -126,7 +125,7 @@ public sealed partial class MulticastPublishEndpoint
                     envelopeUtf8Bytes,
                     cancellationToken).ConfigureAwait(false);
             }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+            catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
             {
                 // Probe which handle(s) in the chunk are invalid/closed/errored and refresh ONLY broken slots autonomously (ADR-007)
                 IReadOnlySet<Guid> healthyHandles = await _dialogPoolStore

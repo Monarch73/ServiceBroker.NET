@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
@@ -79,59 +80,49 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
     public void ConnectionPoolGuardEnforcesPoolStarvationMarsWarningAndPasswordRedaction()
     {
         // UT-08: Pool starvation fails fast without leaking password
-        var starving = new SqlServerTransportOptions
-        {
-            ConnectionString = "Server=sql.internal;Database=OrdersDb;User Id=sa;Password=TopSecret!99;Max Pool Size=20;",
-            MaxTotalSqlReceiveWorkers = 17, // 17 + 3 reserved = 20 >= 20
-        };
-
-        var starvationEx = Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
-            () => ConnectionPoolGuard.Validate(starving));
-        Assert.DoesNotContain("TopSecret!99", starvationEx.Message, StringComparison.Ordinal);
-        Assert.Contains("Max Pool Size", starvationEx.Message, StringComparison.Ordinal);
+        var starvingEx = Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
+            () => ConnectionPoolGuard.Validate(
+                "Server=sql.internal;Database=OrdersDb;User Id=sa;Password=TopSecret!99;Max Pool Size=20;",
+                maxTotalSqlReceiveWorkers: 17)); // 17 + 3 reserved = 20 >= 20
+        Assert.DoesNotContain("TopSecret!99", starvingEx.Message, StringComparison.Ordinal);
+        Assert.Contains("Max Pool Size", starvingEx.Message, StringComparison.Ordinal);
 
         // MARS enabled must be rejected
-        var mars = new SqlServerTransportOptions
-        {
-            ConnectionString = "Server=sql.internal;Database=OrdersDb;User Id=sa;Password=TopSecret!99;MultipleActiveResultSets=True;",
-            MaxTotalSqlReceiveWorkers = 10,
-        };
         var marsEx = Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
-            () => ConnectionPoolGuard.Validate(mars));
+            () => ConnectionPoolGuard.Validate(
+                "Server=sql.internal;Database=OrdersDb;User Id=sa;Password=TopSecret!99;MultipleActiveResultSets=True;",
+                maxTotalSqlReceiveWorkers: 10));
         Assert.DoesNotContain("TopSecret!99", marsEx.Message, StringComparison.Ordinal);
         Assert.Contains("MultipleActiveResultSets", marsEx.Message, StringComparison.Ordinal);
 
         // > 70% pool utilization logs a Warning
         var captureLogger = new ListLogger();
-        var highUtil = new SqlServerTransportOptions
-        {
-            ConnectionString = "Server=sql.internal;Database=OrdersDb;Max Pool Size=100;",
-            MaxTotalSqlReceiveWorkers = 70, // 70 + 3 = 73 > 70%
-        };
-        ConnectionPoolGuard.Validate(highUtil, captureLogger);
+        ConnectionPoolGuard.Validate(
+            "Server=sql.internal;Database=OrdersDb;Max Pool Size=100;",
+            maxTotalSqlReceiveWorkers: 70, // 70 + 3 = 73 > 70%
+            captureLogger);
         Assert.IsTrue(captureLogger.Entries.Any(e => e.Level == LogLevel.Warning && e.EventId == 1004));
 
         // Healthy default (64 + 3 = 67 <= 70%) emits zero warnings
         captureLogger.Entries.Clear();
-        var healthy = new SqlServerTransportOptions
-        {
-            ConnectionString = "Server=sql.internal;Database=OrdersDb;Max Pool Size=100;",
-            MaxTotalSqlReceiveWorkers = 64,
-        };
-        ConnectionPoolGuard.Validate(healthy, captureLogger);
+        ConnectionPoolGuard.Validate(
+            "Server=sql.internal;Database=OrdersDb;Max Pool Size=100;",
+            maxTotalSqlReceiveWorkers: 64,
+            captureLogger);
         Assert.AreEqual(0, captureLogger.Entries.Count);
 
-        // Bounds checks on Phase 5 options
+        // Non-positive worker budget rejected directly by ConnectionPoolGuard
         Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { DialogPoolSize = 0 }));
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { DialogPoolSize = 257 }));
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { MaxDialogAge = TimeSpan.Zero }));
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { MaxMessagesPerDialog = 0 }));
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { MaxTotalSqlReceiveWorkers = 0 }));
+            ConnectionPoolGuard.Validate("Server=sql.internal;Database=OrdersDb;", maxTotalSqlReceiveWorkers: 0));
+
+        // Bounds checks on Phase 5 options consolidated in SqlServerTransportOptionsValidator
+        var validator = new SqlServerTransportOptionsValidator();
+        const string validConnectionString = "Server=sql.internal;Database=OrdersDb;";
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions { ConnectionString = validConnectionString, DialogPoolSize = 0 }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions { ConnectionString = validConnectionString, DialogPoolSize = 257 }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions { ConnectionString = validConnectionString, MaxDialogAge = TimeSpan.Zero }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions { ConnectionString = validConnectionString, MaxMessagesPerDialog = 0 }).Failed);
+        Assert.IsTrue(validator.Validate(null, new SqlServerTransportOptions { ConnectionString = validConnectionString, MaxTotalSqlReceiveWorkers = 0 }).Failed);
     }
 
     [TestMethod]

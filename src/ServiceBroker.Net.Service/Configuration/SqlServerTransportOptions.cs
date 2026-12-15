@@ -1,5 +1,4 @@
 using ServiceBroker.Net.Protocol;
-using ServiceBroker.Net.Service.Topology;
 
 namespace ServiceBroker.Net.Service.Configuration;
 
@@ -12,13 +11,13 @@ public sealed class SqlServerTransportOptions
     public string ConnectionString { get; set; } = string.Empty;
 
     /// <summary>Gets or sets the SQL Server schema name (default <c>sb</c>).</summary>
-    public string SchemaName { get; set; } = TopologyModel.DefaultSchemaName;
+    public string SchemaName { get; set; } = ServiceBrokerServiceDefaults.DefaultSchemaName;
 
     /// <summary>Gets or sets the Service Broker URI prefix (default <c>//servicebroker.net</c>).</summary>
-    public string ServicePrefix { get; set; } = TopologyModel.DefaultServicePrefix;
+    public string ServicePrefix { get; set; } = ServiceBrokerServiceDefaults.DefaultServicePrefix;
 
     /// <summary>Gets or sets the logical broker service name slug (default <c>broker</c>).</summary>
-    public string BrokerServiceName { get; set; } = TopologyModel.DefaultBrokerServiceName;
+    public string BrokerServiceName { get; set; } = ServiceBrokerServiceDefaults.DefaultBrokerServiceName;
 
     /// <summary>Gets or sets an optional pre-provisioned static reply endpoint name (<c>OQ-03</c>).</summary>
     public string? ReplyEndpointName { get; set; }

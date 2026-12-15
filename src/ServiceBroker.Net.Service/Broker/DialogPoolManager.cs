@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -270,7 +269,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
 
             slot.IncrementMessageCount();
         }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
             CachedDialogSlot replacement = await RecoverBrokenSlotAsync(
                 model,
@@ -392,7 +391,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
                             .ConfigureAwait(false);
                         didRotate = true;
                     }
-                    catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+                    catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
                     {
                         // Already closed or errored by target/SQL Server.
                     }

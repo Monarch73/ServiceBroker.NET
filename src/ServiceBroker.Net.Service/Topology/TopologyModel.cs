@@ -18,17 +18,17 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Default SQL Server schema owning Service Broker queues and metadata tables.
     /// </summary>
-    public const string DefaultSchemaName = "sb";
+    public const string DefaultSchemaName = ServiceBrokerServiceDefaults.DefaultSchemaName;
 
     /// <summary>
     /// Default Service Broker URI prefix.
     /// </summary>
-    public const string DefaultServicePrefix = "//servicebroker.net";
+    public const string DefaultServicePrefix = ServiceBrokerServiceDefaults.DefaultServicePrefix;
 
     /// <summary>
     /// Default logical broker service name slug.
     /// </summary>
-    public const string DefaultBrokerServiceName = "broker";
+    public const string DefaultBrokerServiceName = ServiceBrokerServiceDefaults.DefaultBrokerServiceName;
 
     /// <summary>
     /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.

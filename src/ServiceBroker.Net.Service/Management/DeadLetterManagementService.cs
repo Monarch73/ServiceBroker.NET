@@ -1,7 +1,5 @@
-using System.Data;
 using System.Globalization;
 using System.Text.Json;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -10,6 +8,7 @@ using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -57,7 +56,8 @@ public sealed class DeadLetterManagementService
 
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerMessageDispatcher _dispatcher;
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IBrokerTransactionFactory _transactionFactory;
+    private readonly IDeadLetterQueueStore _deadLetterQueueStore;
     private readonly IServiceBrokerTransport _transport;
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly DeadLetterRouter _deadLetterRouter;
@@ -71,7 +71,8 @@ public sealed class DeadLetterManagementService
     public DeadLetterManagementService(
         ITopologyStateProvider topologyStateProvider,
         IBrokerMessageDispatcher dispatcher,
-        ISqlConnectionFactory connectionFactory,
+        IBrokerTransactionFactory transactionFactory,
+        IDeadLetterQueueStore deadLetterQueueStore,
         IServiceBrokerTransport transport,
         ServiceBrokerSystemMessageHandler systemHandler,
         DeadLetterRouter deadLetterRouter,
@@ -81,7 +82,8 @@ public sealed class DeadLetterManagementService
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(deadLetterQueueStore);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(deadLetterRouter);
@@ -89,7 +91,8 @@ public sealed class DeadLetterManagementService
 
         _topologyStateProvider = topologyStateProvider;
         _dispatcher = dispatcher;
-        _connectionFactory = connectionFactory;
+        _transactionFactory = transactionFactory;
+        _deadLetterQueueStore = deadLetterQueueStore;
         _transport = transport;
         _systemHandler = systemHandler;
         _deadLetterRouter = deadLetterRouter;
@@ -113,45 +116,26 @@ public sealed class DeadLetterManagementService
         int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxDeadLetterPeekCount);
         string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
         TopologyModel model = _topologyStateProvider.CurrentModel;
-        string qualifiedDlq = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, dlqQueueName);
 
-        var items = new List<DeadLetterSummaryDto>();
-
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
+        IReadOnlyList<DeadLetterQueueEntry> rawEntries = await _deadLetterQueueStore
+            .PeekAsync(model.SchemaName, dlqQueueName, model.DlqMessageTypeUri, clampedMax, cancellationToken)
             .ConfigureAwait(false);
-        await using var cmd = new SqlCommand(
-            $"""
-             SELECT TOP (@maxCount)
-                 conversation_handle,
-                 message_sequence_number,
-                 message_type_name,
-                 message_body
-             FROM {qualifiedDlq}
-             WHERE message_type_name = @dlqMessageType
-             ORDER BY queuing_order ASC;
-             """,
-            connection);
-        cmd.Parameters.Add(new SqlParameter("@maxCount", SqlDbType.Int) { Value = clampedMax });
-        cmd.Parameters.Add(new SqlParameter("@dlqMessageType", SqlDbType.NVarChar, 256)
-        {
-            Value = model.DlqMessageTypeUri,
-        });
 
-        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        var items = new List<DeadLetterSummaryDto>(rawEntries.Count);
+        foreach (DeadLetterQueueEntry entry in rawEntries)
         {
-            Guid handle = reader.GetGuid(0);
-            long seq = reader.GetInt64(1);
-            string msgTypeName = reader.GetString(2);
-            byte[] body = reader.IsDBNull(3) ? [] : reader.GetFieldValue<byte[]>(3);
-
-            if (!string.Equals(msgTypeName, model.DlqMessageTypeUri, StringComparison.Ordinal))
+            if (!string.Equals(entry.MessageTypeName, model.DlqMessageTypeUri, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            items.Add(MapDeadLetterToSummaryDto(handle, seq, body, _options.EnablePayloadInspection, validEndpoint, _timeProvider));
+            items.Add(MapDeadLetterToSummaryDto(
+                entry.ConversationHandle,
+                entry.MessageSequenceNumber,
+                entry.MessageBody,
+                _options.EnablePayloadInspection,
+                validEndpoint,
+                _timeProvider));
         }
 
         return new DeadLetterPeekResponse(
@@ -191,81 +175,85 @@ public sealed class DeadLetterManagementService
         var preservedRawBodies = new List<ReadOnlyMemory<byte>>();
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
+        await using IBrokerTransactionContext txContext = await _transactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-        SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
 
-        int scanned = 0;
-        int maxScan = Math.Min(clampedMax * ReplayScanMultiplier, MaxReplayScanCount);
-
-        while (replayedIds.Count < clampedMax && scanned < maxScan)
+        try
         {
-            IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
-                txContext,
-                model.SchemaName,
-                dlqQueueName,
-                batchSize: 1,
-                waitTimeoutMs: 0,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+            int scanned = 0;
+            int maxScan = Math.Min(clampedMax * ReplayScanMultiplier, MaxReplayScanCount);
 
-            if (batch.Count == 0)
+            while (replayedIds.Count < clampedMax && scanned < maxScan)
             {
-                break;
+                IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
+                    txContext,
+                    model.SchemaName,
+                    dlqQueueName,
+                    batchSize: 1,
+                    waitTimeoutMs: 0,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                if (batch.Count == 0)
+                {
+                    break;
+                }
+
+                scanned++;
+                ReceivedBrokerMessage raw = batch[0];
+
+                if (await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                DeadLetterEnvelope? dlqEnvelope = TryDeserializeDlq(raw.MessageBody);
+                if (dlqEnvelope?.OriginalEnvelope is null)
+                {
+                    skippedUnparseable++;
+                    preservedRawBodies.Add(raw.MessageBody);
+                    continue;
+                }
+
+                if (filterIds is not null && !filterIds.Contains(dlqEnvelope.OriginalEnvelope.MessageId))
+                {
+                    preservedRawBodies.Add(raw.MessageBody);
+                    continue;
+                }
+
+                MessageEnvelope cleanEnvelope = PrepareReplayedEnvelope(dlqEnvelope.OriginalEnvelope, now);
+                ReadOnlyMemory<byte> replayedBytes = _serializer.SerializeEnvelope(cleanEnvelope);
+                cleanEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
+
+                await _dispatcher.SendOnTransactionAsync(
+                    txContext,
+                    targetServiceUri,
+                    replayedBytes,
+                    partitionKey,
+                    cancellationToken).ConfigureAwait(false);
+
+                replayedIds.Add(cleanEnvelope.MessageId);
             }
 
-            scanned++;
-            ReceivedBrokerMessage raw = batch[0];
-
-            if (await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
-                .ConfigureAwait(false))
+            // Preserve any corrupt or non-selected entries verbatim back onto the DLQ atomically on the same transaction
+            foreach (ReadOnlyMemory<byte> rawBody in preservedRawBodies)
             {
-                continue;
+                await _deadLetterRouter.RequeueRawDeadLetterAsync(
+                    model,
+                    endpointModel,
+                    txContext,
+                    rawBody,
+                    cancellationToken).ConfigureAwait(false);
             }
 
-            DeadLetterEnvelope? dlqEnvelope = TryDeserializeDlq(raw.MessageBody);
-            if (dlqEnvelope?.OriginalEnvelope is null)
-            {
-                skippedUnparseable++;
-                preservedRawBodies.Add(raw.MessageBody);
-                continue;
-            }
-
-            if (filterIds is not null && !filterIds.Contains(dlqEnvelope.OriginalEnvelope.MessageId))
-            {
-                preservedRawBodies.Add(raw.MessageBody);
-                continue;
-            }
-
-            MessageEnvelope cleanEnvelope = PrepareReplayedEnvelope(dlqEnvelope.OriginalEnvelope, now);
-            ReadOnlyMemory<byte> replayedBytes = _serializer.SerializeEnvelope(cleanEnvelope);
-            cleanEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
-
-            await _dispatcher.SendOnTransactionAsync(
-                txContext,
-                targetServiceUri,
-                replayedBytes,
-                partitionKey,
-                cancellationToken).ConfigureAwait(false);
-
-            replayedIds.Add(cleanEnvelope.MessageId);
+            await txContext.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        // Preserve any corrupt or non-selected entries verbatim back onto the DLQ atomically on the same transaction
-        foreach (ReadOnlyMemory<byte> rawBody in preservedRawBodies)
+        catch
         {
-            await _deadLetterRouter.RequeueRawDeadLetterAsync(
-                model,
-                endpointModel,
-                txContext,
-                rawBody,
-                cancellationToken).ConfigureAwait(false);
+            await txContext.SafeRollbackAsync().ConfigureAwait(false);
+            throw;
         }
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return new DeadLetterReplayResponse(
             EndpointName: validEndpoint,
@@ -297,41 +285,46 @@ public sealed class DeadLetterManagementService
 
         int purged = 0;
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
+        await using IBrokerTransactionContext txContext = await _transactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-        SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
 
-        while (purged < clampedMax)
+        try
         {
-            int take = Math.Min(DeadLetterPurgeBatchSize, clampedMax - purged);
-            IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
-                txContext,
-                model.SchemaName,
-                dlqQueueName,
-                batchSize: take,
-                waitTimeoutMs: 0,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-
-            if (batch.Count == 0)
+            while (purged < clampedMax)
             {
-                break;
-            }
+                int take = Math.Min(DeadLetterPurgeBatchSize, clampedMax - purged);
+                IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
+                    txContext,
+                    model.SchemaName,
+                    dlqQueueName,
+                    batchSize: take,
+                    waitTimeoutMs: 0,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            foreach (ReceivedBrokerMessage msg in batch)
-            {
-                if (!await _systemHandler.TryHandleAsync(txContext, msg, cancellationToken: cancellationToken)
-                    .ConfigureAwait(false))
+                if (batch.Count == 0)
                 {
-                    purged++;
+                    break;
+                }
+
+                foreach (ReceivedBrokerMessage msg in batch)
+                {
+                    if (!await _systemHandler.TryHandleAsync(txContext, msg, cancellationToken: cancellationToken)
+                        .ConfigureAwait(false))
+                    {
+                        purged++;
+                    }
                 }
             }
+
+            await txContext.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await txContext.SafeRollbackAsync().ConfigureAwait(false);
+            throw;
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new DeadLetterPurgeResponse(validEndpoint, purged);
     }
 

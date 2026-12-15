@@ -1,5 +1,4 @@
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
@@ -72,7 +71,7 @@ public static class ManagementApiEndpoints
                 TopologyValidationReport report = await topology.ValidateTopologyAsync(ct).ConfigureAwait(false);
                 return Results.Ok(report);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "Topology validation failed");
             }
@@ -98,7 +97,7 @@ public static class ManagementApiEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "DLQ peek failed");
             }
@@ -130,7 +129,7 @@ public static class ManagementApiEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "DLQ replay failed");
             }
@@ -163,7 +162,7 @@ public static class ManagementApiEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "DLQ purge failed");
             }
@@ -184,7 +183,7 @@ public static class ManagementApiEndpoints
                 IReadOnlyList<SubscriptionDto> items = await subscriptions.ListSubscriptionsAsync(ct).ConfigureAwait(false);
                 return Results.Ok(items);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "Subscription listing failed");
             }
@@ -213,7 +212,7 @@ public static class ManagementApiEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "Subscription deletion failed");
             }
@@ -245,7 +244,7 @@ public static class ManagementApiEndpoints
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
             {
                 return MapSqlError(ex, "Administrative dialog cleanup failed");
             }
@@ -259,10 +258,10 @@ public static class ManagementApiEndpoints
         return endpoints;
     }
 
-    private static IResult MapSqlError(SqlException ex, string contextTitle)
+    private static IResult MapSqlError(Exception ex, string contextTitle)
     {
         string scrubbed = SensitiveDataRedactor.ScrubSecrets(ex.Message);
-        if (ex.Number == SqlErrorNumbers.InvalidObjectName)
+        if (SqlTransientErrorDetector.IsInvalidObjectName(ex))
         {
             return Results.NotFound(new { error = scrubbed });
         }

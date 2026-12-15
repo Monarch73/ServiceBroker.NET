@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
@@ -10,7 +11,6 @@ using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
-using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Tests.Unit;
 
@@ -61,21 +61,41 @@ public sealed class Phase6PubSubUnitTests
     [TestMethod]
     public void ConnectionPoolGuardValidatesPhase6PubSubOptions()
     {
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { SubscriptionCacheTtl = TimeSpan.FromSeconds(-1) }));
+        var validator = new SqlServerTransportOptionsValidator();
+        const string validConnectionString = "Server=sql.internal;Database=OrdersDb;";
 
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { MaxMulticastBatchSize = 0 }));
+        ValidateOptionsResult negativeCacheTtl = validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = validConnectionString,
+            SubscriptionCacheTtl = TimeSpan.FromSeconds(-1),
+        });
+        Assert.IsTrue(negativeCacheTtl.Failed);
+        Assert.Contains("SubscriptionCacheTtl cannot be negative.", negativeCacheTtl.FailureMessage, StringComparison.Ordinal);
 
-        Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() =>
-            ConnectionPoolGuard.Validate(new SqlServerTransportOptions { MaxMulticastBatchSize = 257 }));
+        ValidateOptionsResult zeroBatch = validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = validConnectionString,
+            MaxMulticastBatchSize = 0,
+        });
+        Assert.IsTrue(zeroBatch.Failed);
+        Assert.Contains("MaxMulticastBatchSize must be between", zeroBatch.FailureMessage, StringComparison.Ordinal);
+
+        ValidateOptionsResult overBatch = validator.Validate(null, new SqlServerTransportOptions
+        {
+            ConnectionString = validConnectionString,
+            MaxMulticastBatchSize = 257,
+        });
+        Assert.IsTrue(overBatch.Failed);
+        Assert.Contains("MaxMulticastBatchSize must be between", overBatch.FailureMessage, StringComparison.Ordinal);
 
         // Valid bounds pass cleanly
-        ConnectionPoolGuard.Validate(new SqlServerTransportOptions
+        ValidateOptionsResult valid = validator.Validate(null, new SqlServerTransportOptions
         {
+            ConnectionString = validConnectionString,
             SubscriptionCacheTtl = TimeSpan.Zero,
             MaxMulticastBatchSize = 64,
         });
+        Assert.IsTrue(valid.Succeeded);
     }
 
     [TestMethod]

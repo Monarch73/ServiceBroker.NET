@@ -285,7 +285,8 @@ public sealed class Review3ServiceFixesIntegrationTests
         var serializer = new SystemTextJsonMessageSerializer();
         var dialogMaintenance = new DialogMaintenanceService(
             engine,
-            factory,
+            txFactory,
+            new SqlDialogMaintenanceStore(),
             dialogPool,
             Options.Create(new ManagementOptions { AllowAdministrativeDialogCleanup = true }));
 
@@ -555,7 +556,8 @@ public sealed class Review3ServiceFixesIntegrationTests
             var lpDlqMgmt = new DeadLetterManagementService(
                 lpEngine,
                 lpEngine,
-                lpFactory,
+                lpTxFactory,
+                new SqlDeadLetterQueueStore(lpTxFactory),
                 transport,
                 sysHandler,
                 lpDlq,

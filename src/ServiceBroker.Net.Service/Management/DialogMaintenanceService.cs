@@ -1,6 +1,3 @@
-using System.Data;
-using System.Globalization;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
@@ -19,13 +16,9 @@ namespace ServiceBroker.Net.Service.Management;
 /// </summary>
 public sealed partial class DialogMaintenanceService
 {
-    private const int MaxDialogLifetimeSeconds = int.MaxValue;
-    private const int DefaultLifetimeDetectionHorizonYears = 50;
-    private const string SqlMinValidSecurityTimestamp = "1900-01-02";
-    private const string SqlMaxDateTimeLiteral = "9999-12-31";
-
     private readonly ITopologyStateProvider _topologyStateProvider;
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IBrokerTransactionFactory _transactionFactory;
+    private readonly IDialogMaintenanceStore _maintenanceStore;
     private readonly IDialogPool _dialogPool;
     private readonly ManagementOptions _options;
     private readonly ILogger<DialogMaintenanceService>? _logger;
@@ -35,17 +28,20 @@ public sealed partial class DialogMaintenanceService
     /// </summary>
     public DialogMaintenanceService(
         ITopologyStateProvider topologyStateProvider,
-        ISqlConnectionFactory connectionFactory,
+        IBrokerTransactionFactory transactionFactory,
+        IDialogMaintenanceStore maintenanceStore,
         IDialogPool dialogPool,
         IOptions<ManagementOptions>? options = null,
         ILogger<DialogMaintenanceService>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(maintenanceStore);
         ArgumentNullException.ThrowIfNull(dialogPool);
 
         _topologyStateProvider = topologyStateProvider;
-        _connectionFactory = connectionFactory;
+        _transactionFactory = transactionFactory;
+        _maintenanceStore = maintenanceStore;
         _dialogPool = dialogPool;
         _options = options?.Value ?? new ManagementOptions();
         _logger = logger;
@@ -89,87 +85,45 @@ public sealed partial class DialogMaintenanceService
         int maxDialogs = Math.Clamp(request.MaxDialogs, 1, _options.MaxDialogCleanupCount);
         TopologyModel model = _topologyStateProvider.CurrentModel;
         string servicePrefix = $"{model.ServicePrefix}/";
-        string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
-            model.SchemaName,
-            TopologyModel.DialogPoolTableName);
-        var staleHandles = new List<Guid>();
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using var transaction = (SqlTransaction)await connection
-            .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
+        await using IBrokerTransactionContext txContext = await _transactionFactory
+            .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        string selectStaleDialogsSql = string.Create(
-            CultureInfo.InvariantCulture,
-            $"""
-             SELECT TOP (@maxDialogs) ce.conversation_handle
-             FROM sys.conversation_endpoints AS ce
-             LEFT JOIN {dialogPoolTable} AS dp ON dp.[ConversationHandle] = ce.conversation_handle
-             WHERE LEFT(ce.far_service, LEN(@servicePrefix)) = @servicePrefix
-               AND ce.state IN ('ER', 'DI', 'DO')
-               AND (
-                   (dp.[ConversationHandle] IS NOT NULL AND dp.[CreatedAtUtc] < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
-                   OR (dp.[ConversationHandle] IS NULL AND (
-                       (ce.security_timestamp > CAST('{SqlMinValidSecurityTimestamp}' AS DATETIME) AND ce.security_timestamp < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME()))
-                       OR ce.lifetime < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
-                       OR (CASE WHEN ce.lifetime > DATEADD(YEAR, {DefaultLifetimeDetectionHorizonYears}, SYSUTCDATETIME()) THEN DATEADD(SECOND, -{MaxDialogLifetimeSeconds}, ce.lifetime) ELSE CAST('{SqlMaxDateTimeLiteral}' AS DATETIME) END) < DATEADD(MINUTE, -@olderThanMinutes, SYSUTCDATETIME())
-                   ))
-               );
-             """);
-
-        await using (var selectCmd = new SqlCommand(
-            selectStaleDialogsSql,
-            connection,
-            transaction))
+        IReadOnlyList<Guid> cleanedHandles;
+        try
         {
-            selectCmd.Parameters.Add(new SqlParameter("@maxDialogs", SqlDbType.Int) { Value = maxDialogs });
-            selectCmd.Parameters.Add(new SqlParameter("@servicePrefix", SqlDbType.NVarChar, 256) { Value = servicePrefix });
-            selectCmd.Parameters.Add(new SqlParameter("@olderThanMinutes", SqlDbType.Int) { Value = request.OlderThanMinutes });
-
-            await using SqlDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                staleHandles.Add(reader.GetGuid(0));
-            }
-        }
-
-        int cleaned = 0;
-        var cleanedHandles = new List<Guid>(staleHandles.Count);
-        foreach (Guid handle in staleHandles)
-        {
-            // Explicitly gated administrative recovery ONLY (ADR-003, ADR-012; never called from automated messaging runtime)
-            try
-            {
-                await using var cleanupCmd = new SqlCommand("END CONVERSATION @handle WITH CLEANUP;", connection, transaction);
-                cleanupCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = handle });
-                await cleanupCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                cleanedHandles.Add(handle);
-                cleaned++;
-            }
-            catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-            {
-                // Dialog already closed/cleaned concurrently before cleanup executed.
-            }
-        }
-
-        SqlBrokerTransactionContext txContext = SqlBrokerTransactionContext.Wrap(connection, transaction);
-        foreach (Guid handle in cleanedHandles)
-        {
-            await _dialogPool
-                .InvalidateHandleAsync(model.SchemaName, handle, txContext, cancellationToken)
+            cleanedHandles = await _maintenanceStore
+                .CleanupStaleDialogsAsync(
+                    txContext,
+                    model.SchemaName,
+                    servicePrefix,
+                    request.OlderThanMinutes,
+                    maxDialogs,
+                    cancellationToken)
                 .ConfigureAwait(false);
+
+            foreach (Guid handle in cleanedHandles)
+            {
+                await _dialogPool
+                    .InvalidateHandleAsync(model.SchemaName, handle, txContext, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            await txContext.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-
-        if (_logger is not null && cleaned > 0)
+        catch
         {
-            LogAdministrativeDialogCleanup(_logger, cleaned, request.OlderThanMinutes);
+            await txContext.SafeRollbackAsync().ConfigureAwait(false);
+            throw;
         }
 
-        return new CleanupDialogsResponse(cleaned, request.OlderThanMinutes);
+        if (_logger is not null && cleanedHandles.Count > 0)
+        {
+            LogAdministrativeDialogCleanup(_logger, cleanedHandles.Count, request.OlderThanMinutes);
+        }
+
+        return new CleanupDialogsResponse(cleanedHandles.Count, request.OlderThanMinutes);
     }
 
     [LoggerMessage(

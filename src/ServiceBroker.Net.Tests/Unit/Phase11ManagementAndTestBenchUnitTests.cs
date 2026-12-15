@@ -261,14 +261,20 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var deadLetters = new DeadLetterManagementService(
             engine,
             engine,
-            factory,
+            txFactory,
+            new SqlDeadLetterQueueStore(txFactory),
             transport,
             systemHandler,
             dlqRouter,
             serializer,
             wrappedMgmtOpts);
         var subscriptionService = new SubscriptionManagementService(engine, subscriptions, wrappedMgmtOpts);
-        var dialogMaintenance = new DialogMaintenanceService(engine, factory, dialogPool, wrappedMgmtOpts);
+        var dialogMaintenance = new DialogMaintenanceService(
+            engine,
+            txFactory,
+            new SqlDialogMaintenanceStore(),
+            dialogPool,
+            wrappedMgmtOpts);
         var topology = new TopologyManagementService(engine, factory, provisioner, sqlOpts);
 
         return new DisposableManagementHarness(

@@ -1,7 +1,6 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Exceptions;
-using ServiceBroker.Net.Service.Configuration;
 
 namespace ServiceBroker.Net.Service.Infrastructure;
 
@@ -18,49 +17,22 @@ public static partial class ConnectionPoolGuard
     private const double PoolUtilizationWarningRatio = 0.7;
 
     /// <summary>
-    /// Validates <paramref name="options"/> against the SQL connection string pool configuration.
+    /// Validates <paramref name="connectionString"/> and <paramref name="maxTotalSqlReceiveWorkers"/>
+    /// against the SQL connection string pool configuration.
     /// Throws <see cref="ServiceBrokerConfigurationException"/> on guaranteed pool starvation or MARS enabled;
     /// logs a warning when utilization exceeds 70% of <c>Max Pool Size</c>.
     /// </summary>
-    /// <param name="options">The service transport options to validate.</param>
+    /// <param name="connectionString">The SQL Server connection string to validate.</param>
+    /// <param name="maxTotalSqlReceiveWorkers">Maximum configured SQL receive workers.</param>
     /// <param name="logger">Optional logger receiving pool utilization warnings.</param>
-    public static void Validate(SqlServerTransportOptions options, ILogger? logger = null)
+    public static void Validate(string? connectionString, int maxTotalSqlReceiveWorkers, ILogger? logger = null)
     {
-        ArgumentNullException.ThrowIfNull(options);
-
-        if (options.DialogPoolSize is < ServiceBrokerServiceDefaults.MinDialogPoolSize or > ServiceBrokerServiceDefaults.MaxDialogPoolSize)
-        {
-            throw new ServiceBrokerConfigurationException(
-                $"DialogPoolSize must be between {ServiceBrokerServiceDefaults.MinDialogPoolSize} and {ServiceBrokerServiceDefaults.MaxDialogPoolSize} (configured: {options.DialogPoolSize}).");
-        }
-
-        if (options.MaxDialogAge <= TimeSpan.Zero)
-        {
-            throw new ServiceBrokerConfigurationException("MaxDialogAge must be greater than zero.");
-        }
-
-        if (options.MaxMessagesPerDialog < 1)
-        {
-            throw new ServiceBrokerConfigurationException("MaxMessagesPerDialog must be at least 1.");
-        }
-
-        if (options.MaxTotalSqlReceiveWorkers < 1)
+        if (maxTotalSqlReceiveWorkers < 1)
         {
             throw new ServiceBrokerConfigurationException("MaxTotalSqlReceiveWorkers must be at least 1.");
         }
 
-        if (options.SubscriptionCacheTtl < TimeSpan.Zero)
-        {
-            throw new ServiceBrokerConfigurationException("SubscriptionCacheTtl cannot be negative.");
-        }
-
-        if (options.MaxMulticastBatchSize is < ServiceBrokerServiceDefaults.MinMulticastBatchSize or > ServiceBrokerServiceDefaults.MaxMulticastBatchSize)
-        {
-            throw new ServiceBrokerConfigurationException(
-                $"MaxMulticastBatchSize must be between {ServiceBrokerServiceDefaults.MinMulticastBatchSize} and {ServiceBrokerServiceDefaults.MaxMulticastBatchSize} (configured: {options.MaxMulticastBatchSize}).");
-        }
-
-        if (string.IsNullOrWhiteSpace(options.ConnectionString))
+        if (string.IsNullOrWhiteSpace(connectionString))
         {
             return;
         }
@@ -68,7 +40,7 @@ public static partial class ConnectionPoolGuard
         SqlConnectionStringBuilder builder;
         try
         {
-            builder = new SqlConnectionStringBuilder(options.ConnectionString);
+            builder = new SqlConnectionStringBuilder(connectionString);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException)
         {
@@ -77,7 +49,7 @@ public static partial class ConnectionPoolGuard
                 ex);
         }
 
-        string safeTarget = SqlConnectionFactory.RedactConnectionString(options.ConnectionString);
+        string safeTarget = SqlConnectionFactory.RedactConnectionString(connectionString);
 
         if (builder.MultipleActiveResultSets)
         {
@@ -91,12 +63,12 @@ public static partial class ConnectionPoolGuard
         }
 
         int maxPoolSize = builder.MaxPoolSize;
-        int dedicatedWorkers = options.MaxTotalSqlReceiveWorkers + ReservedSystemWorkerConnections;
+        int dedicatedWorkers = maxTotalSqlReceiveWorkers + ReservedSystemWorkerConnections;
 
         if (dedicatedWorkers >= maxPoolSize)
         {
             throw new ServiceBrokerConfigurationException(
-                $"SQL connection pool starvation detected for {safeTarget}: dedicated Service Broker worker budget ({dedicatedWorkers} = {options.MaxTotalSqlReceiveWorkers} receive workers + {ReservedSystemWorkerConnections} system workers) meets or exceeds Max Pool Size ({maxPoolSize}). Increase 'Max Pool Size' in the SQL connection string or lower MaxTotalSqlReceiveWorkers.");
+                $"SQL connection pool starvation detected for {safeTarget}: dedicated Service Broker worker budget ({dedicatedWorkers} = {maxTotalSqlReceiveWorkers} receive workers + {ReservedSystemWorkerConnections} system workers) meets or exceeds Max Pool Size ({maxPoolSize}). Increase 'Max Pool Size' in the SQL connection string or lower MaxTotalSqlReceiveWorkers.");
         }
 
         if (dedicatedWorkers > maxPoolSize * PoolUtilizationWarningRatio && logger is not null)

@@ -1,4 +1,3 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
@@ -407,7 +406,7 @@ internal sealed partial class MessageSettlementProcessor
                 payloadBytes,
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
             // Caller timed out or cancelled and already closed its side (DI); still close responder side cleanly below.
         }
@@ -419,7 +418,7 @@ internal sealed partial class MessageSettlementProcessor
                 conversationHandle,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
-        catch (SqlException ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
+        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
             // Already closed.
         }

@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using Grpc.Core;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -324,8 +323,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             new RpcException(new Status(StatusCode.InvalidArgument, exception.Message)),
         TopologyValidationException or IncompatibleSchemaVersionException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
             new RpcException(new Status(StatusCode.FailedPrecondition, exception.Message)),
-        SqlException sqlEx when SqlTransientErrorDetector.IsTransient(sqlEx) =>
-            new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(sqlEx.Message))),
+        Exception transientEx when SqlTransientErrorDetector.IsTransient(transientEx) =>
+            new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(transientEx.Message))),
         _ => null,
     };
 

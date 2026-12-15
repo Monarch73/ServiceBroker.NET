@@ -1,10 +1,10 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 
 namespace ServiceBroker.Net.Service.Management;
@@ -20,7 +20,7 @@ public sealed class PipelineDiagnosticsService
     private const string HealthStatusUnhealthy = "Unhealthy";
 
     private readonly ITopologyStateProvider _topologyStateProvider;
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IBrokerCatalogStore _catalogStore;
     private readonly ISubscriptionRegistry _subscriptions;
     private readonly EndpointReceiveCoordinator _receiveCoordinator;
     private readonly ManagementOptions _options;
@@ -31,19 +31,19 @@ public sealed class PipelineDiagnosticsService
     /// </summary>
     public PipelineDiagnosticsService(
         ITopologyStateProvider topologyStateProvider,
-        ISqlConnectionFactory connectionFactory,
+        IBrokerCatalogStore catalogStore,
         ISubscriptionRegistry subscriptions,
         EndpointReceiveCoordinator receiveCoordinator,
         IOptions<ManagementOptions>? options = null,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(catalogStore);
         ArgumentNullException.ThrowIfNull(subscriptions);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
 
         _topologyStateProvider = topologyStateProvider;
-        _connectionFactory = connectionFactory;
+        _catalogStore = catalogStore;
         _subscriptions = subscriptions;
         _receiveCoordinator = receiveCoordinator;
         _options = options?.Value ?? new ManagementOptions();
@@ -58,33 +58,18 @@ public sealed class PipelineDiagnosticsService
     public async Task<PipelineOverviewDto> GetOverviewAsync(CancellationToken cancellationToken = default)
     {
         TopologyModel model = _topologyStateProvider.CurrentModel;
-        string target = _connectionFactory.DescribeTarget();
+        string target = _catalogStore.TargetDescription;
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
-        await using SqlConnection connection = await _connectionFactory
-            .CreateOpenConnectionAsync(cancellationToken)
+        BrokerDiagnosticsCatalogSnapshot snapshot = await _catalogStore
+            .ReadDiagnosticsSnapshotAsync(model.SchemaName, _options.MaxTransmissionQueueErrorsCount, cancellationToken)
             .ConfigureAwait(false);
 
-        bool isBrokerEnabled = await SqlBrokerCatalogReader
-            .QueryIsBrokerEnabledAsync(connection, cancellationToken)
-            .ConfigureAwait(false);
-        Dictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats =
-            await SqlBrokerCatalogReader
-                .QueryQueueStatsAsync(connection, model.SchemaName, cancellationToken)
-                .ConfigureAwait(false);
-        Dictionary<string, string> queueServiceUris =
-            await SqlBrokerCatalogReader
-                .QueryQueueServiceUrisAsync(connection, model.SchemaName, cancellationToken)
-                .ConfigureAwait(false);
-
-        List<ConversationStateCountDto> conversationStates =
-            await SqlBrokerCatalogReader
-                .TryQueryConversationStatesAsync(connection, cancellationToken)
-                .ConfigureAwait(false);
-        List<TransmissionQueueErrorDto> txErrors =
-            await SqlBrokerCatalogReader
-                .TryQueryTransmissionQueueErrorsAsync(connection, _options.MaxTransmissionQueueErrorsCount, cancellationToken)
-                .ConfigureAwait(false);
+        bool isBrokerEnabled = snapshot.IsBrokerEnabled;
+        IReadOnlyDictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats = snapshot.QueueStats;
+        IReadOnlyDictionary<string, string> queueServiceUris = snapshot.QueueServiceUris;
+        IReadOnlyList<ConversationStateCountDto> conversationStates = snapshot.ConversationStates;
+        IReadOnlyList<TransmissionQueueErrorDto> txErrors = snapshot.TransmissionErrors;
 
         IReadOnlyList<SubscriptionDto> subscriptions = await TryListSubscriptionsAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
@@ -184,7 +169,7 @@ public sealed class PipelineDiagnosticsService
         {
             return await _subscriptions.ListSubscriptionsAsync(schemaName, ct).ConfigureAwait(false);
         }
-        catch (SqlException ex) when (ex.Number is SqlErrorNumbers.InvalidObjectName or SqlErrorNumbers.ObjectPermissionDenied)
+        catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
         {
             return [];
         }

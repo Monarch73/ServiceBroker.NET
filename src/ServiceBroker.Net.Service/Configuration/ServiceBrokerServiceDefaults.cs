@@ -17,6 +17,10 @@ internal static class ServiceBrokerServiceDefaults
     public const string AspNetCoreUrlsConfigKey = "ASPNETCORE_URLS";
     public const string UrlsConfigKey = "URLS";
 
+    public const string DefaultSchemaName = "sb";
+    public const string DefaultServicePrefix = "//servicebroker.net";
+    public const string DefaultBrokerServiceName = "broker";
+
     public const int MinDialogPoolSize = 1;
     public const int DefaultDialogPoolSize = 16;
     public const int MaxDialogPoolSize = 256;
@@ -35,7 +39,10 @@ internal static class ServiceBrokerServiceDefaults
     public const int DefaultProvisioningLockTimeoutMs = 30_000;
 
     public const int DefaultSystemWorkerReceiveBatchSize = 10;
+    public const int MaxReceiveBatchSize = 1_000;
+    public const int MinPoisonRollbackThreshold = 1;
     public const int DefaultPoisonRollbackThreshold = 3;
+    public const int MaxPoisonRollbackThreshold = 4;
     public const int DefaultMaxClientCreditsPerStream = 256;
 
     public const int DefaultDeadLetterPeekCount = 50;

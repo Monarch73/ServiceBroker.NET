@@ -103,7 +103,7 @@ public sealed partial class ArchitectureGuardTests
     public void RuntimeMessagingPathsContainZeroWithCleanupOutsideAdministrativeCleanup()
     {
         // SPEC-11 §5 item 5 & ADR-003: WITH CLEANUP must NEVER appear in Client or Service messaging runtime paths;
-        // the sole permitted SQL execution is DialogMaintenanceService.CleanupOrphanedDialogsAsync.
+        // the sole permitted SQL execution is SqlDialogMaintenanceStore.CleanupStaleDialogsAsync.
         string repoRoot = FindRepositoryRoot();
         string[] scanRoots =
         [
@@ -128,7 +128,14 @@ public sealed partial class ArchitectureGuardTests
 
                 if (stripped.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.Equals(fileName, "DialogMaintenanceService.cs", StringComparison.Ordinal))
+                    if (string.Equals(fileName, "SqlDialogMaintenanceStore.cs", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    // DialogMaintenanceService only logs the gated administrative cleanup warning; SQL execution is isolated to SqlDialogMaintenanceStore.cs.
+                    if (string.Equals(fileName, "DialogMaintenanceService.cs", StringComparison.Ordinal)
+                        && !stripped.Contains("SqlCommand", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
@@ -148,7 +155,7 @@ public sealed partial class ArchitectureGuardTests
         Assert.AreEqual(
             0,
             violations.Count,
-            $"Found prohibited non-comment 'WITH CLEANUP' outside DialogMaintenanceService.cs: {string.Join(", ", violations)}");
+            $"Found prohibited non-comment 'WITH CLEANUP' outside SqlDialogMaintenanceStore.cs: {string.Join(", ", violations)}");
     }
 
     [TestMethod]
@@ -189,11 +196,237 @@ public sealed partial class ArchitectureGuardTests
             $"Found namespace/top-level file layout violations:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
+    [TestMethod]
+    public void ServiceInternalNamespacesHaveZeroCircularDependencies()
+    {
+        Dictionary<string, HashSet<string>> graph = BuildServiceNamespaceDependencyGraph();
+
+        // 3-color DFS: 0 = White (Unvisited), 1 = Gray (Visiting), 2 = Black (Visited)
+        var color = new Dictionary<string, int>(StringComparer.Ordinal);
+        var stack = new List<string>();
+        var cycles = new List<string>();
+
+        foreach (string node in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (color.GetValueOrDefault(node) == 0)
+            {
+                DetectCycles(node, graph, color, stack, cycles);
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            cycles.Count,
+            $"Detected circular internal namespace dependencies in ServiceBroker.Net.Service:{Environment.NewLine}{string.Join(Environment.NewLine, cycles)}");
+    }
+
+    [TestMethod]
+    public void ServiceInternalNamespacesRespectLayeredDependencyRules()
+    {
+        const string nsPrefix = "ServiceBroker.Net.Service";
+        Dictionary<string, HashSet<string>> allowedByNamespace = new(StringComparer.Ordinal)
+        {
+            [$"{nsPrefix}.Infrastructure"] = [],
+            [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Infrastructure"],
+            [$"{nsPrefix}.Topology"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration"],
+            [$"{nsPrefix}.Transport"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration"],
+            [$"{nsPrefix}.Persistence"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport"],
+            [$"{nsPrefix}.Broker"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport", $"{nsPrefix}.Persistence"],
+            [$"{nsPrefix}.Grpc"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure"],
+            [$"{nsPrefix}.Health"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Topology"],
+            [$"{nsPrefix}.Management"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport"],
+            [$"{nsPrefix}.WebUi"] = [$"{nsPrefix}.Configuration"],
+            [nsPrefix] =
+            [
+                $"{nsPrefix}.Infrastructure",
+                $"{nsPrefix}.Configuration",
+                $"{nsPrefix}.Topology",
+                $"{nsPrefix}.Transport",
+                $"{nsPrefix}.Persistence",
+                $"{nsPrefix}.Broker",
+                $"{nsPrefix}.Grpc",
+                $"{nsPrefix}.Health",
+                $"{nsPrefix}.Management",
+                $"{nsPrefix}.WebUi",
+            ],
+        };
+
+        Dictionary<string, HashSet<string>> graph = BuildServiceNamespaceDependencyGraph();
+        var violations = new List<string>();
+
+        foreach (string sourceNs in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (!allowedByNamespace.TryGetValue(sourceNs, out HashSet<string>? allowedTargets))
+            {
+                violations.Add($"Undeclared Service internal namespace '{sourceNs}' is not in the layered DAG matrix.");
+                continue;
+            }
+
+            foreach (string targetNs in graph[sourceNs].OrderBy(static k => k, StringComparer.Ordinal))
+            {
+                if (!allowedByNamespace.ContainsKey(targetNs))
+                {
+                    violations.Add($"{sourceNs} -> {targetNs}: target namespace is undeclared in the layered DAG matrix.");
+                    continue;
+                }
+
+                if (!allowedTargets.Contains(targetNs))
+                {
+                    violations.Add($"{sourceNs} -> {targetNs}: prohibited dependency edge (violates layered namespace DAG).");
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found layered namespace dependency violations in ServiceBroker.Net.Service:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    private static Dictionary<string, HashSet<string>> BuildServiceNamespaceDependencyGraph()
+    {
+        const string rootNamespace = "ServiceBroker.Net.Service";
+        string repoRoot = FindRepositoryRoot();
+        string serviceRoot = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service");
+
+        var files = new List<(string FilePath, string SourceNs, string CleanedSource)>();
+        var declaredNamespaces = new HashSet<string>(StringComparer.Ordinal) { rootNamespace };
+
+        foreach (string filePath in Directory.EnumerateFiles(serviceRoot, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string source = File.ReadAllText(filePath);
+            string cleaned = StripCommentsAndStrings(source);
+            Match nsMatch = FileScopedNamespaceRegex().Match(cleaned);
+            string sourceNs = nsMatch.Success
+                ? nsMatch.Groups[1].Value
+                : rootNamespace;
+
+            declaredNamespaces.Add(sourceNs);
+            files.Add((filePath, sourceNs, cleaned));
+        }
+
+        var graph = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (string ns in declaredNamespaces)
+        {
+            graph[ns] = new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        foreach ((_, string sourceNs, string cleaned) in files)
+        {
+            HashSet<string> targets = graph[sourceNs];
+
+            foreach (Match usingMatch in ServiceUsingDirectiveRegex().Matches(cleaned))
+            {
+                string rawTarget = usingMatch.Groups[1].Value;
+                string resolved = ResolveTargetNamespace(rawTarget, declaredNamespaces, isStaticOrTypeReference: usingMatch.Groups[0].Value.Contains("static", StringComparison.Ordinal) || usingMatch.Groups[0].Value.Contains('='));
+                if (!string.Equals(resolved, sourceNs, StringComparison.Ordinal))
+                {
+                    targets.Add(resolved);
+                }
+            }
+
+            string bodyWithoutDirectives = FileScopedNamespaceRegex().Replace(cleaned, string.Empty);
+            bodyWithoutDirectives = ServiceUsingDirectiveRegex().Replace(bodyWithoutDirectives, string.Empty);
+
+            foreach (Match fqMatch in QualifiedServiceReferenceRegex().Matches(bodyWithoutDirectives))
+            {
+                string rawTarget = fqMatch.Value;
+                string resolved = ResolveTargetNamespace(rawTarget, declaredNamespaces, isStaticOrTypeReference: true);
+                if (!string.Equals(resolved, sourceNs, StringComparison.Ordinal))
+                {
+                    targets.Add(resolved);
+                }
+            }
+        }
+
+        return graph;
+    }
+
+    private static string ResolveTargetNamespace(
+        string candidate,
+        HashSet<string> declaredNamespaces,
+        bool isStaticOrTypeReference)
+    {
+        if (declaredNamespaces.Contains(candidate))
+        {
+            return candidate;
+        }
+
+        if (!isStaticOrTypeReference)
+        {
+            return candidate;
+        }
+
+        string current = candidate;
+        while (true)
+        {
+            int lastDot = current.LastIndexOf('.');
+            if (lastDot <= 0)
+            {
+                break;
+            }
+
+            current = current[..lastDot];
+            if (declaredNamespaces.Contains(current))
+            {
+                return current;
+            }
+        }
+
+        return candidate;
+    }
+
+    private static void DetectCycles(
+        string node,
+        Dictionary<string, HashSet<string>> graph,
+        Dictionary<string, int> color,
+        List<string> stack,
+        List<string> cycles)
+    {
+        color[node] = 1;
+        stack.Add(node);
+
+        if (graph.TryGetValue(node, out HashSet<string>? neighbors))
+        {
+            foreach (string neighbor in neighbors.OrderBy(static n => n, StringComparer.Ordinal))
+            {
+                int neighborColor = color.GetValueOrDefault(neighbor);
+                if (neighborColor == 1)
+                {
+                    int cycleStart = stack.IndexOf(neighbor);
+                    string cyclePath = string.Join(" -> ", stack.Skip(cycleStart).Append(neighbor));
+                    cycles.Add(cyclePath);
+                }
+                else if (neighborColor == 0)
+                {
+                    DetectCycles(neighbor, graph, color, stack, cycles);
+                }
+            }
+        }
+
+        stack.RemoveAt(stack.Count - 1);
+        color[node] = 2;
+    }
+
     [GeneratedRegex(@"(?m)^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:\r?\n\s*)?\{")]
     private static partial Regex BlockScopedNamespaceRegex();
 
-    [GeneratedRegex(@"(?m)^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*;")]
+    [GeneratedRegex(@"(?m)^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;")]
     private static partial Regex FileScopedNamespaceRegex();
+
+    [GeneratedRegex(@"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(ServiceBroker\.Net\.Service(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*;")]
+    private static partial Regex ServiceUsingDirectiveRegex();
+
+    [GeneratedRegex(@"\bServiceBroker\.Net\.Service(?:\.[A-Za-z_][A-Za-z0-9_]*)+")]
+    private static partial Regex QualifiedServiceReferenceRegex();
 
     [GeneratedRegex(@"(?m)^\s*(?:(?:public|internal|private|protected|file|static|sealed|abstract|readonly|partial|ref|unsafe|new)\s+)*(?:class|interface|struct|record(?:\s+(?:class|struct))?|enum|delegate)\s+[A-Za-z_]")]
     private static partial Regex TopLevelTypeDeclarationRegex();
