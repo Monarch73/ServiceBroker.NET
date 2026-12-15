@@ -224,9 +224,9 @@ public sealed class Review3ServiceFixesUnitTests
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
         var delayedRetryStore = new SqlDelayedRetryStore();
         var dynamicReplyStore = new SqlDynamicReplyTopologyStore(txFactory);
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options);
         using var engine = new BrokerEngine(
             connectionFactory,
             txFactory,
@@ -237,36 +237,69 @@ public sealed class Review3ServiceFixesUnitTests
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
         using var lifetime = new TestHostApplicationLifetime();
-        using var coordinator = new EndpointReceiveCoordinator(
+        using var pipelineState = new ReceivePipelineState(options);
+        var poisonGuard = new PoisonMessageGuard();
+        var settlementProcessor = new MessageSettlementProcessor(
             engine,
-            engine,
-            txFactory,
             transport,
+            engine,
             options,
             serializer,
-            systemHandler,
             new DeadLetterRouter(dialogPool),
             new DelayedRetryScheduler(delayedRetryStore, transport, serializer),
-            new PoisonMessageGuard(),
-            lifetime,
-            NullLogger<EndpointReceiveCoordinator>.Instance);
-        using var replyManager = new ReplyEndpointManager(
+            poisonGuard,
+            pipelineState,
+            NullLogger<MessageSettlementProcessor>.Instance);
+        var receiveWorker = new EndpointReceiveWorker(
             engine,
-            dialogPool,
-            subscriptions,
-            dynamicReplyStore,
             txFactory,
             transport,
             options,
             serializer,
             systemHandler,
+            poisonGuard,
+            settlementProcessor,
+            pipelineState,
+            NullLogger<EndpointReceiveWorker>.Instance);
+        var coordinator = new EndpointReceiveCoordinator(
+            engine,
+            pipelineState,
+            receiveWorker,
+            options,
+            lifetime,
+            NullLogger<EndpointReceiveCoordinator>.Instance);
+        var pendingRequests = new PendingRequestRegistry();
+        var replyWorker = new ReplyReceiveWorker(
+            txFactory,
+            transport,
+            options,
+            serializer,
+            systemHandler,
+            pendingRequests,
+            NullLogger<ReplyReceiveWorker>.Instance);
+        using var replyManager = new ReplyEndpointManager(
+            engine,
+            dynamicReplyStore,
+            options,
+            replyWorker,
+            pendingRequests,
             NullLogger<ReplyEndpointManager>.Instance);
+        var requestCoordinator = new RequestReplyCoordinator(
+            replyManager,
+            engine,
+            subscriptions,
+            new EndpointRoutingResolver(options),
+            txFactory,
+            transport,
+            options,
+            serializer,
+            pendingRequests);
 
         var grpcService = new BrokerGrpcService(
             engine,
             engine,
             subscriptions,
-            replyManager,
+            requestCoordinator,
             coordinator,
             options,
             serializer);
@@ -318,8 +351,8 @@ public sealed class Review3ServiceFixesUnitTests
         builder.Services.AddSingleton<ITopologyStateProvider>(engine);
         builder.Services.AddSingleton<IBrokerMessageDispatcher>(engine);
         builder.Services.AddSingleton<ISubscriptionRegistry>(subscriptions);
-        builder.Services.AddSingleton<IRequestCoordinator>(replyManager);
-        builder.Services.AddSingleton(coordinator);
+        builder.Services.AddSingleton<IRequestCoordinator>(requestCoordinator);
+        builder.Services.AddSingleton<IEndpointReceiveCoordinator>(coordinator);
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton<IMessageSerializer>(serializer);
         await using WebApplication testApp = builder.Build();

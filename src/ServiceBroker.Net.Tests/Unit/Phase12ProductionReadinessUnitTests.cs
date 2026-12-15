@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
@@ -125,12 +126,12 @@ public sealed class Phase12ProductionReadinessUnitTests
         Guid remoteGuid = Guid.NewGuid();
         Guid groupGuid = Guid.NewGuid();
 
-        var options = new SqlServerTransportOptions
+        var options = Options.Create(new SqlServerTransportOptions
         {
             ConnectionString = "Server=localhost;Database=sb_test_ut12;",
             DialogPoolSize = 16,
-        };
-        options.EndpointRoutes["partner-orders"] = new EndpointRoutingOptions
+        });
+        options.Value.EndpointRoutes["partner-orders"] = new EndpointRoutingOptions
         {
             EnableDialogEncryption = true,
             RemoteBrokerInstanceGuid = remoteGuid,
@@ -139,11 +140,12 @@ public sealed class Phase12ProductionReadinessUnitTests
         };
 
         var txFactory = new SqlBrokerTransactionFactory(new DummySqlFactory());
-        using var pool = new DialogPoolManager(new SqlDialogPoolStore(txFactory), txFactory, new DummySqlTransport(), options);
+        var resolver = new EndpointRoutingResolver(options);
+        using var pool = new DialogPoolManager(new SqlDialogPoolStore(txFactory), txFactory, new DummySqlTransport(), options, resolver);
 
-        EndpointRoutingOptions? bySlug = pool.ResolveRoutingOptions("partner-orders");
-        EndpointRoutingOptions? byUri = pool.ResolveRoutingOptions("//servicebroker.net/services/partner-orders");
-        EndpointRoutingOptions? unconfigured = pool.ResolveRoutingOptions("//servicebroker.net/services/other");
+        EndpointRoutingOptions? bySlug = resolver.Resolve("partner-orders");
+        EndpointRoutingOptions? byUri = resolver.Resolve("//servicebroker.net/services/partner-orders");
+        EndpointRoutingOptions? unconfigured = resolver.Resolve("//servicebroker.net/services/other");
 
         Assert.IsNotNull(bySlug);
         Assert.IsNotNull(byUri);

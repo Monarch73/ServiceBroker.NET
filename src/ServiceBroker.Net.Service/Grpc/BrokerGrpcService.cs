@@ -21,7 +21,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     private readonly IBrokerMessageDispatcher _dispatcher;
     private readonly ISubscriptionRegistry _subscriptionRegistry;
     private readonly IRequestCoordinator _requestCoordinator;
-    private readonly EndpointReceiveCoordinator _receiveCoordinator;
+    private readonly IEndpointReceiveCoordinator _receiveCoordinator;
     private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
@@ -31,7 +31,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IBrokerMessageDispatcher dispatcher,
         ISubscriptionRegistry subscriptionRegistry,
         IRequestCoordinator requestCoordinator,
-        EndpointReceiveCoordinator receiveCoordinator,
+        IEndpointReceiveCoordinator receiveCoordinator,
         IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         TimeProvider? timeProvider = null)

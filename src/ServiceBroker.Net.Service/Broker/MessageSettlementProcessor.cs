@@ -1,4 +1,6 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
@@ -14,6 +16,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 internal sealed partial class MessageSettlementProcessor
 {
+    private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IServiceBrokerTransport _transport;
     private readonly IBrokerMessageDispatcher _dispatcher;
     private readonly SqlServerTransportOptions _options;
@@ -21,22 +24,24 @@ internal sealed partial class MessageSettlementProcessor
     private readonly DeadLetterRouter _deadLetterRouter;
     private readonly DelayedRetryScheduler _delayedRetryScheduler;
     private readonly PoisonMessageGuard _poisonGuard;
-    private readonly TimeProvider _timeProvider;
+    private readonly ReceivePipelineState _pipelineState;
     private readonly ILogger _logger;
-    private readonly IReceiveCoordinatorCallbacks _callbacks;
+    private readonly TimeProvider _timeProvider;
 
     public MessageSettlementProcessor(
+        ITopologyStateProvider topologyStateProvider,
         IServiceBrokerTransport transport,
         IBrokerMessageDispatcher dispatcher,
-        SqlServerTransportOptions options,
+        IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         DeadLetterRouter deadLetterRouter,
         DelayedRetryScheduler delayedRetryScheduler,
         PoisonMessageGuard poisonGuard,
-        TimeProvider timeProvider,
-        ILogger logger,
-        IReceiveCoordinatorCallbacks callbacks)
+        ReceivePipelineState pipelineState,
+        ILogger<MessageSettlementProcessor>? logger = null,
+        TimeProvider? timeProvider = null)
     {
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(options);
@@ -44,20 +49,19 @@ internal sealed partial class MessageSettlementProcessor
         ArgumentNullException.ThrowIfNull(deadLetterRouter);
         ArgumentNullException.ThrowIfNull(delayedRetryScheduler);
         ArgumentNullException.ThrowIfNull(poisonGuard);
-        ArgumentNullException.ThrowIfNull(timeProvider);
-        ArgumentNullException.ThrowIfNull(logger);
-        ArgumentNullException.ThrowIfNull(callbacks);
+        ArgumentNullException.ThrowIfNull(pipelineState);
 
+        _topologyStateProvider = topologyStateProvider;
         _transport = transport;
         _dispatcher = dispatcher;
-        _options = options;
+        _options = options.Value;
         _serializer = serializer;
         _deadLetterRouter = deadLetterRouter;
         _delayedRetryScheduler = delayedRetryScheduler;
         _poisonGuard = poisonGuard;
-        _timeProvider = timeProvider;
-        _logger = logger;
-        _callbacks = callbacks;
+        _pipelineState = pipelineState;
+        _logger = logger ?? (ILogger)NullLogger<MessageSettlementProcessor>.Instance;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task QuarantinePoisonMessageAsync(
@@ -83,7 +87,7 @@ internal sealed partial class MessageSettlementProcessor
             HostName: Environment.MachineName);
 
         await _deadLetterRouter.SendToDeadLetterAsync(
-            _callbacks.CurrentModel,
+            _topologyStateProvider.CurrentModel,
             endpoint,
             transaction,
             message,
@@ -92,7 +96,7 @@ internal sealed partial class MessageSettlementProcessor
             poisonFault,
             cancellationToken).ConfigureAwait(false);
 
-        _callbacks.IncrementQuarantinedPoison();
+        _pipelineState.IncrementQuarantinedPoison();
         ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.EndpointName);
         LogPoisonMessageQuarantined(_logger, endpoint.EndpointName, message.ConversationHandle, message.MessageSequenceNumber, rollbackCount);
     }
@@ -159,7 +163,7 @@ internal sealed partial class MessageSettlementProcessor
     {
         foreach (DownstreamSendItem downstream in ack.DownstreamSends)
         {
-            string targetServiceUri = _callbacks.ResolveTargetServiceUri(downstream.EndpointName);
+            string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(downstream.EndpointName);
             string? partitionKey = string.IsNullOrEmpty(downstream.PartitionKey)
                 ? null
                 : downstream.PartitionKey;
@@ -281,7 +285,7 @@ internal sealed partial class MessageSettlementProcessor
         }
 
         await _delayedRetryScheduler.ScheduleAsync(
-            _callbacks.CurrentModel,
+            _topologyStateProvider.CurrentModel,
             endpoint,
             transaction,
             parsedEnvelope,
@@ -329,7 +333,7 @@ internal sealed partial class MessageSettlementProcessor
                 : nack.ClientHostName);
 
         await _deadLetterRouter.SendToDeadLetterAsync(
-            _callbacks.CurrentModel,
+            _topologyStateProvider.CurrentModel,
             endpoint,
             transaction,
             message,
@@ -352,7 +356,7 @@ internal sealed partial class MessageSettlementProcessor
 
         if (settlementKind == SettlementKind.LeaseExpired)
         {
-            _callbacks.IncrementLeaseExpiration();
+            _pipelineState.IncrementLeaseExpiration();
             ServiceBrokerMetrics.RecordLeaseExpired(endpoint.EndpointName);
             int leaseTimeoutSeconds = (int)_options.DeliveryLeaseTimeout.TotalSeconds;
             _poisonGuard.RecordFailure(
@@ -402,7 +406,7 @@ internal sealed partial class MessageSettlementProcessor
             await _transport.SendAsync(
                 transaction,
                 conversationHandle,
-                _callbacks.CurrentModel.EnvelopeMessageTypeUri,
+                _topologyStateProvider.CurrentModel.EnvelopeMessageTypeUri,
                 payloadBytes,
                 cancellationToken).ConfigureAwait(false);
         }

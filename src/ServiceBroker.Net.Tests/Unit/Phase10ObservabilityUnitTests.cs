@@ -331,31 +331,14 @@ public sealed class Phase10ObservabilityUnitTests
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
         var delayedRetryStore = new SqlDelayedRetryStore();
         var provisioner = new TopologyProvisioner(failingFactory);
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, opts.Value);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, opts.Value);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, opts.Value);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, opts);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, opts);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, opts);
         using var engine = new BrokerEngine(failingFactory, txFactory, provisioner, dialogPool, multicast, opts);
-        var serializer = new SystemTextJsonMessageSerializer();
-        var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
-        var dlqRouter = new DeadLetterRouter(dialogPool);
-        var delayedScheduler = new DelayedRetryScheduler(delayedRetryStore, transport, serializer);
-        var poisonGuard = new PoisonMessageGuard();
         var lifetime = new FakeHostApplicationLifetime();
-        using var coordinator = new EndpointReceiveCoordinator(
-            engine,
-            engine,
-            txFactory,
-            transport,
-            opts,
-            serializer,
-            systemHandler,
-            dlqRouter,
-            delayedScheduler,
-            poisonGuard,
-            lifetime,
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
+        using var pipelineState = new ReceivePipelineState(opts);
 
-        var healthCheck = new ServiceBrokerHealthCheck(engine, failingFactory, coordinator, lifetime);
+        var healthCheck = new ServiceBrokerHealthCheck(engine, failingFactory, pipelineState, lifetime);
 
         // 1. Failing SQL connection -> Unhealthy with zero password leakage
         HealthCheckResult failed = await healthCheck.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);

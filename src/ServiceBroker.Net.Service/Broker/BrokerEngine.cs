@@ -72,7 +72,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     public TopologyModel CurrentModel => _currentModel;
 
     /// <summary>
-    /// Ensures connection pool guardrails, startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.
+    /// Ensures startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.
     /// </summary>
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {

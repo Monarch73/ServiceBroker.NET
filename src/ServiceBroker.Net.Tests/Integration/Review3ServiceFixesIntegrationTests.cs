@@ -247,8 +247,8 @@ public sealed class Review3ServiceFixesIntegrationTests
                 TimeSpan.FromSeconds(10),
                 TestContext.CancellationToken);
 
-            EndpointReceiveCoordinator coordinator = server.Services.GetRequiredService<EndpointReceiveCoordinator>();
-            Assert.AreEqual(0L, coordinator.QueueDisabledDetectionCount);
+            IReceiveEndpointDiagnostics receiveDiagnostics = server.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
+            Assert.AreEqual(0L, receiveDiagnostics.QueueDisabledDetectionCount);
             Assert.IsTrue(await IsQueueReceiveEnabledAsync(testDb, "sb", endpoint.QueueName, TestContext.CancellationToken));
         }
         finally
@@ -275,9 +275,9 @@ public sealed class Review3ServiceFixesIntegrationTests
         var txFactory = new SqlBrokerTransactionFactory(factory);
         var dialogPoolStore = new SqlDialogPoolStore(txFactory);
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, transportOpts.Value);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, transportOpts.Value);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, transportOpts.Value);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, transportOpts);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, transportOpts);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, transportOpts);
         var provisioner = new TopologyProvisioner(factory);
         using var engine = new BrokerEngine(factory, txFactory, provisioner, dialogPool, multicast, transportOpts);
         await engine.InitializeAsync(TestContext.CancellationToken);
@@ -503,7 +503,7 @@ public sealed class Review3ServiceFixesIntegrationTests
                 new SqlDialogPoolStore(adminTxFactory),
                 adminTxFactory,
                 transport,
-                new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString });
+                Options.Create(new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString }));
             var dlqRouter = new DeadLetterRouter(dlqPool);
             await using (SqlConnection adminConn = await adminFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
             await using (var tx = (SqlTransaction)await adminConn.BeginTransactionAsync(IsolationLevel.ReadCommitted, TestContext.CancellationToken))
@@ -543,9 +543,9 @@ public sealed class Review3ServiceFixesIntegrationTests
             var lpTxFactory = new SqlBrokerTransactionFactory(lpFactory);
             var lpDialogPoolStore = new SqlDialogPoolStore(lpTxFactory);
             var lpSubscriptionStore = new SqlSubscriptionStore(lpTxFactory);
-            using var lpPool = new DialogPoolManager(lpDialogPoolStore, lpTxFactory, transport, lpOpts.Value);
-            using var lpSubs = new SubscriptionRegistry(lpSubscriptionStore, lpOpts.Value);
-            var lpMulti = new MulticastPublishEndpoint(lpDialogPoolStore, transport, lpSubs, lpPool, lpOpts.Value);
+            using var lpPool = new DialogPoolManager(lpDialogPoolStore, lpTxFactory, transport, lpOpts);
+            using var lpSubs = new SubscriptionRegistry(lpSubscriptionStore, lpOpts);
+            var lpMulti = new MulticastPublishEndpoint(lpDialogPoolStore, transport, lpSubs, lpPool, lpOpts);
             var lpProvisioner = new TopologyProvisioner(lpFactory);
             using var lpEngine = new BrokerEngine(lpFactory, lpTxFactory, lpProvisioner, lpPool, lpMulti, lpOpts);
             await lpEngine.InitializeAsync(TestContext.CancellationToken);
@@ -649,23 +649,23 @@ public sealed class Review3ServiceFixesIntegrationTests
                 cfg.ReceiveEndpoint("m4-orders", ep => ep.ConfigureConsumer<NoOpConsumer>());
             });
 
-            EndpointReceiveCoordinator lpCoord = lpHost.Services.GetRequiredService<EndpointReceiveCoordinator>();
+            IReceiveEndpointDiagnostics lpDiagnostics = lpHost.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
             using (IHost clientHost = clientBuilder.Build())
             {
                 await clientHost.StartAsync(TestContext.CancellationToken);
-                await WaitUntilAsync(() => Task.FromResult(lpCoord.IsQueueDisabled("m4-orders")), TimeSpan.FromSeconds(15), TestContext.CancellationToken);
+                await WaitUntilAsync(() => Task.FromResult(lpDiagnostics.IsQueueDisabled("m4-orders")), TimeSpan.FromSeconds(15), TestContext.CancellationToken);
                 await clientHost.StopAsync(CancellationToken.None);
             }
 
             var lpHealth = new ServiceBrokerHealthCheck(
                 lpHost.Services.GetRequiredService<ITopologyStateProvider>(),
                 lpHost.Services.GetRequiredService<ISqlConnectionFactory>(),
-                lpCoord,
+                lpDiagnostics,
                 lpHost.Services.GetRequiredService<IHostApplicationLifetime>());
 
             HealthCheckResult healthResult = await lpHealth.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);
             Assert.AreEqual(HealthStatus.Unhealthy, healthResult.Status);
-            Assert.IsTrue(lpCoord.IsQueueDisabled("m4-orders"), "0-row sys.service_queues must NOT clear runtime 9617 disabled flag.");
+            Assert.IsTrue(lpDiagnostics.IsQueueDisabled("m4-orders"), "0-row sys.service_queues must NOT clear runtime 9617 disabled flag.");
 
             // Part B: Empty Endpoints list + dead-letter message -> HealthStatus.Degraded
             var transport = new SqlServiceBrokerTransport();
@@ -675,7 +675,7 @@ public sealed class Review3ServiceFixesIntegrationTests
                 adminDialogPoolStore,
                 adminTxFactory,
                 transport,
-                new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString });
+                Options.Create(new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString }));
             var dlqRouter = new DeadLetterRouter(dlqPool);
             await using (SqlConnection adminConn = await adminFactory.CreateOpenConnectionAsync(TestContext.CancellationToken))
             {
@@ -710,34 +710,19 @@ public sealed class Review3ServiceFixesIntegrationTests
                 SkipBrokerReadinessCheck = true,
             });
             var adminSubscriptionStore = new SqlSubscriptionStore(adminTxFactory);
-            var adminDelayedRetryStore = new SqlDelayedRetryStore();
-            using var emptyPool = new DialogPoolManager(adminDialogPoolStore, adminTxFactory, transport, emptyEpOpts.Value);
-            using var emptySubs = new SubscriptionRegistry(adminSubscriptionStore, emptyEpOpts.Value);
-            var emptyMulti = new MulticastPublishEndpoint(adminDialogPoolStore, transport, emptySubs, emptyPool, emptyEpOpts.Value);
+            using var emptyPool = new DialogPoolManager(adminDialogPoolStore, adminTxFactory, transport, emptyEpOpts);
+            using var emptySubs = new SubscriptionRegistry(adminSubscriptionStore, emptyEpOpts);
+            var emptyMulti = new MulticastPublishEndpoint(adminDialogPoolStore, transport, emptySubs, emptyPool, emptyEpOpts);
             using var emptyEngine = new BrokerEngine(adminFactory, adminTxFactory, new TopologyProvisioner(adminFactory), emptyPool, emptyMulti, emptyEpOpts);
             Assert.IsEmpty(emptyEngine.CurrentModel.Endpoints);
 
-            var serializer = new SystemTextJsonMessageSerializer();
             using var lifetime = new TestLifetime();
-            var emptyDlq = new DeadLetterRouter(emptyPool);
-            using var emptyCoord = new EndpointReceiveCoordinator(
-                emptyEngine,
-                emptyEngine,
-                adminTxFactory,
-                transport,
-                emptyEpOpts,
-                serializer,
-                new ServiceBrokerSystemMessageHandler(transport),
-                emptyDlq,
-                new DelayedRetryScheduler(adminDelayedRetryStore, transport, serializer),
-                new PoisonMessageGuard(),
-                lifetime,
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<EndpointReceiveCoordinator>.Instance);
+            using var emptyPipelineState = new ReceivePipelineState(emptyEpOpts);
 
             var dlqHealthCheck = new ServiceBrokerHealthCheck(
                 emptyEngine,
                 adminFactory,
-                emptyCoord,
+                emptyPipelineState,
                 lifetime,
                 Options.Create(new ServiceBrokerHealthCheckOptions
                 {
@@ -769,7 +754,7 @@ public sealed class Review3ServiceFixesIntegrationTests
         await new TopologyProvisioner(factory).ProvisionAsync(model, options, TestContext.CancellationToken);
 
         var transport = new SqlServiceBrokerTransport();
-        var transportOpts = new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString };
+        IOptions<SqlServerTransportOptions> transportOpts = Options.Create(new SqlServerTransportOptions { ConnectionString = testDb.ConnectionString });
         EndpointTopologyModel endpoint = model.Endpoints[0];
 
         var txFactory = new SqlBrokerTransactionFactory(factory);

@@ -39,7 +39,10 @@ public sealed class BrokerTransactionTriadUnitTests
         Assert.AreSame(provider.GetRequiredService<SubscriptionRegistry>(), subscriptions);
 
         IRequestCoordinator requestCoordinator = provider.GetRequiredService<IRequestCoordinator>();
-        Assert.AreSame(provider.GetRequiredService<ReplyEndpointManager>(), requestCoordinator);
+        Assert.AreSame(provider.GetRequiredService<RequestReplyCoordinator>(), requestCoordinator);
+
+        IReplyEndpointHost replyEndpointHost = provider.GetRequiredService<IReplyEndpointHost>();
+        Assert.AreSame(provider.GetRequiredService<ReplyEndpointManager>(), replyEndpointHost);
 
         BrokerEngine engine = provider.GetRequiredService<BrokerEngine>();
         Assert.AreSame(engine, provider.GetRequiredService<ITopologyStateProvider>());

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
@@ -21,6 +22,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly IServiceBrokerTransport _transport;
     private readonly SqlServerTransportOptions _options;
+    private readonly EndpointRoutingResolver _routingResolver;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DialogPoolManager>? _logger;
 
@@ -41,7 +43,8 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         IDialogPoolStore store,
         IBrokerTransactionFactory transactionFactory,
         IServiceBrokerTransport transport,
-        SqlServerTransportOptions options,
+        IOptions<SqlServerTransportOptions> options,
+        EndpointRoutingResolver? routingResolver = null,
         ILogger<DialogPoolManager>? logger = null,
         TimeProvider? timeProvider = null)
     {
@@ -53,7 +56,8 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         _store = store;
         _transactionFactory = transactionFactory;
         _transport = transport;
-        _options = options;
+        _options = options.Value;
+        _routingResolver = routingResolver ?? new EndpointRoutingResolver(options);
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -83,7 +87,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     /// </summary>
     public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null)
     {
-        int poolSize = ResolveEffectivePoolSize(targetServiceOrEndpoint);
+        int poolSize = _routingResolver.ResolveEffectivePoolSize(targetServiceOrEndpoint);
         if (!string.IsNullOrEmpty(partitionKey))
         {
             return PartitionKeyHasher.ComputeSlot(partitionKey, poolSize);
@@ -94,60 +98,15 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     }
 
     /// <summary>
-    /// Resolves any configured <see cref="EndpointRoutingOptions"/> matching a logical endpoint name or full Service Broker URI.
-    /// </summary>
-    public EndpointRoutingOptions? ResolveRoutingOptions(string? targetServiceOrEndpoint)
-    {
-        if (string.IsNullOrWhiteSpace(targetServiceOrEndpoint) || _options.EndpointRoutes.Count == 0)
-        {
-            return null;
-        }
-
-        if (_options.EndpointRoutes.TryGetValue(targetServiceOrEndpoint, out EndpointRoutingOptions? exact))
-        {
-            return exact;
-        }
-
-        if (TopologyModel.TryExtractEndpointSlugFromServiceUri(targetServiceOrEndpoint, out string? slug)
-            && _options.EndpointRoutes.TryGetValue(slug, out EndpointRoutingOptions? bySlug))
-        {
-            return bySlug;
-        }
-
-        return null;
-    }
-
-    private int ResolveEffectivePoolSize(string? targetServiceOrEndpoint)
-    {
-        EndpointRoutingOptions? route = ResolveRoutingOptions(targetServiceOrEndpoint);
-        int raw = route?.DialogPoolSizeOverride ?? _options.DialogPoolSize;
-        return Math.Clamp(
-            raw,
-            ServiceBrokerServiceDefaults.MinDialogPoolSize,
-            ServiceBrokerServiceDefaults.MaxDialogPoolSize);
-    }
-
-    /// <summary>
-    /// Acquires an active pooled dialog handle for <paramref name="targetServiceUri"/> and <paramref name="slotIndex"/>,
-    /// adopting an existing handle from <c>[sb].[DialogPool]</c>, creating a new autonomous dialog, or rotating an expired/full slot.
-    /// </summary>
-    public Task<CachedDialogSlot> AcquireSlotAsync(
-        TopologyModel model,
-        string targetServiceUri,
-        int slotIndex,
-        CancellationToken cancellationToken = default) =>
-        AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri: null, cancellationToken);
-
-    /// <summary>
     /// Acquires an active pooled dialog handle for <paramref name="targetServiceUri"/> and <paramref name="slotIndex"/>
-    /// using an explicit Service Broker contract URI (such as <see cref="TopologyModel.DlqContractUri"/>),
+    /// using an optional explicit Service Broker contract URI (such as <see cref="ITopologyModel.DlqContractUri"/>),
     /// adopting an existing handle from <c>[sb].[DialogPool]</c>, creating a new autonomous dialog, or rotating an expired/full slot.
     /// </summary>
     public async Task<CachedDialogSlot> AcquireSlotAsync(
-        TopologyModel model,
+        ITopologyModel model,
         string targetServiceUri,
         int slotIndex,
-        string? contractUri,
+        string? contractUri = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -181,27 +140,15 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     }
 
     /// <summary>
-    /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle (<c>8426</c>, <c>8429</c>, <c>8462</c>),
-    /// purging <c>[sb].[DialogPool]</c> if <c>service_broker_guid</c> changed or replacing only the broken slot otherwise.
-    /// </summary>
-    public Task<CachedDialogSlot> RecoverBrokenSlotAsync(
-        TopologyModel model,
-        string targetServiceUri,
-        int slotIndex,
-        Guid failedHandle,
-        CancellationToken cancellationToken = default) =>
-        RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri: null, cancellationToken);
-
-    /// <summary>
     /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle (<c>8426</c>, <c>8429</c>, <c>8462</c>)
-    /// using an explicit Service Broker contract URI, purging <c>[sb].[DialogPool]</c> if <c>service_broker_guid</c> changed or replacing only the broken slot otherwise.
+    /// using an optional explicit Service Broker contract URI, purging <c>[sb].[DialogPool]</c> if <c>service_broker_guid</c> changed or replacing only the broken slot otherwise.
     /// </summary>
     public async Task<CachedDialogSlot> RecoverBrokenSlotAsync(
-        TopologyModel model,
+        ITopologyModel model,
         string targetServiceUri,
         int slotIndex,
         Guid failedHandle,
-        string? contractUri,
+        string? contractUri = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -239,7 +186,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     /// transparently recovering from broken/errored handles and <c>NEW_BROKER</c> resets.
     /// </summary>
     public async Task SendWithRecoveryAsync(
-        TopologyModel model,
+        ITopologyModel model,
         IBrokerTransactionContext transaction,
         string targetServiceUri,
         int slotIndex,
@@ -316,7 +263,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         utcNow >= slot.ExpiresAtUtc || slot.MessageCount >= _options.MaxMessagesPerDialog;
 
     private async Task<CachedDialogSlot> LoadOrCreateOrRotateSlotAsync(
-        TopologyModel model,
+        ITopologyModel model,
         DialogSlotKey key,
         CachedDialogSlot? retiringSlot,
         string? contractUri,
@@ -355,7 +302,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
                 }
 
                 // Create a brand-new independent dialog honoring any per-destination FR-044 routing/encryption options
-                EndpointRoutingOptions? route = ResolveRoutingOptions(key.TargetService);
+                EndpointRoutingOptions? route = _routingResolver.Resolve(key.TargetService);
                 Guid newHandle = await _transport.BeginDialogAsync(
                     tx,
                     key.InitiatorService,
@@ -410,7 +357,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         return slot;
     }
 
-    private async Task<bool> CheckAndHandleNewBrokerAsync(TopologyModel model, CancellationToken cancellationToken)
+    private async Task<bool> CheckAndHandleNewBrokerAsync(ITopologyModel model, CancellationToken cancellationToken)
     {
         Guid currentGuid = await QueryServiceBrokerGuidAsync(cancellationToken).ConfigureAwait(false);
         if (currentGuid == Guid.Empty)

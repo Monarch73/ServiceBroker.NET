@@ -34,7 +34,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
 
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly ISqlConnectionFactory _connectionFactory;
-    private readonly EndpointReceiveCoordinator _receiveCoordinator;
+    private readonly IReceiveEndpointDiagnostics _receiveDiagnostics;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly ServiceBrokerHealthCheckOptions _options;
 
@@ -44,18 +44,18 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
     public ServiceBrokerHealthCheck(
         ITopologyStateProvider topologyStateProvider,
         ISqlConnectionFactory connectionFactory,
-        EndpointReceiveCoordinator receiveCoordinator,
+        IReceiveEndpointDiagnostics receiveDiagnostics,
         IHostApplicationLifetime hostLifetime,
         IOptions<ServiceBrokerHealthCheckOptions>? options = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(connectionFactory);
-        ArgumentNullException.ThrowIfNull(receiveCoordinator);
+        ArgumentNullException.ThrowIfNull(receiveDiagnostics);
         ArgumentNullException.ThrowIfNull(hostLifetime);
 
         _topologyStateProvider = topologyStateProvider;
         _connectionFactory = connectionFactory;
-        _receiveCoordinator = receiveCoordinator;
+        _receiveDiagnostics = receiveDiagnostics;
         _hostLifetime = hostLifetime;
         _options = options?.Value ?? new ServiceBrokerHealthCheckOptions();
     }
@@ -74,8 +74,8 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
             [SchemaDataKey] = model.SchemaName,
             [ServiceInstanceIdDataKey] = _topologyStateProvider.ServiceInstanceId,
             [ConfiguredEndpointsDataKey] = model.Endpoints.Count,
-            [ActiveGrpcStreamsDataKey] = _receiveCoordinator.ActiveStreamCount,
-            [ActiveSqlWorkersDataKey] = _receiveCoordinator.ActiveSqlWorkerCount,
+            [ActiveGrpcStreamsDataKey] = _receiveDiagnostics.ActiveStreamCount,
+            [ActiveSqlWorkersDataKey] = _receiveDiagnostics.ActiveSqlWorkerCount,
         };
 
         // 1. Transition /health/ready to Unhealthy immediately on SIGTERM graceful shutdown (SPEC-03 §7.1)
@@ -85,7 +85,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         }
 
         // 2. Check in-memory disabled-queue detections first (SQL error 9617)
-        IReadOnlyList<string> runtimeDisabled = _receiveCoordinator.GetDisabledEndpoints();
+        IReadOnlyList<string> runtimeDisabled = _receiveDiagnostics.GetDisabledEndpoints();
         if (runtimeDisabled.Count > 0)
         {
             data[DisabledQueuesDataKey] = string.Join(", ", runtimeDisabled);

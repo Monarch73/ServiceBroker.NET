@@ -62,7 +62,7 @@ public sealed partial class DeadLetterRouter
     /// native Dead-Letter Service on the caller's active <paramref name="transaction"/>.
     /// </summary>
     public async Task SendToDeadLetterAsync(
-        TopologyModel model,
+        ITopologyModel model,
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage receivedMessage,
@@ -118,7 +118,7 @@ public sealed partial class DeadLetterRouter
     /// DLQ fault counters.
     /// </summary>
     public async Task RequeueRawDeadLetterAsync(
-        TopologyModel model,
+        ITopologyModel model,
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReadOnlyMemory<byte> rawDlqBody,
@@ -133,7 +133,7 @@ public sealed partial class DeadLetterRouter
     }
 
     private Task SendRawToDlqDialogAsync(
-        TopologyModel model,
+        ITopologyModel model,
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReadOnlyMemory<byte> dlqBytes,

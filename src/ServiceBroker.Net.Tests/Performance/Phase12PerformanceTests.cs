@@ -351,14 +351,14 @@ public sealed class Phase12PerformanceTests
             TestContext.CancellationToken);
 
         BrokerEngine engine = server.Services.GetRequiredService<BrokerEngine>();
-        EndpointReceiveCoordinator coordinator = server.Services.GetRequiredService<EndpointReceiveCoordinator>();
+        IReceiveEndpointDiagnostics receiveDiagnostics = server.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
         await engine.RegisterEndpointAsync("perf-idle", cancellationToken: TestContext.CancellationToken);
 
         // 1. With 0 connected clients -> 0 active SQL workers, 0 SQL receive round-trips, and 0 receive batches over 2 seconds
         await Task.Delay(TimeSpan.FromSeconds(2), TestContext.CancellationToken);
-        Assert.AreEqual(0L, coordinator.ActiveSqlWorkerCount, "Zero connected clients must hold 0 active SQL receive workers (NFR-008).");
-        Assert.AreEqual(0L, coordinator.TotalSqlReceiveRoundTrips, "Zero connected clients must execute 0 SQL receive round-trips (NFR-008).");
-        Assert.AreEqual(0L, coordinator.GetReceiveBatchCount("perf-idle"));
+        Assert.AreEqual(0L, receiveDiagnostics.ActiveSqlWorkerCount, "Zero connected clients must hold 0 active SQL receive workers (NFR-008).");
+        Assert.AreEqual(0L, receiveDiagnostics.TotalSqlReceiveRoundTrips, "Zero connected clients must execute 0 SQL receive round-trips (NFR-008).");
+        Assert.AreEqual(0L, receiveDiagnostics.GetReceiveBatchCount("perf-idle"));
 
         // 2. With 1 client advertising ConcurrencyLimit=8 and 5s WAITFOR on empty queue observed over 6s (> 1 full WAITFOR cycle)
         var counter = new PerfCounter();
@@ -376,25 +376,25 @@ public sealed class Phase12PerformanceTests
         try
         {
             DateTimeOffset workerDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
-            while (coordinator.ActiveSqlWorkerCount < 8 && DateTimeOffset.UtcNow < workerDeadline)
+            while (receiveDiagnostics.ActiveSqlWorkerCount < 8 && DateTimeOffset.UtcNow < workerDeadline)
             {
                 await Task.Delay(25, TestContext.CancellationToken);
             }
 
-            Assert.AreEqual(8L, coordinator.ActiveSqlWorkerCount);
+            Assert.AreEqual(8L, receiveDiagnostics.ActiveSqlWorkerCount);
             await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.CancellationToken);
 
-            long rtBefore = coordinator.TotalSqlReceiveRoundTrips;
+            long rtBefore = receiveDiagnostics.TotalSqlReceiveRoundTrips;
             var sw = Stopwatch.StartNew();
             await Task.Delay(TimeSpan.FromSeconds(6), TestContext.CancellationToken);
             sw.Stop();
 
-            long rtDelta = coordinator.TotalSqlReceiveRoundTrips - rtBefore;
+            long rtDelta = receiveDiagnostics.TotalSqlReceiveRoundTrips - rtBefore;
             double rtPerSec = rtDelta / sw.Elapsed.TotalSeconds;
             const double maxAllowedRtPerSec = (8.0 / 5.0) * 1.25;
 
-            Assert.AreEqual(8L, coordinator.ActiveSqlWorkerCount);
-            Assert.AreEqual(0L, coordinator.GetReceiveBatchCount("perf-idle"));
+            Assert.AreEqual(8L, receiveDiagnostics.ActiveSqlWorkerCount);
+            Assert.AreEqual(0L, receiveDiagnostics.GetReceiveBatchCount("perf-idle"));
             Assert.IsGreaterThanOrEqualTo(8L, rtDelta, "Expected > 1 full 5s WAITFOR timeout cycle across 8 workers during 6s observation.");
             Assert.IsLessThanOrEqualTo(maxAllowedRtPerSec, rtPerSec, $"Idle WAITFOR round-trips/sec ({rtPerSec:F2}) exceeded NFR-008 ceiling ({maxAllowedRtPerSec:F2}).");
             TestContext.WriteLine($"[PERF-06] Idle check OK: 0-client RT=0, 8-worker WAITFOR(5s) delta={rtDelta} in {sw.Elapsed.TotalSeconds:F2}s ({rtPerSec:F2} RT/s <= {maxAllowedRtPerSec:F2})");

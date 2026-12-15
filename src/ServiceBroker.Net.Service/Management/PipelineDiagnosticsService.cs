@@ -22,7 +22,7 @@ public sealed class PipelineDiagnosticsService
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerCatalogStore _catalogStore;
     private readonly ISubscriptionRegistry _subscriptions;
-    private readonly EndpointReceiveCoordinator _receiveCoordinator;
+    private readonly IReceiveEndpointDiagnostics _receiveDiagnostics;
     private readonly ManagementOptions _options;
     private readonly TimeProvider _timeProvider;
 
@@ -33,19 +33,19 @@ public sealed class PipelineDiagnosticsService
         ITopologyStateProvider topologyStateProvider,
         IBrokerCatalogStore catalogStore,
         ISubscriptionRegistry subscriptions,
-        EndpointReceiveCoordinator receiveCoordinator,
+        IReceiveEndpointDiagnostics receiveDiagnostics,
         IOptions<ManagementOptions>? options = null,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
         ArgumentNullException.ThrowIfNull(subscriptions);
-        ArgumentNullException.ThrowIfNull(receiveCoordinator);
+        ArgumentNullException.ThrowIfNull(receiveDiagnostics);
 
         _topologyStateProvider = topologyStateProvider;
         _catalogStore = catalogStore;
         _subscriptions = subscriptions;
-        _receiveCoordinator = receiveCoordinator;
+        _receiveDiagnostics = receiveDiagnostics;
         _options = options?.Value ?? new ManagementOptions();
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -73,7 +73,7 @@ public sealed class PipelineDiagnosticsService
 
         IReadOnlyList<SubscriptionDto> subscriptions = await TryListSubscriptionsAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
-        IReadOnlyList<ConnectedClientStreamDto> connectedClients = _receiveCoordinator.GetConnectedClients();
+        IReadOnlyList<ConnectedClientStreamDto> connectedClients = _receiveDiagnostics.GetConnectedClients();
 
         // Merge configured endpoints + any additional queues discovered dynamically in the schema
         var endpointList = new List<EndpointDiagnosticsDto>(model.Endpoints.Count);
@@ -86,7 +86,7 @@ public sealed class PipelineDiagnosticsService
 
             bool hasPrimary = queueStats.TryGetValue(ep.QueueName, out (bool IsReceiveEnabled, long RowCount) primaryStat);
             bool hasDlq = queueStats.TryGetValue(ep.DeadLetterQueueName, out (bool IsReceiveEnabled, long RowCount) dlqStat);
-            bool flaggedDisabled = _receiveCoordinator.IsQueueDisabled(ep.EndpointName);
+            bool flaggedDisabled = _receiveDiagnostics.IsQueueDisabled(ep.EndpointName);
 
             endpointList.Add(new EndpointDiagnosticsDto(
                 EndpointName: ep.EndpointName,
@@ -98,7 +98,7 @@ public sealed class PipelineDiagnosticsService
                 IsFlaggedDisabled: hasPrimary ? !primaryStat.IsReceiveEnabled : flaggedDisabled,
                 QueueDepth: hasPrimary ? primaryStat.RowCount : 0,
                 DeadLetterDepth: hasDlq ? dlqStat.RowCount : 0,
-                ReceiveBatchCount: _receiveCoordinator.GetReceiveBatchCount(ep.EndpointName)));
+                ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(ep.EndpointName)));
         }
 
         // Surface any provisioned endpoint queues in SQL schema not yet in this replica's local _currentModel
@@ -129,7 +129,7 @@ public sealed class PipelineDiagnosticsService
                 IsFlaggedDisabled: !kvp.Value.IsReceiveEnabled,
                 QueueDepth: kvp.Value.RowCount,
                 DeadLetterDepth: hasDlq ? dlqStat.RowCount : 0,
-                ReceiveBatchCount: _receiveCoordinator.GetReceiveBatchCount(inferredSlug)));
+                ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(inferredSlug)));
         }
 
         long retryDepth = queueStats.TryGetValue(model.RetryQueueName, out (bool IsReceiveEnabled, long RowCount) retryStat) ? retryStat.RowCount : 0;
@@ -152,8 +152,8 @@ public sealed class PipelineDiagnosticsService
             ReadOnlyMode: _options.ReadOnlyMode,
             PayloadInspectionEnabled: _options.EnablePayloadInspection,
             AllowAdministrativeDialogCleanup: _options.AllowAdministrativeDialogCleanup,
-            ActiveGrpcStreams: _receiveCoordinator.ActiveStreamCount,
-            ActiveSqlWorkers: _receiveCoordinator.ActiveSqlWorkerCount,
+            ActiveGrpcStreams: _receiveDiagnostics.ActiveStreamCount,
+            ActiveSqlWorkers: _receiveDiagnostics.ActiveSqlWorkerCount,
             RetryQueueDepth: retryDepth,
             BusQueueDepth: busDepth,
             Endpoints: endpointList,

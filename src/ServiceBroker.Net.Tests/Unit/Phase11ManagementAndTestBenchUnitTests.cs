@@ -249,9 +249,9 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         var txFactory = new SqlBrokerTransactionFactory(factory);
         var dialogPoolStore = new SqlDialogPoolStore(txFactory);
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
-        var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, sqlOpts.Value);
-        var subscriptions = new SubscriptionRegistry(subscriptionStore, sqlOpts.Value);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, sqlOpts.Value);
+        var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, sqlOpts);
+        var subscriptions = new SubscriptionRegistry(subscriptionStore, sqlOpts);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, sqlOpts);
         var engine = new BrokerEngine(factory, txFactory, provisioner, dialogPool, multicast, sqlOpts);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);

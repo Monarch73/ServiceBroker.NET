@@ -352,7 +352,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         Assert.IsTrue(outcome.RollbackOuterTransaction);
         Assert.AreEqual(2, creditWindow.CurrentAvailable);
         Assert.AreEqual(0, creditWindow.OutstandingCount);
-        Assert.AreEqual(1, harness.Callbacks.LeaseExpirationCalls);
+        Assert.AreEqual(1, harness.PipelineState.LeaseExpirationCount);
         Assert.AreEqual(1, harness.PoisonGuard.Count);
     }
 
@@ -372,7 +372,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             redeliveryAttempt: 2,
             TestContext.CancellationToken);
 
-        Assert.AreEqual(1, harness.Callbacks.QuarantinedPoisonCalls);
+        Assert.AreEqual(1, harness.PipelineState.QuarantinedPoisonCount);
         Assert.AreEqual(1, harness.DialogPool.SendWithRecoveryCalls.Count);
         Assert.AreEqual(harness.Endpoint.DeadLetterServiceUri, harness.DialogPool.SendWithRecoveryCalls[0].TargetServiceUri);
 
@@ -401,17 +401,39 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         var dialogPool = new StubDialogPool();
         using var lifetime = new StubHostApplicationLifetime();
 
-        using var coordinator = new EndpointReceiveCoordinator(
+        var dispatcher = new StubBrokerMessageDispatcher();
+        var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
+        var dlqRouter = new DeadLetterRouter(dialogPool);
+        var retryScheduler = new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer);
+        var poisonGuard = new PoisonMessageGuard();
+        using var pipelineState = new ReceivePipelineState(options);
+        var settlementProcessor = new MessageSettlementProcessor(
             topologyProvider,
-            new StubBrokerMessageDispatcher(),
+            transport,
+            dispatcher,
+            options,
+            serializer,
+            dlqRouter,
+            retryScheduler,
+            poisonGuard,
+            pipelineState,
+            NullLogger<MessageSettlementProcessor>.Instance);
+        var receiveWorker = new EndpointReceiveWorker(
+            topologyProvider,
             txFactory,
             transport,
             options,
             serializer,
-            new ServiceBrokerSystemMessageHandler(transport),
-            new DeadLetterRouter(dialogPool),
-            new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer),
-            new PoisonMessageGuard(),
+            systemHandler,
+            poisonGuard,
+            settlementProcessor,
+            pipelineState,
+            NullLogger<EndpointReceiveWorker>.Instance);
+        var coordinator = new EndpointReceiveCoordinator(
+            topologyProvider,
+            pipelineState,
+            receiveWorker,
+            options,
             lifetime,
             NullLogger<EndpointReceiveCoordinator>.Instance);
 
@@ -421,8 +443,8 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         Task runTask = coordinator.RunStreamSessionAsync(session, TestContext.CancellationToken);
 
         await session.WaitForReceiveLoopStartedAsync(TestContext.CancellationToken);
-        Assert.AreEqual(1, coordinator.ActiveStreamCount);
-        IReadOnlyList<ConnectedClientStreamDto> connected = coordinator.GetConnectedClients();
+        Assert.AreEqual(1, pipelineState.ActiveStreamCount);
+        IReadOnlyList<ConnectedClientStreamDto> connected = pipelineState.GetConnectedClients();
         Assert.AreEqual(1, connected.Count);
         Assert.AreEqual("orders", connected[0].EndpointName);
         Assert.AreEqual("client-drain-01", connected[0].ClientInstanceId);
@@ -432,8 +454,8 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
 
         await runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
 
-        Assert.AreEqual(0, coordinator.ActiveStreamCount);
-        Assert.AreEqual(0, coordinator.GetConnectedClients().Count);
+        Assert.AreEqual(0, pipelineState.ActiveStreamCount);
+        Assert.AreEqual(0, pipelineState.GetConnectedClients().Count);
         Assert.AreEqual(1, topologyProvider.RegisteredEndpoints.Count);
     }
 
@@ -483,7 +505,9 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
 
             Model = TopologyModel.Build(options.ToTopologyOptions());
             Endpoint = Model.Endpoints.Single(static e => e.EndpointName == "orders");
-            Callbacks = new StubCoordinatorCallbacks(Model);
+            TopologyProvider = new StubTopologyStateProvider(Model);
+            IOptions<SqlServerTransportOptions> wrappedOptions = Options.Create(options);
+            PipelineState = new ReceivePipelineState(wrappedOptions);
             Transport = new StubServiceBrokerTransport();
             Dispatcher = new StubBrokerMessageDispatcher();
             Serializer = new SystemTextJsonMessageSerializer();
@@ -492,21 +516,23 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             PoisonGuard = new PoisonMessageGuard();
             Transaction = new StubBrokerTransactionContext();
             Processor = new MessageSettlementProcessor(
+                TopologyProvider,
                 Transport,
                 Dispatcher,
-                options,
+                wrappedOptions,
                 Serializer,
                 new DeadLetterRouter(DialogPool),
                 new DelayedRetryScheduler(RetryStore, Transport, Serializer),
                 PoisonGuard,
-                TimeProvider.System,
-                NullLogger.Instance,
-                Callbacks);
+                PipelineState,
+                NullLogger<MessageSettlementProcessor>.Instance,
+                TimeProvider.System);
         }
 
         public TopologyModel Model { get; }
         public EndpointTopologyModel Endpoint { get; }
-        public StubCoordinatorCallbacks Callbacks { get; }
+        public StubTopologyStateProvider TopologyProvider { get; }
+        public ReceivePipelineState PipelineState { get; }
         public StubServiceBrokerTransport Transport { get; }
         public StubBrokerMessageDispatcher Dispatcher { get; }
         public SystemTextJsonMessageSerializer Serializer { get; }
@@ -516,28 +542,11 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         public StubBrokerTransactionContext Transaction { get; }
         public MessageSettlementProcessor Processor { get; }
 
-        public void Dispose() => Transaction.DisposeAsync().AsTask().GetAwaiter().GetResult();
-    }
-
-    private sealed class StubCoordinatorCallbacks(TopologyModel model) : IReceiveCoordinatorCallbacks
-    {
-        public int LeaseExpirationCalls { get; private set; }
-        public int QuarantinedPoisonCalls { get; private set; }
-        public TopologyModel CurrentModel { get; } = model;
-        public string CurrentSchemaName => CurrentModel.SchemaName;
-
-        public Task WaitForGlobalWorkerSlotAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public void ReleaseGlobalWorkerSlot() { }
-        public void IncrementActiveSqlWorker(string endpointName) { }
-        public void DecrementActiveSqlWorker(string endpointName) { }
-        public void IncrementSqlReceiveRoundTrip() { }
-        public void IncrementReceiveBatchCount(string endpointName) { }
-        public int GetPoisonRollbackThreshold(string endpointName) => PoisonMessageGuard.DefaultRollbackThreshold;
-        public void MarkQueueDisabled(string endpointName, DateTimeOffset detectedAtUtc) { }
-        public void ClearQueueDisabledState(string endpointName) { }
-        public void IncrementLeaseExpiration() => LeaseExpirationCalls++;
-        public void IncrementQuarantinedPoison() => QuarantinedPoisonCalls++;
-        public string ResolveTargetServiceUri(string endpointName) => $"//servicebroker.net/services/{endpointName}";
+        public void Dispose()
+        {
+            PipelineState.Dispose();
+            Transaction.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     }
 
     private sealed class FakeConsumeDeliverySession(ConsumeSessionInit init) : IConsumeDeliverySession
@@ -755,21 +764,14 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
 
         public Task CaptureServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) => 0;
-        public EndpointRoutingOptions? ResolveRoutingOptions(string? targetServiceOrEndpoint) => null;
 
-        public Task<CachedDialogSlot> AcquireSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, CancellationToken cancellationToken = default) =>
+        public Task<CachedDialogSlot> AcquireSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(new CachedDialogSlot(Guid.CreateVersion7(), DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(5), 0));
 
-        public Task<CachedDialogSlot> AcquireSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, string? contractUri, CancellationToken cancellationToken = default) =>
+        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(new CachedDialogSlot(Guid.CreateVersion7(), DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(5), 0));
 
-        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new CachedDialogSlot(Guid.CreateVersion7(), DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(5), 0));
-
-        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new CachedDialogSlot(Guid.CreateVersion7(), DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(5), 0));
-
-        public Task SendWithRecoveryAsync(TopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string messageTypeUri, ReadOnlyMemory<byte> messageBody, string? contractUri = null, CancellationToken cancellationToken = default)
+        public Task SendWithRecoveryAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string messageTypeUri, ReadOnlyMemory<byte> messageBody, string? contractUri = null, CancellationToken cancellationToken = default)
         {
             SendWithRecoveryCalls.Add((targetServiceUri, messageBody));
             return Task.CompletedTask;

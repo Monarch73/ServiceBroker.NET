@@ -35,18 +35,18 @@ public static class ServiceBrokerServiceExtensions
         ArgumentNullException.ThrowIfNull(configure);
 
         services.AddOptions<SqlServerTransportOptions>()
-            .Configure(configure);
+            .Configure(configure)
+            .ValidateOnStart();
         services.AddSingleton<IValidateOptions<SqlServerTransportOptions>, SqlServerTransportOptionsValidator>();
-        services.AddOptions<SqlServerTransportOptions>().ValidateOnStart();
 
-        services.AddOptions<ManagementOptions>();
+        OptionsBuilder<ManagementOptions> managementOptions = services.AddOptions<ManagementOptions>();
         if (configureManagement is not null)
         {
-            services.Configure(configureManagement);
+            managementOptions.Configure(configureManagement);
         }
 
+        managementOptions.ValidateOnStart();
         services.AddSingleton<IValidateOptions<ManagementOptions>, ManagementOptionsValidator>();
-        services.AddOptions<ManagementOptions>().ValidateOnStart();
 
         services.AddGrpc();
         services.AddOptions<GrpcServiceOptions>()
@@ -82,43 +82,30 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IBrokerCatalogStore, SqlBrokerCatalogStore>();
         services.AddSingleton<TopologyProvisioner>();
         services.AddSingleton<ServiceBrokerSystemMessageHandler>();
-        services.AddSingleton<DialogPoolManager>(sp => new DialogPoolManager(
-            sp.GetRequiredService<IDialogPoolStore>(),
-            sp.GetRequiredService<IBrokerTransactionFactory>(),
-            sp.GetRequiredService<IServiceBrokerTransport>(),
-            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
-            sp.GetService<ILogger<DialogPoolManager>>(),
-            sp.GetService<TimeProvider>()));
+        services.AddSingleton<EndpointRoutingResolver>();
+        services.AddSingleton<DialogPoolManager>();
         services.AddSingleton<IDialogPool>(sp => sp.GetRequiredService<DialogPoolManager>());
-        services.AddSingleton<SubscriptionRegistry>(sp => new SubscriptionRegistry(
-            sp.GetRequiredService<ISubscriptionStore>(),
-            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
-            sp.GetService<TimeProvider>()));
+        services.AddSingleton<SubscriptionRegistry>();
         services.AddSingleton<ISubscriptionRegistry>(sp => sp.GetRequiredService<SubscriptionRegistry>());
-        services.AddSingleton<MulticastPublishEndpoint>(sp => new MulticastPublishEndpoint(
-            sp.GetRequiredService<IDialogPoolStore>(),
-            sp.GetRequiredService<IServiceBrokerTransport>(),
-            sp.GetRequiredService<ISubscriptionRegistry>(),
-            sp.GetRequiredService<IDialogPool>(),
-            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>().Value,
-            sp.GetService<ILogger<MulticastPublishEndpoint>>()));
+        services.AddSingleton<MulticastPublishEndpoint>();
         services.AddSingleton<BrokerEngine>();
         services.AddSingleton<ITopologyStateProvider>(sp => sp.GetRequiredService<BrokerEngine>());
         services.AddSingleton<IBrokerMessageDispatcher>(sp => sp.GetRequiredService<BrokerEngine>());
-        services.AddSingleton<DeadLetterRouter>(sp => new DeadLetterRouter(
-            sp.GetRequiredService<IDialogPool>(),
-            sp.GetService<ILogger<DeadLetterRouter>>(),
-            sp.GetService<TimeProvider>()));
-        services.AddSingleton<DelayedRetryScheduler>(sp => new DelayedRetryScheduler(
-            sp.GetRequiredService<IDelayedRetryStore>(),
-            sp.GetRequiredService<IServiceBrokerTransport>(),
-            sp.GetRequiredService<IMessageSerializer>(),
-            sp.GetService<ILogger<DelayedRetryScheduler>>(),
-            sp.GetService<TimeProvider>()));
+        services.AddSingleton<DeadLetterRouter>();
+        services.AddSingleton<DelayedRetryScheduler>();
         services.AddSingleton<PoisonMessageGuard>();
+        services.AddSingleton<ReceivePipelineState>();
+        services.AddSingleton<IReceiveEndpointDiagnostics>(sp => sp.GetRequiredService<ReceivePipelineState>());
+        services.AddSingleton<MessageSettlementProcessor>();
+        services.AddSingleton<EndpointReceiveWorker>();
         services.AddSingleton<EndpointReceiveCoordinator>();
+        services.AddSingleton<IEndpointReceiveCoordinator>(sp => sp.GetRequiredService<EndpointReceiveCoordinator>());
+        services.AddSingleton<PendingRequestRegistry>();
+        services.AddSingleton<ReplyReceiveWorker>();
         services.AddSingleton<ReplyEndpointManager>();
-        services.AddSingleton<IRequestCoordinator>(sp => sp.GetRequiredService<ReplyEndpointManager>());
+        services.AddSingleton<IReplyEndpointHost>(sp => sp.GetRequiredService<ReplyEndpointManager>());
+        services.AddSingleton<RequestReplyCoordinator>();
+        services.AddSingleton<IRequestCoordinator>(sp => sp.GetRequiredService<RequestReplyCoordinator>());
         services.AddSingleton<DelayedRetryWorker>();
         services.AddSingleton<PipelineDiagnosticsService>();
         services.AddSingleton<TopologyManagementService>();

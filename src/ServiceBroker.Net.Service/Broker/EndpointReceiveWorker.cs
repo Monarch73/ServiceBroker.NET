@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
@@ -19,6 +21,7 @@ internal sealed partial class EndpointReceiveWorker
 {
     private const string SavepointNamePrefix = "sb_msg_";
 
+    private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly IServiceBrokerTransport _transport;
     private readonly SqlServerTransportOptions _options;
@@ -26,22 +29,24 @@ internal sealed partial class EndpointReceiveWorker
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly PoisonMessageGuard _poisonGuard;
     private readonly MessageSettlementProcessor _settlementProcessor;
-    private readonly TimeProvider _timeProvider;
+    private readonly ReceivePipelineState _pipelineState;
     private readonly ILogger _logger;
-    private readonly IReceiveCoordinatorCallbacks _callbacks;
+    private readonly TimeProvider _timeProvider;
 
     public EndpointReceiveWorker(
+        ITopologyStateProvider topologyStateProvider,
         IBrokerTransactionFactory transactionFactory,
         IServiceBrokerTransport transport,
-        SqlServerTransportOptions options,
+        IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         ServiceBrokerSystemMessageHandler systemHandler,
         PoisonMessageGuard poisonGuard,
         MessageSettlementProcessor settlementProcessor,
-        TimeProvider timeProvider,
-        ILogger logger,
-        IReceiveCoordinatorCallbacks callbacks)
+        ReceivePipelineState pipelineState,
+        ILogger<EndpointReceiveWorker>? logger = null,
+        TimeProvider? timeProvider = null)
     {
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(transactionFactory);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(options);
@@ -49,20 +54,19 @@ internal sealed partial class EndpointReceiveWorker
         ArgumentNullException.ThrowIfNull(systemHandler);
         ArgumentNullException.ThrowIfNull(poisonGuard);
         ArgumentNullException.ThrowIfNull(settlementProcessor);
-        ArgumentNullException.ThrowIfNull(timeProvider);
-        ArgumentNullException.ThrowIfNull(logger);
-        ArgumentNullException.ThrowIfNull(callbacks);
+        ArgumentNullException.ThrowIfNull(pipelineState);
 
+        _topologyStateProvider = topologyStateProvider;
         _transactionFactory = transactionFactory;
         _transport = transport;
-        _options = options;
+        _options = options.Value;
         _serializer = serializer;
         _systemHandler = systemHandler;
         _poisonGuard = poisonGuard;
         _settlementProcessor = settlementProcessor;
-        _timeProvider = timeProvider;
-        _logger = logger;
-        _callbacks = callbacks;
+        _pipelineState = pipelineState;
+        _logger = logger ?? (ILogger)NullLogger<EndpointReceiveWorker>.Instance;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task RunAsync(
@@ -75,9 +79,9 @@ internal sealed partial class EndpointReceiveWorker
         bool acquiredGlobalSlot = false;
         try
         {
-            await _callbacks.WaitForGlobalWorkerSlotAsync(stopAcceptingToken).ConfigureAwait(false);
+            await _pipelineState.WaitForGlobalWorkerSlotAsync(stopAcceptingToken).ConfigureAwait(false);
             acquiredGlobalSlot = true;
-            _callbacks.IncrementActiveSqlWorker(workerContext.Endpoint.EndpointName);
+            _pipelineState.IncrementActiveSqlWorker(workerContext.Endpoint.EndpointName);
         }
         catch (OperationCanceledException)
         {
@@ -88,7 +92,7 @@ internal sealed partial class EndpointReceiveWorker
             (int)_options.ReceiveWaitTimeout.TotalMilliseconds,
             ServiceBrokerServiceDefaults.MinReceiveWaitTimeoutMs,
             ServiceBrokerServiceDefaults.MaxReceiveWaitTimeoutMs);
-        string schemaName = _callbacks.CurrentSchemaName;
+        string schemaName = _topologyStateProvider.CurrentModel.SchemaName;
         IBrokerConnectionSession? session = null;
         int outageAttempt = 0;
 
@@ -134,7 +138,7 @@ internal sealed partial class EndpointReceiveWorker
                         break;
                     }
 
-                    _callbacks.ClearQueueDisabledState(workerContext.Endpoint.EndpointName);
+                    _pipelineState.ClearQueueDisabledState(workerContext.Endpoint.EndpointName);
                     if (outageAttempt > 0)
                     {
                         outageAttempt = 0;
@@ -194,8 +198,8 @@ internal sealed partial class EndpointReceiveWorker
 
             if (acquiredGlobalSlot)
             {
-                _callbacks.DecrementActiveSqlWorker(workerContext.Endpoint.EndpointName);
-                _callbacks.ReleaseGlobalWorkerSlot();
+                _pipelineState.DecrementActiveSqlWorker(workerContext.Endpoint.EndpointName);
+                _pipelineState.ReleaseGlobalWorkerSlot();
             }
         }
     }
@@ -266,7 +270,7 @@ internal sealed partial class EndpointReceiveWorker
     {
         try
         {
-            _callbacks.IncrementSqlReceiveRoundTrip();
+            _pipelineState.IncrementSqlReceiveRoundTrip();
             return await _transport.ReceiveBatchAsync(
                 transaction,
                 schemaName,
@@ -301,7 +305,7 @@ internal sealed partial class EndpointReceiveWorker
 
             bool countedAppBatch = false;
             bool shouldRollbackOuter = false;
-            int poisonThreshold = _callbacks.GetPoisonRollbackThreshold(workerContext.Endpoint.EndpointName);
+            int poisonThreshold = _pipelineState.GetPoisonRollbackThreshold(workerContext.Endpoint.EndpointName);
             var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
             var endedHandles = new HashSet<Guid>();
             int appMessageIndex = 0;
@@ -328,7 +332,7 @@ internal sealed partial class EndpointReceiveWorker
 
                 if (!countedAppBatch)
                 {
-                    _callbacks.IncrementReceiveBatchCount(workerContext.Endpoint.EndpointName);
+                    _pipelineState.IncrementReceiveBatchCount(workerContext.Endpoint.EndpointName);
                     countedAppBatch = true;
                 }
 
@@ -533,7 +537,7 @@ internal sealed partial class EndpointReceiveWorker
 
         if (isQueueDisabled)
         {
-            _callbacks.MarkQueueDisabled(endpoint.EndpointName, _timeProvider.GetUtcNow());
+            _pipelineState.MarkQueueDisabled(endpoint.EndpointName, _timeProvider.GetUtcNow());
             ServiceBrokerMetrics.RecordQueueDisabled(endpoint.EndpointName);
             LogQueueDisabledDetected(_logger, endpoint.EndpointName, endpoint.QueueName);
         }

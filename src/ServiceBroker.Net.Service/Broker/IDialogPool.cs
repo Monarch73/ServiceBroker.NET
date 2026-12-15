@@ -1,4 +1,3 @@
-using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -32,29 +31,7 @@ public interface IDialogPool
     int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null);
 
     /// <summary>
-    /// Resolves any configured <see cref="EndpointRoutingOptions"/> matching a logical endpoint name or full Service Broker URI.
-    /// </summary>
-    /// <param name="targetServiceOrEndpoint">The logical endpoint name or Service Broker URI.</param>
-    /// <returns>The matching <see cref="EndpointRoutingOptions"/>, or <see langword="null"/> if none is configured.</returns>
-    EndpointRoutingOptions? ResolveRoutingOptions(string? targetServiceOrEndpoint);
-
-    /// <summary>
     /// Acquires an active pooled dialog handle for <paramref name="targetServiceUri"/> and <paramref name="slotIndex"/>.
-    /// </summary>
-    /// <param name="model">The active topology model.</param>
-    /// <param name="targetServiceUri">The target Service Broker service URI.</param>
-    /// <param name="slotIndex">The zero-based pool slot index.</param>
-    /// <param name="cancellationToken">Token used to cancel the operation.</param>
-    /// <returns>The active <see cref="CachedDialogSlot"/> for the requested slot.</returns>
-    Task<CachedDialogSlot> AcquireSlotAsync(
-        TopologyModel model,
-        string targetServiceUri,
-        int slotIndex,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Acquires an active pooled dialog handle for <paramref name="targetServiceUri"/> and <paramref name="slotIndex"/>
-    /// using an explicit Service Broker contract URI.
     /// </summary>
     /// <param name="model">The active topology model.</param>
     /// <param name="targetServiceUri">The target Service Broker service URI.</param>
@@ -63,10 +40,10 @@ public interface IDialogPool
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>The active <see cref="CachedDialogSlot"/> for the requested slot.</returns>
     Task<CachedDialogSlot> AcquireSlotAsync(
-        TopologyModel model,
+        ITopologyModel model,
         string targetServiceUri,
         int slotIndex,
-        string? contractUri,
+        string? contractUri = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -76,32 +53,15 @@ public interface IDialogPool
     /// <param name="targetServiceUri">The target Service Broker service URI.</param>
     /// <param name="slotIndex">The zero-based pool slot index.</param>
     /// <param name="failedHandle">The conversation handle that failed.</param>
-    /// <param name="cancellationToken">Token used to cancel the operation.</param>
-    /// <returns>The replacement <see cref="CachedDialogSlot"/>.</returns>
-    Task<CachedDialogSlot> RecoverBrokenSlotAsync(
-        TopologyModel model,
-        string targetServiceUri,
-        int slotIndex,
-        Guid failedHandle,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle
-    /// using an explicit Service Broker contract URI.
-    /// </summary>
-    /// <param name="model">The active topology model.</param>
-    /// <param name="targetServiceUri">The target Service Broker service URI.</param>
-    /// <param name="slotIndex">The zero-based pool slot index.</param>
-    /// <param name="failedHandle">The conversation handle that failed.</param>
     /// <param name="contractUri">Optional explicit Service Broker contract URI.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>The replacement <see cref="CachedDialogSlot"/>.</returns>
     Task<CachedDialogSlot> RecoverBrokenSlotAsync(
-        TopologyModel model,
+        ITopologyModel model,
         string targetServiceUri,
         int slotIndex,
         Guid failedHandle,
-        string? contractUri,
+        string? contractUri = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -117,7 +77,7 @@ public interface IDialogPool
     /// <param name="contractUri">Optional explicit Service Broker contract URI.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     Task SendWithRecoveryAsync(
-        TopologyModel model,
+        ITopologyModel model,
         IBrokerTransactionContext transaction,
         string targetServiceUri,
         int slotIndex,

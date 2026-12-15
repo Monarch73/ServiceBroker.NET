@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
@@ -24,14 +25,14 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
     /// </summary>
     public SubscriptionRegistry(
         ISubscriptionStore store,
-        SqlServerTransportOptions options,
+        IOptions<SqlServerTransportOptions> options,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(options);
 
         _store = store;
-        _options = options;
+        _options = options.Value;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 

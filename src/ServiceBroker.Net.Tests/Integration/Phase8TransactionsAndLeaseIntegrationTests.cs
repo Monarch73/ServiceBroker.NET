@@ -237,7 +237,7 @@ public sealed class Phase8TransactionsAndLeaseIntegrationTests
             },
             TestContext.CancellationToken);
 
-        EndpointReceiveCoordinator coordinator = server.Services.GetRequiredService<EndpointReceiveCoordinator>();
+        IReceiveEndpointDiagnostics receiveDiagnostics = server.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
 
         // Part A: Active slow consumer (4.5s > 2x DeliveryLeaseTimeout) stays alive via automatic heartbeats and commits cleanly!
         var slowCapture = new TxCapture();
@@ -261,8 +261,8 @@ public sealed class Phase8TransactionsAndLeaseIntegrationTests
                 await slowCapture.WaitForCountAsync("slow-done", 1, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
                 Assert.IsGreaterThanOrEqualTo(
                     2L,
-                    coordinator.LeaseExtensionCount,
-                    $"Expected >= 2 lease heartbeat renewals during 4.5s work on a 2s lease (actual: {coordinator.LeaseExtensionCount}; IT-TX-04).");
+                    receiveDiagnostics.LeaseExtensionCount,
+                    $"Expected >= 2 lease heartbeat renewals during 4.5s work on a 2s lease (actual: {receiveDiagnostics.LeaseExtensionCount}; IT-TX-04).");
             }
             finally
             {
@@ -312,7 +312,7 @@ public sealed class Phase8TransactionsAndLeaseIntegrationTests
 
             Assert.IsGreaterThanOrEqualTo(
                 1L,
-                coordinator.LeaseExpirationCount,
+                receiveDiagnostics.LeaseExpirationCount,
                 "Expected Service to expire the non-heartbeating lease and roll back SQL tx cleanly (IT-TX-04).");
             Assert.AreEqual("REDELIVER-ME", expiryCapture.GetItems("healthy-recovered")[0].Value);
         }

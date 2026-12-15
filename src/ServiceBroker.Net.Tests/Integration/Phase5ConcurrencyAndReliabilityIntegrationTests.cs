@@ -367,8 +367,8 @@ public sealed class Phase5ConcurrencyAndReliabilityIntegrationTests
 
             CollectionAssert.AreEqual(Enumerable.Range(1, messageCount).ToArray(), collector.OrderedSequencesSnapshot());
 
-            EndpointReceiveCoordinator coordinator = server.Services.GetRequiredService<EndpointReceiveCoordinator>();
-            long sqlBatches = coordinator.GetReceiveBatchCount("batched-orders");
+            IReceiveEndpointDiagnostics receiveDiagnostics = server.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
+            long sqlBatches = receiveDiagnostics.GetReceiveBatchCount("batched-orders");
             Assert.IsTrue(
                 sqlBatches is >= 5 and <= 10,
                 $"Expected 50 messages with ReceiveBatchSize=10 to require 5..10 SQL RECEIVE batches (actual: {sqlBatches}; FR-021).");

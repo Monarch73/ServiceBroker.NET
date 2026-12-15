@@ -66,8 +66,12 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         Assert.AreSame(concreteRegistry, subscriptionRegistry);
 
         IRequestCoordinator requestCoordinator = provider.GetRequiredService<IRequestCoordinator>();
+        RequestReplyCoordinator concreteRequestCoordinator = provider.GetRequiredService<RequestReplyCoordinator>();
+        Assert.AreSame(concreteRequestCoordinator, requestCoordinator);
+
+        IReplyEndpointHost replyEndpointHost = provider.GetRequiredService<IReplyEndpointHost>();
         ReplyEndpointManager concreteReplyManager = provider.GetRequiredService<ReplyEndpointManager>();
-        Assert.AreSame(concreteReplyManager, requestCoordinator);
+        Assert.AreSame(concreteReplyManager, replyEndpointHost);
 
         BrokerEngine engine = provider.GetRequiredService<BrokerEngine>();
         Assert.AreSame(engine, provider.GetRequiredService<ITopologyStateProvider>());
@@ -203,8 +207,8 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         var transport = new StubServiceBrokerTransport();
         var registry = new StubSubscriptionRegistry();
         var dialogPool = new StubDialogPool();
-        var options = new SqlServerTransportOptions { ConnectionString = ValidConnectionString };
-        TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
+        var options = Options.Create(new SqlServerTransportOptions { ConnectionString = ValidConnectionString });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
 
         var multicast = new MulticastPublishEndpoint(
             dialogPoolStore,
@@ -265,27 +269,10 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
         var topologyProvider = new StubTopologyStateProvider(model, "stub-svc-01");
         var failingFactory = new FailingStubSqlConnectionFactory("SqlSecretPass99!");
-        var transport = new StubServiceBrokerTransport();
-        var txFactory = new StubBrokerTransactionFactory();
-        var dialogPool = new StubDialogPool();
-        var serializer = new SystemTextJsonMessageSerializer();
         using var lifetime = new StubHostApplicationLifetime();
+        using var pipelineState = new ReceivePipelineState(Options.Create(options));
 
-        using var coordinator = new EndpointReceiveCoordinator(
-            topologyProvider,
-            new StubBrokerMessageDispatcher(),
-            txFactory,
-            transport,
-            Options.Create(options),
-            serializer,
-            new ServiceBrokerSystemMessageHandler(transport),
-            new DeadLetterRouter(dialogPool),
-            new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer),
-            new PoisonMessageGuard(),
-            lifetime,
-            NullLogger<EndpointReceiveCoordinator>.Instance);
-
-        var healthCheck = new ServiceBrokerHealthCheck(topologyProvider, failingFactory, coordinator, lifetime);
+        var healthCheck = new ServiceBrokerHealthCheck(topologyProvider, failingFactory, pipelineState, lifetime);
 
         HealthCheckResult failed = await healthCheck.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);
         Assert.AreEqual(HealthStatus.Unhealthy, failed.Status);
@@ -385,17 +372,35 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         var dialogPool = new StubDialogPool();
         using var lifetime = new StubHostApplicationLifetime();
 
-        using var coordinator = new EndpointReceiveCoordinator(
+        using var pipelineState = new ReceivePipelineState(options);
+        var poisonGuard = new PoisonMessageGuard();
+        var settlementProcessor = new MessageSettlementProcessor(
             topologyProvider,
+            transport,
             dispatcher,
+            options,
+            serializer,
+            new DeadLetterRouter(dialogPool),
+            new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer),
+            poisonGuard,
+            pipelineState,
+            NullLogger<MessageSettlementProcessor>.Instance);
+        var receiveWorker = new EndpointReceiveWorker(
+            topologyProvider,
             txFactory,
             transport,
             options,
             serializer,
             new ServiceBrokerSystemMessageHandler(transport),
-            new DeadLetterRouter(dialogPool),
-            new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer),
-            new PoisonMessageGuard(),
+            poisonGuard,
+            settlementProcessor,
+            pipelineState,
+            NullLogger<EndpointReceiveWorker>.Instance);
+        var coordinator = new EndpointReceiveCoordinator(
+            topologyProvider,
+            pipelineState,
+            receiveWorker,
+            options,
             lifetime,
             NullLogger<EndpointReceiveCoordinator>.Instance);
 
@@ -409,7 +414,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         builder.Services.AddSingleton<IBrokerMessageDispatcher>(dispatcher);
         builder.Services.AddSingleton<ISubscriptionRegistry>(subscriptions);
         builder.Services.AddSingleton<IRequestCoordinator>(requestCoordinator);
-        builder.Services.AddSingleton(coordinator);
+        builder.Services.AddSingleton<IEndpointReceiveCoordinator>(coordinator);
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton<IMessageSerializer>(serializer);
 
@@ -602,20 +607,11 @@ public sealed class ServiceBrokerAbstractionsUnitTests
 
         public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) => 0;
 
-        public EndpointRoutingOptions? ResolveRoutingOptions(string? targetServiceOrEndpoint) => null;
-
         public Task<CachedDialogSlot> AcquireSlotAsync(
-            TopologyModel model,
+            ITopologyModel model,
             string targetServiceUri,
             int slotIndex,
-            CancellationToken cancellationToken = default) =>
-            AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri: null, cancellationToken);
-
-        public Task<CachedDialogSlot> AcquireSlotAsync(
-            TopologyModel model,
-            string targetServiceUri,
-            int slotIndex,
-            string? contractUri,
+            string? contractUri = null,
             CancellationToken cancellationToken = default)
         {
             AcquireSlotCalls.Add((targetServiceUri, slotIndex));
@@ -624,22 +620,11 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         }
 
         public Task<CachedDialogSlot> RecoverBrokenSlotAsync(
-            TopologyModel model,
+            ITopologyModel model,
             string targetServiceUri,
             int slotIndex,
             Guid failedHandle,
-            CancellationToken cancellationToken = default)
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            return Task.FromResult(new CachedDialogSlot(Guid.NewGuid(), now, now.AddMinutes(5), 0));
-        }
-
-        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(
-            TopologyModel model,
-            string targetServiceUri,
-            int slotIndex,
-            Guid failedHandle,
-            string? contractUri,
+            string? contractUri = null,
             CancellationToken cancellationToken = default)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -647,7 +632,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         }
 
         public Task SendWithRecoveryAsync(
-            TopologyModel model,
+            ITopologyModel model,
             IBrokerTransactionContext transaction,
             string targetServiceUri,
             int slotIndex,

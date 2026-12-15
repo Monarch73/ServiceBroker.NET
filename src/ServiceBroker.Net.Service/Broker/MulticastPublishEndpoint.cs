@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -34,7 +35,7 @@ public sealed partial class MulticastPublishEndpoint
         IServiceBrokerTransport transport,
         ISubscriptionRegistry subscriptionRegistry,
         IDialogPool dialogPool,
-        SqlServerTransportOptions options,
+        IOptions<SqlServerTransportOptions> options,
         ILogger<MulticastPublishEndpoint>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(dialogPoolStore);
@@ -47,7 +48,7 @@ public sealed partial class MulticastPublishEndpoint
         _transport = transport;
         _subscriptionRegistry = subscriptionRegistry;
         _dialogPool = dialogPool;
-        _options = options;
+        _options = options.Value;
         _logger = logger;
     }
 
@@ -66,7 +67,7 @@ public sealed partial class MulticastPublishEndpoint
     /// </summary>
     /// <returns>The number of unique subscriber endpoints delivered to (0 if unsubscribed).</returns>
     public async Task<int> PublishOnTransactionAsync(
-        TopologyModel model,
+        ITopologyModel model,
         IBrokerTransactionContext transaction,
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
@@ -110,7 +111,7 @@ public sealed partial class MulticastPublishEndpoint
                 string targetServiceUri = subscribers[offset + i];
                 int slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
                 CachedDialogSlot slot = await _dialogPool
-                    .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken)
+                    .AcquireSlotAsync(model, targetServiceUri, slotIndex, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
                 targets[i] = new TargetSlot(targetServiceUri, slotIndex, slot);
                 handles[i] = slot.ConversationHandle;
@@ -138,7 +139,7 @@ public sealed partial class MulticastPublishEndpoint
                     if (!healthyHandles.Contains(handles[i]))
                     {
                         CachedDialogSlot replacement = await _dialogPool
-                            .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken)
+                            .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken: cancellationToken)
                             .ConfigureAwait(false);
                         targets[i] = targets[i] with { Slot = replacement };
                         handles[i] = replacement.ConversationHandle;
@@ -152,7 +153,7 @@ public sealed partial class MulticastPublishEndpoint
                     for (int i = 0; i < count; i++)
                     {
                         CachedDialogSlot replacement = await _dialogPool
-                            .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken)
+                            .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken: cancellationToken)
                             .ConfigureAwait(false);
                         targets[i] = targets[i] with { Slot = replacement };
                         handles[i] = replacement.ConversationHandle;

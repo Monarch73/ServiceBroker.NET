@@ -242,8 +242,8 @@ public sealed class Phase9ReliabilityIntegrationTests
             // commits (resetting SQL rollback counter to 0!), and HEALTHY-AFTER-POISON immediately processes cleanly!
             await capture.WaitForCountAsync("rel4-healthy", 1, TimeSpan.FromSeconds(20), TestContext.CancellationToken);
 
-            EndpointReceiveCoordinator coordinator = server.Services.GetRequiredService<EndpointReceiveCoordinator>();
-            Assert.IsGreaterThanOrEqualTo(1L, coordinator.QuarantinedPoisonCount);
+            IReceiveEndpointDiagnostics receiveDiagnostics = server.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
+            Assert.IsGreaterThanOrEqualTo(1L, receiveDiagnostics.QuarantinedPoisonCount);
 
             // Verify native SQL queue stayed ENABLED (is_receive_enabled == 1)
             Assert.IsTrue(await QueryQueueIsReceiveEnabledAsync(testDb, "q_rel4_orders", TestContext.CancellationToken), "Queue must remain enabled because PoisonMessageGuard quarantined at 3 < 5.");
@@ -287,14 +287,14 @@ public sealed class Phase9ReliabilityIntegrationTests
             // Disable queue directly in SQL Server
             await ExecuteQueueStatusAsync(testDb, "q_rel5_orders", enable: false, TestContext.CancellationToken);
 
-            EndpointReceiveCoordinator coordinator = server.Services.GetRequiredService<EndpointReceiveCoordinator>();
+            IReceiveEndpointDiagnostics receiveDiagnostics = server.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
             var sw = Stopwatch.StartNew();
-            while (sw.Elapsed < TimeSpan.FromSeconds(10) && !coordinator.IsQueueDisabled("rel5-orders"))
+            while (sw.Elapsed < TimeSpan.FromSeconds(10) && !receiveDiagnostics.IsQueueDisabled("rel5-orders"))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(100), TestContext.CancellationToken);
             }
 
-            Assert.IsTrue(coordinator.IsQueueDisabled("rel5-orders"), "Service must flag queue as disabled on SQL error 9617.");
+            Assert.IsTrue(receiveDiagnostics.IsQueueDisabled("rel5-orders"), "Service must flag queue as disabled on SQL error 9617.");
             Assert.IsTrue(
                 logCapture.Entries.Any(static e => e.Level == LogLevel.Critical && e.EventId == 5001),
                 "Service must emit Critical EventId 5001 (QueueDisabledDetected) on SQL error 9617 (IT-REL-05).");
@@ -305,7 +305,7 @@ public sealed class Phase9ReliabilityIntegrationTests
             await orders.SendAsync(new RelWorkItem("AFTER-REENABLE"), TestContext.CancellationToken);
 
             await capture.WaitForCountAsync("rel5-simple", 1, TimeSpan.FromSeconds(15), TestContext.CancellationToken);
-            Assert.IsFalse(coordinator.IsQueueDisabled("rel5-orders"), "Queue disabled flag must clear once queue recovers.");
+            Assert.IsFalse(receiveDiagnostics.IsQueueDisabled("rel5-orders"), "Queue disabled flag must clear once queue recovers.");
         }
         finally
         {
@@ -724,7 +724,7 @@ public sealed class Phase9ReliabilityIntegrationTests
         {
             IServer server = app.Services.GetRequiredService<IServer>();
             Uri grpcUri = new(server.Features.Get<IServerAddressesFeature>()!.Addresses.Single());
-            EndpointReceiveCoordinator coordinator = app.Services.GetRequiredService<EndpointReceiveCoordinator>();
+            IReceiveEndpointDiagnostics receiveDiagnostics = app.Services.GetRequiredService<IReceiveEndpointDiagnostics>();
 
             await using var transport = new GrpcBrokerTransport(new ServiceBrokerClientOptions
             {
@@ -751,27 +751,27 @@ public sealed class Phase9ReliabilityIntegrationTests
 
             await using IBrokerConsumeStream stream = await transport.OpenConsumeStreamAsync(reg, TestContext.CancellationToken);
             await workerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
-            Assert.AreEqual(1L, coordinator.ActiveStreamCount);
+            Assert.AreEqual(1L, receiveDiagnostics.ActiveStreamCount);
 
             app.Lifetime.StopApplication();
             await stream.CompleteRequestsAsync(TestContext.CancellationToken);
 
             // Wait past ShutdownTimeout (50ms): coordinator must catch TimeoutException and STILL await workerRelease
             await Task.Delay(TimeSpan.FromMilliseconds(120), TestContext.CancellationToken);
-            Assert.AreEqual(1L, coordinator.ActiveStreamCount, "Coordinator must wait for blocked worker after ShutdownTimeout expires.");
-            Assert.AreEqual(1L, coordinator.ActiveSqlWorkerCount);
+            Assert.AreEqual(1L, receiveDiagnostics.ActiveStreamCount, "Coordinator must wait for blocked worker after ShutdownTimeout expires.");
+            Assert.AreEqual(1L, receiveDiagnostics.ActiveSqlWorkerCount);
 
             workerRelease.TrySetException(new OperationCanceledException("Simulated worker abort."));
             await workerFinished.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
 
             var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
-            while (coordinator.ActiveStreamCount > 0 && DateTimeOffset.UtcNow < deadline)
+            while (receiveDiagnostics.ActiveStreamCount > 0 && DateTimeOffset.UtcNow < deadline)
             {
                 await Task.Delay(10, TestContext.CancellationToken);
             }
 
-            Assert.AreEqual(0L, coordinator.ActiveStreamCount);
-            Assert.AreEqual(0L, coordinator.ActiveSqlWorkerCount);
+            Assert.AreEqual(0L, receiveDiagnostics.ActiveStreamCount);
+            Assert.AreEqual(0L, receiveDiagnostics.ActiveSqlWorkerCount);
             Assert.IsFalse(
                 logCapture.Entries.Any(static e => e.Exception is TaskCanceledException or ObjectDisposedException),
                 "Coordinator shutdown must not fault with TaskCanceledException or ObjectDisposedException.");

@@ -19,204 +19,51 @@ namespace ServiceBroker.Net.Service.Broker;
 /// delayed redelivery, Tier 3 <c>PoisonMessageGuard</c> + SQL <c>9617</c> disabled-queue detection, and Tier 4 native DLQ routing
 /// (<c>ADR-008</c>, <c>ADR-011</c>, <c>FR-020</c>, <c>FR-021</c>, <c>FR-024</c>, <c>FR-037</c>–<c>FR-039</c>, <c>FR-046</c>).
 /// </summary>
-public sealed partial class EndpointReceiveCoordinator : IReceiveCoordinatorCallbacks, IDisposable
+internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoordinator
 {
     private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly ReceivePipelineState _pipelineState;
+    private readonly EndpointReceiveWorker _receiveWorker;
     private readonly SqlServerTransportOptions _options;
     private readonly IHostApplicationLifetime _hostLifetime;
-    private readonly TimeProvider _timeProvider;
     private readonly ILogger _logger;
-    private readonly SemaphoreSlim _globalWorkerSlots;
-    private readonly MessageSettlementProcessor _settlementProcessor;
-    private readonly EndpointReceiveWorker _receiveWorker;
-    private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, int> _poisonThresholds = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _disabledQueues = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, ConnectedClientStreamDto> _connectedStreams = new(StringComparer.Ordinal);
-    private long _leaseExtensionCount;
-    private long _leaseExpirationCount;
-    private long _quarantinedPoisonCount;
-    private long _queueDisabledDetectionCount;
-    private long _activeStreamCount;
-    private long _activeSqlWorkerCount;
-    private long _totalSqlReceiveRoundTrips;
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EndpointReceiveCoordinator"/> class.
     /// </summary>
     public EndpointReceiveCoordinator(
         ITopologyStateProvider topologyStateProvider,
-        IBrokerMessageDispatcher dispatcher,
-        IBrokerTransactionFactory transactionFactory,
-        IServiceBrokerTransport transport,
+        ReceivePipelineState pipelineState,
+        EndpointReceiveWorker receiveWorker,
         IOptions<SqlServerTransportOptions> options,
-        IMessageSerializer serializer,
-        ServiceBrokerSystemMessageHandler systemHandler,
-        DeadLetterRouter deadLetterRouter,
-        DelayedRetryScheduler delayedRetryScheduler,
-        PoisonMessageGuard poisonGuard,
         IHostApplicationLifetime hostLifetime,
         ILogger<EndpointReceiveCoordinator>? logger = null,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
-        ArgumentNullException.ThrowIfNull(dispatcher);
-        ArgumentNullException.ThrowIfNull(transactionFactory);
-        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(pipelineState);
+        ArgumentNullException.ThrowIfNull(receiveWorker);
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(serializer);
-        ArgumentNullException.ThrowIfNull(systemHandler);
-        ArgumentNullException.ThrowIfNull(deadLetterRouter);
-        ArgumentNullException.ThrowIfNull(delayedRetryScheduler);
-        ArgumentNullException.ThrowIfNull(poisonGuard);
         ArgumentNullException.ThrowIfNull(hostLifetime);
 
         _topologyStateProvider = topologyStateProvider;
+        _pipelineState = pipelineState;
+        _receiveWorker = receiveWorker;
         _options = options.Value;
         _hostLifetime = hostLifetime;
         _logger = logger ?? (ILogger)NullLogger<EndpointReceiveCoordinator>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _globalWorkerSlots = new SemaphoreSlim(
-            Math.Max(1, _options.MaxTotalSqlReceiveWorkers),
-            Math.Max(1, _options.MaxTotalSqlReceiveWorkers));
-
-        _settlementProcessor = new MessageSettlementProcessor(
-            transport,
-            dispatcher,
-            _options,
-            serializer,
-            deadLetterRouter,
-            delayedRetryScheduler,
-            poisonGuard,
-            _timeProvider,
-            _logger,
-            this);
-
-        _receiveWorker = new EndpointReceiveWorker(
-            transactionFactory,
-            transport,
-            _options,
-            serializer,
-            systemHandler,
-            poisonGuard,
-            _settlementProcessor,
-            _timeProvider,
-            _logger,
-            this);
     }
-
-    /// <summary>
-    /// Returns the cumulative number of non-empty SQL <c>RECEIVE</c> batches executed for <paramref name="endpointName"/>.
-    /// </summary>
-    public long GetReceiveBatchCount(string endpointName) =>
-        _receiveBatchCounts.TryGetValue(endpointName, out long count) ? count : 0;
-
-    /// <summary>Gets the cumulative count of delivery lease extensions granted in response to client heartbeats (<c>FR-046</c>).</summary>
-    public long LeaseExtensionCount => Volatile.Read(ref _leaseExtensionCount);
-
-    /// <summary>Gets the cumulative count of delivery leases that expired without settlement, triggering SQL rollback (<c>FR-046</c>).</summary>
-    public long LeaseExpirationCount => Volatile.Read(ref _leaseExpirationCount);
-
-    internal long TotalSqlReceiveRoundTrips => Volatile.Read(ref _totalSqlReceiveRoundTrips);
-
-    /// <summary>Gets the cumulative count of poison messages quarantined directly to native DLQ (<c>FR-039</c>).</summary>
-    public long QuarantinedPoisonCount => Volatile.Read(ref _quarantinedPoisonCount);
-
-    /// <summary>Gets the cumulative count of SQL error <c>9617</c> disabled-queue detections (<c>FR-039</c>).</summary>
-    public long QueueDisabledDetectionCount => Volatile.Read(ref _queueDisabledDetectionCount);
-
-    /// <summary>Gets the current number of connected bidirectional gRPC <c>ConsumeStream</c> sessions.</summary>
-    public long ActiveStreamCount => Volatile.Read(ref _activeStreamCount);
-
-    /// <summary>Gets the current number of active SQL Server <c>WAITFOR (RECEIVE)</c> workers.</summary>
-    public long ActiveSqlWorkerCount => Volatile.Read(ref _activeSqlWorkerCount);
-
-    TopologyModel IReceiveCoordinatorCallbacks.CurrentModel => _topologyStateProvider.CurrentModel;
-
-    string IReceiveCoordinatorCallbacks.CurrentSchemaName => _topologyStateProvider.CurrentModel.SchemaName;
-
-    /// <summary>Returns <see langword="true"/> if <paramref name="endpointName"/> is currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
-    public bool IsQueueDisabled(string endpointName) => _disabledQueues.ContainsKey(endpointName);
-
-    /// <summary>Returns a snapshot of endpoint names currently flagged as disabled (<c>is_receive_enabled = 0</c>).</summary>
-    public IReadOnlyList<string> GetDisabledEndpoints() => [.. _disabledQueues.Keys];
-
-    /// <summary>Returns a live snapshot of all currently connected gRPC <c>ConsumeStream</c> sessions (<c>FR-048</c>, <c>FR-049</c>).</summary>
-    public IReadOnlyList<ConnectedClientStreamDto> GetConnectedClients() =>
-        _connectedStreams.Values
-            .OrderBy(static c => c.EndpointName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(static c => c.ConnectedAtUtc)
-            .ToArray();
 
     /// <summary>Records an endpoint's poison rollback quarantine threshold (<c>1..4</c>, strictly below SQL Server's 5-rollback limit).</summary>
-    public void SetPoisonRollbackThreshold(string endpointName, int threshold)
-    {
-        if (!string.IsNullOrWhiteSpace(endpointName) && threshold > 0)
-        {
-            _poisonThresholds[endpointName] = Math.Clamp(
-                threshold,
-                PoisonMessageGuard.MinRollbackThreshold,
-                PoisonMessageGuard.MaxRollbackThreshold);
-        }
-    }
-
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        _globalWorkerSlots.Dispose();
-    }
-
-    Task IReceiveCoordinatorCallbacks.WaitForGlobalWorkerSlotAsync(CancellationToken cancellationToken) =>
-        _globalWorkerSlots.WaitAsync(cancellationToken);
-
-    void IReceiveCoordinatorCallbacks.ReleaseGlobalWorkerSlot() =>
-        _globalWorkerSlots.Release();
-
-    void IReceiveCoordinatorCallbacks.IncrementActiveSqlWorker(string endpointName)
-    {
-        Interlocked.Increment(ref _activeSqlWorkerCount);
-        ServiceBrokerMetrics.AdjustActiveSqlWorkers(endpointName, +1);
-    }
-
-    void IReceiveCoordinatorCallbacks.DecrementActiveSqlWorker(string endpointName)
-    {
-        Interlocked.Decrement(ref _activeSqlWorkerCount);
-        ServiceBrokerMetrics.AdjustActiveSqlWorkers(endpointName, -1);
-    }
-
-    void IReceiveCoordinatorCallbacks.IncrementSqlReceiveRoundTrip() =>
-        Interlocked.Increment(ref _totalSqlReceiveRoundTrips);
-
-    void IReceiveCoordinatorCallbacks.IncrementReceiveBatchCount(string endpointName) =>
-        _receiveBatchCounts.AddOrUpdate(endpointName, 1, static (_, prev) => prev + 1);
-
-    int IReceiveCoordinatorCallbacks.GetPoisonRollbackThreshold(string endpointName) =>
-        _poisonThresholds.TryGetValue(endpointName, out int configuredThreshold)
-            ? configuredThreshold
-            : _options.DefaultPoisonRollbackThreshold;
-
-    void IReceiveCoordinatorCallbacks.MarkQueueDisabled(string endpointName, DateTimeOffset detectedAtUtc)
-    {
-        _disabledQueues[endpointName] = detectedAtUtc;
-        Interlocked.Increment(ref _queueDisabledDetectionCount);
-    }
-
-    void IReceiveCoordinatorCallbacks.ClearQueueDisabledState(string endpointName) =>
-        _disabledQueues.TryRemove(endpointName, out _);
-
-    void IReceiveCoordinatorCallbacks.IncrementLeaseExpiration() =>
-        Interlocked.Increment(ref _leaseExpirationCount);
-
-    void IReceiveCoordinatorCallbacks.IncrementQuarantinedPoison() =>
-        Interlocked.Increment(ref _quarantinedPoisonCount);
-
-    string IReceiveCoordinatorCallbacks.ResolveTargetServiceUri(string endpointName) =>
-        _topologyStateProvider.ResolveTargetServiceUri(endpointName);
+    public void SetPoisonRollbackThreshold(string endpointName, int threshold) =>
+        _pipelineState.SetPoisonRollbackThreshold(endpointName, threshold);
 
     /// <summary>
     /// Runs a single bidirectional <c>ConsumeStream</c> session for a connected <c>ServiceBroker.Net.Client</c>.
     /// </summary>
-    internal async Task RunStreamSessionAsync(
+    public async Task RunStreamSessionAsync(
         IConsumeDeliverySession session,
         CancellationToken callCancellationToken)
     {
@@ -236,16 +83,15 @@ public sealed partial class EndpointReceiveCoordinator : IReceiveCoordinatorCall
         int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _options.MaxTotalSqlReceiveWorkers));
 
         string streamId = Guid.CreateVersion7().ToString("N");
-        _connectedStreams[streamId] = new ConnectedClientStreamDto(
+        _pipelineState.RegisterConnectedStream(new ConnectedClientStreamDto(
             StreamId: streamId,
             ClientInstanceId: init.ClientInstanceId,
             ApplicationName: init.ApplicationName,
             EndpointName: endpoint.EndpointName,
             InitialCredits: initialCredits,
             ReceiveBatchSize: effectiveBatchSize,
-            ConnectedAtUtc: _timeProvider.GetUtcNow());
+            ConnectedAtUtc: _timeProvider.GetUtcNow()));
 
-        Interlocked.Increment(ref _activeStreamCount);
         ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, +1);
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
 
@@ -314,8 +160,7 @@ public sealed partial class EndpointReceiveCoordinator : IReceiveCoordinatorCall
             await shutdownReg.DisposeAsync().ConfigureAwait(false);
             await Volatile.Read(ref drainingNotifyTask).ConfigureAwait(false);
 
-            _connectedStreams.TryRemove(streamId, out _);
-            Interlocked.Decrement(ref _activeStreamCount);
+            _pipelineState.UnregisterConnectedStream(streamId);
             ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, -1);
             LogClientDisconnected(_logger, init.ClientInstanceId, endpoint.EndpointName);
         }
@@ -378,7 +223,7 @@ public sealed partial class EndpointReceiveCoordinator : IReceiveCoordinatorCall
                             DateTimeOffset? extended = hbTarget.TryExtendLease(_timeProvider.GetUtcNow(), _options.DeliveryLeaseTimeout);
                             if (extended.HasValue)
                             {
-                                Interlocked.Increment(ref _leaseExtensionCount);
+                                _pipelineState.IncrementLeaseExtension();
                                 await session.SendLeaseExtendedAsync(
                                     clientEvent.DeliveryId,
                                     extended.Value,

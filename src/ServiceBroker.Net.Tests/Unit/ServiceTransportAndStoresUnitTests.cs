@@ -84,14 +84,14 @@ public sealed class ServiceTransportAndStoresUnitTests
         var txFactory = new FakeBrokerTransactionFactory();
         var transport = new RecordingServiceBrokerTransport();
         var store = new InMemoryDialogPoolStore();
-        var options = new SqlServerTransportOptions
+        var options = Options.Create(new SqlServerTransportOptions
         {
             ConnectionString = "Server=localhost;Database=sb_ut;",
             MaxDialogAge = TimeSpan.FromMinutes(10),
             MaxMessagesPerDialog = 5,
             DialogPoolSize = 4,
-        };
-        TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
 
         using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
 
@@ -100,7 +100,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             model,
             model.Endpoints.Count > 0 ? model.Endpoints[0].ServiceUri : "//servicebroker.net/services/orders",
             slotIndex: 0,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
 
         Assert.AreNotEqual(Guid.Empty, created.ConversationHandle);
         Assert.AreEqual(1, txFactory.AutonomousExecutions);
@@ -116,7 +116,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
         Assert.AreEqual(created.ConversationHandle, reused.ConversationHandle);
         Assert.AreEqual(1, txFactory.AutonomousExecutions);
 
@@ -126,7 +126,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
 
         Assert.AreNotEqual(created.ConversationHandle, rotated.ConversationHandle);
         Assert.AreEqual(1L, pool.RotationCount);
@@ -146,7 +146,7 @@ public sealed class ServiceTransportAndStoresUnitTests
                 model,
                 "//servicebroker.net/services/orders",
                 slotIndex: 0,
-                TestContext.CancellationToken));
+                cancellationToken: TestContext.CancellationToken));
 
         Assert.AreEqual(1, txFactory.RolledBackCount);
         Assert.AreEqual(1L, pool.RotationCount);
@@ -157,7 +157,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
         Assert.AreEqual(rotated.ConversationHandle, stillValid.ConversationHandle);
     }
 
@@ -169,11 +169,11 @@ public sealed class ServiceTransportAndStoresUnitTests
         var transport = new RecordingServiceBrokerTransport();
         Guid initialBrokerGuid = Guid.NewGuid();
         var store = new InMemoryDialogPoolStore { ServiceBrokerGuid = initialBrokerGuid };
-        var options = new SqlServerTransportOptions
+        var options = Options.Create(new SqlServerTransportOptions
         {
             ConnectionString = "Server=localhost;Database=sb_ut;",
-        };
-        TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
 
         using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
         await pool.CaptureServiceBrokerGuidAsync(TestContext.CancellationToken);
@@ -182,12 +182,12 @@ public sealed class ServiceTransportAndStoresUnitTests
             model,
             "//servicebroker.net/services/orders",
             slotIndex: 0,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
         CachedDialogSlot slot1 = await pool.AcquireSlotAsync(
             model,
             "//servicebroker.net/services/billing",
             slotIndex: 1,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
 
         Assert.AreEqual(2, store.SlotCount);
 
@@ -198,7 +198,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             "//servicebroker.net/services/orders",
             slotIndex: 0,
             slot0.ConversationHandle,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
 
         Assert.AreEqual(1L, pool.NewBrokerRecoveryCount);
         Assert.AreEqual(1, store.DeleteByInitiatorCount);
@@ -211,7 +211,7 @@ public sealed class ServiceTransportAndStoresUnitTests
             model,
             "//servicebroker.net/services/billing",
             slotIndex: 1,
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
         Assert.AreNotEqual(slot1.ConversationHandle, rebuiltSlot1.ConversationHandle);
     }
 
@@ -222,11 +222,11 @@ public sealed class ServiceTransportAndStoresUnitTests
         var store = new InMemorySubscriptionStore();
         store.Seed("urn:message:orders:placed:v1", "//servicebroker.net/services/billing", "billing");
 
-        var options = new SqlServerTransportOptions
+        var options = Options.Create(new SqlServerTransportOptions
         {
             ConnectionString = "Server=localhost;Database=sb_ut;",
             SubscriptionCacheTtl = TimeSpan.FromSeconds(30),
-        };
+        });
 
         using var registry = new SubscriptionRegistry(store, options, timeProvider);
 
@@ -307,7 +307,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         });
 
         TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value, timeProvider: timeProvider);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options, timeProvider: timeProvider);
         var topologyProvider = new FakeTopologyStateProvider(model);
         var dispatcher = new FakeBrokerMessageDispatcher(dialogPool, model);
 
@@ -428,20 +428,36 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
         var topologyProvider = new FakeTopologyStateProvider(model);
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value, timeProvider: timeProvider);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value, timeProvider);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options, timeProvider: timeProvider);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options, timeProvider);
 
-        using var replyManager = new ReplyEndpointManager(
-            topologyProvider,
-            dialogPool,
-            subscriptions,
-            dynamicReplyStore,
+        var pendingRequests = new PendingRequestRegistry();
+        var replyWorker = new ReplyReceiveWorker(
             txFactory,
             transport,
             options,
             serializer,
             new ServiceBrokerSystemMessageHandler(transport),
-            NullLogger<ReplyEndpointManager>.Instance,
+            pendingRequests,
+            NullLogger<ReplyReceiveWorker>.Instance,
+            timeProvider);
+        using var replyManager = new ReplyEndpointManager(
+            topologyProvider,
+            dynamicReplyStore,
+            options,
+            replyWorker,
+            pendingRequests,
+            NullLogger<ReplyEndpointManager>.Instance);
+        var replyCoordinator = new RequestReplyCoordinator(
+            replyManager,
+            topologyProvider,
+            subscriptions,
+            new EndpointRoutingResolver(options),
+            txFactory,
+            transport,
+            options,
+            serializer,
+            pendingRequests,
             timeProvider);
 
         using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
@@ -460,7 +476,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         };
 
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
-            replyManager.SendRequestAsync(
+            replyCoordinator.SendRequestAsync(
                 "orders",
                 serializer.SerializeEnvelope(requestEnvelope),
                 TimeSpan.FromSeconds(5),

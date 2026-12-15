@@ -57,7 +57,7 @@ public static class ServiceBrokerHealthCheckExtensions
             static sp => new ServiceBrokerHealthCheck(
                 sp.GetRequiredService<ITopologyStateProvider>(),
                 sp.GetRequiredService<ISqlConnectionFactory>(),
-                sp.GetRequiredService<EndpointReceiveCoordinator>(),
+                sp.GetRequiredService<IReceiveEndpointDiagnostics>(),
                 sp.GetRequiredService<IHostApplicationLifetime>(),
                 sp.GetService<IOptions<ServiceBrokerHealthCheckOptions>>()),
             failureStatus,

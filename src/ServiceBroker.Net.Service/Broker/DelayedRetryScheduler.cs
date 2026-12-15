@@ -55,7 +55,7 @@ public sealed partial class DelayedRetryScheduler
     /// Schedules a crash-durable delayed redelivery for <paramref name="endpoint"/> on <paramref name="transaction"/>.
     /// </summary>
     public async Task<Guid> ScheduleAsync(
-        TopologyModel model,
+        ITopologyModel model,
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         MessageEnvelope originalEnvelope,

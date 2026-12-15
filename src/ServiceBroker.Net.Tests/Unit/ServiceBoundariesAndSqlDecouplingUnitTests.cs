@@ -415,17 +415,32 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
         var dlqRouter = new DeadLetterRouter(dialogPool);
         var retryScheduler = new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer);
         var poisonGuard = new PoisonMessageGuard();
-        using var coordinator = new EndpointReceiveCoordinator(
+        using var pipelineState = new ReceivePipelineState(options);
+        var settlementProcessor = new MessageSettlementProcessor(
             topologyProvider,
+            transport,
             failingDispatcher,
+            options,
+            serializer,
+            dlqRouter,
+            retryScheduler,
+            poisonGuard,
+            pipelineState);
+        var receiveWorker = new EndpointReceiveWorker(
+            topologyProvider,
             txFactory,
             transport,
             options,
             serializer,
             systemHandler,
-            dlqRouter,
-            retryScheduler,
             poisonGuard,
+            settlementProcessor,
+            pipelineState);
+        var coordinator = new EndpointReceiveCoordinator(
+            topologyProvider,
+            pipelineState,
+            receiveWorker,
+            options,
             new StubHostLifetime());
 
         var grpcService = new BrokerGrpcService(
@@ -782,22 +797,14 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
 
         public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) => 0;
 
-        public EndpointRoutingOptions? ResolveRoutingOptions(string? targetServiceOrEndpoint) => null;
-
-        public Task<CachedDialogSlot> AcquireSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, CancellationToken cancellationToken = default) =>
+        public Task<CachedDialogSlot> AcquireSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<CachedDialogSlot> AcquireSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, string? contractUri, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(TopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri, CancellationToken cancellationToken = default) =>
+        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task SendWithRecoveryAsync(
-            TopologyModel model,
+            ITopologyModel model,
             IBrokerTransactionContext transaction,
             string targetServiceUri,
             int slotIndex,

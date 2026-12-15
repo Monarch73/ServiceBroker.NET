@@ -48,9 +48,9 @@ public sealed class ServiceEngineMajorUnitTests
         var txFactory = new SqlBrokerTransactionFactory(connectionFactory);
         var dialogPoolStore = new SqlDialogPoolStore(txFactory);
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options);
         var provisioner = new TopologyProvisioner(connectionFactory);
         using var engine = new BrokerEngine(
             connectionFactory,
@@ -217,9 +217,9 @@ public sealed class ServiceEngineMajorUnitTests
         var dialogPoolStore = new SqlDialogPoolStore(txFactory);
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
         var dynamicReplyStore = new SqlDynamicReplyTopologyStore(txFactory);
-        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options.Value);
-        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options.Value);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options.Value);
+        using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options);
+        using var subscriptions = new SubscriptionRegistry(subscriptionStore, options);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options);
         using var engine = new BrokerEngine(
             connectionFactory,
             txFactory,
@@ -229,22 +229,37 @@ public sealed class ServiceEngineMajorUnitTests
             options);
         var serializer = new SystemTextJsonMessageSerializer();
         var systemHandler = new ServiceBrokerSystemMessageHandler(transport);
-        using var replyManager = new ReplyEndpointManager(
-            engine,
-            dialogPool,
-            subscriptions,
-            dynamicReplyStore,
+        var pendingRequests = new PendingRequestRegistry();
+        var replyWorker = new ReplyReceiveWorker(
             txFactory,
             transport,
             options,
             serializer,
             systemHandler,
+            pendingRequests,
+            NullLogger<ReplyReceiveWorker>.Instance);
+        using var replyManager = new ReplyEndpointManager(
+            engine,
+            dynamicReplyStore,
+            options,
+            replyWorker,
+            pendingRequests,
             NullLogger<ReplyEndpointManager>.Instance);
+        var requestCoordinator = new RequestReplyCoordinator(
+            replyManager,
+            engine,
+            subscriptions,
+            new EndpointRoutingResolver(options),
+            txFactory,
+            transport,
+            options,
+            serializer,
+            pendingRequests);
 
         await replyManager.StopAsync(TestContext.CancellationToken);
 
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(
-            () => replyManager.SendRequestAsync("orders", "{}"u8.ToArray(), TimeSpan.FromSeconds(5), TestContext.CancellationToken));
+            () => requestCoordinator.SendRequestAsync("orders", "{}"u8.ToArray(), TimeSpan.FromSeconds(5), TestContext.CancellationToken));
     }
 
     [TestMethod]
