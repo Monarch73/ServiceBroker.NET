@@ -35,6 +35,15 @@ internal sealed partial class MessageDispatcher
         AtomicOutgoingBuffer OutgoingBuffer,
         bool ExpectsResponse);
 
+    private readonly record struct RetryExecutionPlan(
+        int CurrentRedeliveryAttempt,
+        IReadOnlyList<Type> CombinedFilters,
+        Type? SingleMessageType,
+        Type[]? SingleConsumerTypes,
+        (Type MessageType, Type[] ConsumerTypes)[]? ConsumerGroups,
+        RetryPolicyDefinition ImmediatePolicy,
+        RetryPolicyDefinition DelayedPolicy);
+
     private static readonly ConcurrentDictionary<Type, DispatchTypedDelegate> DispatchDelegateCache = new();
 
     private static readonly MethodInfo DispatchTypedMethod =
@@ -47,6 +56,7 @@ internal sealed partial class MessageDispatcher
     private readonly MessageUpcasterPipeline _upcasterPipeline;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<MessageDispatcher> _logger;
+    private readonly OutgoingMessagePipeline _outgoingPipeline;
 
     public MessageDispatcher(
         IServiceScopeFactory scopeFactory,
@@ -55,8 +65,16 @@ internal sealed partial class MessageDispatcher
         IMessageSerializer serializer,
         MessageUpcasterPipeline upcasterPipeline,
         ILogger<MessageDispatcher> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        OutgoingMessagePipeline? outgoingPipeline = null)
     {
+        ArgumentNullException.ThrowIfNull(scopeFactory);
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(serializer);
+        ArgumentNullException.ThrowIfNull(upcasterPipeline);
+        ArgumentNullException.ThrowIfNull(logger);
+
         _scopeFactory = scopeFactory;
         _config = config;
         _registry = registry;
@@ -64,6 +82,7 @@ internal sealed partial class MessageDispatcher
         _upcasterPipeline = upcasterPipeline;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _outgoingPipeline = outgoingPipeline ?? new OutgoingMessagePipeline(scopeFactory, config, registry, serializer, _timeProvider);
     }
 
     public Task<DeliverySettlementRequest> DispatchAsync(
@@ -71,6 +90,9 @@ internal sealed partial class MessageDispatcher
         ReceivedClientDelivery delivery,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(delivery);
+
         long startTimestamp = _timeProvider.GetTimestamp();
         ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client);
 
@@ -98,17 +120,22 @@ internal sealed partial class MessageDispatcher
                 return Task.FromResult(expiredSettlement);
             }
 
-            if (EvaluateUnhandledMessage(endpoint, delivery, envelope, startTimestamp, out List<ConsumerMessageBinding> matchedBindings) is { } unhandledSettlement)
+            if (!TryMatchBindings(
+                    endpoint,
+                    envelope,
+                    out ConsumerMessageBinding? singleBinding,
+                    out List<ConsumerMessageBinding>? multipleBindings))
             {
                 consumeActivity?.Dispose();
-                return Task.FromResult(unhandledSettlement);
+                return Task.FromResult(SettleUnhandledMessage(endpoint, delivery, envelope, startTimestamp));
             }
 
             return ExecuteAttemptWithRetriesAsync(
                 endpoint,
                 delivery,
                 envelope,
-                matchedBindings,
+                singleBinding,
+                multipleBindings,
                 consumeActivity,
                 startTimestamp,
                 cancellationToken);
@@ -142,7 +169,7 @@ internal sealed partial class MessageDispatcher
                 _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
             envelope = null;
-            failureSettlement = DeliveryFailureSettlementFactory.CreateEnvelopeDeserializationFailure(delivery.DeliveryId, ex);
+            failureSettlement = DeliverySettlementFactory.CreateEnvelopeDeserializationFailure(delivery.DeliveryId, ex);
             return false;
         }
     }
@@ -160,219 +187,365 @@ internal sealed partial class MessageDispatcher
             return null;
         }
 
+        (DeliverySettlementRequest settlement, string metricOutcome) = DeliverySettlementFactory.CreateExpiredMessage(
+            delivery.DeliveryId,
+            envelope.MessageId,
+            expiresAt,
+            endpoint.ExpiredMessagePolicy);
+
         if (endpoint.ExpiredMessagePolicy == ExpiredMessagePolicy.MoveToDeadLetter)
         {
             consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, DeadLetterReason.MessageExpired.ToString());
-            ServiceBrokerMetrics.RecordMessageConsumed(
-                endpoint.EndpointName,
-                ServiceBrokerDiagnostics.Outcomes.ExpiredDeadLetter,
-                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
-
-            return new DeliverySettlementRequest(
-                delivery.DeliveryId,
-                IsAck: false,
-                NackAction: ClientNackAction.DeadLetter,
-                DeadLetterReason: DeadLetterReason.MessageExpired,
-                ExceptionType: typeof(TimeoutException).FullName,
-                FaultMessage: $"Message '{envelope.MessageId}' expired at {expiresAt:O} UTC prior to consumption.");
+        }
+        else
+        {
+            LogExpiredMessageDiscarded(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType, expiresAt);
         }
 
-        LogExpiredMessageDiscarded(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType, expiresAt);
         ServiceBrokerMetrics.RecordMessageConsumed(
             endpoint.EndpointName,
-            ServiceBrokerDiagnostics.Outcomes.ExpiredDiscard,
+            metricOutcome,
             _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
-        return new DeliverySettlementRequest(
-            delivery.DeliveryId,
-            IsAck: false,
-            NackAction: ClientNackAction.Discard);
+        return settlement;
     }
 
-    private DeliverySettlementRequest? EvaluateUnhandledMessage(
+    private static bool TryMatchBindings(
+        ClientEndpointRegistration endpoint,
+        MessageEnvelope envelope,
+        [NotNullWhen(true)] out ConsumerMessageBinding? singleBinding,
+        out List<ConsumerMessageBinding>? multipleBindings)
+    {
+        singleBinding = null;
+        multipleBindings = null;
+
+        IReadOnlyList<ConsumerMessageBinding> bindings = endpoint.ConsumerBindings;
+        for (int i = 0; i < bindings.Count; i++)
+        {
+            ConsumerMessageBinding binding = bindings[i];
+            if (!MessageEnvelopeMatcher.MatchesMessageType(envelope, binding.MessageTypeUrn))
+            {
+                continue;
+            }
+
+            if (singleBinding is null)
+            {
+                singleBinding = binding;
+            }
+            else
+            {
+                multipleBindings ??= [singleBinding];
+                multipleBindings.Add(binding);
+            }
+        }
+
+        return singleBinding is not null;
+    }
+
+    private DeliverySettlementRequest SettleUnhandledMessage(
         ClientEndpointRegistration endpoint,
         ReceivedClientDelivery delivery,
         MessageEnvelope envelope,
-        long startTimestamp,
-        out List<ConsumerMessageBinding> matchedBindings)
+        long startTimestamp)
     {
-        matchedBindings = endpoint.ConsumerBindings
-            .Where(b => envelope.MessageTypes.Contains(b.MessageTypeUrn, StringComparer.Ordinal)
-                || string.Equals(envelope.MessageType, b.MessageTypeUrn, StringComparison.Ordinal))
-            .ToList();
-
-        if (matchedBindings.Count > 0)
-        {
-            return null;
-        }
-
         if (endpoint.UnhandledMessagePolicy == UnhandledMessagePolicy.LogAndDiscard)
         {
             LogUnhandledMessage(_logger, endpoint.EndpointName, envelope.MessageId, envelope.MessageType);
-            ServiceBrokerMetrics.RecordMessageConsumed(
-                endpoint.EndpointName,
-                ServiceBrokerDiagnostics.Outcomes.Discard,
-                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
-            return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
         }
 
-        if (endpoint.UnhandledMessagePolicy == UnhandledMessagePolicy.Discard)
-        {
-            ServiceBrokerMetrics.RecordMessageConsumed(
-                endpoint.EndpointName,
-                ServiceBrokerDiagnostics.Outcomes.Discard,
-                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
-            return new DeliverySettlementRequest(delivery.DeliveryId, IsAck: false, NackAction: ClientNackAction.Discard);
-        }
+        (DeliverySettlementRequest settlement, string metricOutcome) = DeliverySettlementFactory.CreateUnhandledMessage(
+            delivery.DeliveryId,
+            endpoint.EndpointName,
+            envelope.MessageType,
+            endpoint.UnhandledMessagePolicy);
 
         ServiceBrokerMetrics.RecordMessageConsumed(
             endpoint.EndpointName,
-            ServiceBrokerDiagnostics.Outcomes.DeadLetter,
+            metricOutcome,
             _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
-        return new DeliverySettlementRequest(
-            delivery.DeliveryId,
-            IsAck: false,
-            NackAction: ClientNackAction.DeadLetter,
-            DeadLetterReason: DeadLetterReason.UnhandledMessageType,
-            ExceptionType: typeof(InvalidOperationException).FullName,
-            FaultMessage: $"No consumer registered on endpoint '{endpoint.EndpointName}' for message type '{envelope.MessageType}'.");
+        return settlement;
     }
 
     private async Task<DeliverySettlementRequest> ExecuteAttemptWithRetriesAsync(
         ClientEndpointRegistration endpoint,
         ReceivedClientDelivery delivery,
         MessageEnvelope envelope,
-        List<ConsumerMessageBinding> matchedBindings,
+        ConsumerMessageBinding singleBinding,
+        List<ConsumerMessageBinding>? multipleBindings,
         Activity? consumeActivity,
         long startTimestamp,
         CancellationToken cancellationToken)
     {
         using Activity? activityScope = consumeActivity;
 
-        int currentRedeliveryAttempt = ResolveRedeliveryAttempt(envelope, delivery.BrokerInfo);
-        IReadOnlyList<Type> combinedFilters = CombineConsumeFilters(endpoint);
-        Type[]? singleConsumerTypes = matchedBindings.Count == 1 ? [matchedBindings[0].ConsumerType] : null;
-        (Type MessageType, Type[] ConsumerTypes)[]? consumerGroups = singleConsumerTypes is null
-            ? GroupConsumersByMessageType(matchedBindings)
-            : null;
-        RetryPolicyDefinition immediatePolicy = endpoint.ImmediateRetryPolicy;
-        RetryPolicyDefinition delayedPolicy = endpoint.DelayedRedeliveryPolicy;
+        RetryExecutionPlan plan = BuildRetryExecutionPlan(
+            endpoint,
+            envelope,
+            delivery.BrokerInfo,
+            singleBinding,
+            multipleBindings);
 
         int retryAttempt = 0;
 
         while (true)
         {
-            var outgoingBuffer = new AtomicOutgoingBuffer(_config.Options.MaxBatchPayloadBytes);
-
-            ServiceBrokerReceiveInfo attemptBrokerInfo = delivery.BrokerInfo with
-            {
-                RetryAttempt = retryAttempt,
-                RedeliveryAttempt = currentRedeliveryAttempt,
-            };
-
-            await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
             try
             {
-                if (singleConsumerTypes is not null)
-                {
-                    await DispatchMessageGroupAsync(
-                        scope.ServiceProvider,
-                        envelope,
-                        attemptBrokerInfo,
-                        matchedBindings[0].MessageType,
-                        singleConsumerTypes,
-                        combinedFilters,
-                        outgoingBuffer,
-                        delivery.ExpectsResponse,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                else if (consumerGroups is not null)
-                {
-                    foreach ((Type messageType, Type[] consumerTypes) in consumerGroups)
-                    {
-                        await DispatchMessageGroupAsync(
-                            scope.ServiceProvider,
-                            envelope,
-                            attemptBrokerInfo,
-                            messageType,
-                            consumerTypes,
-                            combinedFilters,
-                            outgoingBuffer,
-                            delivery.ExpectsResponse,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
-                ServiceBrokerMetrics.RecordMessageConsumed(
-                    endpoint.EndpointName,
-                    ServiceBrokerDiagnostics.Outcomes.Ack,
-                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
-
-                return outgoingBuffer.CreateAckSettlement(delivery.DeliveryId);
+                return await ExecuteSingleAttemptAsync(
+                    endpoint,
+                    delivery,
+                    envelope,
+                    plan,
+                    retryAttempt,
+                    startTimestamp,
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // Discard buffered messages and propagate cancellation so Service rolls back cleanly
-                outgoingBuffer.Clear();
                 throw;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                // Discard all buffered downstream sends/publishes/responses from failed attempt (FR-036)
-                outgoingBuffer.Clear();
-
                 Exception unwrapped = UnwrapInvocationException(ex);
 
-                // Tier 1: Immediate in-process retry within active broker delivery lease
-                if (unwrapped is not MessageSerializationException
-                    && immediatePolicy.ShouldRetry(unwrapped)
-                    && immediatePolicy.TryGetDelay(retryAttempt, out TimeSpan immediateDelay))
+                if (await TryScheduleImmediateRetryAsync(
+                        endpoint,
+                        envelope.MessageId,
+                        unwrapped,
+                        plan.ImmediatePolicy,
+                        consumeActivity,
+                        retryAttempt,
+                        cancellationToken).ConfigureAwait(false))
                 {
                     retryAttempt++;
-                    consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, retryAttempt);
-                    ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, ServiceBrokerDiagnostics.RetryTiers.Immediate);
-                    LogImmediateRetryScheduled(
-                        _logger,
-                        endpoint.EndpointName,
-                        envelope.MessageId,
-                        retryAttempt,
-                        (long)immediateDelay.TotalMilliseconds,
-                        unwrapped.GetType().Name);
-
-                    if (immediateDelay > TimeSpan.Zero)
-                    {
-                        await Task.Delay(immediateDelay, _timeProvider, cancellationToken).ConfigureAwait(false);
-                    }
-
                     continue;
                 }
 
-                ServiceBrokerDiagnostics.RecordException(consumeActivity, unwrapped);
-
-                (DeliverySettlementRequest settlement, string metricOutcome) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
-                    delivery.DeliveryId,
-                    delivery.ExpectsResponse,
+                return SettleTerminalFailure(
+                    endpoint,
+                    delivery,
                     unwrapped,
-                    immediatePolicy,
-                    delayedPolicy,
+                    in plan,
+                    consumeActivity,
                     retryAttempt,
-                    currentRedeliveryAttempt,
-                    _config.Options);
-
-                if (settlement.NackAction == ClientNackAction.DeadLetter && settlement.DeadLetterReason is { } dlqReason)
-                {
-                    consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, dlqReason.ToString());
-                }
-
-                ServiceBrokerMetrics.RecordMessageConsumed(
-                    endpoint.EndpointName,
-                    metricOutcome,
-                    _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
-
-                return settlement;
+                    startTimestamp);
             }
         }
+    }
+
+    private RetryExecutionPlan BuildRetryExecutionPlan(
+        ClientEndpointRegistration endpoint,
+        MessageEnvelope envelope,
+        ServiceBrokerReceiveInfo brokerInfo,
+        ConsumerMessageBinding singleBinding,
+        List<ConsumerMessageBinding>? multipleBindings)
+    {
+        int currentRedeliveryAttempt = ResolveRedeliveryAttempt(envelope, brokerInfo);
+        IReadOnlyList<Type> combinedFilters = CombineConsumeFilters(endpoint);
+
+        if (multipleBindings is null)
+        {
+            return new RetryExecutionPlan(
+                currentRedeliveryAttempt,
+                combinedFilters,
+                singleBinding.MessageType,
+                [singleBinding.ConsumerType],
+                ConsumerGroups: null,
+                endpoint.ImmediateRetryPolicy,
+                endpoint.DelayedRedeliveryPolicy);
+        }
+
+        return new RetryExecutionPlan(
+            currentRedeliveryAttempt,
+            combinedFilters,
+            SingleMessageType: null,
+            SingleConsumerTypes: null,
+            GroupConsumersByMessageType(multipleBindings),
+            endpoint.ImmediateRetryPolicy,
+            endpoint.DelayedRedeliveryPolicy);
+    }
+
+    private async ValueTask<DeliverySettlementRequest> ExecuteSingleAttemptAsync(
+        ClientEndpointRegistration endpoint,
+        ReceivedClientDelivery delivery,
+        MessageEnvelope envelope,
+        RetryExecutionPlan plan,
+        int retryAttempt,
+        long startTimestamp,
+        CancellationToken cancellationToken)
+    {
+        var outgoingBuffer = new AtomicOutgoingBuffer(_config.Options.MaxBatchPayloadBytes);
+
+        ServiceBrokerReceiveInfo attemptBrokerInfo =
+            retryAttempt == delivery.BrokerInfo.RetryAttempt
+            && plan.CurrentRedeliveryAttempt == delivery.BrokerInfo.RedeliveryAttempt
+                ? delivery.BrokerInfo
+                : delivery.BrokerInfo with
+                {
+                    RetryAttempt = retryAttempt,
+                    RedeliveryAttempt = plan.CurrentRedeliveryAttempt,
+                };
+
+        await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+        try
+        {
+            await InvokeConsumerGroupsAsync(
+                scope.ServiceProvider,
+                envelope,
+                attemptBrokerInfo,
+                in plan,
+                outgoingBuffer,
+                delivery.ExpectsResponse,
+                cancellationToken).ConfigureAwait(false);
+
+            ServiceBrokerMetrics.RecordMessageConsumed(
+                endpoint.EndpointName,
+                ServiceBrokerDiagnostics.Outcomes.Ack,
+                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+            return outgoingBuffer.CreateAckSettlement(delivery.DeliveryId);
+        }
+        catch
+        {
+            // Discard all buffered downstream sends/publishes/responses from failed or canceled attempts (FR-036)
+            outgoingBuffer.Clear();
+            throw;
+        }
+    }
+
+    private Task InvokeConsumerGroupsAsync(
+        IServiceProvider scopedProvider,
+        MessageEnvelope envelope,
+        ServiceBrokerReceiveInfo attemptBrokerInfo,
+        in RetryExecutionPlan plan,
+        AtomicOutgoingBuffer outgoingBuffer,
+        bool expectsResponse,
+        CancellationToken cancellationToken)
+    {
+        if (plan.SingleConsumerTypes is not null && plan.SingleMessageType is not null)
+        {
+            return DispatchMessageGroupAsync(
+                scopedProvider,
+                envelope,
+                attemptBrokerInfo,
+                plan.SingleMessageType,
+                plan.SingleConsumerTypes,
+                plan.CombinedFilters,
+                outgoingBuffer,
+                expectsResponse,
+                cancellationToken);
+        }
+
+        if (plan.ConsumerGroups is not null)
+        {
+            return InvokeMultipleConsumerGroupsAsync(
+                scopedProvider,
+                envelope,
+                attemptBrokerInfo,
+                plan.ConsumerGroups,
+                plan.CombinedFilters,
+                outgoingBuffer,
+                expectsResponse,
+                cancellationToken);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task InvokeMultipleConsumerGroupsAsync(
+        IServiceProvider scopedProvider,
+        MessageEnvelope envelope,
+        ServiceBrokerReceiveInfo attemptBrokerInfo,
+        (Type MessageType, Type[] ConsumerTypes)[] consumerGroups,
+        IReadOnlyList<Type> combinedFilters,
+        AtomicOutgoingBuffer outgoingBuffer,
+        bool expectsResponse,
+        CancellationToken cancellationToken)
+    {
+        foreach ((Type messageType, Type[] consumerTypes) in consumerGroups)
+        {
+            await DispatchMessageGroupAsync(
+                scopedProvider,
+                envelope,
+                attemptBrokerInfo,
+                messageType,
+                consumerTypes,
+                combinedFilters,
+                outgoingBuffer,
+                expectsResponse,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask<bool> TryScheduleImmediateRetryAsync(
+        ClientEndpointRegistration endpoint,
+        Guid messageId,
+        Exception unwrapped,
+        RetryPolicyDefinition immediatePolicy,
+        Activity? consumeActivity,
+        int retryAttempt,
+        CancellationToken cancellationToken)
+    {
+        // Tier 1: Immediate in-process retry within active broker delivery lease
+        if (unwrapped is MessageSerializationException
+            || !immediatePolicy.ShouldRetry(unwrapped)
+            || !immediatePolicy.TryGetDelay(retryAttempt, out TimeSpan immediateDelay))
+        {
+            return false;
+        }
+
+        int nextAttempt = retryAttempt + 1;
+        consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, nextAttempt);
+        ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, ServiceBrokerDiagnostics.RetryTiers.Immediate);
+        LogImmediateRetryScheduled(
+            _logger,
+            endpoint.EndpointName,
+            messageId,
+            nextAttempt,
+            (long)immediateDelay.TotalMilliseconds,
+            unwrapped.GetType().Name);
+
+        if (immediateDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(immediateDelay, _timeProvider, cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    private DeliverySettlementRequest SettleTerminalFailure(
+        ClientEndpointRegistration endpoint,
+        ReceivedClientDelivery delivery,
+        Exception unwrapped,
+        in RetryExecutionPlan plan,
+        Activity? consumeActivity,
+        int retryAttempt,
+        long startTimestamp)
+    {
+        ServiceBrokerDiagnostics.RecordException(consumeActivity, unwrapped);
+
+        (DeliverySettlementRequest settlement, string metricOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
+            delivery.DeliveryId,
+            delivery.ExpectsResponse,
+            unwrapped,
+            plan.ImmediatePolicy,
+            plan.DelayedPolicy,
+            retryAttempt,
+            plan.CurrentRedeliveryAttempt,
+            _config.Options);
+
+        if (settlement.NackAction == ClientNackAction.DeadLetter && settlement.DeadLetterReason is { } dlqReason)
+        {
+            consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, dlqReason.ToString());
+        }
+
+        ServiceBrokerMetrics.RecordMessageConsumed(
+            endpoint.EndpointName,
+            metricOutcome,
+            _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+        return settlement;
     }
 
     private async Task DispatchTypedAsync<TMessage>(
@@ -388,10 +561,7 @@ internal sealed partial class MessageDispatcher
             context.Envelope,
             context.BrokerInfo,
             scopedProvider,
-            _config,
-            _registry,
-            _serializer,
-            _timeProvider,
+            _outgoingPipeline,
             context.OutgoingBuffer,
             context.ExpectsResponse,
             cancellationToken);

@@ -1,5 +1,3 @@
-using Microsoft.Extensions.DependencyInjection;
-using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Messaging;
@@ -11,15 +9,21 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// Singleton <see cref="IScopedClientDispatcher"/> executing outgoing send/publish filter pipelines
 /// against an explicit <see cref="IServiceProvider"/> scope or a fresh scope when none is active.
 /// </summary>
-internal sealed class OutgoingMessageDispatcher(
-    IServiceScopeFactory scopeFactory,
-    IBrokerGrpcTransport transport,
-    ClientConfigurationSnapshot config,
-    MessageTypeRegistry registry,
-    IMessageSerializer serializer,
-    TimeProvider? timeProvider = null) : IScopedClientDispatcher
+internal sealed class OutgoingMessageDispatcher : IScopedClientDispatcher
 {
-    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
+    private readonly IBrokerGrpcTransport _transport;
+    private readonly OutgoingMessagePipeline _pipeline;
+
+    public OutgoingMessageDispatcher(
+        IBrokerGrpcTransport transport,
+        OutgoingMessagePipeline pipeline)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(pipeline);
+
+        _transport = transport;
+        _pipeline = pipeline;
+    }
 
     public ValueTask<ISendEndpoint> GetSendEndpointAsync(
         string endpointName,
@@ -27,14 +31,10 @@ internal sealed class OutgoingMessageDispatcher(
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
-        return ValueTask.FromResult<ISendEndpoint>(new GrpcSendEndpoint(
+        return ValueTask.FromResult<ISendEndpoint>(new BrokerSendEndpoint(
             endpointName,
-            scopeFactory,
-            transport,
-            config,
-            registry,
-            serializer,
-            _timeProvider,
+            _transport,
+            _pipeline,
             activeScopeProvider));
     }
 
@@ -49,27 +49,21 @@ internal sealed class OutgoingMessageDispatcher(
         var publishContext = new PublishContext<TMessage>(message);
         configure?.Invoke(publishContext);
 
-        return OutgoingMessagePipeline.ExecuteSingleAsync(
+        return _pipeline.ExecuteSingleAsync(
             message,
             publishContext,
-            isPublish: true,
-            ServiceBrokerDiagnostics.Operations.Publish,
-            explicitDestination: null,
-            destinationService: null,
-            messageKind: null,
-            startProduceActivity: true,
-            activeScopeProvider,
-            scopeFactory,
-            config,
-            registry,
-            serializer,
-            _timeProvider,
-            async (envelope, bytes, _, ctx, ct) =>
+            OutgoingDispatchSpec.Publish(activeScopeProvider),
+            _transport,
+            static async (prepared, transport, ct) =>
             {
                 await transport.PublishAsync(
-                    new OutgoingTransportMessage(string.Empty, ctx.PartitionKey, envelope.MessageTypes, bytes),
+                    new OutgoingTransportMessage(
+                        string.Empty,
+                        prepared.Context.PartitionKey,
+                        prepared.Envelope.MessageTypes,
+                        prepared.EnvelopeBytes),
                     ct).ConfigureAwait(false);
-                ServiceBrokerMetrics.RecordMessagePublished(envelope.MessageType, ServiceBrokerDiagnostics.Components.Client);
+                ServiceBrokerMetrics.RecordMessagePublished(prepared.Envelope.MessageType, ServiceBrokerDiagnostics.Components.Client);
             },
             cancellationToken);
     }
@@ -79,25 +73,26 @@ internal sealed class OutgoingMessageDispatcher(
         Action<PublishContext<TMessage>>? configureEach = null,
         IServiceProvider? activeScopeProvider = null,
         CancellationToken cancellationToken = default)
-        where TMessage : class =>
-        OutgoingMessagePipeline.ExecuteBatchAsync(
-            messages,
-            message =>
+        where TMessage : class
+    {
+        Func<TMessage, SendContext> createContext = configureEach is null
+            ? static message => new PublishContext<TMessage>(message)
+            : message =>
             {
                 var publishContext = new PublishContext<TMessage>(message);
-                configureEach?.Invoke(publishContext);
+                configureEach(publishContext);
                 return publishContext;
-            },
-            isPublish: true,
+            };
+
+        return _pipeline.ExecuteBatchAsync(
+            messages,
+            createContext,
+            OutgoingDispatchKind.Publish,
             ServiceBrokerDiagnostics.Operations.Publish,
             endpointName: string.Empty,
             activeScopeProvider,
-            scopeFactory,
-            config,
-            registry,
-            serializer,
-            _timeProvider,
-            async (outgoing, publishedMessageTypes, ct) =>
+            _transport,
+            static async (outgoing, publishedMessageTypes, transport, ct) =>
             {
                 await transport.PublishBatchAsync(outgoing, ct).ConfigureAwait(false);
 
@@ -107,4 +102,5 @@ internal sealed class OutgoingMessageDispatcher(
                 }
             },
             cancellationToken);
+    }
 }

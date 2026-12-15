@@ -1,6 +1,3 @@
-using Microsoft.Extensions.DependencyInjection;
-using ServiceBroker.Net.Client.Configuration;
-using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -10,52 +7,22 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// DI-injectable scoped <see cref="IRequestClient{TRequest}"/> automatically inheriting ambient <see cref="ConsumeContext"/>
 /// correlation when resolved inside a consumer scope (<c>FR-016</c>, <c>FR-029</c>, <c>SPEC-06</c> §3.3).
 /// </summary>
-internal sealed class ScopedRequestClient<TRequest>(
-    IServiceProvider scopedProvider,
-    IServiceScopeFactory scopeFactory,
-    IBrokerGrpcTransport transport,
-    ClientConfigurationSnapshot config,
-    MessageTypeRegistry registry,
-    IMessageSerializer serializer,
-    ConsumeContextAccessor accessor,
-    TimeProvider? timeProvider = null,
-    MessageUpcasterPipeline? upcasterPipeline = null) : IRequestClient<TRequest>
+internal sealed class ScopedRequestClient<TRequest> : IRequestClient<TRequest>
     where TRequest : class
 {
-    private readonly ClientRequestClient<TRequest> _inner = CreateInner(
-        scopedProvider,
-        scopeFactory,
-        transport,
-        config,
-        registry,
-        serializer,
-        accessor,
-        timeProvider,
-        upcasterPipeline);
+    private readonly IRequestClient<TRequest> _inner;
 
-    private static ClientRequestClient<TRequest> CreateInner(
+    public ScopedRequestClient(
         IServiceProvider scopedProvider,
-        IServiceScopeFactory scopeFactory,
-        IBrokerGrpcTransport transport,
-        ClientConfigurationSnapshot config,
-        MessageTypeRegistry registry,
-        IMessageSerializer serializer,
         ConsumeContextAccessor accessor,
-        TimeProvider? timeProvider,
-        MessageUpcasterPipeline? upcasterPipeline)
+        RequestClientFactory requestClientFactory)
     {
-        config.RequestClients.TryGetValue(typeof(TRequest), out RequestClientRegistration? registration);
-        return new ClientRequestClient<TRequest>(
-            destinationEndpoint: registration?.DestinationEndpoint,
-            defaultTimeout: registration?.DefaultTimeout,
-            scopeFactory,
-            transport,
-            config,
-            registry,
-            serializer,
-            timeProvider ?? TimeProvider.System,
-            accessor,
-            upcasterPipeline,
+        ArgumentNullException.ThrowIfNull(scopedProvider);
+        ArgumentNullException.ThrowIfNull(accessor);
+        ArgumentNullException.ThrowIfNull(requestClientFactory);
+
+        _inner = requestClientFactory.Create<TRequest>(
+            ambientConsumeAccessor: accessor,
             activeScopeProvider: scopedProvider);
     }
 

@@ -1,6 +1,4 @@
-using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
-using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -15,10 +13,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
 {
     private readonly MessageEnvelope _envelope;
     private readonly IServiceProvider _scopedProvider;
-    private readonly ClientConfigurationSnapshot _config;
-    private readonly MessageTypeRegistry _registry;
-    private readonly IMessageSerializer _serializer;
-    private readonly TimeProvider _timeProvider;
+    private readonly OutgoingMessagePipeline _pipeline;
     private readonly AtomicOutgoingBuffer _outgoingBuffer;
     private readonly bool _expectsResponse;
 
@@ -27,22 +22,23 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         MessageEnvelope envelope,
         ServiceBrokerReceiveInfo brokerInfo,
         IServiceProvider scopedProvider,
-        ClientConfigurationSnapshot config,
-        MessageTypeRegistry registry,
-        IMessageSerializer serializer,
-        TimeProvider timeProvider,
+        OutgoingMessagePipeline pipeline,
         AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(envelope);
+        ArgumentNullException.ThrowIfNull(brokerInfo);
+        ArgumentNullException.ThrowIfNull(scopedProvider);
+        ArgumentNullException.ThrowIfNull(pipeline);
+        ArgumentNullException.ThrowIfNull(outgoingBuffer);
+
         Message = message;
         _envelope = envelope;
         BrokerInfo = brokerInfo;
         _scopedProvider = scopedProvider;
-        _config = config;
-        _registry = registry;
-        _serializer = serializer;
-        _timeProvider = timeProvider;
+        _pipeline = pipeline;
         _outgoingBuffer = outgoingBuffer;
         _expectsResponse = expectsResponse;
         CancellationToken = cancellationToken;
@@ -72,10 +68,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             endpointName,
             this,
             _scopedProvider,
-            _config,
-            _registry,
-            _serializer,
-            _timeProvider,
+            _pipeline,
             _outgoingBuffer));
     }
 
@@ -112,28 +105,18 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         OutgoingMessagePipeline.ApplyAmbientCorrelation(publishContext, this);
         configure?.Invoke(publishContext);
 
-        return OutgoingMessagePipeline.ExecuteSingleAsync(
+        return _pipeline.ExecuteSingleAsync(
             message,
             publishContext,
-            isPublish: true,
-            ServiceBrokerDiagnostics.Operations.Publish,
-            explicitDestination: null,
-            destinationService: null,
-            messageKind: null,
-            startProduceActivity: true,
-            activeScopeProvider: _scopedProvider,
-            scopeFactory: null,
-            _config,
-            _registry,
-            _serializer,
-            _timeProvider,
-            (envelope, bytes, _, ctx, _) =>
+            OutgoingDispatchSpec.Publish(_scopedProvider),
+            _outgoingBuffer,
+            static (prepared, buffer, _) =>
             {
-                _outgoingBuffer.AddPublish(new OutgoingTransportMessage(
+                buffer.AddPublish(new OutgoingTransportMessage(
                     string.Empty,
-                    ctx.PartitionKey,
-                    envelope.MessageTypes,
-                    bytes));
+                    prepared.Context.PartitionKey,
+                    prepared.Envelope.MessageTypes,
+                    prepared.EnvelopeBytes));
 
                 return Task.CompletedTask;
             },
@@ -168,24 +151,14 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, this);
         configure?.Invoke(sendContext);
 
-        await OutgoingMessagePipeline.ExecuteSingleAsync(
+        await _pipeline.ExecuteSingleAsync(
             response,
             sendContext,
-            isPublish: false,
-            ServiceBrokerDiagnostics.Operations.Send,
-            explicitDestination: null,
-            destinationService: ResponseService,
-            messageKind: ServiceBrokerHeaders.MessageKinds.Response,
-            startProduceActivity: false,
-            activeScopeProvider: _scopedProvider,
-            scopeFactory: null,
-            _config,
-            _registry,
-            _serializer,
-            _timeProvider,
-            (_, bytes, _, _, _) =>
+            OutgoingDispatchSpec.Response(ResponseService, _scopedProvider),
+            _outgoingBuffer,
+            static (prepared, buffer, _) =>
             {
-                _outgoingBuffer.SetResponse(bytes);
+                buffer.SetResponse(prepared.EnvelopeBytes);
                 return Task.CompletedTask;
             },
             cancellationToken).ConfigureAwait(false);

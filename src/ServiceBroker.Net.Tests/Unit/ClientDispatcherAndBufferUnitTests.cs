@@ -14,7 +14,7 @@ using ServiceBroker.Net.Protocol;
 namespace ServiceBroker.Net.Tests.Unit;
 
 /// <summary>
-/// Unit tests for <see cref="AtomicOutgoingBuffer"/>, <see cref="DeliveryFailureSettlementFactory"/>,
+/// Unit tests for <see cref="AtomicOutgoingBuffer"/>, <see cref="DeliverySettlementFactory"/>,
 /// and <see cref="MessageDispatcher"/> <see cref="ConsumeContextAccessor"/> restoration.
 /// </summary>
 [TestClass]
@@ -194,12 +194,12 @@ public sealed class ClientDispatcherAndBufferUnitTests
     }
 
     [TestMethod]
-    public void DeliveryFailureSettlementFactory_CreateEnvelopeDeserializationFailure_MapsDeserializationDeadLetterAndScrubsTruncates()
+    public void DeliverySettlementFactory_CreateEnvelopeDeserializationFailure_MapsDeserializationDeadLetterAndScrubsTruncates()
     {
         string longSecretMessage = $"Password=SuperSecretValue123; {new string('x', FaultMetadata.MaxFaultMessageLength + 128)}";
         var ex = new InvalidOperationException(longSecretMessage);
 
-        DeliverySettlementRequest settlement = DeliveryFailureSettlementFactory.CreateEnvelopeDeserializationFailure("del-deser", ex);
+        DeliverySettlementRequest settlement = DeliverySettlementFactory.CreateEnvelopeDeserializationFailure("del-deser", ex);
 
         Assert.IsFalse(settlement.IsAck);
         Assert.AreEqual("del-deser", settlement.DeliveryId);
@@ -214,7 +214,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
     }
 
     [TestMethod]
-    public void DeliveryFailureSettlementFactory_CreateTerminalFailure_ExpectsResponseTriggersRequestFaultEvenWithoutResponseService()
+    public void DeliverySettlementFactory_CreateTerminalFailure_ExpectsResponseTriggersRequestFaultEvenWithoutResponseService()
     {
         Exception thrown = CaptureThrownException(new InvalidOperationException("Boom with Bearer secret-token-99"));
         var immediate = RetryPolicyDefinition.Disabled;
@@ -231,7 +231,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
             ignoreRules: []);
 
         var defaultOptions = new ServiceBrokerClientOptions { IncludeExceptionDetailsInFaults = false };
-        (DeliverySettlementRequest faultNoStack, string outcomeNoStack) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest faultNoStack, string outcomeNoStack) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-req-1",
             expectsResponse: true,
             thrown,
@@ -252,7 +252,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.IsNull(faultNoStack.StackTrace);
 
         var detailedOptions = new ServiceBrokerClientOptions { IncludeExceptionDetailsInFaults = true };
-        (DeliverySettlementRequest faultWithStack, string outcomeWithStack) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest faultWithStack, string outcomeWithStack) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-req-2",
             expectsResponse: true,
             thrown,
@@ -267,7 +267,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.IsFalse(string.IsNullOrWhiteSpace(faultWithStack.StackTrace));
 
         // Same retryable exception with expectsResponse=false routes to DelayedRedelivery instead of RequestFault.
-        (DeliverySettlementRequest nonReqSettlement, string nonReqOutcome) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest nonReqSettlement, string nonReqOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-nonreq",
             expectsResponse: false,
             thrown,
@@ -283,7 +283,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
     }
 
     [TestMethod]
-    public void DeliveryFailureSettlementFactory_CreateTerminalFailure_DelayedRedeliveryEnforcesFloorAndBypassesSerializationFailure()
+    public void DeliverySettlementFactory_CreateTerminalFailure_DelayedRedeliveryEnforcesFloorAndBypassesSerializationFailure()
     {
         var immediate = new RetryPolicyDefinition(
             RetryPolicyKind.Immediate,
@@ -310,7 +310,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         var options = new ServiceBrokerClientOptions();
 
         // Sub-second delayed interval must be clamped up to MinDelayedRedeliverySeconds (1 second).
-        (DeliverySettlementRequest floorSettlement, string floorOutcome) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest floorSettlement, string floorOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-floor",
             expectsResponse: false,
             new TimeoutException("Transient timeout"),
@@ -326,7 +326,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.AreEqual(3, floorSettlement.RetryAttempts);
 
         // Fractional seconds > 1 round up via Math.Ceiling.
-        (DeliverySettlementRequest ceilSettlement, _) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest ceilSettlement, _) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-ceil",
             expectsResponse: false,
             new TimeoutException("Transient timeout"),
@@ -340,7 +340,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.AreEqual(2, ceilSettlement.DelaySeconds);
 
         // MessageSerializationException bypasses all retry policies straight to DeadLetter(DeserializationFailed).
-        (DeliverySettlementRequest deserSettlement, string deserOutcome) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest deserSettlement, string deserOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-ser",
             expectsResponse: false,
             new MessageSerializationException("Bad payload Password=HiddenPass"),
@@ -357,7 +357,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
     }
 
     [TestMethod]
-    public void DeliveryFailureSettlementFactory_CreateTerminalFailure_DeadLetterReasonMatrixAndStackTraceToggle()
+    public void DeliverySettlementFactory_CreateTerminalFailure_DeadLetterReasonMatrixAndStackTraceToggle()
     {
         var immediateRetryable = new RetryPolicyDefinition(
             RetryPolicyKind.Immediate,
@@ -376,7 +376,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Exception nonRetryableEx = CaptureThrownException(new ArgumentException("Ignored permanent failure"));
 
         // 1. Retryable exception with retryAttempt > 0 -> RetryExhausted
-        (DeliverySettlementRequest exhaustedByImmediate, string outcome1) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest exhaustedByImmediate, string outcome1) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-dlq-1",
             expectsResponse: false,
             retryableEx,
@@ -392,7 +392,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.IsNull(exhaustedByImmediate.StackTrace);
 
         // 2. Retryable exception with retryAttempt == 0 and currentRedeliveryAttempt > 0 -> RetryExhausted + scrubbed stack trace
-        (DeliverySettlementRequest exhaustedByRedelivery, string outcome2) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest exhaustedByRedelivery, string outcome2) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-dlq-2",
             expectsResponse: false,
             retryableEx,
@@ -407,7 +407,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.IsFalse(string.IsNullOrWhiteSpace(exhaustedByRedelivery.StackTrace));
 
         // 3. Retryable exception with retryAttempt == 0 and currentRedeliveryAttempt == 0 -> NonRetryableException
-        (DeliverySettlementRequest zeroAttempts, _) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest zeroAttempts, _) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-dlq-3",
             expectsResponse: false,
             retryableEx,
@@ -420,7 +420,7 @@ public sealed class ClientDispatcherAndBufferUnitTests
         Assert.AreEqual(DeadLetterReason.NonRetryableException, zeroAttempts.DeadLetterReason);
 
         // 4. Ignored/non-retryable exception even when attempts > 0 -> NonRetryableException
-        (DeliverySettlementRequest ignoredEx, _) = DeliveryFailureSettlementFactory.CreateTerminalFailure(
+        (DeliverySettlementRequest ignoredEx, _) = DeliverySettlementFactory.CreateTerminalFailure(
             "del-dlq-4",
             expectsResponse: false,
             nonRetryableEx,
@@ -434,12 +434,12 @@ public sealed class ClientDispatcherAndBufferUnitTests
     }
 
     [TestMethod]
-    public void DeliveryFailureSettlementFactory_FormatFaultMessage_ScrubsSecretsAndTruncatesToMaxLength()
+    public void DeliverySettlementFactory_FormatFaultMessage_ScrubsSecretsAndTruncatesToMaxLength()
     {
-        Assert.AreEqual(string.Empty, DeliveryFailureSettlementFactory.FormatFaultMessage(string.Empty));
+        Assert.AreEqual(string.Empty, DeliverySettlementFactory.FormatFaultMessage(string.Empty));
 
         string overlong = $"ApiKey=SecretApiKey123 {new string('a', FaultMetadata.MaxFaultMessageLength + 50)}";
-        string formatted = DeliveryFailureSettlementFactory.FormatFaultMessage(overlong);
+        string formatted = DeliverySettlementFactory.FormatFaultMessage(overlong);
 
         Assert.DoesNotContain("SecretApiKey123", formatted, StringComparison.Ordinal);
         Assert.StartsWith("ApiKey=[REDACTED] ", formatted, StringComparison.Ordinal);

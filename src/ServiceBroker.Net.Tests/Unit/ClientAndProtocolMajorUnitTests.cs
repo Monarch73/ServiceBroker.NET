@@ -298,6 +298,7 @@ public sealed class ClientAndProtocolMajorUnitTests
         ClientConfigurationSnapshot config = sp.GetRequiredService<ClientConfigurationSnapshot>();
         MessageTypeRegistry registry = sp.GetRequiredService<MessageTypeRegistry>();
         IMessageSerializer serializer = sp.GetRequiredService<IMessageSerializer>();
+        OutgoingMessagePipeline pipeline = sp.GetRequiredService<OutgoingMessagePipeline>();
         var outgoingBuffer = new AtomicOutgoingBuffer(config.Options.MaxBatchPayloadBytes);
 
         MessageEnvelope incomingEnv = ((SystemTextJsonMessageSerializer)serializer).CreateEnvelope(
@@ -309,10 +310,7 @@ public sealed class ClientAndProtocolMajorUnitTests
             incomingEnv,
             new ServiceBrokerReceiveInfo("del-b", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, DateTimeOffset.UtcNow.AddSeconds(30)),
             sp,
-            config,
-            registry,
-            serializer,
-            TimeProvider.System,
+            pipeline,
             outgoingBuffer,
             expectsResponse: false,
             TestContext.CancellationToken);

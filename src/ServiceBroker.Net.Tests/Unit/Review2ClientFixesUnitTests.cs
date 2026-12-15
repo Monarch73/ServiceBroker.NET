@@ -455,15 +455,18 @@ public sealed class Review2ClientFixesUnitTests
             "caller") with
         { ResponseService = "//servicebroker.net/services/reply" };
 
+        var tightPipeline = new OutgoingMessagePipeline(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            tightConfig,
+            registry,
+            serializer,
+            TimeProvider.System);
         var ctx = new ClientConsumeContext<Rev2Command>(
             new Rev2Command("req"),
             reqEnv,
             new ServiceBrokerReceiveInfo("del-conc-2", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, DateTimeOffset.UtcNow.AddSeconds(30)),
             sp,
-            tightConfig,
-            registry,
-            serializer,
-            TimeProvider.System,
+            tightPipeline,
             outgoingBuffer,
             expectsResponse: true,
             TestContext.CancellationToken);
@@ -492,15 +495,18 @@ public sealed class Review2ClientFixesUnitTests
             },
         };
         var replyBuffer = new AtomicOutgoingBuffer(replyConfig.Options.MaxBatchPayloadBytes);
+        var replyPipeline = new OutgoingMessagePipeline(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            replyConfig,
+            registry,
+            serializer,
+            TimeProvider.System);
         var replyCtx = new ClientConsumeContext<Rev2Command>(
             new Rev2Command("req"),
             reqEnv,
             new ServiceBrokerReceiveInfo("del-conc-3", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, DateTimeOffset.UtcNow.AddSeconds(30)),
             sp,
-            replyConfig,
-            registry,
-            serializer,
-            TimeProvider.System,
+            replyPipeline,
             replyBuffer,
             expectsResponse: true,
             TestContext.CancellationToken);

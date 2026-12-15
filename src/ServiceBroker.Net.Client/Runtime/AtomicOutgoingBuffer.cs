@@ -128,12 +128,9 @@ internal sealed class AtomicOutgoingBuffer
 
         lock (_lock)
         {
-            return new DeliverySettlementRequest(
-                deliveryId,
-                IsAck: true,
-                DownstreamSends: _sends is { Count: > 0 } ? [.. _sends] : [],
-                DownstreamPublishes: _publishes is { Count: > 0 } ? [.. _publishes] : [],
-                ResponseEnvelopeBytes: _responseEnvelopeBytes);
+            IReadOnlyList<OutgoingTransportMessage> sends = _sends is { Count: > 0 } ? [.. _sends] : [];
+            IReadOnlyList<OutgoingTransportMessage> publishes = _publishes is { Count: > 0 } ? [.. _publishes] : [];
+            return DeliverySettlementRequest.Ack(deliveryId, sends, publishes, _responseEnvelopeBytes);
         }
     }
 

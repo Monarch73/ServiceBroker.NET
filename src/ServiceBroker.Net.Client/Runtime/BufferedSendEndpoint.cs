@@ -1,6 +1,4 @@
-using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
-using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -10,17 +8,35 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// Buffers downstream <c>SendAsync</c> / <c>SendBatchAsync</c> operations inside an active consume attempt
 /// so they commit atomically with the incoming delivery <c>ACK</c> (<c>FR-014</c>, <c>FR-030</c>, <c>FR-047</c>).
 /// </summary>
-internal sealed class BufferedSendEndpoint(
-    string endpointName,
-    ConsumeContext incomingContext,
-    IServiceProvider scopedProvider,
-    ClientConfigurationSnapshot config,
-    MessageTypeRegistry registry,
-    IMessageSerializer serializer,
-    TimeProvider timeProvider,
-    AtomicOutgoingBuffer outgoingBuffer) : ISendEndpoint
+internal sealed class BufferedSendEndpoint : ISendEndpoint
 {
-    public string EndpointName => endpointName;
+    private readonly string _endpointName;
+    private readonly ConsumeContext _incomingContext;
+    private readonly IServiceProvider _scopedProvider;
+    private readonly OutgoingMessagePipeline _pipeline;
+    private readonly AtomicOutgoingBuffer _outgoingBuffer;
+
+    public BufferedSendEndpoint(
+        string endpointName,
+        ConsumeContext incomingContext,
+        IServiceProvider scopedProvider,
+        OutgoingMessagePipeline pipeline,
+        AtomicOutgoingBuffer outgoingBuffer)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(incomingContext);
+        ArgumentNullException.ThrowIfNull(scopedProvider);
+        ArgumentNullException.ThrowIfNull(pipeline);
+        ArgumentNullException.ThrowIfNull(outgoingBuffer);
+
+        _endpointName = endpointName;
+        _incomingContext = incomingContext;
+        _scopedProvider = scopedProvider;
+        _pipeline = pipeline;
+        _outgoingBuffer = outgoingBuffer;
+    }
+
+    public string EndpointName => _endpointName;
 
     public Task SendAsync<TOutgoing>(TOutgoing message, CancellationToken cancellationToken = default) where TOutgoing : class =>
         SendInternalAsync(message, configure: null, cancellationToken);
@@ -52,31 +68,21 @@ internal sealed class BufferedSendEndpoint(
 
         // Automatic CorrelationId & CausationId propagation per FR-014
         var sendContext = new SendContext<TOutgoing>(message);
-        OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, incomingContext);
+        OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, _incomingContext);
         configure?.Invoke(sendContext);
 
-        return OutgoingMessagePipeline.ExecuteSingleAsync(
+        return _pipeline.ExecuteSingleAsync(
             message,
             sendContext,
-            isPublish: false,
-            ServiceBrokerDiagnostics.Operations.Send,
-            explicitDestination: endpointName,
-            destinationService: null,
-            messageKind: null,
-            startProduceActivity: true,
-            activeScopeProvider: scopedProvider,
-            scopeFactory: null,
-            config,
-            registry,
-            serializer,
-            timeProvider,
-            (envelope, bytes, _, ctx, _) =>
+            OutgoingDispatchSpec.Send(_endpointName, _scopedProvider),
+            (Buffer: _outgoingBuffer, EndpointName: _endpointName),
+            static (prepared, state, _) =>
             {
-                outgoingBuffer.AddSend(new OutgoingTransportMessage(
-                    endpointName,
-                    ctx.PartitionKey,
-                    envelope.MessageTypes,
-                    bytes));
+                state.Buffer.AddSend(new OutgoingTransportMessage(
+                    state.EndpointName,
+                    prepared.Context.PartitionKey,
+                    prepared.Envelope.MessageTypes,
+                    prepared.EnvelopeBytes));
 
                 return Task.CompletedTask;
             },

@@ -143,15 +143,18 @@ public sealed class ClientDuplicationAndConstantsUnitTests
         var registry = new MessageTypeRegistry();
         MessageEnvelope env = serializer.CreateEnvelope(new Wave2BSingleCommand("c"), registry, "src");
         ClientConfigurationSnapshot config = new ServiceBrokerClientConfigurator().BuildSnapshot(registry, new KebabCaseEndpointNameFormatter());
+        var pipeline = new OutgoingMessagePipeline(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            config,
+            registry,
+            serializer,
+            TimeProvider.System);
         var consumeCtx = new ClientConsumeContext<Wave2BSingleCommand>(
             new Wave2BSingleCommand("c"),
             env,
             new ServiceBrokerReceiveInfo("del-fifo", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, DateTimeOffset.UtcNow.AddSeconds(30)),
             scope.ServiceProvider,
-            config,
-            registry,
-            serializer,
-            TimeProvider.System,
+            pipeline,
             new AtomicOutgoingBuffer(config.Options.MaxBatchPayloadBytes),
             expectsResponse: false,
             TestContext.CancellationToken);
@@ -323,6 +326,7 @@ public sealed class ClientDuplicationAndConstantsUnitTests
         ClientConfigurationSnapshot config = sp.GetRequiredService<ClientConfigurationSnapshot>();
         MessageTypeRegistry registry = sp.GetRequiredService<MessageTypeRegistry>();
         IMessageSerializer serializer = sp.GetRequiredService<IMessageSerializer>();
+        OutgoingMessagePipeline pipeline = sp.GetRequiredService<OutgoingMessagePipeline>();
 
         MessageEnvelope incomingEnv = ((SystemTextJsonMessageSerializer)serializer).CreateEnvelope(
             new Wave2BSingleCommand("in"),
@@ -336,10 +340,7 @@ public sealed class ClientDuplicationAndConstantsUnitTests
             incomingEnv,
             new ServiceBrokerReceiveInfo("del-w2b", Guid.NewGuid(), Guid.NewGuid(), 1, "svc", "c", 0, 0, DateTimeOffset.UtcNow.AddSeconds(30)),
             sp,
-            config,
-            registry,
-            serializer,
-            TimeProvider.System,
+            pipeline,
             outgoingBuffer,
             expectsResponse: true,
             TestContext.CancellationToken);
