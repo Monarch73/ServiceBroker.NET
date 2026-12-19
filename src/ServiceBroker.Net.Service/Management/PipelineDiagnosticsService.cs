@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Options;
-using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
@@ -65,83 +64,14 @@ public sealed class PipelineDiagnosticsService
             .ReadDiagnosticsSnapshotAsync(model.SchemaName, _options.MaxTransmissionQueueErrorsCount, cancellationToken)
             .ConfigureAwait(false);
 
-        bool isBrokerEnabled = snapshot.IsBrokerEnabled;
-        IReadOnlyDictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats = snapshot.QueueStats;
-        IReadOnlyDictionary<string, string> queueServiceUris = snapshot.QueueServiceUris;
-        IReadOnlyList<ConversationStateCountDto> conversationStates = snapshot.ConversationStates;
-        IReadOnlyList<TransmissionQueueErrorDto> txErrors = snapshot.TransmissionErrors;
-
         IReadOnlyList<SubscriptionDto> subscriptions = await TryListSubscriptionsAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
         IReadOnlyList<ConnectedClientStreamDto> connectedClients = _receiveDiagnostics.GetConnectedClients();
 
-        // Merge configured endpoints + any additional queues discovered dynamically in the schema
-        var endpointList = new List<EndpointDiagnosticsDto>(model.Endpoints.Count);
-        var seenQueueNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (EndpointTopologyModel ep in model.Endpoints)
-        {
-            seenQueueNames.Add(ep.QueueName);
-            seenQueueNames.Add(ep.DeadLetterQueueName);
-
-            bool hasPrimary = queueStats.TryGetValue(ep.QueueName, out (bool IsReceiveEnabled, long RowCount) primaryStat);
-            bool hasDlq = queueStats.TryGetValue(ep.DeadLetterQueueName, out (bool IsReceiveEnabled, long RowCount) dlqStat);
-            bool flaggedDisabled = _receiveDiagnostics.IsQueueDisabled(ep.EndpointName);
-
-            endpointList.Add(new EndpointDiagnosticsDto(
-                EndpointName: ep.EndpointName,
-                QueueName: ep.QueueName,
-                ServiceUri: ep.ServiceUri,
-                DeadLetterQueueName: ep.DeadLetterQueueName,
-                DeadLetterServiceUri: ep.DeadLetterServiceUri,
-                IsReceiveEnabled: hasPrimary ? primaryStat.IsReceiveEnabled : !flaggedDisabled,
-                IsFlaggedDisabled: hasPrimary ? !primaryStat.IsReceiveEnabled : flaggedDisabled,
-                QueueDepth: hasPrimary ? primaryStat.RowCount : 0,
-                DeadLetterDepth: hasDlq ? dlqStat.RowCount : 0,
-                ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(ep.EndpointName)));
-        }
-
-        // Surface any provisioned endpoint queues in SQL schema not yet in this replica's local _currentModel
-        foreach (KeyValuePair<string, (bool IsReceiveEnabled, long RowCount)> kvp in queueStats.OrderBy(static k => k.Key, StringComparer.OrdinalIgnoreCase))
-        {
-            string qName = kvp.Key;
-            if (seenQueueNames.Contains(qName)
-                || string.Equals(qName, model.RetryQueueName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(qName, model.BusInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
-                || TopologyModel.IsReplyQueueName(qName)
-                || TopologyModel.IsDeadLetterQueueName(qName)
-                || !qName.StartsWith(TopologyModel.QueuePrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            queueServiceUris.TryGetValue(qName, out string? discoveredServiceUri);
-            string inferredSlug = TopologyModel.ExtractEndpointNameFromServiceOrQueue(qName, discoveredServiceUri, model.ServicePrefix);
-            string dlqQueueName = $"{qName}{TopologyModel.DeadLetterQueueSuffix}";
-            bool hasDlq = queueStats.TryGetValue(dlqQueueName, out (bool IsReceiveEnabled, long RowCount) dlqStat);
-            endpointList.Add(new EndpointDiagnosticsDto(
-                EndpointName: inferredSlug,
-                QueueName: qName,
-                ServiceUri: discoveredServiceUri ?? TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, inferredSlug),
-                DeadLetterQueueName: dlqQueueName,
-                DeadLetterServiceUri: TopologyModel.FormatEndpointDeadLetterServiceUri(model.ServicePrefix, inferredSlug),
-                IsReceiveEnabled: kvp.Value.IsReceiveEnabled,
-                IsFlaggedDisabled: !kvp.Value.IsReceiveEnabled,
-                QueueDepth: kvp.Value.RowCount,
-                DeadLetterDepth: hasDlq ? dlqStat.RowCount : 0,
-                ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(inferredSlug)));
-        }
-
-        long retryDepth = queueStats.TryGetValue(model.RetryQueueName, out (bool IsReceiveEnabled, long RowCount) retryStat) ? retryStat.RowCount : 0;
-        long busDepth = queueStats.TryGetValue(model.BusInitiatorQueueName, out (bool IsReceiveEnabled, long RowCount) busStat) ? busStat.RowCount : 0;
-
-        bool anyQueueDisabled = !isBrokerEnabled
-            || endpointList.Any(static e => !e.IsReceiveEnabled || e.IsFlaggedDisabled)
-            || queueStats.Values.Any(static q => !q.IsReceiveEnabled);
-
-        string healthStatus = anyQueueDisabled
-            ? HealthStatusUnhealthy
-            : txErrors.Count > 0 ? HealthStatusDegraded : HealthStatusHealthy;
+        List<EndpointDiagnosticsDto> endpoints = BuildEndpointDiagnostics(model, snapshot);
+        long retryDepth = GetQueueRowCount(snapshot.QueueStats, model.RetryQueueName);
+        long busDepth = GetQueueRowCount(snapshot.QueueStats, model.BusInitiatorQueueName);
+        string healthStatus = DetermineHealthStatus(snapshot.IsBrokerEnabled, endpoints, snapshot);
 
         return new PipelineOverviewDto(
             ServiceInstanceId: _topologyStateProvider.ServiceInstanceId,
@@ -156,12 +86,118 @@ public sealed class PipelineDiagnosticsService
             ActiveSqlWorkers: _receiveDiagnostics.ActiveSqlWorkerCount,
             RetryQueueDepth: retryDepth,
             BusQueueDepth: busDepth,
-            Endpoints: endpointList,
+            Endpoints: endpoints,
             Subscriptions: subscriptions,
             ConnectedClients: connectedClients,
-            ConversationStates: conversationStates,
-            TransmissionQueueErrors: txErrors);
+            ConversationStates: snapshot.ConversationStates,
+            TransmissionQueueErrors: snapshot.TransmissionErrors);
     }
+
+    private List<EndpointDiagnosticsDto> BuildEndpointDiagnostics(
+        TopologyModel model,
+        BrokerDiagnosticsCatalogSnapshot snapshot)
+    {
+        var endpointList = new List<EndpointDiagnosticsDto>(model.Endpoints.Count);
+        var seenQueueNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (EndpointTopologyModel ep in model.Endpoints)
+        {
+            seenQueueNames.Add(ep.QueueName);
+            seenQueueNames.Add(ep.DeadLetterQueueName);
+            endpointList.Add(CreateConfiguredEndpointDto(ep, snapshot.QueueStats));
+        }
+
+        // Surface any provisioned endpoint queues in SQL schema not yet in this replica's local _currentModel
+        foreach (KeyValuePair<string, (bool IsReceiveEnabled, long RowCount)> kvp in snapshot.QueueStats
+            .OrderBy(static k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (IsDiscoveredUserEndpointQueue(kvp.Key, model, seenQueueNames))
+            {
+                endpointList.Add(CreateDiscoveredEndpointDto(kvp.Key, kvp.Value, model, snapshot));
+            }
+        }
+
+        return endpointList;
+    }
+
+    private EndpointDiagnosticsDto CreateConfiguredEndpointDto(
+        EndpointTopologyModel ep,
+        IReadOnlyDictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats)
+    {
+        bool hasPrimary = queueStats.TryGetValue(ep.QueueName, out (bool IsReceiveEnabled, long RowCount) primaryStat);
+        bool flaggedDisabled = _receiveDiagnostics.IsQueueDisabled(ep.EndpointName);
+
+        return new EndpointDiagnosticsDto(
+            EndpointName: ep.EndpointName,
+            QueueName: ep.QueueName,
+            ServiceUri: ep.ServiceUri,
+            DeadLetterQueueName: ep.DeadLetterQueueName,
+            DeadLetterServiceUri: ep.DeadLetterServiceUri,
+            IsReceiveEnabled: hasPrimary ? primaryStat.IsReceiveEnabled : !flaggedDisabled,
+            IsFlaggedDisabled: hasPrimary ? !primaryStat.IsReceiveEnabled : flaggedDisabled,
+            QueueDepth: hasPrimary ? primaryStat.RowCount : 0,
+            DeadLetterDepth: GetQueueRowCount(queueStats, ep.DeadLetterQueueName),
+            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(ep.EndpointName));
+    }
+
+    private static bool IsDiscoveredUserEndpointQueue(
+        string queueName,
+        TopologyModel model,
+        HashSet<string> seenQueueNames) =>
+        !seenQueueNames.Contains(queueName)
+        && !string.Equals(queueName, model.RetryQueueName, StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(queueName, model.BusInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
+        && !TopologyModel.IsReplyQueueName(queueName)
+        && !TopologyModel.IsDeadLetterQueueName(queueName)
+        && queueName.StartsWith(TopologyModel.QueuePrefix, StringComparison.OrdinalIgnoreCase);
+
+    private EndpointDiagnosticsDto CreateDiscoveredEndpointDto(
+        string queueName,
+        (bool IsReceiveEnabled, long RowCount) stat,
+        TopologyModel model,
+        BrokerDiagnosticsCatalogSnapshot snapshot)
+    {
+        snapshot.QueueServiceUris.TryGetValue(queueName, out string? discoveredServiceUri);
+        string inferredSlug = TopologyModel.ExtractEndpointNameFromServiceOrQueue(
+            queueName,
+            discoveredServiceUri,
+            model.ServicePrefix);
+        string dlqQueueName = $"{queueName}{TopologyModel.DeadLetterQueueSuffix}";
+
+        return new EndpointDiagnosticsDto(
+            EndpointName: inferredSlug,
+            QueueName: queueName,
+            ServiceUri: discoveredServiceUri ?? TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, inferredSlug),
+            DeadLetterQueueName: dlqQueueName,
+            DeadLetterServiceUri: TopologyModel.FormatEndpointDeadLetterServiceUri(model.ServicePrefix, inferredSlug),
+            IsReceiveEnabled: stat.IsReceiveEnabled,
+            IsFlaggedDisabled: !stat.IsReceiveEnabled,
+            QueueDepth: stat.RowCount,
+            DeadLetterDepth: GetQueueRowCount(snapshot.QueueStats, dlqQueueName),
+            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(inferredSlug));
+    }
+
+    private static string DetermineHealthStatus(
+        bool isBrokerEnabled,
+        IReadOnlyList<EndpointDiagnosticsDto> endpoints,
+        BrokerDiagnosticsCatalogSnapshot snapshot)
+    {
+        bool anyQueueDisabled = !isBrokerEnabled
+            || endpoints.Any(static e => !e.IsReceiveEnabled || e.IsFlaggedDisabled)
+            || snapshot.QueueStats.Values.Any(static q => !q.IsReceiveEnabled);
+
+        if (anyQueueDisabled)
+        {
+            return HealthStatusUnhealthy;
+        }
+
+        return snapshot.TransmissionErrors.Count > 0 ? HealthStatusDegraded : HealthStatusHealthy;
+    }
+
+    private static long GetQueueRowCount(
+        IReadOnlyDictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats,
+        string queueName) =>
+        queueStats.TryGetValue(queueName, out (bool IsReceiveEnabled, long RowCount) stat) ? stat.RowCount : 0;
 
     private async Task<IReadOnlyList<SubscriptionDto>> TryListSubscriptionsAsync(string schemaName, CancellationToken ct)
     {

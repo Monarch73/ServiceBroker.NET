@@ -1,8 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
-using ServiceBroker.Net.Diagnostics;
-using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
-using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Management;
 
@@ -22,253 +19,184 @@ public static class ManagementApiEndpoints
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        RouteGroupBuilder group = endpoints.MapGroup(ApiRoutePrefix).WithTags(ApiTag);
+        RouteGroupBuilder group = endpoints.MapGroup(ApiRoutePrefix)
+            .WithTags(ApiTag)
+            .AddEndpointFilter(new ManagementApiExceptionFilter());
 
-        group.MapGet("/diagnostics/overview", async (
-            PipelineDiagnosticsService diagnostics,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                PipelineOverviewDto overview = await diagnostics.GetOverviewAsync(ct).ConfigureAwait(false);
-                return Results.Ok(overview);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
-            {
-                return Results.Problem(
-                    title: "Diagnostics query failed",
-                    detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
-        })
-        .WithName("GetPipelineOverview")
-        .Produces<PipelineOverviewDto>(StatusCodes.Status200OK);
-
-        group.MapGet("/topology/script", (
-            [FromQuery] string? grantRole,
-            TopologyManagementService topology) =>
-        {
-            try
-            {
-                TopologyScriptResponse response = topology.GenerateTopologyScript(grantRole);
-                return Results.Ok(response);
-            }
-            catch (ServiceBrokerConfigurationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        })
-        .WithName("GetTopologyScript")
-        .Produces<TopologyScriptResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest);
-
-        group.MapPost("/topology/validate", async (
-            TopologyManagementService topology,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                TopologyValidationReport report = await topology.ValidateTopologyAsync(ct).ConfigureAwait(false);
-                return Results.Ok(report);
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "Topology validation failed");
-            }
-        })
-        .WithName("ValidateTopology")
-        .Produces<TopologyValidationReport>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
-
-        group.MapGet("/endpoints/{name}/dlq", async (
-            string name,
-            [FromQuery] int? maxCount,
-            DeadLetterManagementService deadLetters,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                DeadLetterPeekResponse result = await deadLetters
-                    .PeekDeadLettersAsync(name, maxCount, ct)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }
-            catch (ServiceBrokerConfigurationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "DLQ peek failed");
-            }
-        })
-        .WithName("PeekEndpointDlq")
-        .Produces<DeadLetterPeekResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status404NotFound)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
-
-        group.MapPost("/endpoints/{name}/dlq/replay", async (
-            string name,
-            [FromBody] DeadLetterReplayRequest? request,
-            DeadLetterManagementService deadLetters,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                DeadLetterReplayResponse result = await deadLetters
-                    .ReplayDeadLettersAsync(name, request, ct)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }
-            catch (ManagementOperationForbiddenException ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
-            }
-            catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "DLQ replay failed");
-            }
-        })
-        .WithName("ReplayEndpointDlq")
-        .Produces<DeadLetterReplayResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status403Forbidden)
-        .Produces(StatusCodes.Status404NotFound)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
-
-        group.MapDelete("/endpoints/{name}/dlq", async (
-            string name,
-            [FromBody] DeadLetterPurgeRequest? request,
-            DeadLetterManagementService deadLetters,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                DeadLetterPurgeResponse result = await deadLetters
-                    .PurgeDeadLettersAsync(name, request, ct)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }
-            catch (ManagementOperationForbiddenException ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
-            }
-            catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "DLQ purge failed");
-            }
-        })
-        .WithName("PurgeEndpointDlq")
-        .Produces<DeadLetterPurgeResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status403Forbidden)
-        .Produces(StatusCodes.Status404NotFound)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
-
-        group.MapGet("/subscriptions", async (
-            SubscriptionManagementService subscriptions,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                IReadOnlyList<SubscriptionDto> items = await subscriptions.ListSubscriptionsAsync(ct).ConfigureAwait(false);
-                return Results.Ok(items);
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "Subscription listing failed");
-            }
-        })
-        .WithName("ListSubscriptions")
-        .Produces<IReadOnlyList<SubscriptionDto>>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
-
-        group.MapDelete("/subscriptions", async (
-            [FromBody] DeleteSubscriptionRequest request,
-            SubscriptionManagementService subscriptions,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                bool deleted = await subscriptions.DeleteSubscriptionAsync(request, ct).ConfigureAwait(false);
-                return deleted
-                    ? Results.Ok(new { deleted = true })
-                    : Results.NotFound(new { deleted = false });
-            }
-            catch (ManagementOperationForbiddenException ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
-            }
-            catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "Subscription deletion failed");
-            }
-        })
-        .WithName("DeleteSubscription")
-        .Produces(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status404NotFound)
-        .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status403Forbidden)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
-
-        group.MapPost("/admin/cleanup-dialogs", async (
-            [FromBody] CleanupDialogsRequest? request,
-            DialogMaintenanceService dialogMaintenance,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                CleanupDialogsResponse result = await dialogMaintenance
-                    .CleanupOrphanedDialogsAsync(request, ct)
-                    .ConfigureAwait(false);
-                return Results.Ok(result);
-            }
-            catch (ManagementOperationForbiddenException ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
-            }
-            catch (ManagementOperationValidationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return MapSqlError(ex, "Administrative dialog cleanup failed");
-            }
-        })
-        .WithName("CleanupOrphanedDialogs")
-        .Produces<CleanupDialogsResponse>(StatusCodes.Status200OK)
-        .Produces(StatusCodes.Status400BadRequest)
-        .Produces(StatusCodes.Status403Forbidden)
-        .Produces(StatusCodes.Status503ServiceUnavailable);
+        MapDiagnosticsAndTopologyEndpoints(group);
+        MapDeadLetterEndpoints(group);
+        MapSubscriptionEndpoints(group);
+        MapAdminEndpoints(group);
 
         return endpoints;
     }
 
-    private static IResult MapSqlError(Exception ex, string contextTitle)
+    private static void MapDiagnosticsAndTopologyEndpoints(RouteGroupBuilder group)
     {
-        string scrubbed = SensitiveDataRedactor.ScrubSecrets(ex.Message);
-        if (SqlTransientErrorDetector.IsInvalidObjectName(ex))
-        {
-            return Results.NotFound(new { error = scrubbed });
-        }
+        group.MapGet("/diagnostics/overview", GetOverviewAsync)
+            .WithName("GetPipelineOverview")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Diagnostics query failed", CatchAllNonFatalAsServiceUnavailable: true))
+            .Produces<PipelineOverviewDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
-        return Results.Problem(
-            title: contextTitle,
-            detail: scrubbed,
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        group.MapGet("/topology/script", GetTopologyScript)
+            .WithName("GetTopologyScript")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Topology script generation failed"))
+            .Produces<TopologyScriptResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest);
+
+        group.MapPost("/topology/validate", ValidateTopologyAsync)
+            .WithName("ValidateTopology")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Topology validation failed"))
+            .Produces<TopologyValidationReport>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static void MapDeadLetterEndpoints(RouteGroupBuilder group)
+    {
+        group.MapGet("/endpoints/{name}/dlq", PeekEndpointDlqAsync)
+            .WithName("PeekEndpointDlq")
+            .WithMetadata(new ManagementEndpointErrorMetadata("DLQ peek failed"))
+            .Produces<DeadLetterPeekResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapPost("/endpoints/{name}/dlq/replay", ReplayEndpointDlqAsync)
+            .WithName("ReplayEndpointDlq")
+            .WithMetadata(new ManagementEndpointErrorMetadata("DLQ replay failed"))
+            .Produces<DeadLetterReplayResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapDelete("/endpoints/{name}/dlq", PurgeEndpointDlqAsync)
+            .WithName("PurgeEndpointDlq")
+            .WithMetadata(new ManagementEndpointErrorMetadata("DLQ purge failed"))
+            .Produces<DeadLetterPurgeResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static void MapSubscriptionEndpoints(RouteGroupBuilder group)
+    {
+        group.MapGet("/subscriptions", ListSubscriptionsAsync)
+            .WithName("ListSubscriptions")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Subscription listing failed"))
+            .Produces<IReadOnlyList<SubscriptionDto>>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapDelete("/subscriptions", DeleteSubscriptionAsync)
+            .WithName("DeleteSubscription")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Subscription deletion failed"))
+            .Produces(StatusCodes.Status200OK)
+            .Produces(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static void MapAdminEndpoints(RouteGroupBuilder group)
+    {
+        group.MapPost("/admin/cleanup-dialogs", CleanupOrphanedDialogsAsync)
+            .WithName("CleanupOrphanedDialogs")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Administrative dialog cleanup failed"))
+            .Produces<CleanupDialogsResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static async Task<IResult> GetOverviewAsync(
+        [FromServices] PipelineDiagnosticsService diagnostics,
+        CancellationToken ct)
+    {
+        PipelineOverviewDto overview = await diagnostics.GetOverviewAsync(ct).ConfigureAwait(false);
+        return Results.Ok(overview);
+    }
+
+    private static IResult GetTopologyScript(
+        [FromQuery] string? grantRole,
+        [FromServices] TopologyManagementService topology)
+    {
+        TopologyScriptResponse response = topology.GenerateTopologyScript(grantRole);
+        return Results.Ok(response);
+    }
+
+    private static async Task<IResult> ValidateTopologyAsync(
+        [FromServices] TopologyManagementService topology,
+        CancellationToken ct)
+    {
+        TopologyValidationReport report = await topology.ValidateTopologyAsync(ct).ConfigureAwait(false);
+        return Results.Ok(report);
+    }
+
+    private static async Task<IResult> PeekEndpointDlqAsync(
+        string name,
+        [FromQuery] int? maxCount,
+        [FromServices] DeadLetterManagementService deadLetters,
+        CancellationToken ct)
+    {
+        DeadLetterPeekResponse result = await deadLetters
+            .PeekDeadLettersAsync(name, maxCount, ct)
+            .ConfigureAwait(false);
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> ReplayEndpointDlqAsync(
+        string name,
+        [FromBody] DeadLetterReplayRequest? request,
+        [FromServices] DeadLetterManagementService deadLetters,
+        CancellationToken ct)
+    {
+        DeadLetterReplayResponse result = await deadLetters
+            .ReplayDeadLettersAsync(name, request, ct)
+            .ConfigureAwait(false);
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> PurgeEndpointDlqAsync(
+        string name,
+        [FromBody] DeadLetterPurgeRequest? request,
+        [FromServices] DeadLetterManagementService deadLetters,
+        CancellationToken ct)
+    {
+        DeadLetterPurgeResponse result = await deadLetters
+            .PurgeDeadLettersAsync(name, request, ct)
+            .ConfigureAwait(false);
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> ListSubscriptionsAsync(
+        [FromServices] SubscriptionManagementService subscriptions,
+        CancellationToken ct)
+    {
+        IReadOnlyList<SubscriptionDto> items = await subscriptions.ListSubscriptionsAsync(ct).ConfigureAwait(false);
+        return Results.Ok(items);
+    }
+
+    private static async Task<IResult> DeleteSubscriptionAsync(
+        [FromBody] DeleteSubscriptionRequest request,
+        [FromServices] SubscriptionManagementService subscriptions,
+        CancellationToken ct)
+    {
+        bool deleted = await subscriptions.DeleteSubscriptionAsync(request, ct).ConfigureAwait(false);
+        return deleted
+            ? Results.Ok(new { deleted = true })
+            : Results.NotFound(new { deleted = false });
+    }
+
+    private static async Task<IResult> CleanupOrphanedDialogsAsync(
+        [FromBody] CleanupDialogsRequest? request,
+        [FromServices] DialogMaintenanceService dialogMaintenance,
+        CancellationToken ct)
+    {
+        CleanupDialogsResponse result = await dialogMaintenance
+            .CleanupOrphanedDialogsAsync(request, ct)
+            .ConfigureAwait(false);
+        return Results.Ok(result);
     }
 }

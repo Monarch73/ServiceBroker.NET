@@ -34,52 +34,9 @@ internal sealed class PendingDelivery(DateTimeOffset leaseExpiresAt, DateTimeOff
     {
         while (true)
         {
-            if (_tcs.Task.IsCompleted)
+            if (!TryGetRemainingLeaseOrExpire(timeProvider, out TimeSpan remaining))
             {
                 return await _tcs.Task.ConfigureAwait(false);
-            }
-
-            DateTimeOffset currentExpiry = default;
-            bool expiredImmediately = false;
-            lock (_leaseLock)
-            {
-                if (_tcs.Task.IsCompleted)
-                {
-                    expiredImmediately = true;
-                }
-                else
-                {
-                    currentExpiry = _leaseExpiresAt;
-                    if (timeProvider.GetUtcNow() >= currentExpiry)
-                    {
-                        _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
-                        expiredImmediately = true;
-                    }
-                }
-            }
-
-            if (expiredImmediately)
-            {
-                return await _tcs.Task.ConfigureAwait(false);
-            }
-
-            TimeSpan remaining = currentExpiry - timeProvider.GetUtcNow();
-            if (remaining <= TimeSpan.Zero)
-            {
-                lock (_leaseLock)
-                {
-                    if (!_tcs.Task.IsCompleted && timeProvider.GetUtcNow() >= _leaseExpiresAt)
-                    {
-                        _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
-                    }
-                }
-
-                if (_tcs.Task.IsCompleted)
-                {
-                    return await _tcs.Task.ConfigureAwait(false);
-                }
-
-                continue;
             }
 
             try
@@ -88,30 +45,35 @@ internal sealed class PendingDelivery(DateTimeOffset leaseExpiresAt, DateTimeOff
             }
             catch (TimeoutException)
             {
-                bool shouldReturn = false;
-                lock (_leaseLock)
-                {
-                    if (_tcs.Task.IsCompleted)
-                    {
-                        shouldReturn = true;
-                    }
-                    else if (timeProvider.GetUtcNow() >= _leaseExpiresAt)
-                    {
-                        _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
-                        shouldReturn = true;
-                    }
-                }
-
-                if (shouldReturn)
-                {
-                    return await _tcs.Task.ConfigureAwait(false);
-                }
+                // Re-check lease expiry or concurrent extension/settlement on next iteration.
             }
             catch (OperationCanceledException)
             {
                 _tcs.TrySetResult(new DeliverySettlement(SettlementKind.Abandoned));
                 return await _tcs.Task.ConfigureAwait(false);
             }
+        }
+    }
+
+    private bool TryGetRemainingLeaseOrExpire(TimeProvider timeProvider, out TimeSpan remaining)
+    {
+        lock (_leaseLock)
+        {
+            if (_tcs.Task.IsCompleted)
+            {
+                remaining = TimeSpan.Zero;
+                return false;
+            }
+
+            remaining = _leaseExpiresAt - timeProvider.GetUtcNow();
+            if (remaining <= TimeSpan.Zero)
+            {
+                _tcs.TrySetResult(new DeliverySettlement(SettlementKind.LeaseExpired));
+                remaining = TimeSpan.Zero;
+                return false;
+            }
+
+            return true;
         }
     }
 }

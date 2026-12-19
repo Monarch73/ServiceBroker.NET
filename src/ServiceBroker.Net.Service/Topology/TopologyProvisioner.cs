@@ -14,6 +14,11 @@ namespace ServiceBroker.Net.Service.Topology;
 /// </summary>
 public sealed class TopologyProvisioner
 {
+    private const int MaxIdentifierLength = 128;
+    private const int MaxLockResourceLength = 255;
+    private const int MaxUriParameterLength = 256;
+    private const int MaxDescriptionLength = 256;
+    private const int MaxLibraryVersionLength = 64;
     private const string ProvisioningLockResourcePrefix = "ServiceBroker.Net:Provisioning:";
 
     private const string ProbeReadinessSql = """
@@ -35,6 +40,13 @@ public sealed class TopologyProvisioner
             @LockTimeout = @LockTimeoutMs;
         SELECT @rc;
         """;
+
+    private const string SchemaExistsSql = "SELECT 1 FROM sys.schemas WHERE name = @Name;";
+    private const string MessageTypeExistsSql = "SELECT 1 FROM sys.service_message_types WHERE name = @Name;";
+    private const string ContractExistsSql = "SELECT 1 FROM sys.service_contracts WHERE name = @Name;";
+    private const string TableExistsSql = "SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Name;";
+    private const string QueueExistsSql = "SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = @Schema AND q.name = @Name;";
+    private const string ServiceExistsSql = "SELECT 1 FROM sys.services WHERE name = @Name;";
 
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly ILogger<TopologyProvisioner>? _logger;
@@ -142,111 +154,12 @@ public sealed class TopologyProvisioner
         CancellationToken cancellationToken)
     {
         var missing = new List<string>();
+        bool schemaVersionsTableExists = await ValidateRequiredObjectsAsync(connection, model, missing, cancellationToken)
+            .ConfigureAwait(false);
 
-        if (!await ExistsAsync(
-                connection,
-                null,
-                "SELECT 1 FROM sys.schemas WHERE name = @Name;",
-                "@Name",
-                model.SchemaName,
-                cancellationToken).ConfigureAwait(false))
-        {
-            missing.Add($"SCHEMA:[{model.SchemaName}]");
-        }
-
-        foreach (ServiceBrokerMessageTypeDefinition messageType in model.MessageTypes)
-        {
-            if (!await ExistsAsync(
-                    connection,
-                    null,
-                    "SELECT 1 FROM sys.service_message_types WHERE name = @Name;",
-                    "@Name",
-                    messageType.Uri,
-                    cancellationToken).ConfigureAwait(false))
-            {
-                missing.Add($"MESSAGE TYPE:[{messageType.Uri}]");
-            }
-        }
-
-        foreach (ServiceBrokerContractDefinition contract in model.Contracts)
-        {
-            if (!await ExistsAsync(
-                    connection,
-                    null,
-                    "SELECT 1 FROM sys.service_contracts WHERE name = @Name;",
-                    "@Name",
-                    contract.Uri,
-                    cancellationToken).ConfigureAwait(false))
-            {
-                missing.Add($"CONTRACT:[{contract.Uri}]");
-            }
-        }
-
-        bool schemaVersionsTableExists = false;
-        foreach (string tableName in model.MetadataTables)
-        {
-            bool exists = await SchemaObjectExistsAsync(
-                connection,
-                null,
-                "SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Name;",
-                model.SchemaName,
-                tableName,
-                cancellationToken).ConfigureAwait(false);
-
-            if (!exists)
-            {
-                missing.Add($"TABLE:[{model.SchemaName}].[{tableName}]");
-            }
-            else if (string.Equals(tableName, TopologyModel.SchemaVersionsTableName, StringComparison.Ordinal))
-            {
-                schemaVersionsTableExists = true;
-            }
-        }
-
-        foreach (ServiceBrokerQueueDefinition queue in model.Queues)
-        {
-            if (!await SchemaObjectExistsAsync(
-                    connection,
-                    null,
-                    "SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = @Schema AND q.name = @Name;",
-                    queue.SchemaName,
-                    queue.QueueName,
-                    cancellationToken).ConfigureAwait(false))
-            {
-                missing.Add($"QUEUE:[{queue.SchemaName}].[{queue.QueueName}]");
-            }
-        }
-
-        foreach (ServiceBrokerServiceDefinition service in model.Services)
-        {
-            if (!await ExistsAsync(
-                    connection,
-                    null,
-                    "SELECT 1 FROM sys.services WHERE name = @Name;",
-                    "@Name",
-                    service.ServiceUri,
-                    cancellationToken).ConfigureAwait(false))
-            {
-                missing.Add($"SERVICE:[{service.ServiceUri}]");
-            }
-        }
-
-        int? appliedVersion = null;
-        if (schemaVersionsTableExists)
-        {
-            appliedVersion = await ReadMaxSchemaVersionAsync(connection, null, model.SchemaName, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (appliedVersion is > TopologyModel.CurrentSchemaVersion)
-            {
-                throw new IncompatibleSchemaVersionException(appliedVersion.Value, TopologyModel.CurrentSchemaVersion);
-            }
-
-            if (appliedVersion is null)
-            {
-                missing.Add($"SCHEMA VERSION:{TopologyModel.CurrentSchemaVersion}");
-            }
-        }
+        int? appliedVersion = schemaVersionsTableExists
+            ? await ValidateAppliedSchemaVersionAsync(connection, model, missing, cancellationToken).ConfigureAwait(false)
+            : null;
 
         if (missing.Count > 0)
         {
@@ -262,6 +175,140 @@ public sealed class TopologyProvisioner
             readiness.ServiceBrokerGuid,
             appliedVersion,
             BrokerGuidChanged: false);
+    }
+
+    private static async Task<bool> ValidateRequiredObjectsAsync(
+        SqlConnection connection,
+        ITopologyModel model,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        if (!await ExistsAsync(connection, null, SchemaExistsSql, "@Name", model.SchemaName, cancellationToken)
+                .ConfigureAwait(false))
+        {
+            missing.Add($"SCHEMA:[{model.SchemaName}]");
+        }
+
+        await CollectMissingNamedObjectsAsync(
+            connection,
+            model.MessageTypes.Select(static mt => mt.Uri),
+            MessageTypeExistsSql,
+            "MESSAGE TYPE",
+            missing,
+            cancellationToken).ConfigureAwait(false);
+
+        await CollectMissingNamedObjectsAsync(
+            connection,
+            model.Contracts.Select(static c => c.Uri),
+            ContractExistsSql,
+            "CONTRACT",
+            missing,
+            cancellationToken).ConfigureAwait(false);
+
+        bool schemaVersionsTableExists = await ValidateMetadataTablesAsync(connection, model, missing, cancellationToken)
+            .ConfigureAwait(false);
+
+        await ValidateQueuesAsync(connection, model, missing, cancellationToken).ConfigureAwait(false);
+
+        await CollectMissingNamedObjectsAsync(
+            connection,
+            model.Services.Select(static s => s.ServiceUri),
+            ServiceExistsSql,
+            "SERVICE",
+            missing,
+            cancellationToken).ConfigureAwait(false);
+
+        return schemaVersionsTableExists;
+    }
+
+    private static async Task CollectMissingNamedObjectsAsync(
+        SqlConnection connection,
+        IEnumerable<string> names,
+        string sql,
+        string objectLabel,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        foreach (string name in names)
+        {
+            if (!await ExistsAsync(connection, null, sql, "@Name", name, cancellationToken).ConfigureAwait(false))
+            {
+                missing.Add($"{objectLabel}:[{name}]");
+            }
+        }
+    }
+
+    private static async Task<bool> ValidateMetadataTablesAsync(
+        SqlConnection connection,
+        ITopologyModel model,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        bool schemaVersionsTableExists = false;
+        foreach (string tableName in model.MetadataTables)
+        {
+            bool exists = await SchemaObjectExistsAsync(
+                connection,
+                null,
+                TableExistsSql,
+                model.SchemaName,
+                tableName,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!exists)
+            {
+                missing.Add($"TABLE:[{model.SchemaName}].[{tableName}]");
+            }
+            else if (string.Equals(tableName, TopologyModel.SchemaVersionsTableName, StringComparison.Ordinal))
+            {
+                schemaVersionsTableExists = true;
+            }
+        }
+
+        return schemaVersionsTableExists;
+    }
+
+    private static async Task ValidateQueuesAsync(
+        SqlConnection connection,
+        ITopologyModel model,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        foreach (ServiceBrokerQueueDefinition queue in model.Queues)
+        {
+            if (!await SchemaObjectExistsAsync(
+                    connection,
+                    null,
+                    QueueExistsSql,
+                    queue.SchemaName,
+                    queue.QueueName,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                missing.Add($"QUEUE:[{queue.SchemaName}].[{queue.QueueName}]");
+            }
+        }
+    }
+
+    private static async Task<int?> ValidateAppliedSchemaVersionAsync(
+        SqlConnection connection,
+        ITopologyModel model,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        int? appliedVersion = await ReadMaxSchemaVersionAsync(connection, null, model.SchemaName, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (appliedVersion is > TopologyModel.CurrentSchemaVersion)
+        {
+            throw new IncompatibleSchemaVersionException(appliedVersion.Value, TopologyModel.CurrentSchemaVersion);
+        }
+
+        if (appliedVersion is null)
+        {
+            missing.Add($"SCHEMA VERSION:{TopologyModel.CurrentSchemaVersion}");
+        }
+
+        return appliedVersion;
     }
 
     private static async Task<TopologyProvisioningResult> AutoCreateAsync(
@@ -285,30 +332,11 @@ public sealed class TopologyProvisioner
             await AcquireProvisioningLockAsync(connection, transaction, model.SchemaName, lockTimeoutMs, cancellationToken)
                 .ConfigureAwait(false);
 
-            bool schemaVersionsExisted = await SchemaObjectExistsAsync(
-                connection,
-                transaction,
-                "SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Name;",
-                model.SchemaName,
-                TopologyModel.SchemaVersionsTableName,
-                cancellationToken).ConfigureAwait(false);
+            await VerifyExistingSchemaCompatibilityAsync(connection, transaction, model.SchemaName, cancellationToken)
+                .ConfigureAwait(false);
 
-            if (schemaVersionsExisted)
-            {
-                int? existingMaxVersion = await ReadMaxSchemaVersionAsync(connection, transaction, model.SchemaName, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (existingMaxVersion is > TopologyModel.CurrentSchemaVersion)
-                {
-                    throw new IncompatibleSchemaVersionException(existingMaxVersion.Value, TopologyModel.CurrentSchemaVersion);
-                }
-            }
-
-            foreach (string statement in TopologyScriptGenerator.GenerateProvisioningStatements(model))
-            {
-                await using var ddlCommand = new SqlCommand(statement, connection, transaction);
-                await ddlCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
+            await ExecuteProvisioningDdlAsync(connection, transaction, model, cancellationToken)
+                .ConfigureAwait(false);
 
             bool brokerGuidChanged = await UpsertSchemaVersionAsync(
                 connection,
@@ -319,17 +347,8 @@ public sealed class TopologyProvisioner
 
             if (brokerGuidChanged)
             {
-                string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
-                    model.SchemaName,
-                    TopologyModel.DialogPoolTableName);
-                string delayedRetryTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
-                    model.SchemaName,
-                    TopologyModel.DelayedRetryStateTableName);
-                await using var purgeCommand = new SqlCommand(
-                    $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};",
-                    connection,
-                    transaction);
-                await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await PurgeBrokerStateTablesAsync(connection, transaction, model.SchemaName, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -344,16 +363,80 @@ public sealed class TopologyProvisioner
         }
         catch
         {
-            try
-            {
-                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (InvalidOperationException)
-            {
-                // Transaction already completed or rolled back by SQL Server.
-            }
-
+            await SafeRollbackAsync(transaction).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private static async Task VerifyExistingSchemaCompatibilityAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string schemaName,
+        CancellationToken cancellationToken)
+    {
+        bool schemaVersionsExisted = await SchemaObjectExistsAsync(
+            connection,
+            transaction,
+            TableExistsSql,
+            schemaName,
+            TopologyModel.SchemaVersionsTableName,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!schemaVersionsExisted)
+        {
+            return;
+        }
+
+        int? existingMaxVersion = await ReadMaxSchemaVersionAsync(connection, transaction, schemaName, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (existingMaxVersion is > TopologyModel.CurrentSchemaVersion)
+        {
+            throw new IncompatibleSchemaVersionException(existingMaxVersion.Value, TopologyModel.CurrentSchemaVersion);
+        }
+    }
+
+    private static async Task ExecuteProvisioningDdlAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        ITopologyModel model,
+        CancellationToken cancellationToken)
+    {
+        foreach (string statement in TopologyScriptGenerator.GenerateProvisioningStatements(model))
+        {
+            await using var ddlCommand = new SqlCommand(statement, connection, transaction);
+            await ddlCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task PurgeBrokerStateTablesAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string schemaName,
+        CancellationToken cancellationToken)
+    {
+        string dialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            schemaName,
+            TopologyModel.DialogPoolTableName);
+        string delayedRetryTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            schemaName,
+            TopologyModel.DelayedRetryStateTableName);
+        await using var purgeCommand = new SqlCommand(
+            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};",
+            connection,
+            transaction);
+        await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task SafeRollbackAsync(SqlTransaction transaction)
+    {
+        try
+        {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            // Transaction already completed or rolled back by SQL Server.
         }
     }
 
@@ -365,7 +448,7 @@ public sealed class TopologyProvisioner
         CancellationToken cancellationToken)
     {
         await using var lockCommand = new SqlCommand(AcquireProvisioningLockSql, connection, transaction);
-        lockCommand.Parameters.Add("@Resource", SqlDbType.NVarChar, 255).Value = $"{ProvisioningLockResourcePrefix}{schemaName}";
+        lockCommand.Parameters.Add("@Resource", SqlDbType.NVarChar, MaxLockResourceLength).Value = $"{ProvisioningLockResourcePrefix}{schemaName}";
         lockCommand.Parameters.Add("@LockTimeoutMs", SqlDbType.Int).Value = lockTimeoutMs;
 
         object? scalar = await lockCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
@@ -403,8 +486,8 @@ public sealed class TopologyProvisioner
                 """;
             await using var insertCmd = new SqlCommand(insertSql, connection, transaction);
             insertCmd.Parameters.Add("@Version", SqlDbType.Int).Value = TopologyModel.CurrentSchemaVersion;
-            insertCmd.Parameters.Add("@Description", SqlDbType.NVarChar, 256).Value = TopologyModel.InitialSchemaDescription;
-            insertCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, 64).Value = TopologyModel.LibraryVersion;
+            insertCmd.Parameters.Add("@Description", SqlDbType.NVarChar, MaxDescriptionLength).Value = TopologyModel.InitialSchemaDescription;
+            insertCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, MaxLibraryVersionLength).Value = TopologyModel.LibraryVersion;
             insertCmd.Parameters.Add("@ServiceBrokerGuid", SqlDbType.UniqueIdentifier).Value = currentBrokerGuid;
             await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return false;
@@ -422,7 +505,7 @@ public sealed class TopologyProvisioner
                 """;
             await using var updateCmd = new SqlCommand(updateSql, connection, transaction);
             updateCmd.Parameters.Add("@Version", SqlDbType.Int).Value = TopologyModel.CurrentSchemaVersion;
-            updateCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, 64).Value = TopologyModel.LibraryVersion;
+            updateCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, MaxLibraryVersionLength).Value = TopologyModel.LibraryVersion;
             updateCmd.Parameters.Add("@ServiceBrokerGuid", SqlDbType.UniqueIdentifier).Value = currentBrokerGuid;
             await updateCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return true;
@@ -455,7 +538,7 @@ public sealed class TopologyProvisioner
         CancellationToken cancellationToken)
     {
         await using var cmd = new SqlCommand(sql, connection, transaction);
-        cmd.Parameters.Add(parameterName, SqlDbType.NVarChar, 256).Value = value;
+        cmd.Parameters.Add(parameterName, SqlDbType.NVarChar, MaxUriParameterLength).Value = value;
         object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return scalar is not null and not DBNull;
     }
@@ -469,8 +552,8 @@ public sealed class TopologyProvisioner
         CancellationToken cancellationToken)
     {
         await using var cmd = new SqlCommand(sql, connection, transaction);
-        cmd.Parameters.Add("@Schema", SqlDbType.NVarChar, 128).Value = schemaName;
-        cmd.Parameters.Add("@Name", SqlDbType.NVarChar, 128).Value = objectName;
+        cmd.Parameters.Add("@Schema", SqlDbType.NVarChar, MaxIdentifierLength).Value = schemaName;
+        cmd.Parameters.Add("@Name", SqlDbType.NVarChar, MaxIdentifierLength).Value = objectName;
         object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return scalar is not null and not DBNull;
     }

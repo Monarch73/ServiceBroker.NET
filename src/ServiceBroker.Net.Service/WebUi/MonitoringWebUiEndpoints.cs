@@ -250,6 +250,9 @@ public static class MonitoringWebUiEndpoints
       if (!text) return {};
       try { return JSON.parse(text); } catch { return { error: text }; }
     }
+    function formatApiError(d, status) {
+      return (d && (d.detail || d.error || d.title)) || ('HTTP ' + status);
+    }
     function setDlqNotice(message, isError) {
       const el = document.getElementById('dlqActionNotice');
       if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
@@ -418,7 +421,7 @@ public static class MonitoringWebUiEndpoints
         const res = await fetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq?maxCount=50`);
         const d = await readJsonSafe(res);
         if (!res.ok) {
-          setDlqNotice('Peek error: ' + (d.error || ('HTTP ' + res.status)), true);
+          setDlqNotice('Peek error: ' + formatApiError(d, res.status), true);
           return;
         }
         document.getElementById('dlqStatus').textContent = `Showing ${d.count} dead-letter entry(ies) for '${d.endpointName}' (payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
@@ -443,7 +446,7 @@ public static class MonitoringWebUiEndpoints
       try {
         const res = await fetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq/replay`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ maxCount: 50 }) });
         const d = await readJsonSafe(res);
-        setDlqNotice(res.ok ? `Replayed ${d.replayedCount} message(s), skipped ${d.skippedUnparseableCount} unparseable.` : ('Replay error: ' + (d.error || ('HTTP ' + res.status))), !res.ok);
+        setDlqNotice(res.ok ? `Replayed ${d.replayedCount} message(s), skipped ${d.skippedUnparseableCount} unparseable.` : ('Replay error: ' + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
         await loadDlq(true);
       } catch (e) {
@@ -456,7 +459,7 @@ public static class MonitoringWebUiEndpoints
       try {
         const res = await fetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq`, { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirm: true, maxCount: 500 }) });
         const d = await readJsonSafe(res);
-        setDlqNotice(res.ok ? `Purged ${d.purgedCount} DLQ message(s).` : ('Purge error: ' + (d.error || ('HTTP ' + res.status))), !res.ok);
+        setDlqNotice(res.ok ? `Purged ${d.purgedCount} DLQ message(s).` : ('Purge error: ' + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
         await loadDlq(true);
       } catch (e) {
@@ -469,7 +472,7 @@ public static class MonitoringWebUiEndpoints
         const res = await fetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ messageType: mt, subscriberService: svc }) });
         if (!res.ok) {
           const d = await readJsonSafe(res);
-          alert('Retire subscription failed: ' + (d.error || d.detail || ('HTTP ' + res.status)));
+          alert('Retire subscription failed: ' + formatApiError(d, res.status));
           return;
         }
         await refreshAll();
@@ -483,7 +486,7 @@ public static class MonitoringWebUiEndpoints
       try {
         const res = await fetch('/api/v1/topology/script' + qs);
         const d = await readJsonSafe(res);
-        document.getElementById('scriptOutput').textContent = res.ok ? d.script : ('Error: ' + (d.error || ('HTTP ' + res.status)));
+        document.getElementById('scriptOutput').textContent = res.ok ? d.script : ('Error: ' + formatApiError(d, res.status));
       } catch (e) {
         document.getElementById('scriptOutput').textContent = 'Error: ' + e.message;
       }
@@ -493,7 +496,7 @@ public static class MonitoringWebUiEndpoints
         const res = await fetch('/api/v1/topology/validate', { method: 'POST' });
         const d = await readJsonSafe(res);
         if (!res.ok) {
-          document.getElementById('validateOutput').textContent = 'Validation error: ' + (d.error || d.detail || ('HTTP ' + res.status));
+          document.getElementById('validateOutput').textContent = 'Validation error: ' + formatApiError(d, res.status);
           return;
         }
         document.getElementById('validateOutput').textContent = d.isValid
@@ -509,7 +512,7 @@ public static class MonitoringWebUiEndpoints
       try {
         const res = await fetch('/api/v1/admin/cleanup-dialogs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirmForce, olderThanMinutes: mins, maxDialogs: 100 }) });
         const d = await readJsonSafe(res);
-        document.getElementById('cleanupOutput').textContent = res.ok ? `Cleaned up ${d.cleanedUpCount} orphaned dialog(s).` : ('Blocked: ' + (d.error || ('HTTP ' + res.status)));
+        document.getElementById('cleanupOutput').textContent = res.ok ? `Cleaned up ${d.cleanedUpCount} orphaned dialog(s).` : ('Blocked: ' + formatApiError(d, res.status));
         await refreshAll();
       } catch (e) {
         document.getElementById('cleanupOutput').textContent = 'Cleanup failed: ' + e.message;
