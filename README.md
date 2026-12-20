@@ -50,6 +50,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `src/ServiceBroker.Net.Abstractions` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions) | Public interfaces, message envelopes, `[MessageType]`, OTel diagnostics, Management DTOs, exceptions. Zero SQL/gRPC dependencies. |
 | `src/ServiceBroker.Net.Client` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Client) | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
+| `src/ServiceBroker.Net.Testing` | NuGet ([README](src/ServiceBroker.Net.Testing/README.md)) | Zero-Docker in-memory test harness (`ITestHarness`) for testing consumers, publishers, and request clients through the real `Client` pipeline. |
 | `src/ServiceBroker.Net.Service` | Linux Docker Image | Production broker service (gRPC `:5001` + Monitoring WebUI / Management REST / Health `:5000`). Runs non-root. |
 | `src/ServiceBroker.Net.TestBench` | Linux Docker Image *(non-prod)* | E2E orchestration REST API + **Streamable HTTP MCP server** (`/mcp`) for automated tests & AI agents. |
 | `src/ServiceBroker.Net.Tests` | MSTest 4.x Host | Unified `Unit`, `Integration` (SQL 2019 & 2022), `E2E` (Docker), and `Performance` test suites. |
@@ -252,6 +253,7 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI registration & client runtime |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, and receive endpoint configurators |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
+| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, and awaitable probe lists (`Sent`, `Published`, `Consumed`, `Faulted`, `DeadLettered`) |
 
 ```bash
 # For publisher, sender, and consumer applications:
@@ -259,6 +261,9 @@ dotnet add package ServiceBroker.Net.Client
 
 # For shared message contract / DTO-only libraries (zero gRPC/Protobuf dependencies):
 dotnet add package ServiceBroker.Net.Abstractions
+
+# For zero-Docker in-memory consumer/publisher unit tests:
+dotnet add package ServiceBroker.Net.Testing
 ```
 
 ### Step 1: Define Shared Message Contracts (`ServiceBroker.Net.Abstractions`)
@@ -446,6 +451,36 @@ await host.RunAsync();
 ```
 
 When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
+
+### Step 4: Fast In-Memory Unit Testing (`ServiceBroker.Net.Testing`)
+
+Test consumers, publishers, filters, retries, upcasters, and request clients through the real `ServiceBroker.Net.Client` pipeline with zero Docker or SQL Server dependencies:
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Testing;
+
+var services = new ServiceCollection();
+services.AddServiceBrokerTestHarness(cfg =>
+{
+    cfg.ReceiveEndpoint("orders", ep => ep.ConfigureConsumer<OrderCommandConsumer>());
+    cfg.ReceiveEndpoint("billing", ep => ep.ConfigureConsumer<BillingEventConsumer>());
+});
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+ISendEndpoint orders = await harness.Bus.GetSendEndpointAsync("orders");
+await orders.SendAsync(new SubmitOrder("ORD-1", "CUST-9", 49.95m));
+
+IConsumerTestHarness<OrderCommandConsumer> consumerHarness = harness.GetConsumerHarness<OrderCommandConsumer>();
+Assert.IsTrue(await consumerHarness.Consumed.AnyAsync<SubmitOrder>(m => m.OrderId == "ORD-1"));
+Assert.IsTrue(await harness.Consumed.AnyAsync<OrderSubmitted>(m => m.OrderId == "ORD-1"));
+```
+
+See [`src/ServiceBroker.Net.Testing/README.md`](src/ServiceBroker.Net.Testing/README.md) for virtual `TimeProvider` delayed-retry testing, overriding an existing `AddServiceBrokerClient(...)` registration, poison-message simulation, and raw corrupt-envelope injection.
 
 ---
 

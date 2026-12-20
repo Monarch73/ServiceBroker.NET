@@ -167,6 +167,7 @@ public sealed class InMemoryTestHarnessUnitTests
             Assert.IsTrue(await harness.Sent.AnyAsync(r => r.IsRequest && r.EndpointName == "slow", TestContext.CancellationToken));
             Assert.IsFalse(pendingRequest.IsCompleted);
 
+            await manualTime.WaitForOneShotTimerAsync(TimeSpan.FromSeconds(30), cancellationToken: TestContext.CancellationToken);
             manualTime.Advance(TimeSpan.FromSeconds(30));
             await Assert.ThrowsExactlyAsync<RequestTimeoutException>(() => pendingRequest);
         }
@@ -286,7 +287,7 @@ public sealed class InMemoryTestHarnessUnitTests
             cfg => cfg.ReceiveEndpoint("delayed-ep", ep =>
             {
                 ep.ConfigureConsumer<AlwaysFailConsumer>();
-                ep.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)));
+                ep.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(17), TimeSpan.FromSeconds(43)));
             }),
             h =>
             {
@@ -305,14 +306,16 @@ public sealed class InMemoryTestHarnessUnitTests
         Assert.IsTrue(await harness.Faulted.AnyAsync(r => r.RedeliveryAttempt == 0, TestContext.CancellationToken));
         Assert.AreEqual(0, harness.DeadLettered.Count);
 
-        // Advance past first 10s interval -> redelivery attempt 1
-        manualTime.Advance(TimeSpan.FromSeconds(10));
+        // Advance past first 17s interval -> redelivery attempt 1 (avoids colliding with 10s heartbeat timer)
+        await manualTime.WaitForOneShotTimerAsync(TimeSpan.FromSeconds(17), cancellationToken: TestContext.CancellationToken);
+        manualTime.Advance(TimeSpan.FromSeconds(17));
         FaultedMessageRecord? redelivery1 = await harness.Faulted.FirstOrDefaultAsync(r => r.RedeliveryAttempt == 1, TestContext.CancellationToken);
         Assert.IsNotNull(redelivery1);
         Assert.AreEqual("1", redelivery1.Envelope?.Headers[ServiceBrokerHeaders.RedeliveryCount]);
 
-        // Advance past second 30s interval -> redelivery attempt 2 -> exhausted to DLQ
-        manualTime.Advance(TimeSpan.FromSeconds(30));
+        // Advance past second 43s interval -> redelivery attempt 2 -> exhausted to DLQ (avoids colliding with 30s lease/shutdown timers)
+        await manualTime.WaitForOneShotTimerAsync(TimeSpan.FromSeconds(43), cancellationToken: TestContext.CancellationToken);
+        manualTime.Advance(TimeSpan.FromSeconds(43));
         FaultedMessageRecord? redelivery2 = await harness.Faulted.FirstOrDefaultAsync(r => r.RedeliveryAttempt == 2, TestContext.CancellationToken);
         Assert.IsNotNull(redelivery2);
         Assert.AreEqual("2", redelivery2.Envelope?.Headers[ServiceBrokerHeaders.RedeliveryCount]);

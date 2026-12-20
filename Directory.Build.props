@@ -24,6 +24,8 @@
     <VersionPrefix>2.0.0</VersionPrefix>
     <MinVerTagPrefix>client/v</MinVerTagPrefix>
     <MinVerDefaultPreReleaseIdentifiers>alpha.0</MinVerDefaultPreReleaseIdentifiers>
+    <MinVerVersionOverride Condition="'$(TestingMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Testing'">$(TestingMinVerVersionOverride)</MinVerVersionOverride>
+    <MinVerVersionOverride Condition="'$(ClientMinVerVersionOverride)' != '' and ('$(MSBuildProjectName)' == 'ServiceBroker.Net.Abstractions' or '$(MSBuildProjectName)' == 'ServiceBroker.Net.Client')">$(ClientMinVerVersionOverride)</MinVerVersionOverride>
   </PropertyGroup>
 
   <ItemGroup>

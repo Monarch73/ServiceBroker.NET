@@ -7,9 +7,11 @@ namespace ServiceBroker.Net.Tests.Unit;
 internal sealed class ManualTimeProvider : TimeProvider
 {
     private static readonly DateTimeOffset DefaultStartUtc = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Lock _gate = new();
     private readonly List<ManualTimer> _timers = [];
+    private readonly List<TaskCompletionSource> _scheduleWaiters = [];
     private DateTimeOffset _utcNow;
 
     public ManualTimeProvider(DateTimeOffset? startUtc = null) =>
@@ -100,6 +102,79 @@ internal sealed class ManualTimeProvider : TimeProvider
         }
     }
 
+    public async Task WaitForOneShotTimerAsync(
+        TimeSpan expectedDelay,
+        TimeSpan? wallClockTimeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        TimeSpan timeout = wallClockTimeout ?? DefaultWaitTimeout;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+
+        long startTimestamp = TimeProvider.System.GetTimestamp();
+
+        while (true)
+        {
+            TaskCompletionSource waiter;
+            lock (_gate)
+            {
+                if (HasOneShotTimerLocked(expectedDelay))
+                {
+                    return;
+                }
+
+                waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _scheduleWaiters.Add(waiter);
+            }
+
+            TimeSpan remaining = timeout - TimeProvider.System.GetElapsedTime(startTimestamp);
+            if (remaining <= TimeSpan.Zero)
+            {
+                RemoveWaiter(waiter);
+                throw new TimeoutException($"Timed out waiting for a one-shot timer with delay {expectedDelay}.");
+            }
+
+            try
+            {
+                await waiter.Task.WaitAsync(remaining, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException ex)
+            {
+                RemoveWaiter(waiter);
+                throw new TimeoutException($"Timed out waiting for a one-shot timer with delay {expectedDelay}.", ex);
+            }
+            catch
+            {
+                RemoveWaiter(waiter);
+                throw;
+            }
+        }
+    }
+
+    private bool HasOneShotTimerLocked(TimeSpan expectedDelay)
+    {
+        for (int i = 0; i < _timers.Count; i++)
+        {
+            ManualTimer candidate = _timers[i];
+            if (!candidate.Disposed
+                && candidate.Period == Timeout.InfiniteTimeSpan
+                && candidate.DueAtUtc is { } dueAt
+                && dueAt - _utcNow == expectedDelay)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void RemoveWaiter(TaskCompletionSource waiter)
+    {
+        lock (_gate)
+        {
+            _scheduleWaiters.Remove(waiter);
+        }
+    }
+
     private void RegisterTimer(ManualTimer timer)
     {
         lock (_gate)
@@ -130,6 +205,7 @@ internal sealed class ManualTimeProvider : TimeProvider
     {
         TimerCallback? immediateCallback = null;
         object? immediateState = null;
+        TaskCompletionSource[]? waitersToSignal = null;
 
         lock (_gate)
         {
@@ -157,6 +233,20 @@ internal sealed class ManualTimeProvider : TimeProvider
             else
             {
                 timer.DueAtUtc = _utcNow.Add(normalizedDue);
+            }
+
+            if (timer.DueAtUtc is not null && _scheduleWaiters.Count > 0)
+            {
+                waitersToSignal = [.. _scheduleWaiters];
+                _scheduleWaiters.Clear();
+            }
+        }
+
+        if (waitersToSignal is not null)
+        {
+            for (int i = 0; i < waitersToSignal.Length; i++)
+            {
+                waitersToSignal[i].TrySetResult();
             }
         }
 

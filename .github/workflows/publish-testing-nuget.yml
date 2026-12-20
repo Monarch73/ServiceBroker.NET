@@ -1,0 +1,399 @@
+name: Publish Testing NuGet Package
+
+on:
+  push:
+    tags:
+      - 'testing/v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, pack, and verify without pushing to NuGet.org'
+        type: boolean
+        default: true
+      version_override:
+        description: 'Optional SemVer override for ServiceBroker.Net.Testing (e.g. 1.0.0-preview.1)'
+        type: string
+        default: ''
+      client_version:
+        description: 'Optional published ServiceBroker.Net.Client / Abstractions version override (defaults to latest reachable client/v* tag)'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish-testing-nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test, Pack & Verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.semver }}
+      client_version: ${{ steps.version.outputs.client_semver }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Required for MinVer tag resolution and SourceLink
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Verify Code Formatting
+        run: dotnet format --verify-no-changes --no-restore
+
+      - name: Resolve & Validate Version via MinVer
+        id: version
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_OVERRIDE: ${{ inputs.client_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:TestingMinVerVersionOverride=$OVERRIDE")
+          fi
+
+          VER="$(dotnet msbuild src/ServiceBroker.Net.Testing/ServiceBroker.Net.Testing.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release "${MINVER_ARGS[@]}" | tr -d '\r\n')"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved Testing MinVer version '$VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On testing/v* tag pushes, assert MinVer resolved the exact tag version
+          if [[ "${GITHUB_REF}" == refs/tags/testing/* && -z "$OVERRIDE" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != testing/v* ]]; then
+              echo "::error::Unexpected tag format '${GITHUB_REF_NAME}'; expected 'testing/v*'."
+              exit 1
+            fi
+            TAG_VER="${GITHUB_REF_NAME#testing/v}"
+            if [[ "$VER" != "$TAG_VER" ]]; then
+              echo "::error::MinVer resolved '$VER' but pushed tag '${GITHUB_REF_NAME}' expects '$TAG_VER'."
+              exit 1
+            fi
+          fi
+
+          if [[ -n "$CLIENT_OVERRIDE" ]]; then
+            CLIENT_VER="$CLIENT_OVERRIDE"
+          elif LATEST_CLIENT_TAG="$(git describe --tags --abbrev=0 --match "client/v*" 2>/dev/null)"; then
+            CLIENT_VER="${LATEST_CLIENT_TAG#client/v}"
+          else
+            CLIENT_VER="$(dotnet msbuild src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release | tr -d '\r\n')"
+          fi
+
+          if [[ ! "$CLIENT_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved Client/Abstractions version '$CLIENT_VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On real testing/v* publishes, ensure Client/Abstractions have not diverged since the target client/v* tag
+          if [[ "${GITHUB_REF}" == refs/tags/testing/* && ( "$EVENT_NAME" != "workflow_dispatch" || "$DRY_RUN" == "false" ) ]]; then
+            if git rev-parse -q --verify "refs/tags/client/v${CLIENT_VER}" >/dev/null; then
+              if ! git diff --quiet "client/v${CLIENT_VER}..HEAD" -- src/ServiceBroker.Net.Abstractions src/ServiceBroker.Net.Client; then
+                echo "::error::src/ServiceBroker.Net.Abstractions or src/ServiceBroker.Net.Client changed since tag 'client/v${CLIENT_VER}'. Publish a matching 'client/v*' release before publishing ServiceBroker.Net.Testing."
+                exit 1
+              fi
+            fi
+          fi
+
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+
+          echo "semver=$VER" >> "$GITHUB_OUTPUT"
+          echo "client_semver=$CLIENT_VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Resolved ServiceBroker.Net.Testing version: $VER (prerelease=$IS_PRE, client_dependency=$CLIENT_VER)"
+
+      - name: Build (Release)
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+        run: |
+          MINVER_ARGS=("-p:ClientMinVerVersionOverride=$CLIENT_VER")
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:TestingMinVerVersionOverride=$OVERRIDE")
+          fi
+          dotnet build --configuration Release --no-restore \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Run Unit Tests
+        run: dotnet test --configuration Release --no-build --filter TestCategory=Unit --verbosity normal
+
+      - name: Pack ServiceBroker.Net.Testing
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+        run: |
+          MINVER_ARGS=("-p:ClientMinVerVersionOverride=$CLIENT_VER")
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:TestingMinVerVersionOverride=$OVERRIDE")
+          fi
+          mkdir -p artifacts/nupkg
+          dotnet pack src/ServiceBroker.Net.Testing/ServiceBroker.Net.Testing.csproj \
+            --configuration Release --no-build \
+            -o artifacts/nupkg \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Verify Package Contents, Nuspec Dependencies & Boundary
+        shell: pwsh
+        env:
+          VER: ${{ steps.version.outputs.semver }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+        run: |
+          $ver = $env:VER
+          $clientVer = $env:CLIENT_VER
+          $pkg = "artifacts/nupkg/ServiceBroker.Net.Testing.$ver.nupkg"
+          $sym = "artifacts/nupkg/ServiceBroker.Net.Testing.$ver.snupkg"
+
+          foreach ($f in @($pkg, $sym)) {
+            if (-not (Test-Path $f)) { throw "Expected package artifact missing: $f" }
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $pkg))
+          try {
+            $entryNames = @($zip.Entries | Select-Object -ExpandProperty FullName)
+            if ($entryNames -notcontains "README.md") {
+              throw "Missing README.md in $pkg."
+            }
+            if ($entryNames -notcontains "lib/net10.0/ServiceBroker.Net.Testing.xml") {
+              throw "Missing XML documentation file lib/net10.0/ServiceBroker.Net.Testing.xml in $pkg."
+            }
+
+            $entry = $zip.Entries | Where-Object { $_.FullName -like "*.nuspec" } | Select-Object -First 1
+            if ($null -eq $entry) { throw "Missing .nuspec in $pkg" }
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            try {
+              $nuspec = $reader.ReadToEnd()
+            } finally {
+              $reader.Dispose()
+            }
+
+            $escapedClientVer = [regex]::Escape($clientVer)
+            if ($nuspec -notmatch "id=""ServiceBroker\.Net\.Abstractions""[^>]*version=""$escapedClientVer""") {
+              throw "ServiceBroker.Net.Testing.nuspec missing dependency on ServiceBroker.Net.Abstractions $clientVer."
+            }
+            if ($nuspec -notmatch "id=""ServiceBroker\.Net\.Client""[^>]*version=""$escapedClientVer""") {
+              throw "ServiceBroker.Net.Testing.nuspec missing dependency on ServiceBroker.Net.Client $clientVer."
+            }
+            if ($nuspec -match "Microsoft\.Data\.SqlClient") {
+              throw "ADR-011 violation: ServiceBroker.Net.Testing.nuspec references Microsoft.Data.SqlClient!"
+            }
+            if ($nuspec -match "ServiceBroker\.Net\.Service") {
+              throw "Isolation violation: ServiceBroker.Net.Testing.nuspec references ServiceBroker.Net.Service!"
+            }
+            if ($nuspec -match "ServiceBroker\.Net\.TestBench") {
+              throw "NFR-022 violation: ServiceBroker.Net.Testing.nuspec references TestBench!"
+            }
+            if ($nuspec -match "MinVer") {
+              throw "Packaging error: MinVer leaked as a runtime dependency in ServiceBroker.Net.Testing.nuspec!"
+            }
+            if ($nuspec -match "Roslynator") {
+              throw "Packaging error: Roslynator leaked as a runtime dependency in ServiceBroker.Net.Testing.nuspec!"
+            }
+            Write-Host "Verified ServiceBroker.Net.Testing.$ver.nupkg nuspec cleanly (Abstractions & Client $clientVer)."
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Consumer Smoke Test (Local NuGet Feed Install, Compile & Run)
+        shell: bash
+        env:
+          VER: ${{ steps.version.outputs.semver }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          NUPKG_DIR="$(pwd)/artifacts/nupkg"
+
+          EXTRA_SOURCE=""
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN" == "true" ]]; then
+            DEPS_DIR="$SMOKE_DIR/local-deps"
+            mkdir -p "$DEPS_DIR"
+            dotnet pack src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj \
+              --configuration Release --no-build \
+              -o "$DEPS_DIR" \
+              -p:ContinuousIntegrationBuild=true \
+              -p:ClientMinVerVersionOverride="$CLIENT_VER"
+            dotnet pack src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj \
+              --configuration Release --no-build \
+              -o "$DEPS_DIR" \
+              -p:ContinuousIntegrationBuild=true \
+              -p:ClientMinVerVersionOverride="$CLIENT_VER"
+            EXTRA_SOURCE="<add key=\"local-deps\" value=\"$DEPS_DIR\" />"
+          fi
+
+          cat > "$SMOKE_DIR/nuget.config" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local-packed" value="$NUPKG_DIR" />
+              $EXTRA_SOURCE
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+
+          cat > "$SMOKE_DIR/SmokeTest.csproj" <<EOF
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="ServiceBroker.Net.Testing" Version="$VER" />
+              <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
+            </ItemGroup>
+          </Project>
+          EOF
+
+          cat > "$SMOKE_DIR/Program.cs" <<'EOF'
+          using Microsoft.Extensions.DependencyInjection;
+          using ServiceBroker.Net.Messaging;
+          using ServiceBroker.Net.Testing;
+
+          var services = new ServiceCollection();
+          services.AddServiceBrokerTestHarness(cfg =>
+          {
+              cfg.ReceiveEndpoint("smoke", ep => ep.ConfigureConsumer<SmokeConsumer>());
+          });
+
+          await using var sp = services.BuildServiceProvider();
+          ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+          await harness.StartAsync();
+
+          ISendEndpoint endpoint = await harness.Bus.GetSendEndpointAsync("smoke");
+          await endpoint.SendAsync(new SmokeMessage("hello"));
+
+          if (!await harness.Consumed.AnyAsync<SmokeMessage>(m => m.Text == "hello"))
+          {
+              throw new InvalidOperationException("Smoke message was not consumed by ServiceBroker.Net.Testing harness.");
+          }
+
+          Console.WriteLine("Testing harness smoke test compile & run OK.");
+
+          internal sealed record SmokeMessage(string Text);
+
+          internal sealed class SmokeConsumer : IConsumer<SmokeMessage>
+          {
+              public Task ConsumeAsync(ConsumeContext<SmokeMessage> context, CancellationToken cancellationToken = default)
+                  => Task.CompletedTask;
+          }
+          EOF
+
+          dotnet run --project "$SMOKE_DIR/SmokeTest.csproj" --configuration Release
+
+      - name: Upload NuGet Package Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-testing-package-${{ steps.version.outputs.semver }}
+          path: artifacts/nupkg/*.*nupkg
+          retention-days: 30
+
+  publish-nuget:
+    name: Publish to NuGet.org & GitHub Release
+    needs: build-and-verify
+    if: >-
+      startsWith(github.ref, 'refs/tags/testing/') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget-production
+      url: https://www.nuget.org/packages/ServiceBroker.Net.Testing/${{ needs.build-and-verify.outputs.version }}
+    permissions:
+      id-token: write
+      contents: write
+      attestations: write
+
+    steps:
+      - name: Download Verified NuGet Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-testing-package-${{ needs.build-and-verify.outputs.version }}
+          path: artifacts/nupkg
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Validate NUGET_USERNAME Variable Is Configured
+        shell: bash
+        env:
+          NUGET_USERNAME: ${{ vars.NUGET_USERNAME }}
+        run: |
+          if [[ -z "${NUGET_USERNAME}" ]]; then
+            echo "::error::Environment variable NUGET_USERNAME (your nuget.org profile username, not email) is not configured in the 'nuget-production' GitHub Environment."
+            exit 1
+          fi
+
+      - name: Authenticate with NuGet.org via Trusted Publishing (OIDC)
+        id: nuget_login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USERNAME }}
+
+      - name: Push ServiceBroker.Net.Testing to NuGet.org
+        env:
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/nupkg/ServiceBroker.Net.Testing.${VER}.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "${NUGET_API_KEY}" \
+            --skip-duplicate
+
+      - name: Attest Build Provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'artifacts/nupkg/*.nupkg'
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release for $TAG already exists. Uploading package artifacts..."
+            gh release upload "$TAG" \
+              artifacts/nupkg/*.nupkg \
+              artifacts/nupkg/*.snupkg \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            echo "Creating new release for $TAG..."
+            FLAGS=(--repo "$GH_REPO" --title "Testing Harness v${VER}" --generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              artifacts/nupkg/*.nupkg \
+              artifacts/nupkg/*.snupkg \
+              "${FLAGS[@]}"
+          fi
