@@ -1,0 +1,136 @@
+# ServiceBroker.Net.Testing
+
+Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET).
+
+`ServiceBroker.Net.Testing` plugs an in-memory broker directly into `ServiceBroker.Net.Client`'s internal transport seam so your unit tests execute the **real** client pipeline—serialization, URN routing, polymorphic dispatch, DI scopes, middleware filters, upcasters, `ConsumeContext` buffering, immediate retries, delayed redelivery, and Request/Response—in milliseconds with **zero SQL Server**, **zero Docker**, and **zero open sockets**.
+
+## Key Features
+
+- **Real Client Pipeline, Zero Mocks:** Runs `OutgoingMessagePipeline`, `MessageDispatcher`, `DeliveryExecutionCoordinator`, and `ConsumeStreamWorker` end-to-end against an in-memory broker.
+- **Awaitable Probe Lists:** `Sent`, `Published`, `Consumed`, `Faulted`, `DeadLettered`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
+- **Fault & Edge-Case Simulation:** Inject raw/corrupt envelope bytes (`InjectRawEnvelopeAsync`) and simulate broker delivery rollbacks / poison-message quarantine (`SimulateDeliveryAbandonAsync`).
+- **Override Existing Registrations:** Call `AddServiceBrokerTestHarness()` after an app's `AddServiceBrokerClient(...)` setup (e.g., in `WebApplicationFactory`) to swap in the in-memory transport cleanly.
+
+## Installation
+
+```bash
+dotnet add package ServiceBroker.Net.Testing
+```
+
+> `ServiceBroker.Net.Client` and `ServiceBroker.Net.Abstractions` are pulled in automatically as transitive dependencies.
+
+## Quickstart
+
+### 1. Standalone Consumer & Publisher Test
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Testing;
+
+var services = new ServiceCollection();
+services.AddServiceBrokerTestHarness(cfg =>
+{
+    cfg.ReceiveEndpoint("orders", ep =>
+    {
+        ep.ConfigureConsumer<OrderCommandConsumer>();
+    });
+});
+
+await using ServiceProvider provider = services.BuildServiceProvider();
+ITestHarness harness = provider.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+ISendEndpoint endpoint = await harness.Bus.GetSendEndpointAsync("orders");
+await endpoint.SendAsync(new SubmitOrder("ord-1", "cust-1", 49.95m));
+
+// Awaitable probe assertions
+Assert.IsTrue(await harness.Sent.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-1"));
+Assert.IsTrue(await harness.Consumed.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-1"));
+
+IConsumerTestHarness<OrderCommandConsumer> consumerHarness =
+    harness.GetConsumerHarness<OrderCommandConsumer>();
+Assert.IsTrue(await consumerHarness.Consumed.AnyAsync<SubmitOrder>());
+
+// Atomic Consume-and-Forward event published inside the consumer
+Assert.IsTrue(await harness.Published.AnyAsync<OrderSubmitted>(e => e.OrderId == "ord-1"));
+```
+
+### 2. Overriding an Existing `AddServiceBrokerClient(...)` Registration
+
+When testing an application host or DI module that already calls `AddServiceBrokerClient(...)`, call `AddServiceBrokerTestHarness()` without a client configuration callback to replace the gRPC transport in place:
+
+```csharp
+services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("http://broker.internal:5001"));
+    cfg.ReceiveEndpoint("orders", ep => ep.ConfigureConsumer<OrderCommandConsumer>());
+});
+
+services.AddServiceBrokerTestHarness();
+```
+
+## `ITestHarness` Probe Lists
+
+| Probe | Record Type | What It Captures |
+| :--- | :--- | :--- |
+| `Sent` | `SentMessageRecord` | Point-to-point `SendAsync`, `SendBatchAsync`, and `RequestAsync` submissions (`IsBatch`, `IsRequest`, `FromConsumerAck`). |
+| `Published` | `PublishedMessageRecord` | Multicast `PublishAsync` / `PublishBatchAsync` events with exact matched `SubscriberCount` and `FromConsumerAck`. |
+| `Consumed` | `ConsumedMessageRecord` | Successfully consumed deliveries with deserialized payload, bound `ConsumerTypes`, `RetryAttempt`, and `RedeliveryAttempt`. |
+| `Faulted` | `FaultedMessageRecord` | Failed consumer/pipeline attempts with the original `Exception` instance, `RetryAttempt`, and `RedeliveryAttempt`. |
+| `DeadLettered` | `DeadLetteredMessageRecord` | Terminal DLQ deliveries with `DeadLetterReason`, `DeadLetterEnvelope`, `FaultMetadata`, and `RawBodyBase64` for corrupt payloads. |
+| `GetConsumerHarness<TConsumer>()` | `IConsumerTestHarness<TConsumer>` | Live filtered `Consumed` and `Faulted` probes scoped to a single consumer CLR type. |
+
+## Virtual Time (`TimeProvider`) Tip
+
+Configure `TestHarnessOptions.TimeProvider` (or register a `TimeProvider` singleton in DI) to control broker timers deterministically:
+
+```csharp
+var manualTime = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.ReceiveEndpoint("orders", ep =>
+        {
+            ep.ConfigureConsumer<FlakyConsumer>();
+            ep.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1)));
+        });
+    },
+    harness => harness.TimeProvider = manualTime);
+```
+
+- **Broker timers** (delayed redeliveries, request timeouts, delivery lease expiry, message TTL checks, and record timestamps) use the harness's configured `TimeProvider`.
+- **Probe wait timeouts** (`TestHarnessOptions.TestTimeout` and `TestInactivityTimeout`) intentionally use wall-clock `TimeProvider.System` with event-driven signaling so tests using a frozen virtual clock never deadlock.
+
+## Options (`TestHarnessOptions`)
+
+| Property | Default | Purpose |
+| :--- | :--- | :--- |
+| `TestTimeout` | `5s` | Maximum wall-clock duration probe `AnyAsync` / `FirstOrDefaultAsync` / `SelectAsync` wait for a match. |
+| `TestInactivityTimeout` | `500ms` | Wall-clock quiet window before `SelectAsync` returns collected matches. |
+| `EnforceMaxMessageSize` | `true` | Enforces `MaxMessageSizeBytes` and `MaxBatchPayloadBytes` with `MessageTooLargeException`. |
+| `SimulatePoisonGuard` | `true` | Quarantines deliveries to DLQ (`DeadLetterReason.PoisonMessageQuarantined`) when `SimulateDeliveryAbandonAsync` reaches the rollback threshold. |
+| `DefaultPoisonRollbackThreshold` | `3` | Fallback rollback threshold when an endpoint does not configure `PoisonRollbackThreshold`. |
+| `DeliveryLeaseDuration` | `30s` | Lease duration granted on dispatch and extended on heartbeats. |
+| `TimeProvider` | `null` | Optional virtual `TimeProvider` override (defaults to DI `TimeProvider` or `TimeProvider.System`). |
+
+## Intentional Differences from Real SQL Server Service Broker
+
+`ServiceBroker.Net.Testing` is designed for fast, deterministic inner-loop unit and component tests. Keep integration tests (`TestCategory=Integration`) against SQL Server + `ServiceBroker.Net.Service` for behaviors that depend on the database engine:
+
+- **SQL conversation-group locks & multi-pod contention:** Partition-key FIFO is enforced in memory within a single broker instance rather than via SQL Server conversation group locking across multiple worker replicas.
+- **Durability & crash recovery:** Queues, delayed timers, and DLQs live in process memory and are not persisted across restarts.
+- **`sys.transmission_queue` & dialog errors:** SQL Service Broker wire-level transmission errors, `ERROR` dialog messages, and database permissions/schema deployment require real SQL Server.
+- **gRPC HTTP/2 framing & TLS:** Network disconnects, mTLS handshakes, HTTP/2 flow control, and Protobuf serialization are bypassed in favor of the in-memory `IBrokerGrpcTransport`.
+- **Simulated abandons & multi-consumer fault attribution:** `SimulateDeliveryAbandonAsync` assumes the abandoned consumer execution is held or canceled by the test (in memory it does not sever a TCP/HTTP2 stream), and when multiple consumers share the exact same endpoint and message type, `Faulted` records attribute the attempt to all bound consumer types on that message contract.
+
+## Documentation & Resources
+
+- **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
+- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
+- **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
+- **Technical Specification & ADRs:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)
+- **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)

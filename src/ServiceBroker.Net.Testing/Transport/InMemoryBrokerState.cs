@@ -1,0 +1,663 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Protocol;
+
+namespace ServiceBroker.Net.Testing.Transport;
+
+internal sealed class InMemoryBrokerState : IAsyncDisposable
+{
+    private const string DefaultFaultMessage = "Consumer faulted message.";
+    private const string DefaultPoisonMessage = "Delivery exceeded poison rollback threshold and was quarantined.";
+    private const string DefaultDiscardFaultMessage = "Delivery was discarded without producing a response.";
+    private const int MinDelayedRedeliverySeconds = 1;
+
+    private readonly TestHarnessOptions _options;
+    private readonly InMemorySizeValidator _sizeValidator;
+    private readonly InMemoryEnvelopeCodec _codec;
+    private readonly IInMemoryBrokerObserver _observer;
+    private readonly TimeProvider _timeProvider;
+    private readonly InMemoryDelayedRedeliveryScheduler _delayedScheduler;
+    private readonly ConcurrentDictionary<string, InMemoryEndpointQueue> _queues = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Guid, InMemoryPendingRequest> _pendingRequests = new();
+
+    private long _nextDeliveryId;
+    private long _nextSequenceNumber;
+    private int _disposed;
+
+    public InMemoryBrokerState(
+        TestHarnessOptions options,
+        ServiceBrokerClientOptions clientOptions,
+        IMessageSerializer serializer,
+        TimeProvider timeProvider,
+        IInMemoryBrokerObserver observer)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(clientOptions);
+        ArgumentNullException.ThrowIfNull(serializer);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(observer);
+
+        _options = options;
+        _sizeValidator = new InMemorySizeValidator(options, clientOptions);
+        _codec = new InMemoryEnvelopeCodec(serializer);
+        _timeProvider = timeProvider;
+        _observer = observer;
+        _delayedScheduler = new InMemoryDelayedRedeliveryScheduler(timeProvider);
+    }
+
+    public TimeProvider TimeProvider => _timeProvider;
+
+    public void RegisterEndpoint(ClientEndpointRegistration endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        InMemoryEndpointQueue queue = GetOrCreateQueue(endpoint.EndpointName);
+        queue.Register(endpoint);
+    }
+
+    public InMemoryConsumeStream OpenConsumeStream(ClientEndpointRegistration endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        InMemoryEndpointQueue queue = GetOrCreateQueue(endpoint.EndpointName);
+        queue.Register(endpoint);
+
+        var stream = new InMemoryConsumeStream(this, queue);
+        queue.AttachStream(stream, endpoint.ConcurrencyLimit);
+        return stream;
+    }
+
+    public void Send(OutgoingTransportMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        _sizeValidator.ValidateMessageSize(message.EnvelopeJsonUtf8.Length);
+        EnqueueSentMessage(message, isBatch: false, fromConsumerAck: false);
+    }
+
+    public void SendBatch(IReadOnlyList<OutgoingTransportMessage> messages)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        _sizeValidator.ValidateBatchSizes(messages);
+        for (int i = 0; i < messages.Count; i++)
+        {
+            EnqueueSentMessage(messages[i], isBatch: true, fromConsumerAck: false);
+        }
+    }
+
+    public int Publish(OutgoingTransportMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        _sizeValidator.ValidateMessageSize(message.EnvelopeJsonUtf8.Length);
+        return EnqueuePublishedMessage(message, fromConsumerAck: false);
+    }
+
+    public void PublishBatch(IReadOnlyList<OutgoingTransportMessage> messages)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        _sizeValidator.ValidateBatchSizes(messages);
+        for (int i = 0; i < messages.Count; i++)
+        {
+            EnqueuePublishedMessage(messages[i], fromConsumerAck: false);
+        }
+    }
+
+    public InMemoryPendingRequest EnqueueRequest(
+        string? destinationEndpoint,
+        Guid requestMessageId,
+        ReadOnlyMemory<byte> requestEnvelopeJsonUtf8)
+    {
+        _sizeValidator.ValidateMessageSize(requestEnvelopeJsonUtf8.Length);
+
+        MessageEnvelope? envelope = _codec.TryDeserialize(requestEnvelopeJsonUtf8);
+        string resolvedEndpoint = ResolveRequestEndpoint(destinationEndpoint, envelope);
+        string? partitionKey = InMemoryEnvelopeCodec.ExtractPartitionKey(envelope);
+
+        var pending = new InMemoryPendingRequest(requestMessageId);
+        _pendingRequests[requestMessageId] = pending;
+
+        InMemoryEndpointQueue queue = GetOrCreateQueue(resolvedEndpoint);
+        InMemoryQueuedDelivery delivery = CreateDelivery(
+            queue.ServiceName,
+            requestEnvelopeJsonUtf8,
+            partitionKey,
+            conversationId: envelope?.ConversationId,
+            redeliveryAttempt: 0,
+            expectsResponse: true,
+            pendingRequest: pending);
+
+        var sentMessage = new OutgoingTransportMessage(
+            resolvedEndpoint,
+            partitionKey,
+            envelope?.MessageTypes ?? [],
+            requestEnvelopeJsonUtf8);
+        _observer.OnSent(new InMemorySentObservation(
+            sentMessage,
+            envelope,
+            IsBatch: false,
+            IsRequest: true,
+            FromConsumerAck: false));
+
+        queue.Enqueue(delivery);
+        return pending;
+    }
+
+    public void RemovePendingRequest(Guid requestMessageId) =>
+        _pendingRequests.TryRemove(requestMessageId, out _);
+
+    public void ExtendLease(string endpointName, string deliveryId)
+    {
+        if (!_queues.TryGetValue(endpointName, out InMemoryEndpointQueue? queue))
+        {
+            return;
+        }
+
+        DateTimeOffset? newExpiry = queue.ExtendLease(deliveryId, _options.DeliveryLeaseDuration, out InMemoryConsumeStream? stream);
+        if (newExpiry is { } expiry && stream is not null)
+        {
+            stream.TryEnqueueLeaseExtended(deliveryId, expiry);
+        }
+    }
+
+    public Task SettleDeliveryAsync(
+        string endpointName,
+        DeliverySettlementRequest settlement,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(settlement);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_queues.TryGetValue(endpointName, out InMemoryEndpointQueue? queue))
+        {
+            return Task.CompletedTask;
+        }
+
+        if (!queue.TryTakeInFlight(settlement.DeliveryId, out InMemoryQueuedDelivery? delivery) || delivery is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        try
+        {
+            MessageEnvelope? parsedEnvelope = _codec.TryDeserialize(delivery.EnvelopeJsonUtf8);
+            if (settlement.IsAck)
+            {
+                ProcessAck(delivery, settlement);
+            }
+            else
+            {
+                ProcessNack(queue, delivery, parsedEnvelope, settlement);
+            }
+
+            _observer.OnDeliverySettled(endpointName, delivery.ToReceivedClientDelivery(), parsedEnvelope, settlement);
+        }
+        finally
+        {
+            queue.TryDispatchAvailable();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public int GetPendingDeliveryCount(string endpointName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        return _queues.TryGetValue(endpointName, out InMemoryEndpointQueue? queue)
+            ? queue.PendingCount
+            : 0;
+    }
+
+    public Task InjectRawEnvelopeAsync(
+        string endpointName,
+        ReadOnlyMemory<byte> rawEnvelopeJsonUtf8,
+        string? partitionKey = null,
+        bool expectsResponse = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        MessageEnvelope? parsed = _codec.TryDeserialize(rawEnvelopeJsonUtf8);
+        string? effectivePartitionKey = string.IsNullOrWhiteSpace(partitionKey)
+            ? InMemoryEnvelopeCodec.ExtractPartitionKey(parsed)
+            : partitionKey;
+
+        InMemoryEndpointQueue queue = GetOrCreateQueue(endpointName);
+        InMemoryQueuedDelivery delivery = CreateDelivery(
+            queue.ServiceName,
+            rawEnvelopeJsonUtf8,
+            effectivePartitionKey,
+            conversationId: parsed?.ConversationId,
+            redeliveryAttempt: InMemoryEnvelopeCodec.ParseRedeliveryCount(parsed),
+            expectsResponse: expectsResponse,
+            pendingRequest: null);
+
+        queue.Enqueue(delivery);
+        return Task.CompletedTask;
+    }
+
+    public Task<bool> SimulateDeliveryAbandonAsync(
+        string deliveryId,
+        string? exceptionMessage = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        foreach (InMemoryEndpointQueue queue in _queues.Values)
+        {
+            if (!queue.TryTakeInFlight(deliveryId, out InMemoryQueuedDelivery? delivery) || delivery is null)
+            {
+                continue;
+            }
+
+            delivery.AbandonCount++;
+            int endpointThreshold = queue.Endpoint?.PoisonRollbackThreshold ?? 0;
+            int effectiveThreshold = endpointThreshold > 0
+                ? endpointThreshold
+                : Math.Max(1, _options.DefaultPoisonRollbackThreshold);
+
+            if (_options.SimulatePoisonGuard && delivery.AbandonCount >= effectiveThreshold)
+            {
+                MessageEnvelope? parsedEnvelope = _codec.TryDeserialize(delivery.EnvelopeJsonUtf8);
+                FaultMetadata fault = InMemoryEnvelopeCodec.CreateFaultMetadata(
+                    exceptionType: null,
+                    faultMessage: exceptionMessage,
+                    fallbackMessage: DefaultPoisonMessage,
+                    stackTrace: null,
+                    retryAttempts: 0,
+                    redeliveryAttempts: delivery.RedeliveryAttempt);
+
+                RecordDeadLetter(queue, delivery, parsedEnvelope, DeadLetterReason.PoisonMessageQuarantined, fault);
+                CompletePendingRequestAsFaultIfPresent(
+                    queue,
+                    delivery,
+                    parsedEnvelope,
+                    fault.ExceptionType,
+                    fault.Message,
+                    errorCode: DeadLetterReason.PoisonMessageQuarantined.ToString());
+                queue.CompleteAbandon(requeueDelivery: null);
+            }
+            else
+            {
+                queue.CompleteAbandon(delivery);
+            }
+
+            return Task.FromResult(true);
+        }
+
+        return Task.FromResult(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _delayedScheduler.DisposeAsync().ConfigureAwait(false);
+
+        foreach (KeyValuePair<Guid, InMemoryPendingRequest> pair in _pendingRequests)
+        {
+            if (_pendingRequests.TryRemove(pair.Key, out InMemoryPendingRequest? pending))
+            {
+                pending.TrySetCanceled(CancellationToken.None);
+            }
+        }
+
+        foreach (InMemoryEndpointQueue queue in _queues.Values)
+        {
+            InMemoryConsumeStream? stream = queue.DetachActiveStream();
+            if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void ProcessAck(InMemoryQueuedDelivery delivery, DeliverySettlementRequest settlement)
+    {
+        IReadOnlyList<OutgoingTransportMessage>? sends = settlement.DownstreamSends;
+        IReadOnlyList<OutgoingTransportMessage>? publishes = settlement.DownstreamPublishes;
+
+        if (sends is { Count: > 0 })
+        {
+            _sizeValidator.ValidateBatchSizes(sends);
+        }
+
+        if (publishes is { Count: > 0 })
+        {
+            _sizeValidator.ValidateBatchSizes(publishes);
+        }
+
+        if (sends is { Count: > 0 })
+        {
+            for (int i = 0; i < sends.Count; i++)
+            {
+                EnqueueSentMessage(sends[i], isBatch: sends.Count > 1, fromConsumerAck: true);
+            }
+        }
+
+        if (publishes is { Count: > 0 })
+        {
+            for (int i = 0; i < publishes.Count; i++)
+            {
+                EnqueuePublishedMessage(publishes[i], fromConsumerAck: true);
+            }
+        }
+
+        if (settlement.ResponseEnvelopeBytes is { IsEmpty: false } responseBytes
+            && delivery.PendingRequest is { } pending)
+        {
+            _pendingRequests.TryRemove(pending.RequestMessageId, out _);
+            pending.TrySetResponse(new BrokerRequestTransportResponse(IsFault: false, responseBytes));
+        }
+    }
+
+    private void ProcessNack(
+        InMemoryEndpointQueue queue,
+        InMemoryQueuedDelivery delivery,
+        MessageEnvelope? parsedEnvelope,
+        DeliverySettlementRequest settlement)
+    {
+        switch (settlement.NackAction)
+        {
+            case ClientNackAction.Discard:
+                CompletePendingRequestAsFaultIfPresent(
+                    queue,
+                    delivery,
+                    parsedEnvelope,
+                    exceptionType: typeof(InvalidOperationException).FullName,
+                    faultMessage: DefaultDiscardFaultMessage,
+                    errorCode: nameof(ClientNackAction.Discard));
+                return;
+
+            case ClientNackAction.RequestFault when delivery.ExpectsResponse && delivery.PendingRequest is not null:
+                CompletePendingRequestAsFaultIfPresent(
+                    queue,
+                    delivery,
+                    parsedEnvelope,
+                    settlement.ExceptionType,
+                    settlement.FaultMessage,
+                    settlement.FaultErrorCode);
+                return;
+
+            case ClientNackAction.DelayedRedelivery when parsedEnvelope is not null:
+                ScheduleDelayedRedelivery(queue, delivery, parsedEnvelope, settlement);
+                return;
+
+            default:
+                DeadLetterReason reason = settlement.DeadLetterReason
+                    ?? (parsedEnvelope is not null ? DeadLetterReason.RetryExhausted : DeadLetterReason.DeserializationFailed);
+                FaultMetadata fault = InMemoryEnvelopeCodec.CreateFaultMetadata(
+                    settlement.ExceptionType,
+                    settlement.FaultMessage,
+                    DefaultFaultMessage,
+                    settlement.StackTrace,
+                    settlement.RetryAttempts,
+                    delivery.RedeliveryAttempt);
+
+                RecordDeadLetter(queue, delivery, parsedEnvelope, reason, fault);
+                CompletePendingRequestAsFaultIfPresent(
+                    queue,
+                    delivery,
+                    parsedEnvelope,
+                    fault.ExceptionType,
+                    fault.Message,
+                    reason.ToString());
+                return;
+        }
+    }
+
+    private void CompletePendingRequestAsFaultIfPresent(
+        InMemoryEndpointQueue queue,
+        InMemoryQueuedDelivery delivery,
+        MessageEnvelope? requestEnvelope,
+        string? exceptionType,
+        string? faultMessage,
+        string? errorCode)
+    {
+        if (delivery.PendingRequest is not { } pending)
+        {
+            return;
+        }
+
+        ReadOnlyMemory<byte> faultBytes = _codec.BuildRequestFaultEnvelopeBytes(
+            pending.RequestMessageId,
+            queue.ServiceName,
+            requestEnvelope,
+            _timeProvider.GetUtcNow(),
+            exceptionType,
+            faultMessage,
+            errorCode);
+
+        _pendingRequests.TryRemove(pending.RequestMessageId, out _);
+        pending.TrySetResponse(new BrokerRequestTransportResponse(IsFault: true, faultBytes));
+    }
+
+    private void ScheduleDelayedRedelivery(
+        InMemoryEndpointQueue queue,
+        InMemoryQueuedDelivery delivery,
+        MessageEnvelope parsedEnvelope,
+        DeliverySettlementRequest settlement)
+    {
+        int currentAttempt = Math.Max(InMemoryEnvelopeCodec.ParseRedeliveryCount(parsedEnvelope), delivery.RedeliveryAttempt);
+        int nextAttempt = currentAttempt + 1;
+
+        var updatedHeaders = new Dictionary<string, string>(parsedEnvelope.Headers, StringComparer.OrdinalIgnoreCase)
+        {
+            [ServiceBrokerHeaders.RedeliveryCount] = nextAttempt.ToString(CultureInfo.InvariantCulture),
+            [ServiceBrokerHeaders.RetryCount] = settlement.RetryAttempts.ToString(CultureInfo.InvariantCulture),
+        };
+
+        MessageEnvelope updatedEnvelope = parsedEnvelope with { Headers = updatedHeaders };
+        ReadOnlyMemory<byte> updatedBytes = _codec.Serialize(updatedEnvelope);
+        int clampedDelaySeconds = Math.Max(MinDelayedRedeliverySeconds, settlement.DelaySeconds);
+        TimeSpan delay = TimeSpan.FromSeconds(clampedDelaySeconds);
+
+        string serviceName = queue.ServiceName;
+        string? partitionKey = delivery.PartitionKey ?? InMemoryEnvelopeCodec.ExtractPartitionKey(updatedEnvelope);
+        Guid conversationGroupId = delivery.ConversationGroupId;
+        Guid conversationHandle = delivery.ConversationHandle;
+        bool expectsResponse = delivery.ExpectsResponse;
+        InMemoryPendingRequest? pendingRequest = delivery.PendingRequest;
+
+        _delayedScheduler.Schedule(delay, () =>
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            InMemoryQueuedDelivery redelivery = CreateDelivery(
+                serviceName,
+                updatedBytes,
+                partitionKey,
+                conversationId: conversationGroupId,
+                conversationHandleOverride: conversationHandle,
+                redeliveryAttempt: nextAttempt,
+                expectsResponse: expectsResponse,
+                pendingRequest: pendingRequest);
+
+            queue.Enqueue(redelivery);
+        });
+    }
+
+    private void RecordDeadLetter(
+        InMemoryEndpointQueue queue,
+        InMemoryQueuedDelivery delivery,
+        MessageEnvelope? parsedEnvelope,
+        DeadLetterReason reason,
+        FaultMetadata fault)
+    {
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        MessageEnvelope? enrichedEnvelope = parsedEnvelope is null
+            ? null
+            : InMemoryEnvelopeCodec.EnrichEnvelopeWithFaultHeaders(parsedEnvelope, queue.EndpointName, fault, now);
+
+        string? rawBodyBase64 = parsedEnvelope is null && !delivery.EnvelopeJsonUtf8.IsEmpty
+            ? Convert.ToBase64String(delivery.EnvelopeJsonUtf8.Span)
+            : null;
+
+        var dlqEnvelope = new DeadLetterEnvelope(
+            DlqVersion: DeadLetterEnvelope.CurrentVersion,
+            DeadLetteredAt: now,
+            Reason: reason,
+            OriginalEndpoint: queue.EndpointName,
+            OriginalService: queue.ServiceName,
+            OriginalConversationHandle: delivery.ConversationHandle,
+            OriginalMessageSequenceNumber: delivery.MessageSequenceNumber,
+            Fault: fault,
+            OriginalEnvelope: enrichedEnvelope,
+            RawBodyBase64: rawBodyBase64);
+
+        _observer.OnDeadLettered(dlqEnvelope, enrichedEnvelope);
+    }
+
+    private void EnqueueSentMessage(OutgoingTransportMessage message, bool isBatch, bool fromConsumerAck)
+    {
+        MessageEnvelope? envelope = _codec.TryDeserialize(message.EnvelopeJsonUtf8);
+        string? partitionKey = InMemoryEnvelopeCodec.NormalizePartitionKey(message.PartitionKey)
+            ?? InMemoryEnvelopeCodec.ExtractPartitionKey(envelope);
+        InMemoryEndpointQueue queue = GetOrCreateQueue(message.EndpointName);
+
+        InMemoryQueuedDelivery delivery = CreateDelivery(
+            queue.ServiceName,
+            message.EnvelopeJsonUtf8,
+            partitionKey,
+            conversationId: envelope?.ConversationId,
+            redeliveryAttempt: InMemoryEnvelopeCodec.ParseRedeliveryCount(envelope),
+            expectsResponse: false,
+            pendingRequest: null);
+
+        _observer.OnSent(new InMemorySentObservation(
+            message,
+            envelope,
+            IsBatch: isBatch,
+            IsRequest: false,
+            FromConsumerAck: fromConsumerAck));
+        queue.Enqueue(delivery);
+    }
+
+    private int EnqueuePublishedMessage(OutgoingTransportMessage message, bool fromConsumerAck)
+    {
+        MessageEnvelope? envelope = _codec.TryDeserialize(message.EnvelopeJsonUtf8);
+        IReadOnlyList<string> messageTypes = message.MessageTypes.Count > 0
+            ? message.MessageTypes
+            : envelope is not null
+                ? [envelope.MessageType]
+                : [];
+
+        string? partitionKey = InMemoryEnvelopeCodec.NormalizePartitionKey(message.PartitionKey)
+            ?? InMemoryEnvelopeCodec.ExtractPartitionKey(envelope);
+        List<InMemoryEndpointQueue> matchedQueues = [];
+
+        foreach (InMemoryEndpointQueue queue in _queues.Values)
+        {
+            if (queue.IsSubscribedToAny(messageTypes))
+            {
+                matchedQueues.Add(queue);
+            }
+        }
+
+        _observer.OnPublished(message, envelope, matchedQueues.Count, fromConsumerAck);
+
+        foreach (InMemoryEndpointQueue queue in matchedQueues)
+        {
+            InMemoryQueuedDelivery delivery = CreateDelivery(
+                queue.ServiceName,
+                message.EnvelopeJsonUtf8,
+                partitionKey,
+                conversationId: envelope?.ConversationId,
+                redeliveryAttempt: InMemoryEnvelopeCodec.ParseRedeliveryCount(envelope),
+                expectsResponse: false,
+                pendingRequest: null);
+
+            queue.Enqueue(delivery);
+        }
+
+        return matchedQueues.Count;
+    }
+
+    private string ResolveRequestEndpoint(string? destinationEndpoint, MessageEnvelope? envelope)
+    {
+        if (!string.IsNullOrWhiteSpace(destinationEndpoint))
+        {
+            return destinationEndpoint;
+        }
+
+        IReadOnlyList<string> candidateTypes = envelope is null
+            ? []
+            : envelope.MessageTypes.Count > 0
+                ? envelope.MessageTypes
+                : [envelope.MessageType];
+
+        foreach (InMemoryEndpointQueue queue in _queues.Values)
+        {
+            if (queue.IsSubscribedToAny(candidateTypes))
+            {
+                return queue.EndpointName;
+            }
+        }
+
+        string typeName = envelope?.MessageType ?? "(unknown)";
+        throw new ServiceBrokerConfigurationException(
+            $"No registered endpoint is subscribed to request message type '{typeName}'.");
+    }
+
+    private InMemoryEndpointQueue GetOrCreateQueue(string endpointName) =>
+        _queues.GetOrAdd(
+            endpointName,
+            name => new InMemoryEndpointQueue(
+                name,
+                $"{InMemoryBrokerConventions.ServiceUriPrefix}{name}",
+                _timeProvider,
+                _options.DeliveryLeaseDuration));
+
+    private InMemoryQueuedDelivery CreateDelivery(
+        string serviceName,
+        ReadOnlyMemory<byte> envelopeJsonUtf8,
+        string? partitionKey,
+        Guid? conversationId,
+        int redeliveryAttempt,
+        bool expectsResponse,
+        InMemoryPendingRequest? pendingRequest,
+        Guid? conversationHandleOverride = null)
+    {
+        long id = Interlocked.Increment(ref _nextDeliveryId);
+        long sequence = Interlocked.Increment(ref _nextSequenceNumber);
+        Guid conversationHandle = conversationHandleOverride ?? Guid.CreateVersion7();
+        Guid conversationGroupId = conversationId is { } convId && convId != Guid.Empty
+            ? convId
+            : conversationHandle;
+
+        return new InMemoryQueuedDelivery
+        {
+            DeliveryId = id.ToString(CultureInfo.InvariantCulture),
+            EnvelopeJsonUtf8 = envelopeJsonUtf8,
+            PartitionKey = partitionKey,
+            ConversationGroupId = conversationGroupId,
+            ConversationHandle = conversationHandle,
+            MessageSequenceNumber = sequence,
+            ServiceName = serviceName,
+            ContractName = InMemoryBrokerConventions.MessageContractUri,
+            RedeliveryAttempt = redeliveryAttempt,
+            ExpectsResponse = expectsResponse,
+            PendingRequest = pendingRequest,
+        };
+    }
+}

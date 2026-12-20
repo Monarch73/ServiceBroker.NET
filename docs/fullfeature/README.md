@@ -19,26 +19,26 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 
 ## Prioritized Feature Index
 
-| # | Feature Plan | Multiplier | Effort | Release Wave | Target Projects / Packages | Key Dependencies |
-| :---: | :--- | :---: | :---: | :--- | :--- | :--- |
-| **01** | [In-Memory Test Harness (`ITestHarness`)](./01-in-memory-test-harness.md) | **10 / 10** | `M` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Testing` | None |
-| **02** | [Transactional Outbox & Consumer Inbox](./02-transactional-outbox-and-inbox.md) | **10 / 10** | `L` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Outbox.Abstractions`, `ServiceBroker.Net.EntityFrameworkCore` | `01` (testing) |
-| **03** | [Public Message Scheduling (`IMessageScheduler`)](./03-message-scheduling.md) | **9 / 10** | `M` | `v2.1` Adoption Essentials | `Abstractions`, `Client`, `Service`, `protos` | None |
-| **04** | [gRPC Client AuthN & Per-Endpoint ACLs](./04-grpc-auth-and-endpoint-acls.md) | **9 / 10** | `M–L` | `v2.2` Security & Core Parity | `Client`, `Service` | None |
-| **05** | [Circuit Breaker, Kill Switch, Rate Limiting & `ConsumerDefinition<T>`](./05-resilience-kill-switch-and-rate-limiting.md) | **8.5 / 10** | `M` | `v2.1` Adoption Essentials | `Client` | None |
-| **06** | [Authenticated Management API, WebUI Auth & RBAC](./06-authenticated-management-and-rbac.md) | **8.5 / 10** | `M` | `v2.2` Security & Core Parity | `Service` (`Management`, `WebUi`) | Shares auth options with `04` |
-| **07** | [Sagas & State Machines (`ServiceBroker.Net.Sagas`)](./07-sagas-and-state-machines.md) | **8 / 10** | `XL` | `v2.3` Workflows & Advanced Routing | New `ServiceBroker.Net.Sagas`, `ServiceBroker.Net.EntityFrameworkCore` | `01`, `02`, `03` |
-| **08** | [Selective DLQ Replay/Purge & Custom Error Routing](./08-selective-dlq-and-error-routing.md) | **8 / 10** | `S–M` | `v2.2` Security & Core Parity | `Abstractions`, `Service`, `WebUi` | None |
-| **09** | [Automatic `Fault<T>` Event Publishing & Lifecycle Observers](./09-fault-events-and-lifecycle-observers.md) | **7.5 / 10** | `S–M` | `v2.2` Security & Core Parity | `Abstractions`, `Client`, `Service` | None |
-| **10** | [Temporary / Per-Instance Fan-Out Endpoints](./10-temporary-fanout-endpoints.md) | **7.5 / 10** | `M` | `v2.2` Security & Core Parity | `Client`, `Service` | None |
-| **11** | [Topic Wildcard Routing Keys, Header Routing & Alternate Exchanges](./11-routing-keys-topic-and-header-routing.md) | **7 / 10** | `M–L` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client`, `Service`, `protos` | None |
-| **12** | [Batch Consumers (`IConsumer<Batch<T>>`)](./12-batch-consumers.md) | **7 / 10** | `M` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client` | None |
-| **13** | [Long-Running Job Consumers](./13-job-consumers.md) | **6.5 / 10** | `L` | `v2.3` Workflows & Advanced Routing | New `ServiceBroker.Net.Jobs` (+ `Service` store or app store) | `03` (recommended), `09` |
-| **14** | [Message Priorities & Queue Quotas / Overflow Policies](./14-message-priorities-and-queue-quotas.md) | **6 / 10** | `M` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client`, `Service`, `protos` | None |
-| **15** | [Claim Check / Large Payload Offloading (`MessageData<T>`)](./15-claim-check-large-payloads.md) | **6 / 10** | `M` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client`, new storage provider packages | None |
-| **16** | [Multi-Tenancy & Virtual Hosts](./16-multi-tenancy-and-virtual-hosts.md) | **5.5 / 10** | `L–XL` | `v3.0` Scale, Isolation & Polyglot | `Client`, `Service`, `WebUi` | `04`, `06` |
-| **17** | [Distributed Routing Slips / Courier](./17-routing-slips-courier.md) | **5 / 10** | `L` | `v3.0` Scale, Isolation & Polyglot | New `ServiceBroker.Net.Courier` | `01`, `09` |
-| **18** | [Polyglot Client SDKs (TypeScript/Node.js, Python, Go)](./18-polyglot-client-sdks.md) | **5 / 10** | `XL` | `v3.0` Scale, Isolation & Polyglot | `protos`, conformance tests, external/sub-repo SDKs | `04` (auth headers), `03`/`11`/`14` wire freeze |
+| # | Feature Plan | Status | Multiplier | Effort | Release Wave | Target Projects / Packages | Key Dependencies |
+| :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
+| **01** | [In-Memory Test Harness (`ITestHarness`)](./01-in-memory-test-harness.md) | **Done** | **10 / 10** | `M` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Testing` | None |
+| **02** | [Transactional Outbox & Consumer Inbox](./02-transactional-outbox-and-inbox.md) | Planned | **10 / 10** | `L` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Outbox.Abstractions`, `ServiceBroker.Net.EntityFrameworkCore` | `01` (testing) |
+| **03** | [Public Message Scheduling (`IMessageScheduler`)](./03-message-scheduling.md) | Planned | **9 / 10** | `M` | `v2.1` Adoption Essentials | `Abstractions`, `Client`, `Service`, `protos` | None |
+| **04** | [gRPC Client AuthN & Per-Endpoint ACLs](./04-grpc-auth-and-endpoint-acls.md) | Planned | **9 / 10** | `M–L` | `v2.2` Security & Core Parity | `Client`, `Service` | None |
+| **05** | [Circuit Breaker, Kill Switch, Rate Limiting & `ConsumerDefinition<T>`](./05-resilience-kill-switch-and-rate-limiting.md) | Planned | **8.5 / 10** | `M` | `v2.1` Adoption Essentials | `Client` | None |
+| **06** | [Authenticated Management API, WebUI Auth & RBAC](./06-authenticated-management-and-rbac.md) | Planned | **8.5 / 10** | `M` | `v2.2` Security & Core Parity | `Service` (`Management`, `WebUi`) | Shares auth options with `04` |
+| **07** | [Sagas & State Machines (`ServiceBroker.Net.Sagas`)](./07-sagas-and-state-machines.md) | Planned | **8 / 10** | `XL` | `v2.3` Workflows & Advanced Routing | New `ServiceBroker.Net.Sagas`, `ServiceBroker.Net.EntityFrameworkCore` | `01`, `02`, `03` |
+| **08** | [Selective DLQ Replay/Purge & Custom Error Routing](./08-selective-dlq-and-error-routing.md) | Planned | **8 / 10** | `S–M` | `v2.2` Security & Core Parity | `Abstractions`, `Service`, `WebUi` | None |
+| **09** | [Automatic `Fault<T>` Event Publishing & Lifecycle Observers](./09-fault-events-and-lifecycle-observers.md) | Planned | **7.5 / 10** | `S–M` | `v2.2` Security & Core Parity | `Abstractions`, `Client`, `Service` | None |
+| **10** | [Temporary / Per-Instance Fan-Out Endpoints](./10-temporary-fanout-endpoints.md) | Planned | **7.5 / 10** | `M` | `v2.2` Security & Core Parity | `Client`, `Service` | None |
+| **11** | [Topic Wildcard Routing Keys, Header Routing & Alternate Exchanges](./11-routing-keys-topic-and-header-routing.md) | Planned | **7 / 10** | `M–L` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client`, `Service`, `protos` | None |
+| **12** | [Batch Consumers (`IConsumer<Batch<T>>`)](./12-batch-consumers.md) | Planned | **7 / 10** | `M` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client` | None |
+| **13** | [Long-Running Job Consumers](./13-job-consumers.md) | Planned | **6.5 / 10** | `L` | `v2.3` Workflows & Advanced Routing | New `ServiceBroker.Net.Jobs` (+ `Service` store or app store) | `03` (recommended), `09` |
+| **14** | [Message Priorities & Queue Quotas / Overflow Policies](./14-message-priorities-and-queue-quotas.md) | Planned | **6 / 10** | `M` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client`, `Service`, `protos` | None |
+| **15** | [Claim Check / Large Payload Offloading (`MessageData<T>`)](./15-claim-check-large-payloads.md) | Planned | **6 / 10** | `M` | `v2.3` Workflows & Advanced Routing | `Abstractions`, `Client`, new storage provider packages | None |
+| **16** | [Multi-Tenancy & Virtual Hosts](./16-multi-tenancy-and-virtual-hosts.md) | Planned | **5.5 / 10** | `L–XL` | `v3.0` Scale, Isolation & Polyglot | `Client`, `Service`, `WebUi` | `04`, `06` |
+| **17** | [Distributed Routing Slips / Courier](./17-routing-slips-courier.md) | Planned | **5 / 10** | `L` | `v3.0` Scale, Isolation & Polyglot | New `ServiceBroker.Net.Courier` | `01`, `09` |
+| **18** | [Polyglot Client SDKs (TypeScript/Node.js, Python, Go)](./18-polyglot-client-sdks.md) | Planned | **5 / 10** | `XL` | `v3.0` Scale, Isolation & Polyglot | `protos`, conformance tests, external/sub-repo SDKs | `04` (auth headers), `03`/`11`/`14` wire freeze |
 
 ---
 

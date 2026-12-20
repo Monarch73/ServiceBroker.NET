@@ -34,6 +34,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="ServiceBroker.Net.Testing" />
     <InternalsVisibleTo Include="ServiceBroker.Net.Tests" />
   </ItemGroup>
 

@@ -15,6 +15,7 @@
       <Aliases>global,ServiceAsm</Aliases>
     </ProjectReference>
     <ProjectReference Include="..\ServiceBroker.Net.TestBench\ServiceBroker.Net.TestBench.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Testing\ServiceBroker.Net.Testing.csproj" />
   </ItemGroup>
 
   <ItemGroup>

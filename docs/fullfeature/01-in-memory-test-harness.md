@@ -1,7 +1,8 @@
-# 01 — In-Memory Test Harness (`ServiceBroker.Net.Testing` / `ITestHarness`)
+# 01 — In-Memory Test Harness (`ServiceBroker.Net.Testing` / `ITestHarness`) [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented in [`src/ServiceBroker.Net.Testing`](../../src/ServiceBroker.Net.Testing/ServiceBroker.Net.Testing.csproj) (see execution plan [`docs/plans/feature01-in-memory-test-harness/`](../plans/feature01-in-memory-test-harness/README.md)). |
 | **Priority** | **#1** (`v2.1` Adoption Essentials) |
 | **Estimated Adoption Multiplier** | **10 / 10** — Eliminates Docker/SQL Server friction for every consumer/publisher unit test suite; matches MassTransit's #1 everyday developer productivity feature (`AddMassTransitTestHarness`). |
 | **Relative Effort** | `M` |

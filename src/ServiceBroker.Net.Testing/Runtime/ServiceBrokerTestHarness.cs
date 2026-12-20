@@ -1,0 +1,199 @@
+using Microsoft.Extensions.Hosting;
+using ServiceBroker.Net.Client.Runtime;
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Testing.Observation;
+using ServiceBroker.Net.Testing.Transport;
+
+namespace ServiceBroker.Net.Testing.Runtime;
+
+internal sealed class ServiceBrokerTestHarness : ITestHarness
+{
+    private readonly InMemoryBrokerState _state;
+    private readonly InMemoryBrokerObserver _observer;
+    private readonly SentMessageList _sent;
+    private readonly PublishedMessageList _published;
+    private readonly ConsumedMessageList _consumed;
+    private readonly FaultedMessageList _faulted;
+    private readonly DeadLetteredMessageList _deadLettered;
+    private readonly IReadOnlyList<ServiceBrokerClientHostedService> _clientHostedServices;
+    private readonly IEndpointStreamStateProvider? _streamStateProvider;
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+
+    private bool _started;
+    private bool _stopped;
+    private int _disposed;
+
+    public ServiceBrokerTestHarness(
+        IBus bus,
+        InMemoryBrokerState state,
+        InMemoryBrokerObserver observer,
+        SentMessageList sent,
+        PublishedMessageList published,
+        ConsumedMessageList consumed,
+        FaultedMessageList faulted,
+        DeadLetteredMessageList deadLettered,
+        IEnumerable<IHostedService> hostedServices,
+        IEndpointStreamStateProvider? streamStateProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(bus);
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(observer);
+        ArgumentNullException.ThrowIfNull(sent);
+        ArgumentNullException.ThrowIfNull(published);
+        ArgumentNullException.ThrowIfNull(consumed);
+        ArgumentNullException.ThrowIfNull(faulted);
+        ArgumentNullException.ThrowIfNull(deadLettered);
+        ArgumentNullException.ThrowIfNull(hostedServices);
+
+        Bus = bus;
+        _state = state;
+        _observer = observer;
+        _sent = sent;
+        _published = published;
+        _consumed = consumed;
+        _faulted = faulted;
+        _deadLettered = deadLettered;
+        _clientHostedServices = [.. hostedServices.OfType<ServiceBrokerClientHostedService>()];
+        _streamStateProvider = streamStateProvider;
+    }
+
+    public IBus Bus { get; }
+
+    public ISentMessageList Sent => _sent;
+
+    public IPublishedMessageList Published => _published;
+
+    public IConsumedMessageList Consumed => _consumed;
+
+    public IFaultedMessageList Faulted => _faulted;
+
+    public IDeadLetteredMessageList DeadLettered => _deadLettered;
+
+    public TimeProvider TimeProvider => _state.TimeProvider;
+
+    public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (_started)
+            {
+                return;
+            }
+
+            if (!IsHostedServiceAlreadyRunning())
+            {
+                foreach (ServiceBrokerClientHostedService hostedService in _clientHostedServices)
+                {
+                    await hostedService.StartAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            _started = true;
+            _stopped = false;
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await StopCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    public IConsumerTestHarness<TConsumer> GetConsumerHarness<TConsumer>()
+        where TConsumer : class =>
+        new ConsumerTestHarness<TConsumer>(_consumed, _faulted);
+
+    public IRequestClient<TRequest> CreateRequestClient<TRequest>(
+        string? destinationEndpoint = null,
+        TimeSpan? timeout = null)
+        where TRequest : class =>
+        Bus.CreateRequestClient<TRequest>(destinationEndpoint, timeout);
+
+    public Task InjectRawEnvelopeAsync(
+        string endpointName,
+        ReadOnlyMemory<byte> rawEnvelopeJsonUtf8,
+        bool expectsResponse = false,
+        CancellationToken cancellationToken = default) =>
+        _state.InjectRawEnvelopeAsync(
+            endpointName,
+            rawEnvelopeJsonUtf8,
+            partitionKey: null,
+            expectsResponse,
+            cancellationToken);
+
+    public Task<bool> SimulateDeliveryAbandonAsync(string deliveryId, CancellationToken cancellationToken = default) =>
+        _state.SimulateDeliveryAbandonAsync(deliveryId, exceptionMessage: null, cancellationToken);
+
+    public int GetPendingDeliveryCount(string endpointName) =>
+        _state.GetPendingDeliveryCount(endpointName);
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            // Keep observation active until all in-flight deliveries finish draining during StopCoreAsync.
+            await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+            _lifecycleLock.Dispose();
+        }
+
+        _observer.Detach();
+        await _state.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task StopCoreAsync(CancellationToken cancellationToken)
+    {
+        if (_stopped || (!_started && !IsHostedServiceAlreadyRunning()))
+        {
+            return;
+        }
+
+        foreach (ServiceBrokerClientHostedService hostedService in _clientHostedServices)
+        {
+            await hostedService.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        _started = false;
+        _stopped = true;
+    }
+
+    private bool IsHostedServiceAlreadyRunning() =>
+        _streamStateProvider is not null && _streamStateProvider.GetEndpointStates().Count > 0;
+}
