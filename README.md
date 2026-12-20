@@ -2,6 +2,7 @@
 
 [![NuGet - ServiceBroker.Net.Client](https://img.shields.io/nuget/v/ServiceBroker.Net.Client?label=NuGet%20Client&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Client)
 [![NuGet - ServiceBroker.Net.Abstractions](https://img.shields.io/nuget/v/ServiceBroker.Net.Abstractions?label=NuGet%20Abstractions&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
+[![NuGet - ServiceBroker.Net.Testing](https://img.shields.io/nuget/v/ServiceBroker.Net.Testing?label=NuGet%20Testing&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
 [![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](#building--running-tests-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#supported-sql-server-platforms)
@@ -50,7 +51,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `src/ServiceBroker.Net.Abstractions` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions) | Public interfaces, message envelopes, `[MessageType]`, OTel diagnostics, Management DTOs, exceptions. Zero SQL/gRPC dependencies. |
 | `src/ServiceBroker.Net.Client` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Client) | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
-| `src/ServiceBroker.Net.Testing` | NuGet ([README](src/ServiceBroker.Net.Testing/README.md)) | Zero-Docker in-memory test harness (`ITestHarness`) for testing consumers, publishers, and request clients through the real `Client` pipeline. |
+| `src/ServiceBroker.Net.Testing` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Testing) ([README](src/ServiceBroker.Net.Testing/README.md)) | Zero-Docker in-memory test harness (`ITestHarness`) for testing consumers, publishers, and request clients through the real `Client` pipeline. |
 | `src/ServiceBroker.Net.Service` | Linux Docker Image | Production broker service (gRPC `:5001` + Monitoring WebUI / Management REST / Health `:5000`). Runs non-root. |
 | `src/ServiceBroker.Net.TestBench` | Linux Docker Image *(non-prod)* | E2E orchestration REST API + **Streamable HTTP MCP server** (`/mcp`) for automated tests & AI agents. |
 | `src/ServiceBroker.Net.Tests` | MSTest 4.x Host | Unified `Unit`, `Integration` (SQL 2019 & 2022), `E2E` (Docker), and `Performance` test suites. |
@@ -540,6 +541,7 @@ dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCat
 
 - **[DBA & Operations Runbook](docs/operations-runbook.md)** — Least-privilege SQL setup, Kubernetes probes, WebUI security isolation, OpenTelemetry, and incident procedures.
 - **[NuGet Publishing & Release Pipeline](docs/nuget-publishing-spec.md)** — Automated MinVer tag-based releases (`client/vX.Y.Z`) and NuGet.org Trusted Publishing (OIDC).
+- **[Testing NuGet Publishing Workflow](.github/workflows/publish-testing-nuget.yml)** — Automated MinVer tag-based (`testing/vX.Y.Z`) `ServiceBroker.Net.Testing` releases to NuGet.org via Trusted Publishing (OIDC).
 - **[Service Docker Publishing Workflow](.github/workflows/publish-service-docker.yml)** — Automated MinVer tag-based (`service/vX.Y.Z`) `linux/amd64` container image publishing to GHCR (`ghcr.io/monarch73/servicebroker.net`).
 - **[Technical Specification (`SPEC-00`–`SPEC-12`) & ADRs (`ADR-001`–`ADR-013`)](docs/spec/README.md)** — Complete architecture, wire protocol, SQL Service Broker mechanics, and roadmap traceability.
 

@@ -41,6 +41,7 @@ public sealed record OrderSubmitted(string OrderId, decimal TotalAmount, DateTim
 ## Documentation & Resources
 
 - **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
+- **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
 - **Repository & Quickstart:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
 - **Technical Specification:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)
 - **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)

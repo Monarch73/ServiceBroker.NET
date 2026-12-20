@@ -199,6 +199,7 @@ await host.RunAsync();
 
 ## Documentation & Resources
 
+- **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
 - **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
 - **Technical Specification & ADRs:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)
 - **DBA & Operations Runbook:** [docs/operations-runbook.md](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/operations-runbook.md)
