@@ -30,11 +30,11 @@ dotnet add package ServiceBroker.Net.Client
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBroker(...)` DI extensions & client runtime |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions & client runtime |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, and receive endpoint configurators |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `[MessageType]` |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`, `[MessageType]` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTOs |

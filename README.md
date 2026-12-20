@@ -211,7 +211,7 @@ Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**
 
 | Port | Protocol | Purpose | Network Exposure |
 | :---: | :--- | :--- | :--- |
-| **`5000`** | HTTP/1.1 | Monitoring WebUI (`/`), Management REST API (`/api/v1/...`), OpenAPI (`/openapi/v1.json`), `/health/live`, `/health/ready` | **Internal trusted network only** (no built-in auth; place behind VPN/ingress auth if exposed) |
+| **`5000`** | HTTP/1.1 & HTTP/2 | Monitoring WebUI (`/`), Management REST API (`/api/v1/...`), OpenAPI (`/openapi/v1.json`), `/health/live`, `/health/ready` | **Internal trusted network only** (no built-in auth; place behind VPN/ingress auth if exposed) |
 | **`5001`** | HTTP/2 (gRPC) | Client data plane (`servicebroker.v1.BrokerService`) | Application services / cluster network |
 
 Key environment variables for `ServiceBroker.Net.Service`:
@@ -225,6 +225,12 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `ServiceBroker__Management__ReadOnlyMode` | `false` | Set `true` to disable DLQ replay/purge & subscription deletion while keeping full live monitoring active. |
 | `ServiceBroker__Management__EnablePayloadInspection` | `false` | Keep `false` in production so raw message payloads stay redacted on WebUI/REST API. |
 | `ServiceBroker__Management__AllowAdministrativeDialogCleanup` | `false` | Set `true` to allow administrative SQL dialog cleanup endpoints in Management API. |
+| `ServiceBroker__Management__DefaultDeadLetterPeekCount` | `50` | Default number of dead-letter messages returned when `maxCount` is omitted on `GET /api/v1/endpoints/{name}/dlq`. |
+| `ServiceBroker__Management__MaxDeadLetterPeekCount` | `500` | Upper bound for `maxCount` accepted by dead-letter peek operations. |
+| `ServiceBroker__Management__MaxDeadLetterReplayCount` | `500` | Upper bound for `MaxCount` accepted by dead-letter replay operations. |
+| `ServiceBroker__Management__MaxDeadLetterPurgeCount` | `5000` | Upper bound for `MaxCount` accepted by dead-letter purge operations. |
+| `ServiceBroker__Management__MaxDialogCleanupCount` | `500` | Upper bound for `MaxDialogs` accepted by administrative dialog cleanup operations. |
+| `ServiceBroker__Management__MaxTransmissionQueueErrorsCount` | `50` | Maximum number of `sys.transmission_queue` error rows returned in management overview diagnostics. |
 
 > **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
 
@@ -238,12 +244,12 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `[MessageType]`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics instrumentation |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTO contracts |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBroker(...)` DI registration & client runtime |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI registration & client runtime |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, and receive endpoint configurators |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
 

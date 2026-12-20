@@ -18,8 +18,8 @@ dotnet add package ServiceBroker.Net.Client
 
 Types are organized into focused, folder-aligned domain namespaces:
 
-- **`ServiceBroker.Net.Messaging`:** Messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `ISendEndpoint`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) and URN message identity (`[MessageType("urn:message:...")]`).
-- **`ServiceBroker.Net.Protocol`:** Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`).
+- **`ServiceBroker.Net.Messaging`:** Messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `ISendEndpoint`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`).
+- **`ServiceBroker.Net.Protocol`:** Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType("urn:message:...")]`).
 - **`ServiceBroker.Net.Diagnostics`:** OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) and `System.Diagnostics.Metrics` instrument definitions.
 - **`ServiceBroker.Net.Management`:** Typed Management REST API & diagnostics DTOs for `ServiceBroker.Net.Service`.
 - **`ServiceBroker.Net.Exceptions`:** Domain exceptions (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`).

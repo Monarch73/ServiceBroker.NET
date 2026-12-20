@@ -2,7 +2,7 @@
 
 **Project:** ServiceBroker.NET  
 **Architecture:** Client–Server Broker (`ServiceBroker.Net.Client` ↔ gRPC/HTTP2 ↔ `ServiceBroker.Net.Service` ↔ Native SQL Server Service Broker)  
-**Target Framework:** `.NET 11` (`net11.0`)  
+**Target Framework:** `.NET 10` (`net10.0`)  
 **Durable Transport Engine:** Native Microsoft SQL Server Service Broker (`Microsoft.Data.SqlClient` inside `ServiceBroker.Net.Service`)  
 **Specification Version:** `2.0 (Client–Server Architecture)`
 
@@ -45,7 +45,7 @@ flowchart LR
 | [03-architecture.md](03-architecture.md) | `SPEC-03` | System architecture, 5-project solution boundaries (`Abstractions`, `Client`, `Service`, `TestBench`, `Tests`), container stacks, gRPC + REST/WebUI + MCP layers, component map, hosted lifecycle. |
 | [04-service-broker.md](04-service-broker.md) | `SPEC-04` | Exact SQL Server Service Broker integration inside `ServiceBroker.Net.Service`: five foundational realities, naming, contracts, queues, services, dialog pooling, conversation group partitioning, 1-to-many Pub/Sub over 1-to-1 dialogs, T-SQL patterns, provisioning, platform boundaries, permissions, and migrations. |
 | [05-message-protocol.md](05-message-protocol.md) | `SPEC-05` | Wire-level UTF-8 JSON envelope, gRPC Protobuf transport contract (`servicebroker.v1`), URN message type IDs (no CLR names), `System.Text.Json`, reserved headers, versioning & compatibility. |
-| [06-public-api.md](06-public-api.md) | `SPEC-06` | Complete `.NET 11` MassTransit-inspired public API (`Abstractions` & `Client`), DI lifetimes, fluent client & service configuration, Management/TestBench APIs, exceptions, and code examples. |
+| [06-public-api.md](06-public-api.md) | `SPEC-06` | Complete `.NET 10` MassTransit-inspired public API (`Abstractions` & `Client`), DI lifetimes, fluent client & service configuration, Management/TestBench APIs, exceptions, and code examples. |
 | [07-transactions.md](07-transactions.md) | `SPEC-07` | Broker-held transactional `RECEIVE`, streaming gRPC `ACK`/`NACK`, delivery leases, atomic consume-and-forward (`FR-047`), batch transactions, savepoint isolation, crash recovery, EOIO vs. at-least-once semantics. |
 | [08-reliability.md](08-reliability.md) | `SPEC-08` | Four-tier reliability: Client immediate retries (within delivery lease), Service `DialogTimer` delayed redelivery, `PoisonMessageGuard`, native DLQ, SQL & gRPC outage recovery. |
 | [09-performance.md](09-performance.md) | `SPEC-09` | Conversation-group concurrency, credit-based gRPC streaming backpressure, multi-instance `Service` + `Client` scale-out, `RECEIVE` batching, SQL connection pool discipline, benchmark methodology. |
