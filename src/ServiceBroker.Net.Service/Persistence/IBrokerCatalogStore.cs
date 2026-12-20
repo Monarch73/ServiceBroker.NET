@@ -21,4 +21,18 @@ public interface IBrokerCatalogStore
         string schemaName,
         int maxTransmissionQueueErrors,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads a live catalog readiness snapshot for <paramref name="schemaName"/>.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="checkTransmissionQueue">Whether to query <c>sys.transmission_queue</c> counts.</param>
+    /// <param name="checkDeadLetterDepth">Whether to query aggregate dead-letter queue row depth.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The captured readiness snapshot.</returns>
+    Task<BrokerReadinessCatalogSnapshot> ReadReadinessSnapshotAsync(
+        string schemaName,
+        bool checkTransmissionQueue,
+        bool checkDeadLetterDepth,
+        CancellationToken cancellationToken = default);
 }

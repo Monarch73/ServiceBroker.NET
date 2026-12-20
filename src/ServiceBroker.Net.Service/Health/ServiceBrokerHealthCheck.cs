@@ -1,10 +1,8 @@
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
-using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
 
@@ -33,7 +31,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
     private const string SkippedInsufficientPermissionsValue = "skipped_insufficient_permissions";
 
     private readonly ITopologyStateProvider _topologyStateProvider;
-    private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly IBrokerCatalogStore _catalogStore;
     private readonly IReceiveEndpointDiagnostics _receiveDiagnostics;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly ServiceBrokerHealthCheckOptions _options;
@@ -43,18 +41,18 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
     /// </summary>
     public ServiceBrokerHealthCheck(
         ITopologyStateProvider topologyStateProvider,
-        ISqlConnectionFactory connectionFactory,
+        IBrokerCatalogStore catalogStore,
         IReceiveEndpointDiagnostics receiveDiagnostics,
         IHostApplicationLifetime hostLifetime,
         IOptions<ServiceBrokerHealthCheckOptions>? options = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
-        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(catalogStore);
         ArgumentNullException.ThrowIfNull(receiveDiagnostics);
         ArgumentNullException.ThrowIfNull(hostLifetime);
 
         _topologyStateProvider = topologyStateProvider;
-        _connectionFactory = connectionFactory;
+        _catalogStore = catalogStore;
         _receiveDiagnostics = receiveDiagnostics;
         _hostLifetime = hostLifetime;
         _options = options?.Value ?? new ServiceBrokerHealthCheckOptions();
@@ -65,18 +63,9 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         HealthCheckContext context,
         CancellationToken cancellationToken = default)
     {
-        string target = _connectionFactory.DescribeTarget();
-        TopologyModel model = _topologyStateProvider.CurrentModel;
-
-        var data = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            [SqlTargetDataKey] = target,
-            [SchemaDataKey] = model.SchemaName,
-            [ServiceInstanceIdDataKey] = _topologyStateProvider.ServiceInstanceId,
-            [ConfiguredEndpointsDataKey] = model.Endpoints.Count,
-            [ActiveGrpcStreamsDataKey] = _receiveDiagnostics.ActiveStreamCount,
-            [ActiveSqlWorkersDataKey] = _receiveDiagnostics.ActiveSqlWorkerCount,
-        };
+        string target = _catalogStore.TargetDescription;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
+        Dictionary<string, object> data = CreateBaseHealthData(target, model);
 
         // 1. Transition /health/ready to Unhealthy immediately on SIGTERM graceful shutdown (SPEC-03 §7.1)
         if (_hostLifetime.ApplicationStopping.IsCancellationRequested)
@@ -93,16 +82,18 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
 
         try
         {
-            await using SqlConnection connection = await _connectionFactory
-                .CreateOpenConnectionAsync(cancellationToken)
+            bool checkDeadLetterDepth = _options.DegradedDeadLetterQueueThreshold is > 0;
+            BrokerReadinessCatalogSnapshot snapshot = await _catalogStore
+                .ReadReadinessSnapshotAsync(
+                    model.SchemaName,
+                    _options.CheckTransmissionQueue,
+                    checkDeadLetterDepth,
+                    cancellationToken)
                 .ConfigureAwait(false);
 
             // 3. Verify sys.databases.is_broker_enabled = 1 (FR-042)
-            bool isBrokerEnabled = await SqlBrokerCatalogReader
-                .QueryIsBrokerEnabledAsync(connection, cancellationToken)
-                .ConfigureAwait(false);
-            data[IsBrokerEnabledDataKey] = isBrokerEnabled;
-            if (!isBrokerEnabled)
+            data[IsBrokerEnabledDataKey] = snapshot.IsBrokerEnabled;
+            if (!snapshot.IsBrokerEnabled)
             {
                 return HealthCheckResult.Unhealthy(
                     $"SQL Server Service Broker is disabled on '{target}' (is_broker_enabled = 0).",
@@ -110,86 +101,14 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
             }
 
             // 4. Verify all active Service Broker queues in schema have is_receive_enabled = 1 (FR-039, FR-042, IT-REL-05)
-            Dictionary<string, bool> queueStatuses = await SqlBrokerCatalogReader
-                .QuerySchemaQueueStatusesAsync(connection, model.SchemaName, cancellationToken)
-                .ConfigureAwait(false);
-            List<string> disabledSqlQueues = queueStatuses
-                .Where(static kvp => !kvp.Value)
-                .Select(static kvp => kvp.Key)
-                .ToList();
-
-            var unconfirmedRuntimeDisabled = new List<string>();
-            foreach (string ep in runtimeDisabled)
+            HealthCheckResult? disabledResult = EvaluateQueueStatuses(snapshot.QueueStatuses, runtimeDisabled, data);
+            if (disabledResult is not null)
             {
-                string expectedQueue = TopologyModel.FormatEndpointQueueName(ep);
-                if (!(queueStatuses.TryGetValue(expectedQueue, out bool isReceiveEnabled) && isReceiveEnabled))
-                {
-                    unconfirmedRuntimeDisabled.Add(ep);
-                }
+                return disabledResult.Value;
             }
 
-            if (disabledSqlQueues.Count > 0 || unconfirmedRuntimeDisabled.Count > 0)
-            {
-                string disabledList = string.Join(
-                    ", ",
-                    disabledSqlQueues
-                        .Concat(unconfirmedRuntimeDisabled)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
-                data[DisabledQueuesDataKey] = disabledList;
-                return HealthCheckResult.Unhealthy(
-                    $"One or more Service Broker queues are disabled (is_receive_enabled = 0): {disabledList}.",
-                    data: data);
-            }
-
-            data.Remove(DisabledQueuesDataKey);
-
-            var degradedReasons = new List<string>();
-
-            // 5. Probe sys.transmission_queue for error statuses or backlog thresholds (gracefully degraded if VIEW DATABASE STATE denied)
-            if (_options.CheckTransmissionQueue)
-            {
-                (long TotalCount, long ErrorCount)? txStats = await SqlBrokerCatalogReader
-                    .TryQueryTransmissionQueueStatsAsync(connection, cancellationToken)
-                    .ConfigureAwait(false);
-                if (txStats.HasValue)
-                {
-                    data[TransmissionQueueCountDataKey] = txStats.Value.TotalCount;
-                    data[TransmissionQueueErrorCountDataKey] = txStats.Value.ErrorCount;
-
-                    if (txStats.Value.ErrorCount > 0)
-                    {
-                        degradedReasons.Add($"{txStats.Value.ErrorCount} message(s) in sys.transmission_queue have non-empty transmission_status errors");
-                    }
-
-                    if (_options.DegradedTransmissionQueueThreshold > 0
-                        && txStats.Value.TotalCount >= _options.DegradedTransmissionQueueThreshold)
-                    {
-                        degradedReasons.Add($"sys.transmission_queue backlog ({txStats.Value.TotalCount}) reached threshold ({_options.DegradedTransmissionQueueThreshold})");
-                    }
-                }
-                else
-                {
-                    data[TransmissionQueueCheckDataKey] = SkippedInsufficientPermissionsValue;
-                }
-            }
-
-            // 6. Optional aggregate DLQ depth threshold check
-            if (_options.DegradedDeadLetterQueueThreshold is > 0)
-            {
-                long? dlqRows = await SqlBrokerCatalogReader
-                    .TryQueryDeadLetterDepthAsync(connection, model.SchemaName, cancellationToken)
-                    .ConfigureAwait(false);
-                if (dlqRows.HasValue)
-                {
-                    data[DeadLetterQueueDepthDataKey] = dlqRows.Value;
-                    if (dlqRows.Value >= _options.DegradedDeadLetterQueueThreshold.Value)
-                    {
-                        degradedReasons.Add($"Dead-letter queue depth ({dlqRows.Value}) reached threshold ({_options.DegradedDeadLetterQueueThreshold.Value})");
-                    }
-                }
-            }
-
+            // 5. Probe sys.transmission_queue and optional DLQ depth thresholds
+            List<string> degradedReasons = EvaluateDegradedThresholds(snapshot, data);
             if (degradedReasons.Count > 0)
             {
                 return HealthCheckResult.Degraded(string.Join("; ", degradedReasons), data: data);
@@ -214,5 +133,98 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
                 $"ServiceBroker.Net.Service failed SQL readiness probe on '{target}': {safeError}",
                 data: data);
         }
+    }
+
+    private Dictionary<string, object> CreateBaseHealthData(string target, ITopologyModel model) =>
+        new(StringComparer.Ordinal)
+        {
+            [SqlTargetDataKey] = target,
+            [SchemaDataKey] = model.SchemaName,
+            [ServiceInstanceIdDataKey] = _topologyStateProvider.ServiceInstanceId,
+            [ConfiguredEndpointsDataKey] = model.Endpoints.Count,
+            [ActiveGrpcStreamsDataKey] = _receiveDiagnostics.ActiveStreamCount,
+            [ActiveSqlWorkersDataKey] = _receiveDiagnostics.ActiveSqlWorkerCount,
+        };
+
+    private static HealthCheckResult? EvaluateQueueStatuses(
+        IReadOnlyDictionary<string, bool> queueStatuses,
+        IReadOnlyList<string> runtimeDisabled,
+        Dictionary<string, object> data)
+    {
+        List<string> disabledSqlQueues = queueStatuses
+            .Where(static kvp => !kvp.Value)
+            .Select(static kvp => kvp.Key)
+            .ToList();
+
+        var unconfirmedRuntimeDisabled = new List<string>();
+        foreach (string ep in runtimeDisabled)
+        {
+            string expectedQueue = TopologyModel.FormatEndpointQueueName(ep);
+            if (!(queueStatuses.TryGetValue(expectedQueue, out bool isReceiveEnabled) && isReceiveEnabled))
+            {
+                unconfirmedRuntimeDisabled.Add(ep);
+            }
+        }
+
+        if (disabledSqlQueues.Count > 0 || unconfirmedRuntimeDisabled.Count > 0)
+        {
+            string disabledList = string.Join(
+                ", ",
+                disabledSqlQueues
+                    .Concat(unconfirmedRuntimeDisabled)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(static s => s, StringComparer.OrdinalIgnoreCase));
+            data[DisabledQueuesDataKey] = disabledList;
+            return HealthCheckResult.Unhealthy(
+                $"One or more Service Broker queues are disabled (is_receive_enabled = 0): {disabledList}.",
+                data: data);
+        }
+
+        data.Remove(DisabledQueuesDataKey);
+        return null;
+    }
+
+    private List<string> EvaluateDegradedThresholds(
+        BrokerReadinessCatalogSnapshot snapshot,
+        Dictionary<string, object> data)
+    {
+        var degradedReasons = new List<string>();
+
+        if (_options.CheckTransmissionQueue)
+        {
+            if (snapshot.TransmissionQueueStats.HasValue)
+            {
+                (long totalCount, long errorCount) = snapshot.TransmissionQueueStats.Value;
+                data[TransmissionQueueCountDataKey] = totalCount;
+                data[TransmissionQueueErrorCountDataKey] = errorCount;
+
+                if (errorCount > 0)
+                {
+                    degradedReasons.Add($"{errorCount} message(s) in sys.transmission_queue have non-empty transmission_status errors");
+                }
+
+                if (_options.DegradedTransmissionQueueThreshold > 0
+                    && totalCount >= _options.DegradedTransmissionQueueThreshold)
+                {
+                    degradedReasons.Add($"sys.transmission_queue backlog ({totalCount}) reached threshold ({_options.DegradedTransmissionQueueThreshold})");
+                }
+            }
+            else
+            {
+                data[TransmissionQueueCheckDataKey] = SkippedInsufficientPermissionsValue;
+            }
+        }
+
+        if (_options.DegradedDeadLetterQueueThreshold is > 0 && snapshot.DeadLetterQueueDepth.HasValue)
+        {
+            long dlqRows = snapshot.DeadLetterQueueDepth.Value;
+            data[DeadLetterQueueDepthDataKey] = dlqRows;
+            if (dlqRows >= _options.DegradedDeadLetterQueueThreshold.Value)
+            {
+                degradedReasons.Add($"Dead-letter queue depth ({dlqRows}) reached threshold ({_options.DegradedDeadLetterQueueThreshold.Value})");
+            }
+        }
+
+        return degradedReasons;
     }
 }

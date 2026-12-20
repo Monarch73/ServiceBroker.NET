@@ -4,7 +4,7 @@ using ServiceBroker.Net.Protocol;
 namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
-/// Builds sanitized, truncated Request/Response fault envelopes shared by <see cref="EndpointReceiveCoordinator"/>
+/// Builds sanitized, truncated Request/Response fault envelopes shared by <see cref="MessageSettlementProcessor"/>
 /// and <see cref="Grpc.BrokerGrpcService"/>.
 /// </summary>
 internal static class RequestFaultEnvelopeFactory
@@ -12,6 +12,14 @@ internal static class RequestFaultEnvelopeFactory
     private const string DefaultFaultMessage = "The remote consumer failed to process the request.";
     private const int DefaultSchemaVersion = 1;
     private static readonly string DefaultExceptionType = typeof(InvalidOperationException).FullName!;
+
+    public static string ScrubAndTruncateFaultMessage(string rawMessage)
+    {
+        string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(rawMessage);
+        return scrubbedMessage.Length > FaultMetadata.MaxFaultMessageLength
+            ? scrubbedMessage[..FaultMetadata.MaxFaultMessageLength]
+            : scrubbedMessage;
+    }
 
     public static ReadOnlyMemory<byte> CreateBytes(
         IMessageSerializer serializer,
@@ -35,11 +43,7 @@ internal static class RequestFaultEnvelopeFactory
         string rawMessage = string.IsNullOrWhiteSpace(faultMessage)
             ? DefaultFaultMessage
             : faultMessage;
-        string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(rawMessage);
-        if (scrubbedMessage.Length > FaultMetadata.MaxFaultMessageLength)
-        {
-            scrubbedMessage = scrubbedMessage[..FaultMetadata.MaxFaultMessageLength];
-        }
+        string scrubbedMessage = ScrubAndTruncateFaultMessage(rawMessage);
 
         string? effectiveErrorCode = string.IsNullOrWhiteSpace(errorCode) ? null : errorCode;
 

@@ -62,14 +62,15 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         }
 
         _currentModel = TopologyModel.Build(_options.ToTopologyOptions());
-        ServiceInstanceId = $"{Environment.MachineName}-{Guid.NewGuid():N}"[..Math.Min(MaxServiceInstanceIdLength, Environment.MachineName.Length + 33)];
+        string rawId = $"{Environment.MachineName}-{Guid.NewGuid():N}";
+        ServiceInstanceId = rawId[..Math.Min(MaxServiceInstanceIdLength, rawId.Length)];
     }
 
     /// <summary>Gets the unique identifier for this <c>ServiceBroker.Net.Service</c> replica.</summary>
     public string ServiceInstanceId { get; }
 
-    /// <summary>Gets the current validated immutable <see cref="TopologyModel"/>.</summary>
-    public TopologyModel CurrentModel => _currentModel;
+    /// <summary>Gets the current validated immutable <see cref="ITopologyModel"/>.</summary>
+    public ITopologyModel CurrentModel => _currentModel;
 
     /// <summary>
     /// Ensures startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.

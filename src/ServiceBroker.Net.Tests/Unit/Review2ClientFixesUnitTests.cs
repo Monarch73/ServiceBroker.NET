@@ -662,7 +662,10 @@ public sealed class Review2ClientFixesUnitTests
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotSupportedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -676,7 +679,10 @@ public sealed class Review2ClientFixesUnitTests
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             Task.FromResult(stream);
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -687,12 +693,12 @@ public sealed class Review2ClientFixesUnitTests
 
         public void PushDelivery(ReceivedClientDelivery delivery) => _deliveries.Writer.TryWrite(delivery);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await foreach (ReceivedClientDelivery delivery in _deliveries.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return delivery;
+                yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
             }
         }
 
@@ -726,12 +732,12 @@ public sealed class Review2ClientFixesUnitTests
 
         public void PushDelivery(ReceivedClientDelivery delivery) => _deliveries.Writer.TryWrite(delivery);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await foreach (ReceivedClientDelivery delivery in _deliveries.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return delivery;
+                yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
             }
         }
 
@@ -771,13 +777,10 @@ public sealed class Review2ClientFixesUnitTests
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
-            OpenConsumeStreamAsync(endpoint, cancellationToken, CancellationToken.None);
-
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
             ClientEndpointRegistration endpoint,
             CancellationToken cancellationToken,
-            CancellationToken handshakeCancellationToken)
+            CancellationToken handshakeCancellationToken = default)
         {
             if (Interlocked.Exchange(ref _opened, 1) == 0)
             {
@@ -803,12 +806,12 @@ public sealed class Review2ClientFixesUnitTests
 
         public void PushDelivery(ReceivedClientDelivery delivery) => _deliveries.Writer.TryWrite(delivery);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await foreach (ReceivedClientDelivery delivery in _deliveries.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return delivery;
+                yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
             }
         }
 
@@ -855,7 +858,10 @@ public sealed class Review2ClientFixesUnitTests
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             if (Interlocked.Exchange(ref _opened, 1) == 0)
             {
@@ -880,7 +886,7 @@ public sealed class Review2ClientFixesUnitTests
             _failSignal.TrySetResult();
         }
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await _failSignal.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -905,7 +911,7 @@ public sealed class Review2ClientFixesUnitTests
         private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task DisposedTask => _disposed.Task;
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await Task.CompletedTask;

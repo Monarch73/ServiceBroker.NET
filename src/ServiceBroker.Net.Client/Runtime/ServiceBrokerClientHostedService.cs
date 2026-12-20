@@ -13,13 +13,13 @@ namespace ServiceBroker.Net.Client.Runtime;
 internal sealed partial class ServiceBrokerClientHostedService : IHostedService, IDisposable
 {
     private static readonly TimeSpan ImmediateRetryWarningThreshold = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan StreamCloseGraceTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan FinalCleanupWaitTimeout = TimeSpan.FromSeconds(2);
 
     private readonly ClientConfigurationSnapshot _config;
     private readonly IBrokerGrpcTransport _transport;
     private readonly EndpointStreamStateTracker _stateTracker;
     private readonly ILogger<ServiceBrokerClientHostedService> _logger;
+    private readonly ILogger<ConsumeStreamWorker> _workerLogger;
     private readonly TimeProvider _timeProvider;
     private readonly DeliveryExecutionCoordinator _deliveryCoordinator;
 
@@ -30,31 +30,25 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
     public ServiceBrokerClientHostedService(
         ClientConfigurationSnapshot config,
         IBrokerGrpcTransport transport,
-        MessageDispatcher dispatcher,
+        DeliveryExecutionCoordinator deliveryCoordinator,
         EndpointStreamStateTracker stateTracker,
-        ILogger<ServiceBrokerClientHostedService> logger,
+        ILoggerFactory loggerFactory,
         TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(transport);
-        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(deliveryCoordinator);
         ArgumentNullException.ThrowIfNull(stateTracker);
-        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(loggerFactory);
 
         _config = config;
         _transport = transport;
+        _deliveryCoordinator = deliveryCoordinator;
         _stateTracker = stateTracker;
-        _logger = logger;
+        _logger = loggerFactory.CreateLogger<ServiceBrokerClientHostedService>();
+        _workerLogger = loggerFactory.CreateLogger<ConsumeStreamWorker>();
         _timeProvider = timeProvider ?? TimeProvider.System;
-        var heartbeater = new DeliveryLeaseHeartbeater(_timeProvider);
-        _deliveryCoordinator = new DeliveryExecutionCoordinator(dispatcher, heartbeater, config, logger);
     }
-
-    public EndpointStreamState GetEndpointState(string endpointName) =>
-        _stateTracker.GetEndpointState(endpointName);
-
-    public IReadOnlyDictionary<string, EndpointStreamState> GetEndpointStates() =>
-        _stateTracker.GetEndpointStates();
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -90,7 +84,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
                     _config.Options.ReconnectMinDelay,
                     _config.Options.ReconnectMaxDelay,
                     _timeProvider,
-                    _logger);
+                    _workerLogger);
 
                 await worker.ConnectInitialAsync(_abortExecutionCts.Token, cancellationToken).ConfigureAwait(false);
                 _workers[endpoint.EndpointName] = worker;
@@ -135,7 +129,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IHostedService,
         Task[] pumpTasks = [.. workers.Where(static w => w.PumpTask is not null).Select(static w => w.AwaitPumpExitAsync())];
         if (pumpTasks.Length > 0)
         {
-            using var closeTimerCts = new CancellationTokenSource(StreamCloseGraceTimeout, _timeProvider);
+            using var closeTimerCts = new CancellationTokenSource(ConsumeStreamWorker.StreamCloseGraceTimeout, _timeProvider);
             using var closeGraceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeTimerCts.Token);
             try
             {

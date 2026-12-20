@@ -38,6 +38,8 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         };
         options.ConfigureGrpcChannel?.Invoke(channelOptions);
 
+        // Preserve custom handler precedence: only construct the default SocketsHttpHandler (with keep-alive
+        // settings from ServiceBrokerClientOptions) when the callback left both HttpHandler and HttpClient null.
         if (channelOptions.HttpHandler is null && channelOptions.HttpClient is null)
         {
             channelOptions.HttpHandler = new SocketsHttpHandler
@@ -176,15 +178,10 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
                     : null);
     }
 
-    public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
-        ClientEndpointRegistration endpoint,
-        CancellationToken cancellationToken) =>
-        OpenConsumeStreamAsync(endpoint, cancellationToken, CancellationToken.None);
-
     public async Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
         ClientEndpointRegistration endpoint,
         CancellationToken cancellationToken,
-        CancellationToken handshakeCancellationToken)
+        CancellationToken handshakeCancellationToken = default)
     {
         AsyncDuplexStreamingCall<ConsumeClientFrame, ConsumeServerFrame>? call = null;
         try
@@ -198,16 +195,9 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
 
             return new GrpcBrokerConsumeStream(call, _clientHostName);
         }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled
+        catch (Exception ex) when (
+            (ex is OperationCanceledException || ex is RpcException { StatusCode: StatusCode.Cancelled })
             && (cancellationToken.IsCancellationRequested || handshakeCancellationToken.IsCancellationRequested))
-        {
-            call?.Dispose();
-            CancellationToken effectiveToken = cancellationToken.IsCancellationRequested
-                ? cancellationToken
-                : handshakeCancellationToken;
-            throw new OperationCanceledException(effectiveToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || handshakeCancellationToken.IsCancellationRequested)
         {
             call?.Dispose();
             CancellationToken effectiveToken = cancellationToken.IsCancellationRequested

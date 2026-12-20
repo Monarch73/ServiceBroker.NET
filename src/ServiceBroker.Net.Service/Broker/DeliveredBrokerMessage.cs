@@ -8,7 +8,6 @@ internal sealed record DeliveredBrokerMessage(
     ReadOnlyMemory<byte> EnvelopeJsonUtf8,
     string ServiceName,
     string ContractName,
-    int RetryAttempt,
     int RedeliveryAttempt,
     DateTimeOffset LeaseExpiresAt,
     bool ExpectsResponse);

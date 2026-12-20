@@ -785,7 +785,10 @@ public sealed class ClientDispatcherAndBufferUnitTests
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotImplementedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

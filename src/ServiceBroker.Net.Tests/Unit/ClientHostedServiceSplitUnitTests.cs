@@ -79,16 +79,16 @@ public sealed class ClientHostedServiceSplitUnitTests
 
         // Task completes before timeout.
         var tcs1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        tracker.InFlightTasks["del-1"] = tcs1.Task;
+        tracker.TrackInFlight("del-1", tcs1.Task);
         Task waitCompleted = tracker.WaitForInFlightAsync(TimeSpan.FromSeconds(5), timeProvider, TestContext.CancellationToken);
         tcs1.SetResult();
         await waitCompleted.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
 
         // Incomplete task exits cleanly once graceTimeout fires on TimeProvider.
         var timeoutTimeProvider = new FakeTimerTimeProvider(new DateTimeOffset(2026, 12, 14, 10, 0, 0, TimeSpan.Zero));
-        tracker.InFlightTasks.Clear();
+        tracker.CompleteInFlight("del-1");
         var neverCompletes = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        tracker.InFlightTasks["del-2"] = neverCompletes.Task;
+        tracker.TrackInFlight("del-2", neverCompletes.Task);
 
         Task waitTimedOut = tracker.WaitForInFlightAsync(TimeSpan.FromSeconds(2), timeoutTimeProvider, TestContext.CancellationToken);
         FakeTimer timer = await timeoutTimeProvider.WaitForNextTimerAsync(TestContext.CancellationToken);
@@ -371,7 +371,7 @@ public sealed class ClientHostedServiceSplitUnitTests
         Assert.IsFalse(loggerProvider.Entries.Any(static e => e.EventId.Id == 3003));
         Assert.IsNull(cancelTracker.TryGetLeaseExpiry("del-cancel"));
 
-        // 2. Unexpected transport exception logs EventId 3003 under ServiceBrokerClientHostedService category and cleans up lease.
+        // 2. Unexpected transport exception logs EventId 3003 under DeliveryExecutionCoordinator category and cleans up lease.
         var failingStream = new StubConsumeStream
         {
             OnSendSettlementAsync = static (_, _) => Task.FromException(new InvalidOperationException("transport failed")),
@@ -389,7 +389,7 @@ public sealed class ClientHostedServiceSplitUnitTests
         (string Category, LogLevel Level, EventId EventId, string Message)[] errorEntries =
             [.. loggerProvider.Entries.Where(static e => e.EventId.Id == 3003)];
         Assert.HasCount(1, errorEntries);
-        Assert.AreEqual(typeof(ServiceBrokerClientHostedService).FullName, errorEntries[0].Category);
+        Assert.AreEqual(typeof(DeliveryExecutionCoordinator).FullName, errorEntries[0].Category);
         Assert.AreEqual(LogLevel.Error, errorEntries[0].Level);
         Assert.IsNull(failTracker.TryGetLeaseExpiry("del-fail"));
     }
@@ -422,7 +422,7 @@ public sealed class ClientHostedServiceSplitUnitTests
             config.Options.ReconnectMinDelay,
             config.Options.ReconnectMaxDelay,
             TimeProvider.System,
-            loggerProvider.CreateTypedLogger<ServiceBrokerClientHostedService>());
+            loggerProvider.CreateTypedLogger<ConsumeStreamWorker>());
 
         using var stopAcceptingCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
@@ -490,7 +490,7 @@ public sealed class ClientHostedServiceSplitUnitTests
             TimeSpan.FromMilliseconds(50),
             TimeSpan.FromMilliseconds(50),
             timeProvider,
-            loggerProvider.CreateTypedLogger<ServiceBrokerClientHostedService>());
+            loggerProvider.CreateTypedLogger<ConsumeStreamWorker>());
 
         using var stopAcceptingCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
@@ -540,7 +540,7 @@ public sealed class ClientHostedServiceSplitUnitTests
             TimeSpan.FromMilliseconds(25),
             TimeSpan.FromMilliseconds(25),
             timeProviderB,
-            loggerProvider.CreateTypedLogger<ServiceBrokerClientHostedService>());
+            loggerProvider.CreateTypedLogger<ConsumeStreamWorker>());
 
         // Simulate initial outage without calling ConnectInitialAsync failure path by seeding Reconnecting
         stateTrackerB.SetInitialState("split-ep", EndpointStreamState.Reconnecting);
@@ -602,7 +602,7 @@ public sealed class ClientHostedServiceSplitUnitTests
             TimeSpan.FromMilliseconds(10),
             TimeSpan.FromMilliseconds(10),
             timeProvider,
-            loggerProvider.CreateTypedLogger<ServiceBrokerClientHostedService>());
+            loggerProvider.CreateTypedLogger<ConsumeStreamWorker>());
 
         using var stopAcceptingCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
@@ -693,7 +693,7 @@ public sealed class ClientHostedServiceSplitUnitTests
             (string Category, LogLevel Level, EventId EventId, string Message)[] warning4004 =
                 [.. loggerProvider.Entries.Where(static e => e.EventId.Id == 4004)];
             Assert.HasCount(1, warning4004);
-            Assert.AreEqual(typeof(ServiceBrokerClientHostedService).FullName, warning4004[0].Category);
+            Assert.AreEqual(typeof(ConsumeStreamWorker).FullName, warning4004[0].Category);
             Assert.Contains("2592000000 ms", warning4004[0].Message, StringComparison.Ordinal);
         }
         finally
@@ -707,11 +707,11 @@ public sealed class ClientHostedServiceSplitUnitTests
         ClientConfigurationSnapshot config,
         RecordingLoggerProvider loggerProvider)
     {
-        ILogger<ServiceBrokerClientHostedService> logger = loggerProvider.CreateTypedLogger<ServiceBrokerClientHostedService>();
+        ILogger<DeliveryExecutionCoordinator> logger = loggerProvider.CreateTypedLogger<DeliveryExecutionCoordinator>();
         return new DeliveryExecutionCoordinator(
             dispatcher,
             new DeliveryLeaseHeartbeater(TimeProvider.System),
-            config,
+            config.Options.DeliveryLeaseHeartbeatInterval,
             logger);
     }
 
@@ -831,9 +831,6 @@ public sealed class ClientHostedServiceSplitUnitTests
         public Task WaitUntilReadingStartedAsync(CancellationToken cancellationToken) =>
             _readingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
-        public IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
-
         public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
@@ -884,7 +881,10 @@ public sealed class ClientHostedServiceSplitUnitTests
             return onRegisterEndpointAsync?.Invoke(endpoint, cancellationToken) ?? Task.CompletedTask;
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             int idx = Interlocked.Increment(ref _openIndex) - 1;
             if (idx < openHandlers.Count)
@@ -915,7 +915,7 @@ public sealed class ClientHostedServiceSplitUnitTests
         public Func<int, CancellationToken, Task>? OnGrantCreditsAsync { get; init; }
         public Func<string, CancellationToken, Task>? OnSendHeartbeatAsync { get; init; }
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await Task.CompletedTask;
@@ -969,7 +969,10 @@ public sealed class ClientHostedServiceSplitUnitTests
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotSupportedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

@@ -685,7 +685,10 @@ public sealed class ClientDuplicationAndConstantsUnitTests
             return Task.FromResult(NextRequestResponse ?? throw new InvalidOperationException("No NextRequestResponse configured."));
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotSupportedException();
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

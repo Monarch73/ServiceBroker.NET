@@ -152,6 +152,8 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
+        ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
 
         // 1. Check whether database service_broker_guid changed (ALTER DATABASE ... SET NEW_BROKER; IT-REL-08)
         bool purgedForNewBroker = await CheckAndHandleNewBrokerAsync(model, cancellationToken).ConfigureAwait(false);
@@ -332,16 +334,9 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
                 Guid? handleToRetire = retiringSlot?.ConversationHandle ?? persisted?.ConversationHandle;
                 if (handleToRetire.HasValue && handleToRetire.Value != newHandle)
                 {
-                    try
-                    {
-                        await _transport.EndConversationAsync(tx, handleToRetire.Value, cancellationToken: ct)
-                            .ConfigureAwait(false);
-                        didRotate = true;
-                    }
-                    catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-                    {
-                        // Already closed or errored by target/SQL Server.
-                    }
+                    didRotate = await _transport
+                        .TryEndConversationIgnoringDialogErrorsAsync(tx, handleToRetire.Value, ct)
+                        .ConfigureAwait(false);
                 }
 
                 return (new CachedDialogSlot(newHandle, now, expiresAt, 0), didRotate);

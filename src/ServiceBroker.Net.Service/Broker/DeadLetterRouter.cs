@@ -159,12 +159,7 @@ public sealed partial class DeadLetterRouter
     {
         ArgumentNullException.ThrowIfNull(fault);
 
-        string scrubbedMessage = SensitiveDataRedactor.ScrubSecrets(fault.Message);
-        if (scrubbedMessage.Length > FaultMetadata.MaxFaultMessageLength)
-        {
-            scrubbedMessage = scrubbedMessage[..FaultMetadata.MaxFaultMessageLength];
-        }
-
+        string scrubbedMessage = RequestFaultEnvelopeFactory.ScrubAndTruncateFaultMessage(fault.Message);
         string? scrubbedStackTrace = string.IsNullOrWhiteSpace(fault.StackTrace)
             ? null
             : SensitiveDataRedactor.ScrubSecrets(fault.StackTrace);

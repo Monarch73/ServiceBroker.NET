@@ -14,7 +14,7 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// </summary>
 internal sealed partial class ConsumeStreamWorker
 {
-    private static readonly TimeSpan StreamCloseGraceTimeout = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan StreamCloseGraceTimeout = TimeSpan.FromSeconds(5);
 
     private readonly ClientEndpointRegistration _endpoint;
     private readonly IBrokerGrpcTransport _transport;
@@ -218,6 +218,8 @@ internal sealed partial class ConsumeStreamWorker
         CancellationToken abortExecutionToken)
     {
         bool shouldExit = false;
+        bool cancelStreamAbort = true;
+        CancellationToken inFlightWaitToken = CancellationToken.None;
         var deliveryTracker = new StreamDeliveryTracker();
         Interlocked.Exchange(ref _activeTracker, deliveryTracker);
         using var streamAbortCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
@@ -230,7 +232,8 @@ internal sealed partial class ConsumeStreamWorker
             // Stream ended cleanly (e.g., server draining/restarting); reconnect unless client is stopping
             if (stopAcceptingToken.IsCancellationRequested)
             {
-                await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, abortExecutionToken).ConfigureAwait(false);
+                cancelStreamAbort = false;
+                inFlightWaitToken = abortExecutionToken;
                 shouldExit = true;
                 return false;
             }
@@ -239,7 +242,8 @@ internal sealed partial class ConsumeStreamWorker
         }
         catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || abortExecutionToken.IsCancellationRequested)
         {
-            await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, CancellationToken.None).ConfigureAwait(false);
+            cancelStreamAbort = false;
+            inFlightWaitToken = CancellationToken.None;
             shouldExit = true;
             return false;
         }
@@ -247,8 +251,8 @@ internal sealed partial class ConsumeStreamWorker
         {
             if (stopAcceptingToken.IsCancellationRequested)
             {
-                await streamAbortCts.CancelAsync().ConfigureAwait(false);
-                await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, CancellationToken.None).ConfigureAwait(false);
+                cancelStreamAbort = true;
+                inFlightWaitToken = CancellationToken.None;
                 shouldExit = true;
                 return false;
             }
@@ -257,12 +261,12 @@ internal sealed partial class ConsumeStreamWorker
         }
         finally
         {
-            if (!shouldExit)
+            if (cancelStreamAbort)
             {
                 await streamAbortCts.CancelAsync().ConfigureAwait(false);
-                await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, CancellationToken.None).ConfigureAwait(false);
             }
 
+            await deliveryTracker.WaitForInFlightAsync(StreamCloseGraceTimeout, _timeProvider, inFlightWaitToken).ConfigureAwait(false);
             Interlocked.CompareExchange(ref _activeTracker, null, deliveryTracker);
 
             if (!shouldExit)
@@ -324,7 +328,7 @@ internal sealed partial class ConsumeStreamWorker
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _inFlightTasks[delivery.DeliveryId] = completion.Task;
-        deliveryTracker.InFlightTasks[delivery.DeliveryId] = completion.Task;
+        deliveryTracker.TrackInFlight(delivery.DeliveryId, completion.Task);
         _ = ExecuteDeliveryTrackedAsync(
             activeStream,
             deliveryTracker,
@@ -351,7 +355,7 @@ internal sealed partial class ConsumeStreamWorker
         finally
         {
             _inFlightTasks.TryRemove(delivery.DeliveryId, out _);
-            deliveryTracker.InFlightTasks.TryRemove(delivery.DeliveryId, out _);
+            deliveryTracker.CompleteInFlight(delivery.DeliveryId);
             completion.TrySetResult();
         }
     }

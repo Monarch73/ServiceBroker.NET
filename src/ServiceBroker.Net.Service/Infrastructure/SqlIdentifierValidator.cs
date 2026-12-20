@@ -88,7 +88,7 @@ public static partial class SqlIdentifierValidator
         if (string.IsNullOrWhiteSpace(servicePrefix)
             || !ServicePrefixRegex().IsMatch(servicePrefix)
             || servicePrefix.EndsWith('/')
-            || servicePrefix.Contains("//", StringComparison.Ordinal) && servicePrefix.IndexOf("//", 2, StringComparison.Ordinal) >= 0
+            || servicePrefix.IndexOf("//", 2, StringComparison.Ordinal) >= 0
             || servicePrefix.Contains("..", StringComparison.Ordinal))
         {
             throw new ServiceBrokerConfigurationException(

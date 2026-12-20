@@ -334,7 +334,10 @@ public sealed class MinorItemsRegressionUnitTests
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             Task.FromResult<IBrokerConsumeStream>(new IdleConsumeStream());
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -344,7 +347,7 @@ public sealed class MinorItemsRegressionUnitTests
     {
         private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
         {
             try

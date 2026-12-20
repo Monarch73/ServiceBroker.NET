@@ -28,7 +28,7 @@ public sealed class Phase9ReliabilityUnitTests
     public void RetryPoliciesEvaluateAllModesExceptionFiltersAndMaxTotalDelayWarning()
     {
         // 1. None
-        var none = new RetryConfiguratorImpl();
+        var none = new RetryConfigurator();
         none.None();
         RetryPolicyDefinition noneDef = none.Build();
         Assert.IsFalse(noneDef.IsEnabled);
@@ -36,7 +36,7 @@ public sealed class Phase9ReliabilityUnitTests
         Assert.IsFalse(noneDef.TryGetDelay(0, out _));
 
         // 2. Immediate
-        var imm = new RetryConfiguratorImpl();
+        var imm = new RetryConfigurator();
         imm.Immediate(3);
         RetryPolicyDefinition immDef = imm.Build();
         Assert.IsTrue(immDef.TryGetDelay(0, out TimeSpan d0) && d0 == TimeSpan.Zero);
@@ -45,14 +45,14 @@ public sealed class Phase9ReliabilityUnitTests
         Assert.IsFalse(immDef.ShouldRetry(new MessageSerializationException("bad json")));
 
         // 3. Interval
-        var fixedInt = new RetryConfiguratorImpl();
+        var fixedInt = new RetryConfigurator();
         fixedInt.Interval(2, TimeSpan.FromMilliseconds(250));
         RetryPolicyDefinition fixedDef = fixedInt.Build();
         Assert.IsTrue(fixedDef.TryGetDelay(1, out TimeSpan fd) && fd == TimeSpan.FromMilliseconds(250));
         Assert.AreEqual(TimeSpan.FromMilliseconds(500), fixedDef.ComputeMaxTotalDelay());
 
         // 4. Intervals + > 30s warning threshold check
-        var seq = new RetryConfiguratorImpl();
+        var seq = new RetryConfigurator();
         seq.Intervals(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(20));
         RetryPolicyDefinition seqDef = seq.Build();
         Assert.IsTrue(seqDef.TryGetDelay(0, out TimeSpan s0) && s0 == TimeSpan.FromSeconds(10));
@@ -61,7 +61,7 @@ public sealed class Phase9ReliabilityUnitTests
         Assert.IsGreaterThan(TimeSpan.FromSeconds(30), seqDef.ComputeMaxTotalDelay());
 
         // 5. Exponential with jitter & deterministic bounds
-        var exp = new RetryConfiguratorImpl();
+        var exp = new RetryConfigurator();
         exp.Exponential(4, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), useJitter: true);
         RetryPolicyDefinition expDef = exp.Build();
         Assert.IsTrue(expDef.TryGetDelay(2, out TimeSpan eMin, randomSample: 0.0) && eMin == TimeSpan.FromMilliseconds(100));
@@ -69,7 +69,7 @@ public sealed class Phase9ReliabilityUnitTests
         Assert.IsTrue(expDef.TryGetDelay(3, out TimeSpan eCap, randomSample: 1.0) && eCap == TimeSpan.FromMilliseconds(800));
 
         // 6. Handle<T> & Ignore<T> precedence (Ignore always wins over Handle!)
-        var filtered = new RetryConfiguratorImpl();
+        var filtered = new RetryConfigurator();
         filtered.Immediate(3)
             .Handle<InvalidOperationException>(static ex => ex.Message.Contains("transient", StringComparison.Ordinal))
             .Ignore<InvalidOperationException>(static ex => ex.Message.Contains("fatal", StringComparison.Ordinal));
@@ -79,7 +79,7 @@ public sealed class Phase9ReliabilityUnitTests
         Assert.IsFalse(filtDef.ShouldRetry(new ArgumentException("other")));
 
         // 7. Delayed redelivery rejects sub-1-second intervals (SQL Server TIMER integer-second granularity)
-        var delayed = new DelayedRedeliveryConfiguratorImpl();
+        var delayed = new DelayedRedeliveryConfigurator();
         Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() => delayed.Intervals(TimeSpan.FromMilliseconds(500)));
         Assert.ThrowsExactly<ServiceBrokerConfigurationException>(() => delayed.Exponential(2, TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(5)));
 
@@ -257,7 +257,10 @@ public sealed class Phase9ReliabilityUnitTests
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotImplementedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

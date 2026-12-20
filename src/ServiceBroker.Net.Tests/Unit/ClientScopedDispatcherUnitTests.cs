@@ -323,7 +323,10 @@ public sealed class ClientScopedDispatcherUnitTests
             CancellationToken cancellationToken) =>
             throw new NotSupportedException("Should not be called.");
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotSupportedException("Should not be called.");
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

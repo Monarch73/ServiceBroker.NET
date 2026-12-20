@@ -338,7 +338,8 @@ public sealed class Phase10ObservabilityUnitTests
         var lifetime = new FakeHostApplicationLifetime();
         using var pipelineState = new ReceivePipelineState(opts);
 
-        var healthCheck = new ServiceBrokerHealthCheck(engine, failingFactory, pipelineState, lifetime);
+        var catalogStore = new SqlBrokerCatalogStore(failingFactory);
+        var healthCheck = new ServiceBrokerHealthCheck(engine, catalogStore, pipelineState, lifetime);
 
         // 1. Failing SQL connection -> Unhealthy with zero password leakage
         HealthCheckResult failed = await healthCheck.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);
@@ -407,14 +408,17 @@ public sealed class Phase10ObservabilityUnitTests
         }
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             Task.FromResult<IBrokerConsumeStream>(new IdleFakeConsumeStream());
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class IdleFakeConsumeStream : IBrokerConsumeStream
     {
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
         {
             try
             {

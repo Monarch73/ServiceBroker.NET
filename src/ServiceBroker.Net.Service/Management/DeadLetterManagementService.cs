@@ -115,7 +115,7 @@ public sealed class DeadLetterManagementService
         int requestedCount = maxCount ?? _options.DefaultDeadLetterPeekCount;
         int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxDeadLetterPeekCount);
         string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
 
         IReadOnlyList<DeadLetterQueueEntry> rawEntries = await _deadLetterQueueStore
             .PeekAsync(model.SchemaName, dlqQueueName, model.DlqMessageTypeUri, clampedMax, cancellationToken)
@@ -162,7 +162,7 @@ public sealed class DeadLetterManagementService
         HashSet<Guid>? filterIds = request.MessageIds is { Count: > 0 } ? [.. request.MessageIds] : null;
 
         await _topologyStateProvider.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
         EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
             model.ServicePrefix,
             validEndpoint,
@@ -281,7 +281,7 @@ public sealed class DeadLetterManagementService
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
         int clampedMax = Math.Clamp(request.MaxCount, 1, _options.MaxDeadLetterPurgeCount);
         string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
 
         int purged = 0;
 

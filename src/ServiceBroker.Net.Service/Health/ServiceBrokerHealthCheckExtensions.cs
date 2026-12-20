@@ -6,7 +6,7 @@ using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
-using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
 
 namespace ServiceBroker.Net.Service.Health;
 
@@ -56,7 +56,7 @@ public static class ServiceBrokerHealthCheckExtensions
             name,
             static sp => new ServiceBrokerHealthCheck(
                 sp.GetRequiredService<ITopologyStateProvider>(),
-                sp.GetRequiredService<ISqlConnectionFactory>(),
+                sp.GetRequiredService<IBrokerCatalogStore>(),
                 sp.GetRequiredService<IReceiveEndpointDiagnostics>(),
                 sp.GetRequiredService<IHostApplicationLifetime>(),
                 sp.GetService<IOptions<ServiceBrokerHealthCheckOptions>>()),

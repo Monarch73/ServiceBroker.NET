@@ -82,31 +82,32 @@ public sealed class BlockerRegressionUnitTests
             .GetServices<IHostedService>()
             .OfType<ServiceBrokerClientHostedService>()
             .Single();
+        IEndpointStreamStateProvider stateProvider = provider.GetRequiredService<IEndpointStreamStateProvider>();
 
         // Broker unreachable on initial StartAsync -> must NOT throw, must enter Reconnecting
         await hosted.StartAsync(TestContext.CancellationToken);
         try
         {
-            Assert.AreEqual(EndpointStreamState.Reconnecting, hosted.GetEndpointState("orders"));
+            Assert.AreEqual(EndpointStreamState.Reconnecting, stateProvider.GetEndpointState("orders"));
 
             // Allow broker to recover -> background supervisor must transition to Connected automatically
             transport.AllowConnect();
             await transport.ConnectedSignal.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
 
             var deadline = DateTimeOffset.UtcNow.AddSeconds(2);
-            while (hosted.GetEndpointState("orders") != EndpointStreamState.Connected && DateTimeOffset.UtcNow < deadline)
+            while (stateProvider.GetEndpointState("orders") != EndpointStreamState.Connected && DateTimeOffset.UtcNow < deadline)
             {
                 await Task.Delay(10, TestContext.CancellationToken);
             }
 
-            Assert.AreEqual(EndpointStreamState.Connected, hosted.GetEndpointState("orders"));
+            Assert.AreEqual(EndpointStreamState.Connected, stateProvider.GetEndpointState("orders"));
         }
         finally
         {
             await hosted.StopAsync(CancellationToken.None);
         }
 
-        Assert.AreEqual(EndpointStreamState.Stopped, hosted.GetEndpointState("orders"));
+        Assert.AreEqual(EndpointStreamState.Stopped, stateProvider.GetEndpointState("orders"));
     }
 
     [TestMethod]
@@ -136,15 +137,16 @@ public sealed class BlockerRegressionUnitTests
             .GetServices<IHostedService>()
             .OfType<ServiceBrokerClientHostedService>()
             .Single();
+        IEndpointStreamStateProvider stateProvider = provider.GetRequiredService<IEndpointStreamStateProvider>();
 
         await Assert.ThrowsExactlyAsync<ServiceBrokerConfigurationException>(
             () => hosted.StartAsync(TestContext.CancellationToken));
 
         Assert.IsNotNull(transport.FirstStream);
         Assert.IsTrue(transport.FirstStream.IsDisposed, "First opened stream must be disposed if a later endpoint fails startup.");
-        Assert.AreEqual(EndpointStreamState.Stopped, hosted.GetEndpointState("ep-one"));
-        Assert.AreEqual(EndpointStreamState.Stopped, hosted.GetEndpointState("ep-two"));
-        Assert.AreEqual(0, hosted.GetEndpointStates().Count);
+        Assert.AreEqual(EndpointStreamState.Stopped, stateProvider.GetEndpointState("ep-one"));
+        Assert.AreEqual(EndpointStreamState.Stopped, stateProvider.GetEndpointState("ep-two"));
+        Assert.AreEqual(0, stateProvider.GetEndpointStates().Count);
     }
 
     [TestMethod]
@@ -234,7 +236,8 @@ public sealed class BlockerRegressionUnitTests
         Assert.AreEqual(2, stream.Settlements.Count);
         Assert.IsTrue(stream.Settlements.All(static s => s.IsAck));
         CollectionAssert.AreEquivalent(ExpectedDeliveryIds, stream.Settlements.Select(static s => s.DeliveryId).ToArray());
-        Assert.AreEqual(0, hosted.GetEndpointStates().Count);
+        IEndpointStreamStateProvider stateProvider = provider.GetRequiredService<IEndpointStreamStateProvider>();
+        Assert.AreEqual(0, stateProvider.GetEndpointStates().Count);
         Assert.IsFalse(stream.HadWriteAfterDispose);
     }
 
@@ -304,7 +307,10 @@ public sealed class BlockerRegressionUnitTests
             return Task.CompletedTask;
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             if (Volatile.Read(ref _canConnect) == 0)
             {
@@ -338,7 +344,10 @@ public sealed class BlockerRegressionUnitTests
             return Task.CompletedTask;
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             var stream = new DrainRaceConsumeStream();
             FirstStream ??= stream;
@@ -360,7 +369,10 @@ public sealed class BlockerRegressionUnitTests
 
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             Stream = new DrainRaceConsumeStream();
             return Task.FromResult<IBrokerConsumeStream>(Stream);
@@ -390,12 +402,12 @@ public sealed class BlockerRegressionUnitTests
 
         public void PushDelivery(ReceivedClientDelivery delivery) => _deliveries.Writer.TryWrite(delivery);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await foreach (ReceivedClientDelivery delivery in _deliveries.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return delivery;
+                yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
             }
         }
 

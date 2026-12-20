@@ -69,14 +69,7 @@ public sealed partial class DelayedRetryScheduler
         ArgumentNullException.ThrowIfNull(originalEnvelope);
 
         int clampedDelaySeconds = Math.Max(MinDelaySeconds, delaySeconds);
-        int currentRedelivery = 0;
-        if (originalEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.RedeliveryCount, out string? existingRaw)
-            && int.TryParse(existingRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
-            && parsed >= 0)
-        {
-            currentRedelivery = parsed;
-        }
-
+        int currentRedelivery = EndpointReceiveWorker.ParseRedeliveryAttempt(originalEnvelope);
         int nextRedelivery = currentRedelivery + 1;
         var updatedHeaders = new Dictionary<string, string>(originalEnvelope.Headers, StringComparer.OrdinalIgnoreCase)
         {

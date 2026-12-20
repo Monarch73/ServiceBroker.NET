@@ -51,7 +51,9 @@ public sealed partial class ServiceBrokerSystemMessageHandler
 
         if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal))
         {
-            await TryEndConversationAsync(transaction, message.ConversationHandle, cancellationToken).ConfigureAwait(false);
+            await _transport
+                .TryEndConversationIgnoringDialogErrorsAsync(transaction, message.ConversationHandle, cancellationToken)
+                .ConfigureAwait(false);
 
             if (onEndDialog is not null)
             {
@@ -84,7 +86,9 @@ public sealed partial class ServiceBrokerSystemMessageHandler
                 await onDialogError(message.ConversationHandle, errorInfo, cancellationToken).ConfigureAwait(false);
             }
 
-            await TryEndConversationAsync(transaction, message.ConversationHandle, cancellationToken).ConfigureAwait(false);
+            await _transport
+                .TryEndConversationIgnoringDialogErrorsAsync(transaction, message.ConversationHandle, cancellationToken)
+                .ConfigureAwait(false);
 
             return true;
         }
@@ -100,23 +104,6 @@ public sealed partial class ServiceBrokerSystemMessageHandler
         }
 
         return false;
-    }
-
-    private async Task TryEndConversationAsync(
-        IBrokerTransactionContext transaction,
-        Guid conversationHandle,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await _transport
-                .EndConversationAsync(transaction, conversationHandle, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-        {
-            // Already closed concurrently or earlier in the same batch.
-        }
     }
 
     [LoggerMessage(

@@ -113,17 +113,9 @@ internal sealed partial class ReplyReceiveWorker
             ReadOnlyMemory<byte> replyBody = message.MessageBody;
             postCommitActions.Add(() => _pendingRequests.CompleteReply(replyHandle, new BrokerRequestResult(isFault, replyBody)));
 
-            try
-            {
-                await _transport.EndConversationAsync(
-                    transaction,
-                    message.ConversationHandle,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-            {
-                // Already closed.
-            }
+            await _transport
+                .TryEndConversationIgnoringDialogErrorsAsync(transaction, message.ConversationHandle, cancellationToken)
+                .ConfigureAwait(false);
 
             endedHandles.Add(message.ConversationHandle);
         }
@@ -145,9 +137,9 @@ internal sealed partial class ReplyReceiveWorker
                 return true;
             }
         }
-        catch (MessageSerializationException)
+        catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
         {
-            // Let client handle deserialization error cleanly.
+            // Let client handle deserialization or oversize payload error cleanly.
         }
 
         return false;

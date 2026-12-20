@@ -1,9 +1,12 @@
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -31,13 +34,13 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         configure(configurator);
 
         // Resolve formatters early so startup validation & duplicate URN checks fail fast (SPEC-03 Section 7.2)
-        IMessageTypeNameFormatter messageTypeFormatter = configurator.CustomMessageTypeNameFormatterType is not null
-            ? (IMessageTypeNameFormatter)Activator.CreateInstance(configurator.CustomMessageTypeNameFormatterType)!
-            : new DefaultMessageTypeNameFormatter();
+        IMessageTypeNameFormatter messageTypeFormatter = CreateFormatter<IMessageTypeNameFormatter>(
+            configurator.CustomMessageTypeNameFormatterType,
+            static () => new DefaultMessageTypeNameFormatter());
 
-        IEndpointNameFormatter endpointNameFormatter = configurator.CustomEndpointNameFormatterType is not null
-            ? (IEndpointNameFormatter)Activator.CreateInstance(configurator.CustomEndpointNameFormatterType)!
-            : new KebabCaseEndpointNameFormatter();
+        IEndpointNameFormatter endpointNameFormatter = CreateFormatter<IEndpointNameFormatter>(
+            configurator.CustomEndpointNameFormatterType,
+            static () => new KebabCaseEndpointNameFormatter());
 
         var registry = new MessageTypeRegistry(messageTypeFormatter);
         ClientConfigurationSnapshot snapshot = configurator.BuildSnapshot(registry, endpointNameFormatter);
@@ -95,10 +98,53 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();
         services.AddScoped(typeof(IRequestClient<>), typeof(ScopedRequestClient<>));
         services.AddSingleton<MessageDispatcher>();
+        services.TryAddSingleton(static sp => new DeliveryLeaseHeartbeater(sp.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.TryAddSingleton(static sp => new DeliveryExecutionCoordinator(
+            sp.GetRequiredService<MessageDispatcher>(),
+            sp.GetRequiredService<DeliveryLeaseHeartbeater>(),
+            sp.GetRequiredService<ClientConfigurationSnapshot>().Options.DeliveryLeaseHeartbeatInterval,
+            sp.GetRequiredService<ILogger<DeliveryExecutionCoordinator>>()));
         services.TryAddSingleton<EndpointStreamStateTracker>();
         services.TryAddSingleton<IEndpointStreamStateProvider>(static sp => sp.GetRequiredService<EndpointStreamStateTracker>());
         services.AddHostedService<ServiceBrokerClientHostedService>();
 
         return services;
+    }
+
+    private static TInterface CreateFormatter<TInterface>(Type? customType, Func<TInterface> defaultFactory)
+        where TInterface : class
+    {
+        if (customType is null)
+        {
+            return defaultFactory();
+        }
+
+        object? instance;
+        try
+        {
+            instance = Activator.CreateInstance(customType);
+        }
+        catch (TargetInvocationException ex)
+        {
+            Exception inner = ex.InnerException ?? ex;
+            throw new ServiceBrokerConfigurationException(
+                $"Failed to instantiate custom {typeof(TInterface).Name} '{customType.FullName}': {inner.Message}",
+                inner);
+        }
+        catch (MemberAccessException ex)
+        {
+            // Covers MissingMethodException, MethodAccessException, and MemberAccessException.
+            throw new ServiceBrokerConfigurationException(
+                $"Failed to instantiate custom {typeof(TInterface).Name} '{customType.FullName}'. Ensure it is a non-abstract type with a public parameterless constructor.",
+                ex);
+        }
+
+        if (instance is not TInterface formatter)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Custom formatter type '{customType.FullName}' does not implement '{typeof(TInterface).FullName}'.");
+        }
+
+        return formatter;
     }
 }

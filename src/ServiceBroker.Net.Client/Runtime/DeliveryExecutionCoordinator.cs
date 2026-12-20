@@ -13,23 +13,22 @@ internal sealed partial class DeliveryExecutionCoordinator
 {
     private readonly MessageDispatcher _dispatcher;
     private readonly DeliveryLeaseHeartbeater _heartbeater;
-    private readonly ClientConfigurationSnapshot _config;
+    private readonly TimeSpan _deliveryLeaseHeartbeatInterval;
     private readonly ILogger _logger;
 
     public DeliveryExecutionCoordinator(
         MessageDispatcher dispatcher,
         DeliveryLeaseHeartbeater heartbeater,
-        ClientConfigurationSnapshot config,
+        TimeSpan deliveryLeaseHeartbeatInterval,
         ILogger logger)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(heartbeater);
-        ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(logger);
 
         _dispatcher = dispatcher;
         _heartbeater = heartbeater;
-        _config = config;
+        _deliveryLeaseHeartbeatInterval = deliveryLeaseHeartbeatInterval;
         _logger = logger;
     }
 
@@ -55,7 +54,7 @@ internal sealed partial class DeliveryExecutionCoordinator
                 stream,
                 delivery.DeliveryId,
                 delivery.BrokerInfo.LeaseExpiresAt,
-                _config.Options.DeliveryLeaseHeartbeatInterval,
+                _deliveryLeaseHeartbeatInterval,
                 deliveryTracker,
                 heartbeatCts.Token);
             try

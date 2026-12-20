@@ -20,6 +20,7 @@ internal static class ServiceBrokerServiceDefaults
     public const string DefaultSchemaName = "sb";
     public const string DefaultServicePrefix = "//servicebroker.net";
     public const string DefaultBrokerServiceName = "broker";
+    internal const string UnknownMessageType = "unknown";
 
     public const int MinDialogPoolSize = 1;
     public const int DefaultDialogPoolSize = 16;

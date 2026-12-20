@@ -205,15 +205,19 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         Assert.AreEqual("Resource not found", subsListProblem.GetProperty("title").GetString());
         AssertSecretScrubbed(subsListProblem.GetProperty("detail").GetString());
 
-        // 3. Subscriptions delete not found -> preserved 404 { deleted = false } domain payload
+        // 3. Subscriptions delete not found -> unified 404 ProblemDetails with deleted = false extension
         using var notFoundRequest = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/subscriptions")
         {
             Content = JsonContent.Create(new DeleteSubscriptionRequest("urn:test:order", "//servicebroker.net/v1/services/orders")),
         };
         using HttpResponseMessage notFoundResp = await http.SendAsync(notFoundRequest, ct);
         Assert.AreEqual(HttpStatusCode.NotFound, notFoundResp.StatusCode);
-        Assert.AreEqual("application/json", notFoundResp.Content.Headers.ContentType?.MediaType);
+        Assert.AreEqual("application/problem+json", notFoundResp.Content.Headers.ContentType?.MediaType);
         JsonElement notFoundBody = await notFoundResp.Content.ReadFromJsonAsync<JsonElement>(ct);
+        Assert.AreEqual(404, notFoundBody.GetProperty("status").GetInt32());
+        Assert.AreEqual("Subscription not found", notFoundBody.GetProperty("title").GetString());
+        Assert.Contains("urn:test:order", notFoundBody.GetProperty("detail").GetString() ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("//servicebroker.net/v1/services/orders", notFoundBody.GetProperty("detail").GetString() ?? string.Empty, StringComparison.Ordinal);
         Assert.IsFalse(notFoundBody.GetProperty("deleted").GetBoolean());
 
         // 4. Subscriptions delete invalid input -> 400 ProblemDetails
@@ -253,7 +257,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         Assert.DoesNotContain("d.error ||", htmlWithoutHelper, StringComparison.Ordinal);
 
         int callCount = html.Split("formatApiError(d, res.status)", StringSplitOptions.None).Length - 1;
-        Assert.AreEqual(7, callCount, "All 7 management API error sites must call formatApiError(d, res.status).");
+        Assert.AreEqual(8, callCount, "All 8 management API error sites must call formatApiError(d, res.status).");
 
         await app.StopAsync(ct);
     }
@@ -1123,7 +1127,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
     private sealed class FakeTopologyStateProvider(TopologyModel model) : ITopologyStateProvider
     {
         public string ServiceInstanceId => "test-instance";
-        public TopologyModel CurrentModel => model;
+        public ITopologyModel CurrentModel => model;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(
             string endpointName,
@@ -1143,6 +1147,12 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
             ConversationStates: [],
             TransmissionErrors: []);
 
+        public BrokerReadinessCatalogSnapshot ReadinessSnapshot { get; set; } = new(
+            IsBrokerEnabled: true,
+            QueueStatuses: new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase),
+            TransmissionQueueStats: (0, 0),
+            DeadLetterQueueDepth: 0);
+
         public Task<BrokerDiagnosticsCatalogSnapshot> ReadDiagnosticsSnapshotAsync(
             string schemaName,
             int maxTransmissionQueueErrors,
@@ -1150,6 +1160,15 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
             ReadException is not null
                 ? Task.FromException<BrokerDiagnosticsCatalogSnapshot>(ReadException)
                 : Task.FromResult(Snapshot);
+
+        public Task<BrokerReadinessCatalogSnapshot> ReadReadinessSnapshotAsync(
+            string schemaName,
+            bool checkTransmissionQueue,
+            bool checkDeadLetterDepth,
+            CancellationToken cancellationToken = default) =>
+            ReadException is not null
+                ? Task.FromException<BrokerReadinessCatalogSnapshot>(ReadException)
+                : Task.FromResult(ReadinessSnapshot);
     }
 
     private sealed class FakeSubscriptionRegistry : ISubscriptionRegistry

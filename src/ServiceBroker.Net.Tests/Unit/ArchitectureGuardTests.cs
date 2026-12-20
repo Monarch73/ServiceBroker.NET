@@ -140,13 +140,6 @@ public sealed partial class ArchitectureGuardTests
                         continue;
                     }
 
-                    // MonitoringWebUiEndpoints only renders static explanatory HTML prose stating runtime never invokes WITH CLEANUP.
-                    if (string.Equals(fileName, "MonitoringWebUiEndpoints.cs", StringComparison.Ordinal)
-                        && !stripped.Contains("SqlCommand", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
                     violations.Add(Path.GetRelativePath(repoRoot, filePath));
                 }
             }

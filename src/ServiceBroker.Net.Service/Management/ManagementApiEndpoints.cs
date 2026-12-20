@@ -87,13 +87,14 @@ public static class ManagementApiEndpoints
             .WithName("ListSubscriptions")
             .WithMetadata(new ManagementEndpointErrorMetadata("Subscription listing failed"))
             .Produces<IReadOnlyList<SubscriptionDto>>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapDelete("/subscriptions", DeleteSubscriptionAsync)
             .WithName("DeleteSubscription")
             .WithMetadata(new ManagementEndpointErrorMetadata("Subscription deletion failed"))
             .Produces(StatusCodes.Status200OK)
-            .Produces(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
@@ -186,7 +187,11 @@ public static class ManagementApiEndpoints
         bool deleted = await subscriptions.DeleteSubscriptionAsync(request, ct).ConfigureAwait(false);
         return deleted
             ? Results.Ok(new { deleted = true })
-            : Results.NotFound(new { deleted = false });
+            : Results.Problem(
+                title: "Subscription not found",
+                detail: $"No subscription matching message type '{request.MessageType}' and subscriber '{request.SubscriberService}' was found.",
+                statusCode: StatusCodes.Status404NotFound,
+                extensions: new Dictionary<string, object?>(StringComparer.Ordinal) { ["deleted"] = false });
     }
 
     private static async Task<IResult> CleanupOrphanedDialogsAsync(

@@ -110,13 +110,10 @@ internal sealed class OutgoingMessagePipeline
         return holder.Value!;
     }
 
-    public async Task ExecuteBatchAsync<TMessage, TState>(
+    public Task ExecuteBatchAsync<TMessage, TState>(
         IEnumerable<TMessage> messages,
         Func<TMessage, SendContext> createContext,
-        OutgoingDispatchKind kind,
-        string operationType,
-        string endpointName,
-        IServiceProvider? activeScopeProvider,
+        in OutgoingDispatchSpec spec,
         TState state,
         Func<IReadOnlyList<OutgoingTransportMessage>, IReadOnlyList<string>, TState, CancellationToken, Task> sendBatchTransportAsync,
         CancellationToken cancellationToken)
@@ -124,9 +121,29 @@ internal sealed class OutgoingMessagePipeline
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(createContext);
-        ArgumentException.ThrowIfNullOrWhiteSpace(operationType);
-        ArgumentNullException.ThrowIfNull(endpointName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(spec.OperationType);
+        if (spec.Kind == OutgoingDispatchKind.Send)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(spec.ExplicitDestination);
+        }
+
         ArgumentNullException.ThrowIfNull(sendBatchTransportAsync);
+
+        return ExecuteBatchCoreAsync(messages, createContext, spec, state, sendBatchTransportAsync, cancellationToken);
+    }
+
+    private async Task ExecuteBatchCoreAsync<TMessage, TState>(
+        IEnumerable<TMessage> messages,
+        Func<TMessage, SendContext> createContext,
+        OutgoingDispatchSpec spec,
+        TState state,
+        Func<IReadOnlyList<OutgoingTransportMessage>, IReadOnlyList<string>, TState, CancellationToken, Task> sendBatchTransportAsync,
+        CancellationToken cancellationToken)
+        where TMessage : class
+    {
+        string endpointName = spec.Kind == OutgoingDispatchKind.Publish
+            ? string.Empty
+            : spec.ExplicitDestination ?? string.Empty;
 
         var outgoing = new List<OutgoingTransportMessage>();
         var envelopeMessageTypes = new List<string>();
@@ -138,7 +155,7 @@ internal sealed class OutgoingMessagePipeline
 
         try
         {
-            IReadOnlyList<Type> filterTypes = kind == OutgoingDispatchKind.Publish
+            IReadOnlyList<Type> filterTypes = spec.Kind == OutgoingDispatchKind.Publish
                 ? _config.GlobalPublishFilterTypes
                 : _config.GlobalSendFilterTypes;
 
@@ -148,55 +165,26 @@ internal sealed class OutgoingMessagePipeline
 
                 if (resolvedServiceProvider is null)
                 {
-                    FilterExecutionScope entered = FilterExecutionScope.Enter(activeScopeProvider, _scopeFactory);
+                    FilterExecutionScope entered = FilterExecutionScope.Enter(spec.ActiveScopeProvider, _scopeFactory);
                     filterScope = entered;
                     resolvedServiceProvider = entered.ServiceProvider;
-
-                    Type batchContractType = typeof(TMessage) == typeof(object)
-                        ? message.GetType()
-                        : typeof(TMessage);
-                    RegisteredMessageType batchReg = _registry.Register(batchContractType);
-                    string batchDestination = kind == OutgoingDispatchKind.Publish ? batchReg.PrimaryUrn : endpointName;
-                    batchActivity = ServiceBrokerDiagnostics.StartClientProduceActivity(
-                        operationType,
-                        batchDestination,
-                        Guid.CreateVersion7(),
-                        batchReg.PrimaryUrn);
+                    batchActivity = StartBatchActivity(message, spec, endpointName);
                 }
 
                 SendContext sendContext = createContext(message);
 
                 await ExecuteFiltersAsync(
-                    kind,
+                    spec.Kind,
                     resolvedServiceProvider,
                     filterTypes,
                     sendContext,
                     (ctx, _) =>
                     {
-                        MessageEnvelope envelope = EnvelopeFactory.Create(
-                            message,
-                            _registry,
-                            _serializer,
-                            _config.Options.ApplicationName,
-                            destinationService: null,
-                            ctx,
-                            _timeProvider);
-
-                        ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
-                        totalBytes += bytes.Length;
-                        if (totalBytes > _config.Options.MaxBatchPayloadBytes)
-                        {
-                            throw new MessageTooLargeException(
-                                totalBytes > int.MaxValue ? int.MaxValue : (int)totalBytes,
-                                _config.Options.MaxBatchPayloadBytes);
-                        }
-
-                        outgoing.Add(new OutgoingTransportMessage(
-                            kind == OutgoingDispatchKind.Publish ? string.Empty : endpointName,
-                            ctx.PartitionKey,
-                            envelope.MessageTypes,
-                            bytes));
-                        envelopeMessageTypes.Add(envelope.MessageType);
+                        (OutgoingTransportMessage transportMessage, string envelopeMessageType, int serializedLength) =
+                            SerializeBatchItem(message, ctx, spec.Kind, endpointName, totalBytes);
+                        totalBytes += serializedLength;
+                        outgoing.Add(transportMessage);
+                        envelopeMessageTypes.Add(envelopeMessageType);
                         return Task.CompletedTask;
                     },
                     cancellationToken).ConfigureAwait(false);
@@ -223,6 +211,58 @@ internal sealed class OutgoingMessagePipeline
 
             batchActivity?.Dispose();
         }
+    }
+
+    private Activity? StartBatchActivity<TMessage>(
+        TMessage firstMessage,
+        OutgoingDispatchSpec spec,
+        string endpointName)
+        where TMessage : class
+    {
+        Type batchContractType = typeof(TMessage) == typeof(object)
+            ? firstMessage.GetType()
+            : typeof(TMessage);
+        RegisteredMessageType batchReg = _registry.Register(batchContractType);
+        string batchDestination = spec.Kind == OutgoingDispatchKind.Publish ? batchReg.PrimaryUrn : endpointName;
+        return ServiceBrokerDiagnostics.StartClientProduceActivity(
+            spec.OperationType,
+            batchDestination,
+            Guid.CreateVersion7(),
+            batchReg.PrimaryUrn);
+    }
+
+    private (OutgoingTransportMessage TransportMessage, string EnvelopeMessageType, int SerializedLength) SerializeBatchItem<TMessage>(
+        TMessage message,
+        SendContext sendContext,
+        OutgoingDispatchKind kind,
+        string endpointName,
+        long currentTotalBytes)
+        where TMessage : class
+    {
+        MessageEnvelope envelope = EnvelopeFactory.Create(
+            message,
+            _registry,
+            _serializer,
+            _config.Options.ApplicationName,
+            destinationService: null,
+            sendContext,
+            _timeProvider);
+
+        ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+        long updatedTotalBytes = currentTotalBytes + bytes.Length;
+        if (updatedTotalBytes > _config.Options.MaxBatchPayloadBytes)
+        {
+            throw new MessageTooLargeException(
+                updatedTotalBytes > int.MaxValue ? int.MaxValue : (int)updatedTotalBytes,
+                _config.Options.MaxBatchPayloadBytes);
+        }
+
+        var transportMessage = new OutgoingTransportMessage(
+            kind == OutgoingDispatchKind.Publish ? string.Empty : endpointName,
+            sendContext.PartitionKey,
+            envelope.MessageTypes,
+            bytes);
+        return (transportMessage, envelope.MessageType, bytes.Length);
     }
 
     private async Task ExecuteSingleCoreAsync<TMessage, TState>(

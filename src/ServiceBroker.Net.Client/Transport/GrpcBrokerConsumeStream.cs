@@ -34,18 +34,6 @@ internal sealed class GrpcBrokerConsumeStream : IBrokerConsumeStream
         _clientHostName = clientHostName;
     }
 
-    public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
-        [EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        await foreach (ConsumeServerEvent serverEvent in ReadEventsAsync(cancellationToken).ConfigureAwait(false))
-        {
-            if (serverEvent.Kind == ConsumeServerEventKind.Delivery && serverEvent.Delivery is not null)
-            {
-                yield return serverEvent.Delivery;
-            }
-        }
-    }
-
     public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {

@@ -415,17 +415,9 @@ internal sealed partial class MessageSettlementProcessor
             // Caller timed out or cancelled and already closed its side (DI); still close responder side cleanly below.
         }
 
-        try
-        {
-            await _transport.EndConversationAsync(
-                transaction,
-                conversationHandle,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-        {
-            // Already closed.
-        }
+        await _transport
+            .TryEndConversationIgnoringDialogErrorsAsync(transaction, conversationHandle, cancellationToken)
+            .ConfigureAwait(false);
 
         endedHandles.Add(conversationHandle);
     }

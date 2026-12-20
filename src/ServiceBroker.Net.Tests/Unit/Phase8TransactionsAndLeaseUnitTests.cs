@@ -348,7 +348,10 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             Task.FromResult(stream);
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -362,18 +365,6 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
 
         public async Task<DeliverySettlementRequest> WaitSettlementAsync(TimeSpan timeout, CancellationToken ct) =>
             await _settlements.Reader.ReadAsync(ct).AsTask().WaitAsync(timeout, ct);
-
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            await foreach (ConsumeServerEvent evt in ReadEventsAsync(cancellationToken).ConfigureAwait(false))
-            {
-                if (evt.Delivery is not null)
-                {
-                    yield return evt.Delivery;
-                }
-            }
-        }
 
         public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
@@ -432,7 +423,10 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotImplementedException();
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -450,7 +444,10 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             Stream = new HeartbeatConsumeStream(gate);
             return Task.FromResult<IBrokerConsumeStream>(Stream);
@@ -471,12 +468,12 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public async Task<DeliverySettlementRequest> WaitSettlementAsync(TimeSpan timeout, CancellationToken ct) =>
             await _settlements.Reader.ReadAsync(ct).AsTask().WaitAsync(timeout, ct);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await foreach (ReceivedClientDelivery delivery in _deliveries.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return delivery;
+                yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
             }
         }
 

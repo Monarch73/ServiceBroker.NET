@@ -600,7 +600,7 @@ public sealed class ServiceCoordinatorAndReplyDecompositionUnitTests
     private sealed class StubTopologyProvider(TopologyModel model) : ITopologyStateProvider
     {
         public string ServiceInstanceId => "test-instance";
-        public TopologyModel CurrentModel => model;
+        public ITopologyModel CurrentModel => model;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             Task.FromResult(model.Endpoints.First(e => e.EndpointName.Equals(endpointName, StringComparison.OrdinalIgnoreCase)));

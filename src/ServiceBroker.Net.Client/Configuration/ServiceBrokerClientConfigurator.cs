@@ -148,7 +148,7 @@ internal sealed class ServiceBrokerClientConfigurator : IServiceBrokerClientConf
     public IServiceBrokerClientConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        var impl = new RetryConfiguratorImpl();
+        var impl = new RetryConfigurator();
         configure(impl);
         _globalImmediateRetry = impl.Build();
         return this;
@@ -157,7 +157,7 @@ internal sealed class ServiceBrokerClientConfigurator : IServiceBrokerClientConf
     public IServiceBrokerClientConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        var impl = new DelayedRedeliveryConfiguratorImpl();
+        var impl = new DelayedRedeliveryConfigurator();
         configure(impl);
         _globalDelayedRedelivery = impl.Build();
         return this;

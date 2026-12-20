@@ -100,25 +100,94 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
     }
 
     [TestMethod]
-    public async Task SqlQueueReceiveLoop_RunCoreAsync_ExecutesPostCommitCallbacksStrictlyAfterCommit()
+    public async Task SqlQueueReceiveLoop_RunAsync_ExecutesPostCommitCallbacksStrictlyAfterCommit()
     {
         var events = new List<string>();
         using var cts = new CancellationTokenSource();
         int iteration = 0;
 
-        await SqlQueueReceiveLoop.RunCoreAsync(
-            openConnectionAsync: _ => Task.FromResult(new FakeAsyncDisposable()),
-            beginTransactionAsync: (_, _) => Task.FromResult(new FakeAsyncDisposable()),
-            receiveBatchAsync: (_, _, _) =>
+        var transactionFactory = new FakeBrokerTransactionFactory(
+            onCommit: () => events.Add("commit"));
+        var transport = new FakeReceiveTransport(_ =>
+        {
+            iteration++;
+            if (iteration > 1)
             {
-                iteration++;
-                if (iteration > 1)
-                {
-                    cts.Cancel();
-                    return Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
-                }
+                cts.Cancel();
+                return [];
+            }
 
-                return Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>(
+            return
+            [
+                new ReceivedBrokerMessage(
+                    Guid.NewGuid(),
+                    Guid.NewGuid(),
+                    1,
+                    "urn:message:test:v1",
+                    "{}"u8.ToArray(),
+                    "//servicebroker.net/services/test",
+                    "//servicebroker.net/v1/contracts/messaging",
+                    1),
+            ];
+        });
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = ValidConnectionString,
+            SqlReconnectMinDelay = TimeSpan.FromMilliseconds(1),
+            SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(5),
+        };
+
+        await SqlQueueReceiveLoop.RunAsync(
+            transactionFactory,
+            transport,
+            options,
+            schemaName: "sb",
+            queueName: "q_test",
+            logger: NullLogger.Instance,
+            timeProvider: TimeProvider.System,
+            logRecovered: static _ => { },
+            logError: static (_, _, _) => { },
+            processBatchAsync: (_, batch, postCommitActions, _) =>
+            {
+                events.Add($"process:{batch.Count}");
+                postCommitActions.Add(() =>
+                {
+                    events.Add("postCommit");
+                    cts.Cancel();
+                });
+                return Task.CompletedTask;
+            },
+            stoppingToken: cts.Token);
+
+        CollectionAssert.AreEqual(ExpectedPostCommitSequence, events);
+    }
+
+    [TestMethod]
+    public async Task SqlQueueReceiveLoop_RunAsync_SkipsPostCommitOnFailureAndRecoversWithBackoff()
+    {
+        var postCommitRan = false;
+        var clearPoolCalled = false;
+        var loggedErrors = new List<int>();
+        var recoveredCount = 0;
+        int attempt = 0;
+        using var cts = new CancellationTokenSource();
+        var timeProvider = new ImmediateDelayTimeProvider();
+
+        var transactionFactory = new FakeBrokerTransactionFactory(
+            onCommit: () =>
+            {
+                if (attempt == 1)
+                {
+                    throw new InvalidOperationException("Simulated commit failure");
+                }
+            },
+            onClearPool: _ => clearPoolCalled = true);
+        var transport = new FakeReceiveTransport(_ =>
+        {
+            attempt++;
+            if (attempt == 1)
+            {
+                return
                 [
                     new ReceivedBrokerMessage(
                         Guid.NewGuid(),
@@ -129,71 +198,29 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
                         "//servicebroker.net/services/test",
                         "//servicebroker.net/v1/contracts/messaging",
                         1),
-                ]);
-            },
-            processBatchAsync: (_, _, batch, postCommitActions, _) =>
-            {
-                events.Add($"process:{batch.Count}");
-                postCommitActions.Add(() =>
-                {
-                    events.Add("postCommit");
-                    cts.Cancel();
-                });
-                return Task.CompletedTask;
-            },
-            commitTransactionAsync: (_, _) =>
-            {
-                events.Add("commit");
-                return Task.CompletedTask;
-            },
-            clearPool: null,
-            reconnectMinDelay: TimeSpan.FromMilliseconds(1),
-            reconnectMaxDelay: TimeSpan.FromMilliseconds(5),
+                ];
+            }
+
+            return [];
+        });
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = ValidConnectionString,
+            SqlReconnectMinDelay = TimeSpan.FromMilliseconds(50),
+            SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(500),
+        };
+
+        await SqlQueueReceiveLoop.RunAsync(
+            transactionFactory,
+            transport,
+            options,
+            schemaName: "sb",
+            queueName: "q_test",
             logger: NullLogger.Instance,
-            timeProvider: TimeProvider.System,
-            logRecovered: static _ => { },
-            logError: static (_, _, _) => { },
-            stoppingToken: cts.Token);
-
-        CollectionAssert.AreEqual(ExpectedPostCommitSequence, events);
-    }
-
-    [TestMethod]
-    public async Task SqlQueueReceiveLoop_RunCoreAsync_SkipsPostCommitOnFailureAndRecoversWithBackoff()
-    {
-        var postCommitRan = false;
-        var clearPoolCalled = false;
-        var loggedErrors = new List<int>();
-        var recoveredCount = 0;
-        int attempt = 0;
-        using var cts = new CancellationTokenSource();
-        var timeProvider = new ImmediateDelayTimeProvider();
-
-        await SqlQueueReceiveLoop.RunCoreAsync(
-            openConnectionAsync: _ => Task.FromResult(new FakeAsyncDisposable()),
-            beginTransactionAsync: (_, _) => Task.FromResult(new FakeAsyncDisposable()),
-            receiveBatchAsync: (_, _, _) =>
-            {
-                attempt++;
-                if (attempt == 1)
-                {
-                    return Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>(
-                    [
-                        new ReceivedBrokerMessage(
-                            Guid.NewGuid(),
-                            Guid.NewGuid(),
-                            1,
-                            "urn:message:test:v1",
-                            "{}"u8.ToArray(),
-                            "//servicebroker.net/services/test",
-                            "//servicebroker.net/v1/contracts/messaging",
-                            1),
-                    ]);
-                }
-
-                return Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
-            },
-            processBatchAsync: (_, _, _, postCommitActions, _) =>
+            timeProvider: timeProvider,
+            logRecovered: _ => recoveredCount++,
+            logError: (_, delayMs, _) => loggedErrors.Add(delayMs),
+            processBatchAsync: (_, _, postCommitActions, _) =>
             {
                 if (attempt == 1)
                 {
@@ -206,26 +233,10 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
 
                 return Task.CompletedTask;
             },
-            commitTransactionAsync: (_, _) =>
-            {
-                if (attempt == 1)
-                {
-                    throw new InvalidOperationException("Simulated commit failure");
-                }
-
-                return Task.CompletedTask;
-            },
-            clearPool: (_, _) => clearPoolCalled = true,
-            reconnectMinDelay: TimeSpan.FromMilliseconds(50),
-            reconnectMaxDelay: TimeSpan.FromMilliseconds(500),
-            logger: NullLogger.Instance,
-            timeProvider: timeProvider,
-            logRecovered: _ => recoveredCount++,
-            logError: (_, delayMs, _) => loggedErrors.Add(delayMs),
             stoppingToken: cts.Token);
 
         Assert.IsFalse(postCommitRan, "postCommitActions must NOT execute when transaction commit fails.");
-        Assert.IsTrue(clearPoolCalled, "clearPool callback should be invoked on non-cancellation failures.");
+        Assert.IsTrue(clearPoolCalled, "ClearPoolOnTransientError should be invoked on non-cancellation failures.");
         Assert.AreEqual(1, loggedErrors.Count);
         Assert.IsGreaterThanOrEqualTo(50, loggedErrors[0]);
         Assert.AreEqual(1, recoveredCount);
@@ -389,9 +400,79 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
 
     private sealed record TestRequest(string Value);
 
-    private sealed class FakeAsyncDisposable : IAsyncDisposable
+    private sealed class FakeBrokerTransactionFactory(
+        Action onCommit,
+        Action<Exception>? onClearPool = null) : IBrokerTransactionFactory
     {
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession(onCommit, onClearPool));
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(onCommit));
+
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(onCommit));
+
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class FakeBrokerConnectionSession(
+        Action onCommit,
+        Action<Exception>? onClearPool) : IBrokerConnectionSession
+    {
+        public bool IsOpen => true;
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(onCommit));
+
+        public void ClearPoolOnTransientError(Exception exception) => onClearPool?.Invoke(exception);
+
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class FakeBrokerTransactionContext(Action onCommit) : IBrokerTransactionContext
+    {
+        public Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            onCommit();
+            return Task.CompletedTask;
+        }
+
+        public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task SafeRollbackAsync() => Task.CompletedTask;
+
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.FromResult(true);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class FakeReceiveTransport(
+        Func<CancellationToken, IReadOnlyList<ReceivedBrokerMessage>> receive) : IServiceBrokerTransport
+    {
+        public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string fromServiceUri, string toServiceUri, string contractUri, bool enableEncryption = false, int? lifetimeSeconds = null, string? brokerInstanceSpecifier = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default) =>
+            Task.FromResult(receive(cancellationToken));
+
+        public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider

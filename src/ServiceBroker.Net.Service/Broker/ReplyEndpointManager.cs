@@ -164,7 +164,7 @@ internal sealed partial class ReplyEndpointManager : IReplyEndpointHost, IHosted
             }
 
             await _topologyStateProvider.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            TopologyModel model = _topologyStateProvider.CurrentModel;
+            ITopologyModel model = _topologyStateProvider.CurrentModel;
 
             if (!string.IsNullOrWhiteSpace(model.StaticReplyQueueName)
                 && !string.IsNullOrWhiteSpace(model.StaticReplyServiceUri))

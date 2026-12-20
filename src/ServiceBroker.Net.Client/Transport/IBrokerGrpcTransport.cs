@@ -18,11 +18,8 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
         ReadOnlyMemory<byte> requestEnvelopeJsonUtf8,
         TimeSpan timeout,
         CancellationToken cancellationToken);
-    Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
-
     Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
         ClientEndpointRegistration endpoint,
         CancellationToken cancellationToken,
-        CancellationToken handshakeCancellationToken) =>
-        OpenConsumeStreamAsync(endpoint, cancellationToken);
+        CancellationToken handshakeCancellationToken = default);
 }

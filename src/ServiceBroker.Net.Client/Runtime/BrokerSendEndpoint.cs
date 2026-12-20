@@ -60,10 +60,7 @@ internal sealed class BrokerSendEndpoint : ISendEndpoint
         return _pipeline.ExecuteBatchAsync(
             messages,
             createContext,
-            OutgoingDispatchKind.Send,
-            ServiceBrokerDiagnostics.Operations.Send,
-            _endpointName,
-            _activeScopeProvider,
+            OutgoingDispatchSpec.Send(_endpointName, _activeScopeProvider),
             (Transport: _transport, EndpointName: _endpointName),
             static async (outgoing, _, state, ct) =>
             {

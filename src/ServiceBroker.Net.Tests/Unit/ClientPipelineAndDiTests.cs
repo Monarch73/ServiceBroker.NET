@@ -415,7 +415,10 @@ public sealed class ClientPipelineAndDiTests
             CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotImplementedException();
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

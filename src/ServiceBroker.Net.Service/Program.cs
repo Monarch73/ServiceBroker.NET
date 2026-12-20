@@ -19,7 +19,7 @@ string? explicitUrls = builder.Configuration[ServiceBrokerServiceDefaults.AspNet
 int? isolatedHttpPort = null;
 int? isolatedGrpcPort = null;
 
-if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue)
+if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue || string.IsNullOrWhiteSpace(explicitUrls))
 {
     int httpPort = configuredHttpPort ?? ServiceBrokerServiceDefaults.DefaultHttpPort;
     int grpcPort = configuredGrpcPort ?? ServiceBrokerServiceDefaults.DefaultGrpcPort;
@@ -32,22 +32,6 @@ if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue)
         {
             kestrel.Listen(IPAddress.Any, grpcPort, static listen => listen.Protocols = HttpProtocols.Http2);
         }
-    });
-}
-else if (string.IsNullOrWhiteSpace(explicitUrls))
-{
-    isolatedHttpPort = ServiceBrokerServiceDefaults.DefaultHttpPort;
-    isolatedGrpcPort = ServiceBrokerServiceDefaults.DefaultGrpcPort;
-    builder.WebHost.ConfigureKestrel(static kestrel =>
-    {
-        kestrel.Listen(
-            IPAddress.Any,
-            ServiceBrokerServiceDefaults.DefaultHttpPort,
-            static listen => listen.Protocols = HttpProtocols.Http1AndHttp2);
-        kestrel.Listen(
-            IPAddress.Any,
-            ServiceBrokerServiceDefaults.DefaultGrpcPort,
-            static listen => listen.Protocols = HttpProtocols.Http2);
     });
 }
 

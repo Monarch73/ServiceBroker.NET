@@ -6,7 +6,6 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
@@ -255,7 +254,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
     }
 
     [TestMethod]
-    public async Task ServiceBrokerHealthCheck_UsesStubTopologyStateProviderAndConnectionFactory()
+    public async Task ServiceBrokerHealthCheck_UsesStubTopologyStateProviderAndCatalogStore()
     {
         var options = new SqlServerTransportOptions
         {
@@ -268,23 +267,23 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         };
         TopologyModel model = TopologyModel.Build(options.ToTopologyOptions());
         var topologyProvider = new StubTopologyStateProvider(model, "stub-svc-01");
-        var failingFactory = new FailingStubSqlConnectionFactory("SqlSecretPass99!");
+        var failingCatalogStore = new FailingStubBrokerCatalogStore("SqlSecretPass99!");
         using var lifetime = new StubHostApplicationLifetime();
         using var pipelineState = new ReceivePipelineState(Options.Create(options));
 
-        var healthCheck = new ServiceBrokerHealthCheck(topologyProvider, failingFactory, pipelineState, lifetime);
+        var healthCheck = new ServiceBrokerHealthCheck(topologyProvider, failingCatalogStore, pipelineState, lifetime);
 
         HealthCheckResult failed = await healthCheck.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);
         Assert.AreEqual(HealthStatus.Unhealthy, failed.Status);
         Assert.AreEqual("stub-svc-01", failed.Data["serviceInstanceId"]);
         Assert.AreEqual(2, failed.Data["configuredEndpoints"]);
-        Assert.AreEqual(1, failingFactory.OpenAttempts);
+        Assert.AreEqual(1, failingCatalogStore.ReadAttempts);
         Assert.IsFalse(failed.Description?.Contains("SqlSecretPass99!", StringComparison.Ordinal) == true);
 
         lifetime.StopApplication();
         HealthCheckResult stopping = await healthCheck.CheckHealthAsync(new HealthCheckContext(), TestContext.CancellationToken);
         Assert.AreEqual(HealthStatus.Unhealthy, stopping.Status);
-        Assert.AreEqual(1, failingFactory.OpenAttempts, "Stopping state must short-circuit without calling CreateOpenConnectionAsync.");
+        Assert.AreEqual(1, failingCatalogStore.ReadAttempts, "Stopping state must short-circuit without calling ReadReadinessSnapshotAsync.");
     }
 
     [TestMethod]
@@ -528,24 +527,34 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         public void Dispose() => _stopping.Dispose();
     }
 
-    private sealed class FailingStubSqlConnectionFactory(string secretPassword) : ISqlConnectionFactory
+    private sealed class FailingStubBrokerCatalogStore(string secretPassword) : IBrokerCatalogStore
     {
-        public int OpenAttempts { get; private set; }
+        public int ReadAttempts { get; private set; }
 
-        public ValueTask<SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default)
+        public string TargetDescription => "db.local/sb_abstractions_ut";
+
+        public Task<BrokerDiagnosticsCatalogSnapshot> ReadDiagnosticsSnapshotAsync(
+            string schemaName,
+            int maxTransmissionQueueErrors,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<BrokerReadinessCatalogSnapshot> ReadReadinessSnapshotAsync(
+            string schemaName,
+            bool checkTransmissionQueue,
+            bool checkDeadLetterDepth,
+            CancellationToken cancellationToken = default)
         {
-            OpenAttempts++;
+            ReadAttempts++;
             throw new InvalidOperationException($"Simulated outage Password={secretPassword};Server=db.local");
         }
-
-        public string DescribeTarget() => "db.local/sb_abstractions_ut";
     }
 
     private sealed class StubTopologyStateProvider(TopologyModel model, string serviceInstanceId) : ITopologyStateProvider
     {
         public string ServiceInstanceId { get; } = serviceInstanceId;
 
-        public TopologyModel CurrentModel { get; } = model;
+        public ITopologyModel CurrentModel { get; } = model;
 
         public int InitializeCalls { get; private set; }
 

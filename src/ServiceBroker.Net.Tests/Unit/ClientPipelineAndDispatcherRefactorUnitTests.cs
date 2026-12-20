@@ -207,10 +207,7 @@ public sealed class ClientPipelineAndDispatcherRefactorUnitTests
         await pipeline.ExecuteBatchAsync(
             Array.Empty<object>(),
             static msg => new SendContext<object>(msg),
-            OutgoingDispatchKind.Send,
-            ServiceBrokerDiagnostics.Operations.Send,
-            endpointName,
-            activeScopeProvider: null,
+            OutgoingDispatchSpec.Send(endpointName),
             state: 0,
             (_, _, _, _) =>
             {
@@ -734,7 +731,10 @@ public sealed class ClientPipelineAndDispatcherRefactorUnitTests
             return Task.FromResult(NextRequestResponse ?? throw new InvalidOperationException("No NextRequestResponse configured."));
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new NotSupportedException();
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

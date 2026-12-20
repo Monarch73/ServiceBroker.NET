@@ -57,20 +57,13 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        try
-        {
-            await _topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
+        ITopologyModel? model = await SqlQueueReceiveLoop
+            .TryInitializeTopologyAsync(_topologyStateProvider, stoppingToken)
+            .ConfigureAwait(false);
+        if (model is null)
         {
             return;
         }
-
-        TopologyModel model = _topologyStateProvider.CurrentModel;
 
         await SqlQueueReceiveLoop.RunAsync(
             _transactionFactory,
@@ -82,8 +75,8 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
             _timeProvider,
             static logger => LogCleanerRecovered(logger),
             static (logger, delayMs, ex) => LogCleanerError(logger, delayMs, ex),
-            (transaction, batch, postCommitActions, ct) =>
-                ProcessBusCleanerBatchAsync(model.SchemaName, transaction, batch, postCommitActions, ct),
+            (transaction, batch, _, ct) =>
+                ProcessBusCleanerBatchAsync(model.SchemaName, transaction, batch, ct),
             stoppingToken).ConfigureAwait(false);
     }
 
@@ -91,7 +84,6 @@ public sealed partial class InitiatorBusCleanerWorker : BackgroundService
         string schemaName,
         IBrokerTransactionContext transaction,
         IReadOnlyList<ReceivedBrokerMessage> batch,
-        List<Action> postCommitActions,
         CancellationToken cancellationToken)
     {
         foreach (ReceivedBrokerMessage message in batch)

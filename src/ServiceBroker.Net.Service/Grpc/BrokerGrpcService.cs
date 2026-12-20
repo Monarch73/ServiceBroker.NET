@@ -225,7 +225,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             await _dispatcher.PublishBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
             foreach ((IReadOnlyList<string> messageTypes, _, _) in items)
             {
-                string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "unknown";
+                string primaryType = messageTypes.Count > 0 ? messageTypes[0] : ServiceBrokerServiceDefaults.UnknownMessageType;
                 ServiceBrokerMetrics.RecordMessagePublished(primaryType, ServiceBrokerDiagnostics.Components.Service);
             }
 

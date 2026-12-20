@@ -57,4 +57,52 @@ internal sealed class SqlBrokerCatalogStore : IBrokerCatalogStore
             ConversationStates: conversationStates,
             TransmissionErrors: txErrors);
     }
+
+    public async Task<BrokerReadinessCatalogSnapshot> ReadReadinessSnapshotAsync(
+        string schemaName,
+        bool checkTransmissionQueue,
+        bool checkDeadLetterDepth,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(schemaName);
+
+        await using SqlConnection connection = await _connectionFactory
+            .CreateOpenConnectionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        bool isBrokerEnabled = await SqlBrokerCatalogReader
+            .QueryIsBrokerEnabledAsync(connection, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!isBrokerEnabled)
+        {
+            return new BrokerReadinessCatalogSnapshot(
+                IsBrokerEnabled: false,
+                QueueStatuses: new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase),
+                TransmissionQueueStats: null,
+                DeadLetterQueueDepth: null);
+        }
+
+        Dictionary<string, bool> queueStatuses = await SqlBrokerCatalogReader
+            .QuerySchemaQueueStatusesAsync(connection, schemaName, cancellationToken)
+            .ConfigureAwait(false);
+
+        (long TotalCount, long ErrorCount)? txStats = checkTransmissionQueue
+            ? await SqlBrokerCatalogReader
+                .TryQueryTransmissionQueueStatsAsync(connection, cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+
+        long? dlqDepth = checkDeadLetterDepth
+            ? await SqlBrokerCatalogReader
+                .TryQueryDeadLetterDepthAsync(connection, schemaName, cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+
+        return new BrokerReadinessCatalogSnapshot(
+            IsBrokerEnabled: true,
+            QueueStatuses: queueStatuses,
+            TransmissionQueueStats: txStats,
+            DeadLetterQueueDepth: dlqDepth);
+    }
 }

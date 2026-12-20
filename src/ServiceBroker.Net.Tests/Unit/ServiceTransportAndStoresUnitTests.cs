@@ -69,6 +69,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         "SqlDeadLetterQueueStore",
         "SqlDialogMaintenanceStore",
         "SqlBrokerCatalogStore",
+        "SqlBrokerCatalogReader",
     ];
 
     private static readonly string[] ExpectedBillingSubscriber = ["//servicebroker.net/services/billing"];
@@ -573,7 +574,7 @@ public sealed class ServiceTransportAndStoresUnitTests
     public void BrokerGrpcAndManagement_ContainZeroSqlClientReferences()
     {
         string repoRoot = FindRepositoryRoot();
-        string[] subDirectories = ["Broker", "Grpc", "Management"];
+        string[] subDirectories = ["Broker", "Grpc", "Management", "Health"];
         var violations = new List<string>();
 
         foreach (string subDir in subDirectories)
@@ -597,7 +598,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         Assert.AreEqual(
             0,
             violations.Count,
-            $"Prohibited SqlClient/store references found in Broker/, Grpc/, or Management/: {string.Join("; ", violations)}");
+            $"Prohibited SqlClient/store references found in Broker/, Grpc/, Management/, or Health/: {string.Join("; ", violations)}");
     }
 
     private static List<string> FindProhibitedIdentifiersInBrokerDirectory(string[] prohibitedIdentifiers)
@@ -1102,7 +1103,7 @@ public sealed class ServiceTransportAndStoresUnitTests
     {
         public string ServiceInstanceId => "ut-fake-instance";
 
-        public TopologyModel CurrentModel => model;
+        public ITopologyModel CurrentModel => model;
 
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 

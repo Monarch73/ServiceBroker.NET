@@ -46,7 +46,7 @@ public sealed class TopologyManagementService
     /// </summary>
     public TopologyScriptResponse GenerateTopologyScript(string? grantRole = null)
     {
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
         string? normalizedRole = string.IsNullOrWhiteSpace(grantRole) ? null : grantRole.Trim();
         string script = TopologyScriptGenerator.GenerateProvisioningScript(model, normalizedRole);
         return new TopologyScriptResponse(
@@ -61,7 +61,7 @@ public sealed class TopologyManagementService
     /// </summary>
     public async Task<TopologyValidationReport> ValidateTopologyAsync(CancellationToken cancellationToken = default)
     {
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
         string target = _connectionFactory.DescribeTarget();
         TopologyOptions validateOptions = _transportOptions.ToTopologyOptions(
             model.Endpoints.Select(static e => new EndpointTopologyDefinition(e.EndpointName, e.EnableNativePoisonMessageHandling)));

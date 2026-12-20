@@ -83,7 +83,7 @@ public sealed partial class DialogMaintenanceService
         }
 
         int maxDialogs = Math.Clamp(request.MaxDialogs, 1, _options.MaxDialogCleanupCount);
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
         string servicePrefix = $"{model.ServicePrefix}/";
 
         await using IBrokerTransactionContext txContext = await _transactionFactory

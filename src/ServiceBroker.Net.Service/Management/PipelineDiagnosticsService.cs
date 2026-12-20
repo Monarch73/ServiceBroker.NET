@@ -56,7 +56,7 @@ public sealed class PipelineDiagnosticsService
     /// </summary>
     public async Task<PipelineOverviewDto> GetOverviewAsync(CancellationToken cancellationToken = default)
     {
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
         string target = _catalogStore.TargetDescription;
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
@@ -94,7 +94,7 @@ public sealed class PipelineDiagnosticsService
     }
 
     private List<EndpointDiagnosticsDto> BuildEndpointDiagnostics(
-        TopologyModel model,
+        ITopologyModel model,
         BrokerDiagnosticsCatalogSnapshot snapshot)
     {
         var endpointList = new List<EndpointDiagnosticsDto>(model.Endpoints.Count);
@@ -142,7 +142,7 @@ public sealed class PipelineDiagnosticsService
 
     private static bool IsDiscoveredUserEndpointQueue(
         string queueName,
-        TopologyModel model,
+        ITopologyModel model,
         HashSet<string> seenQueueNames) =>
         !seenQueueNames.Contains(queueName)
         && !string.Equals(queueName, model.RetryQueueName, StringComparison.OrdinalIgnoreCase)
@@ -154,7 +154,7 @@ public sealed class PipelineDiagnosticsService
     private EndpointDiagnosticsDto CreateDiscoveredEndpointDto(
         string queueName,
         (bool IsReceiveEnabled, long RowCount) stat,
-        TopologyModel model,
+        ITopologyModel model,
         BrokerDiagnosticsCatalogSnapshot snapshot)
     {
         snapshot.QueueServiceUris.TryGetValue(queueName, out string? discoveredServiceUri);

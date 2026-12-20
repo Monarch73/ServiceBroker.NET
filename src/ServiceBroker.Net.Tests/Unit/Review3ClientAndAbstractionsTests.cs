@@ -474,7 +474,10 @@ public sealed class Review3ClientAndAbstractionsTests
             return Task.FromResult(NextRequestResponse ?? throw new InvalidOperationException("No mock response configured."));
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             throw new InvalidOperationException("Should not be called.");
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

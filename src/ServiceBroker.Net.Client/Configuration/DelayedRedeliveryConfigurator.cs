@@ -2,9 +2,9 @@ using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
-internal sealed class DelayedRedeliveryConfiguratorImpl : IDelayedRedeliveryConfigurator
+internal sealed class DelayedRedeliveryConfigurator : IDelayedRedeliveryConfigurator
 {
-    private readonly RetryConfiguratorImpl _inner = new();
+    private readonly RetryConfigurator _inner = new();
 
     public IDelayedRedeliveryConfigurator None()
     {

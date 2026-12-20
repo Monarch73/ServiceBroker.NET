@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Broker;
@@ -11,7 +12,28 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 internal static class SqlQueueReceiveLoop
 {
-    public static Task RunAsync(
+    public static async Task<ITopologyModel?> TryInitializeTopologyAsync(
+        ITopologyStateProvider topologyStateProvider,
+        CancellationToken stoppingToken)
+    {
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+
+        try
+        {
+            await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
+            return topologyStateProvider.CurrentModel;
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
+        {
+            return null;
+        }
+    }
+
+    public static async Task RunAsync(
         IBrokerTransactionFactory transactionFactory,
         IServiceBrokerTransport transport,
         SqlServerTransportOptions options,
@@ -40,65 +62,30 @@ internal static class SqlQueueReceiveLoop
             ServiceBrokerServiceDefaults.MinReceiveWaitTimeoutMs,
             ServiceBrokerServiceDefaults.MaxReceiveWaitTimeoutMs);
         int batchSize = options.SystemWorkerReceiveBatchSize;
-
-        return RunCoreAsync(
-            openConnectionAsync: ct => transactionFactory.OpenSessionAsync(ensureXactAbortOff: false, ct).AsTask(),
-            beginTransactionAsync: static (session, ct) => session.BeginTransactionAsync(ct).AsTask(),
-            receiveBatchAsync: (_, tx, ct) => transport.ReceiveBatchAsync(
-                tx,
-                schemaName,
-                queueName,
-                batchSize: batchSize,
-                waitTimeoutMs: waitTimeoutMs,
-                cancellationToken: ct),
-            processBatchAsync: (_, tx, batch, postCommitActions, ct) =>
-                processBatchAsync(tx, batch, postCommitActions, ct),
-            commitTransactionAsync: static (tx, ct) => tx.CommitAsync(ct),
-            clearPool: static (session, ex) => session.ClearPoolOnTransientError(ex),
-            reconnectMinDelay: options.SqlReconnectMinDelay,
-            reconnectMaxDelay: options.SqlReconnectMaxDelay,
-            logger: logger,
-            timeProvider: timeProvider,
-            logRecovered: logRecovered,
-            logError: logError,
-            stoppingToken: stoppingToken);
-    }
-
-    internal static async Task RunCoreAsync<TConnection, TTransaction>(
-        Func<CancellationToken, Task<TConnection>> openConnectionAsync,
-        Func<TConnection, CancellationToken, Task<TTransaction>> beginTransactionAsync,
-        Func<TConnection, TTransaction, CancellationToken, Task<IReadOnlyList<ReceivedBrokerMessage>>> receiveBatchAsync,
-        Func<TConnection, TTransaction, IReadOnlyList<ReceivedBrokerMessage>, List<Action>, CancellationToken, Task> processBatchAsync,
-        Func<TTransaction, CancellationToken, Task> commitTransactionAsync,
-        Action<TConnection, Exception>? clearPool,
-        TimeSpan reconnectMinDelay,
-        TimeSpan reconnectMaxDelay,
-        ILogger logger,
-        TimeProvider timeProvider,
-        Action<ILogger> logRecovered,
-        Action<ILogger, int, Exception> logError,
-        CancellationToken stoppingToken)
-        where TConnection : class, IAsyncDisposable
-        where TTransaction : class, IAsyncDisposable
-    {
         int outageAttempt = 0;
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            TConnection? connection = null;
+            IBrokerConnectionSession? session = null;
             try
             {
-                connection = await openConnectionAsync(stoppingToken).ConfigureAwait(false);
+                session = await transactionFactory
+                    .OpenSessionAsync(ensureXactAbortOff: false, stoppingToken)
+                    .ConfigureAwait(false);
 
                 while (!stoppingToken.IsCancellationRequested)
                 {
-                    await using TTransaction transaction = await beginTransactionAsync(connection, stoppingToken)
+                    await using IBrokerTransactionContext transaction = await session
+                        .BeginTransactionAsync(stoppingToken)
                         .ConfigureAwait(false);
 
-                    IReadOnlyList<ReceivedBrokerMessage> batch = await receiveBatchAsync(
-                        connection,
+                    IReadOnlyList<ReceivedBrokerMessage> batch = await transport.ReceiveBatchAsync(
                         transaction,
-                        stoppingToken).ConfigureAwait(false);
+                        schemaName,
+                        queueName,
+                        batchSize: batchSize,
+                        waitTimeoutMs: waitTimeoutMs,
+                        cancellationToken: stoppingToken).ConfigureAwait(false);
 
                     if (outageAttempt > 0)
                     {
@@ -108,13 +95,12 @@ internal static class SqlQueueReceiveLoop
 
                     var postCommitActions = new List<Action>();
                     await processBatchAsync(
-                        connection,
                         transaction,
                         batch,
                         postCommitActions,
                         stoppingToken).ConfigureAwait(false);
 
-                    await commitTransactionAsync(transaction, stoppingToken).ConfigureAwait(false);
+                    await transaction.CommitAsync(stoppingToken).ConfigureAwait(false);
 
                     // Execute post-commit callbacks strictly after SQL transaction commit succeeds.
                     foreach (Action complete in postCommitActions)
@@ -134,15 +120,12 @@ internal static class SqlQueueReceiveLoop
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 bool isDeadlock = SqlTransientErrorDetector.IsDeadlock(ex);
-                if (connection is not null && clearPool is not null)
-                {
-                    clearPool(connection, ex);
-                }
+                session?.ClearPoolOnTransientError(ex);
 
                 TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
                     outageAttempt,
-                    reconnectMinDelay,
-                    reconnectMaxDelay,
+                    options.SqlReconnectMinDelay,
+                    options.SqlReconnectMaxDelay,
                     isDeadlock);
                 outageAttempt++;
 
@@ -158,9 +141,9 @@ internal static class SqlQueueReceiveLoop
             }
             finally
             {
-                if (connection is not null)
+                if (session is not null)
                 {
-                    await connection.DisposeAsync().ConfigureAwait(false);
+                    await session.DisposeAsync().ConfigureAwait(false);
                 }
             }
         }

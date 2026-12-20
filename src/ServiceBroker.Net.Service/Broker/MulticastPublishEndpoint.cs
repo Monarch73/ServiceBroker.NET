@@ -85,7 +85,7 @@ public sealed partial class MulticastPublishEndpoint
         if (subscribers.Count == 0)
         {
             Interlocked.Increment(ref _unsubscribedPublishCount);
-            string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "(unknown)";
+            string primaryType = messageTypes.Count > 0 ? messageTypes[0] : ServiceBrokerServiceDefaults.UnknownMessageType;
             ServiceBrokerMetrics.RecordPublishUnsubscribed(primaryType);
             if (_logger is not null)
             {
@@ -128,38 +128,7 @@ public sealed partial class MulticastPublishEndpoint
             }
             catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
             {
-                // Probe which handle(s) in the chunk are invalid/closed/errored and refresh ONLY broken slots autonomously (ADR-007)
-                IReadOnlySet<Guid> healthyHandles = await _dialogPoolStore
-                    .GetHealthyConversationHandlesAsync(handles, cancellationToken)
-                    .ConfigureAwait(false);
-
-                int refreshedCount = 0;
-                for (int i = 0; i < count; i++)
-                {
-                    if (!healthyHandles.Contains(handles[i]))
-                    {
-                        CachedDialogSlot replacement = await _dialogPool
-                            .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken: cancellationToken)
-                            .ConfigureAwait(false);
-                        targets[i] = targets[i] with { Slot = replacement };
-                        handles[i] = replacement.ConversationHandle;
-                        refreshedCount++;
-                    }
-                }
-
-                // If probe returned all healthy (e.g., race or permission denied on DMV), refresh all handles in chunk defensively
-                if (refreshedCount == 0)
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        CachedDialogSlot replacement = await _dialogPool
-                            .RecoverBrokenSlotAsync(model, targets[i].ServiceUri, targets[i].SlotIndex, handles[i], cancellationToken: cancellationToken)
-                            .ConfigureAwait(false);
-                        targets[i] = targets[i] with { Slot = replacement };
-                        handles[i] = replacement.ConversationHandle;
-                    }
-                }
-
+                await RecoverBrokenHandlesAsync(model, targets, handles, cancellationToken).ConfigureAwait(false);
                 Interlocked.Increment(ref _brokenMulticastRecoveryCount);
 
                 await _transport.SendMulticastAsync(
@@ -178,6 +147,51 @@ public sealed partial class MulticastPublishEndpoint
         }
 
         return subscribers.Count;
+    }
+
+    private async Task RecoverBrokenHandlesAsync(
+        ITopologyModel model,
+        TargetSlot[] targets,
+        Guid[] handles,
+        CancellationToken cancellationToken)
+    {
+        // Probe which handle(s) in the chunk are invalid/closed/errored and refresh ONLY broken slots autonomously (ADR-007)
+        IReadOnlySet<Guid> healthyHandles = await _dialogPoolStore
+            .GetHealthyConversationHandlesAsync(handles, cancellationToken)
+            .ConfigureAwait(false);
+
+        int refreshedCount = 0;
+        for (int i = 0; i < handles.Length; i++)
+        {
+            if (!healthyHandles.Contains(handles[i]))
+            {
+                await ReplaceSlotAsync(model, targets, handles, i, cancellationToken).ConfigureAwait(false);
+                refreshedCount++;
+            }
+        }
+
+        // If probe returned all healthy (e.g., race or permission denied on DMV), refresh all handles in chunk defensively
+        if (refreshedCount == 0)
+        {
+            for (int i = 0; i < handles.Length; i++)
+            {
+                await ReplaceSlotAsync(model, targets, handles, i, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task ReplaceSlotAsync(
+        ITopologyModel model,
+        TargetSlot[] targets,
+        Guid[] handles,
+        int index,
+        CancellationToken cancellationToken)
+    {
+        CachedDialogSlot replacement = await _dialogPool
+            .RecoverBrokenSlotAsync(model, targets[index].ServiceUri, targets[index].SlotIndex, handles[index], cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        targets[index] = targets[index] with { Slot = replacement };
+        handles[index] = replacement.ConversationHandle;
     }
 
     [LoggerMessage(

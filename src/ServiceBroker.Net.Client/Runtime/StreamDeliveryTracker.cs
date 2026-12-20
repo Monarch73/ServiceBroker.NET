@@ -16,7 +16,20 @@ internal sealed class StreamDeliveryTracker
 
     public bool IsRequestsClosing => Volatile.Read(ref _requestsClosing) != 0;
 
-    public ConcurrentDictionary<string, Task> InFlightTasks => _inFlightTasks;
+    public void TrackInFlight(string deliveryId, Task completionTask)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
+        ArgumentNullException.ThrowIfNull(completionTask);
+        _inFlightTasks[deliveryId] = completionTask;
+    }
+
+    public void CompleteInFlight(string deliveryId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
+        _inFlightTasks.TryRemove(deliveryId, out _);
+    }
+
+    public Task[] SnapshotInFlightTasks() => [.. _inFlightTasks.Values];
 
     public void MarkDraining() => Interlocked.Exchange(ref _draining, 1);
 
@@ -53,7 +66,7 @@ internal sealed class StreamDeliveryTracker
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
 
-        Task[] inFlight = [.. _inFlightTasks.Values];
+        Task[] inFlight = SnapshotInFlightTasks();
         if (inFlight.Length == 0)
         {
             return;

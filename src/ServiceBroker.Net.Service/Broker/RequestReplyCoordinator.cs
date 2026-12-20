@@ -95,7 +95,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
         }
 
         MessageEnvelope incomingEnvelope = _serializer.DeserializeEnvelope(requestEnvelopeJsonUtf8);
-        TopologyModel model = _topologyStateProvider.CurrentModel;
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
 
         string targetServiceUri = await ResolveRequestTargetServiceUriAsync(
             model,
@@ -199,7 +199,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
     }
 
     private async Task<string> ResolveRequestTargetServiceUriAsync(
-        TopologyModel model,
+        ITopologyModel model,
         string? destinationEndpoint,
         IReadOnlyList<string> messageTypes,
         CancellationToken cancellationToken)
@@ -220,7 +220,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
 
         if (subscribers.Count == 0)
         {
-            string primaryType = messageTypes.Count > 0 ? messageTypes[0] : "(unknown)";
+            string primaryType = messageTypes.Count > 0 ? messageTypes[0] : ServiceBrokerServiceDefaults.UnknownMessageType;
             throw new ServiceBrokerConfigurationException(
                 $"Cannot resolve destination endpoint for request '{primaryType}': no subscriber is registered in [sb].[Subscriptions] and no explicit destinationEndpoint was provided.");
         }

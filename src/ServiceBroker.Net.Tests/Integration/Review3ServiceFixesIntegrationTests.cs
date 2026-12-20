@@ -659,7 +659,7 @@ public sealed class Review3ServiceFixesIntegrationTests
 
             var lpHealth = new ServiceBrokerHealthCheck(
                 lpHost.Services.GetRequiredService<ITopologyStateProvider>(),
-                lpHost.Services.GetRequiredService<ISqlConnectionFactory>(),
+                lpHost.Services.GetRequiredService<IBrokerCatalogStore>(),
                 lpDiagnostics,
                 lpHost.Services.GetRequiredService<IHostApplicationLifetime>());
 
@@ -721,7 +721,7 @@ public sealed class Review3ServiceFixesIntegrationTests
 
             var dlqHealthCheck = new ServiceBrokerHealthCheck(
                 emptyEngine,
-                adminFactory,
+                new SqlBrokerCatalogStore(adminFactory),
                 emptyPipelineState,
                 lifetime,
                 Options.Create(new ServiceBrokerHealthCheckOptions

@@ -23,6 +23,8 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
     private const int MinReceiveCommandTimeoutSeconds = 30;
     private const int ReceiveCommandTimeoutGraceSeconds = 30;
     private const int InitialReceiveListCapacityCap = 16;
+    private const int MillisecondsPerSecond = 1_000;
+    private const int MaxEndConversationErrorDescriptionLength = 3_000;
     private const string BeginConversationTimerSql = "BEGIN CONVERSATION TIMER (@Handle) TIMEOUT = @TimeoutSeconds;";
 
     /// <inheritdoc />
@@ -201,7 +203,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         await using var command = new SqlCommand(sql, sqlContext.Connection, sqlContext.Transaction)
         {
             // Strictly greater than WAITFOR timeout per SPEC-09 Section 4
-            CommandTimeout = Math.Max(MinReceiveCommandTimeoutSeconds, (waitTimeoutMs / 1000) + ReceiveCommandTimeoutGraceSeconds),
+            CommandTimeout = Math.Max(MinReceiveCommandTimeoutSeconds, (waitTimeoutMs / MillisecondsPerSecond) + ReceiveCommandTimeoutGraceSeconds),
         };
         command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
         command.Parameters.Add("@WaitTimeoutMs", SqlDbType.Int).Value = waitTimeoutMs;
@@ -249,7 +251,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         if (errorCode.HasValue)
         {
             command.Parameters.Add("@ErrorCode", SqlDbType.Int).Value = errorCode.Value;
-            command.Parameters.Add("@ErrorDescription", SqlDbType.NVarChar, 3000).Value =
+            command.Parameters.Add("@ErrorDescription", SqlDbType.NVarChar, MaxEndConversationErrorDescriptionLength).Value =
                 string.IsNullOrWhiteSpace(errorDescription) ? "Service Broker conversation error." : errorDescription;
         }
 

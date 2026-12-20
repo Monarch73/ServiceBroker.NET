@@ -192,11 +192,12 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
             .GetServices<Microsoft.Extensions.Hosting.IHostedService>()
             .OfType<ServiceBrokerClientHostedService>()
             .Single();
+        IEndpointStreamStateProvider stateProvider = provider.GetRequiredService<IEndpointStreamStateProvider>();
 
         await hostedService.StartAsync(TestContext.CancellationToken);
         try
         {
-            Assert.AreEqual(EndpointStreamState.Connected, hostedService.GetEndpointState("orders"));
+            Assert.AreEqual(EndpointStreamState.Connected, stateProvider.GetEndpointState("orders"));
             Assert.AreEqual(1, fakeTransport.RegisterCalls);
 
             // Simulate server dropping stream #1 and rejecting first reconnect attempt transiently
@@ -206,12 +207,12 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
             // Wait for automatic reconnect to succeed (stream #2 opened)
             await fakeTransport.SecondStreamOpened.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
             DateTimeOffset connectDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
-            while (hostedService.GetEndpointState("orders") != EndpointStreamState.Connected && DateTimeOffset.UtcNow < connectDeadline)
+            while (stateProvider.GetEndpointState("orders") != EndpointStreamState.Connected && DateTimeOffset.UtcNow < connectDeadline)
             {
                 await Task.Delay(10, TestContext.CancellationToken);
             }
 
-            Assert.AreEqual(EndpointStreamState.Connected, hostedService.GetEndpointState("orders"));
+            Assert.AreEqual(EndpointStreamState.Connected, stateProvider.GetEndpointState("orders"));
             Assert.IsGreaterThanOrEqualTo(3, fakeTransport.RegisterCalls, "Expected initial register + 1 failed retry + 1 successful replay.");
 
             // Deliver a message on the newly reconnected stream and verify ACK + consumer execution
@@ -233,7 +234,7 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
             await hostedService.StopAsync(CancellationToken.None);
         }
 
-        Assert.AreEqual(EndpointStreamState.Stopped, hostedService.GetEndpointState("orders"));
+        Assert.AreEqual(EndpointStreamState.Stopped, stateProvider.GetEndpointState("orders"));
     }
 
     [MessageType("urn:message:unit:reconnect-order:v1")]
@@ -300,7 +301,10 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
             CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             var stream = new FakeConsumeStream();
             ActiveStream = stream;
@@ -327,12 +331,12 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
         public async Task<DeliverySettlementRequest> WaitNextSettlementAsync(TimeSpan timeout, CancellationToken ct) =>
             await _settlements.Reader.ReadAsync(ct).AsTask().WaitAsync(timeout, ct);
 
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
+        public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             await foreach (ReceivedClientDelivery delivery in _deliveries.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return delivery;
+                yield return new ConsumeServerEvent(ConsumeServerEventKind.Delivery, Delivery: delivery);
             }
         }
 

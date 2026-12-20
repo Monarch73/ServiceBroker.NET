@@ -41,10 +41,18 @@ public sealed class ServiceBrokerClientOptions
     /// <summary>Gets or sets the maximum aggregate payload size in bytes for a single atomic batch RPC (default 16 MiB, <c>SPEC-05</c> §6.2).</summary>
     public int MaxBatchPayloadBytes { get; set; } = ServiceBrokerClientDefaults.DefaultMaxBatchPayloadBytes;
 
-    /// <summary>Gets or sets the HTTP/2 keep-alive ping delay for idle gRPC connections (default 60 seconds).</summary>
+    /// <summary>
+    /// Gets or sets the HTTP/2 keep-alive ping delay for idle gRPC connections (default 60 seconds).
+    /// Applied only when <see cref="ConfigureGrpcChannel"/> leaves both <see cref="GrpcChannelOptions.HttpHandler"/>
+    /// and <see cref="GrpcChannelOptions.HttpClient"/> <see langword="null"/>; custom handlers or clients take precedence.
+    /// </summary>
     public TimeSpan GrpcKeepAlivePingDelay { get; set; } = ServiceBrokerClientDefaults.DefaultGrpcKeepAlivePingDelay;
 
-    /// <summary>Gets or sets the HTTP/2 keep-alive ping acknowledgement timeout for gRPC connections (default 30 seconds).</summary>
+    /// <summary>
+    /// Gets or sets the HTTP/2 keep-alive ping acknowledgement timeout for gRPC connections (default 30 seconds).
+    /// Applied only when <see cref="ConfigureGrpcChannel"/> leaves both <see cref="GrpcChannelOptions.HttpHandler"/>
+    /// and <see cref="GrpcChannelOptions.HttpClient"/> <see langword="null"/>; custom handlers or clients take precedence.
+    /// </summary>
     public TimeSpan GrpcKeepAlivePingTimeout { get; set; } = ServiceBrokerClientDefaults.DefaultGrpcKeepAlivePingTimeout;
 
     /// <summary>Gets or sets whether stack traces are attached to dead-letter fault metadata (default <see langword="false"/>).</summary>
@@ -56,7 +64,12 @@ public sealed class ServiceBrokerClientOptions
     /// <summary>Gets or sets whether message payloads are logged (default <see langword="false"/>, <c>NFR-011</c>).</summary>
     public bool LogMessagePayloads { get; set; }
 
-    /// <summary>Gets or sets an optional callback to customize the underlying <see cref="GrpcChannelOptions"/> (e.g., TLS/mTLS or test handler).</summary>
+    /// <summary>
+    /// Gets or sets an optional callback to customize the underlying <see cref="GrpcChannelOptions"/> (e.g., TLS/mTLS or test handler).
+    /// If the callback sets <see cref="GrpcChannelOptions.HttpHandler"/> or <see cref="GrpcChannelOptions.HttpClient"/>,
+    /// the custom handler or client takes precedence and <see cref="GrpcKeepAlivePingDelay"/> /
+    /// <see cref="GrpcKeepAlivePingTimeout"/> are not applied automatically.
+    /// </summary>
     public Action<GrpcChannelOptions>? ConfigureGrpcChannel { get; set; }
 
     private static string CreateDefaultClientInstanceId()

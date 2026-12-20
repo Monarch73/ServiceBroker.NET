@@ -31,7 +31,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     public IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        var impl = new RetryConfiguratorImpl();
+        var impl = new RetryConfigurator();
         configure(impl);
         ImmediateRetryPolicy = impl.Build();
         return this;
@@ -40,7 +40,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     public IReceiveEndpointConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        var impl = new DelayedRedeliveryConfiguratorImpl();
+        var impl = new DelayedRedeliveryConfigurator();
         configure(impl);
         DelayedRedeliveryPolicy = impl.Build();
         return this;

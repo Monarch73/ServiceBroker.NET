@@ -403,7 +403,7 @@ public sealed class ClientAndProtocolMajorUnitTests
     [TestMethod]
     public async Task ExponentialZeroMinIntervalProducesNonZeroDelaysAndIgnoredRedeliveryClassifiesNonRetryable()
     {
-        var exp = new RetryConfiguratorImpl();
+        var exp = new RetryConfigurator();
         exp.Exponential(4, TimeSpan.Zero, TimeSpan.FromSeconds(1), useJitter: false);
         RetryPolicyDefinition policy = exp.Build();
 
@@ -576,7 +576,10 @@ public sealed class ClientAndProtocolMajorUnitTests
             return Task.FromResult(NextRequestResponse ?? new BrokerRequestTransportResponse(false, ReadOnlyMemory<byte>.Empty));
         }
 
-        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
+        public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default) =>
             Task.FromResult<IBrokerConsumeStream>(new EventSequenceConsumeStream());
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -596,7 +599,10 @@ public sealed class ClientAndProtocolMajorUnitTests
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
-        public async Task<IBrokerConsumeStream> OpenConsumeStreamAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+        public async Task<IBrokerConsumeStream> OpenConsumeStreamAsync(
+            ClientEndpointRegistration endpoint,
+            CancellationToken cancellationToken,
+            CancellationToken handshakeCancellationToken = default)
         {
             if (Interlocked.Exchange(ref _opened, 1) == 0)
             {
@@ -626,18 +632,6 @@ public sealed class ClientAndProtocolMajorUnitTests
         {
             _failure.TrySetResult(ex);
             _signal.Release();
-        }
-
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            await foreach (ConsumeServerEvent evt in ReadEventsAsync(cancellationToken))
-            {
-                if (evt.Delivery is not null)
-                {
-                    yield return evt.Delivery;
-                }
-            }
         }
 
         public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
@@ -689,18 +683,6 @@ public sealed class ClientAndProtocolMajorUnitTests
         {
             _events.Enqueue(evt);
             _signal.Release();
-        }
-
-        public async IAsyncEnumerable<ReceivedClientDelivery> ReadDeliveriesAsync(
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            await foreach (ConsumeServerEvent evt in ReadEventsAsync(cancellationToken))
-            {
-                if (evt.Delivery is not null)
-                {
-                    yield return evt.Delivery;
-                }
-            }
         }
 
         public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(

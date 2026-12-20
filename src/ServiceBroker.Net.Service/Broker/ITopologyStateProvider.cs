@@ -11,8 +11,8 @@ public interface ITopologyStateProvider
     /// <summary>Gets the unique identifier for this <c>ServiceBroker.Net.Service</c> replica.</summary>
     string ServiceInstanceId { get; }
 
-    /// <summary>Gets the current validated immutable <see cref="TopologyModel"/>.</summary>
-    TopologyModel CurrentModel { get; }
+    /// <summary>Gets the current validated immutable <see cref="ITopologyModel"/>.</summary>
+    ITopologyModel CurrentModel { get; }
 
     /// <summary>
     /// Ensures connection pool guardrails, startup topology readiness, provisioning/validation,

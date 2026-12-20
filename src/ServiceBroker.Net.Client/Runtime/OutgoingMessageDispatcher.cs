@@ -87,10 +87,7 @@ internal sealed class OutgoingMessageDispatcher : IScopedClientDispatcher
         return _pipeline.ExecuteBatchAsync(
             messages,
             createContext,
-            OutgoingDispatchKind.Publish,
-            ServiceBrokerDiagnostics.Operations.Publish,
-            endpointName: string.Empty,
-            activeScopeProvider,
+            OutgoingDispatchSpec.Publish(activeScopeProvider),
             _transport,
             static async (outgoing, publishedMessageTypes, transport, ct) =>
             {

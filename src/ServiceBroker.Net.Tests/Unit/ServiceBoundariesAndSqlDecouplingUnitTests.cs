@@ -570,7 +570,7 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
     {
         public string ServiceInstanceId => "ut-instance";
 
-        public TopologyModel CurrentModel => model;
+        public ITopologyModel CurrentModel => model;
 
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 

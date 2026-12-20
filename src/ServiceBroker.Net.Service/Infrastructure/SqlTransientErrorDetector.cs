@@ -159,36 +159,6 @@ public static class SqlTransientErrorDetector
         return IsTransient(exception) && !IsDeadlock(exception);
     }
 
-    private static bool MatchesSqlErrorNumber(Exception exception, Func<int, bool> predicate)
-    {
-        ArgumentNullException.ThrowIfNull(exception);
-        return exception switch
-        {
-            SqlException sqlEx => MatchesSqlErrorNumber(sqlEx, predicate),
-            ISqlErrorCodeProvider errorProvider => predicate(errorProvider.SqlErrorNumber),
-            _ => false,
-        };
-    }
-
-    private static bool MatchesSqlErrorNumber(SqlException exception, Func<int, bool> predicate)
-    {
-        ArgumentNullException.ThrowIfNull(exception);
-        if (predicate(exception.Number))
-        {
-            return true;
-        }
-
-        foreach (SqlError error in exception.Errors)
-        {
-            if (predicate(error.Number))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     /// <summary>
     /// Computes an exponential backoff delay with jitter bounded within <paramref name="minDelay"/> .. <paramref name="maxDelay"/>
     /// (or short <c>50ms..500ms</c> backoff for SQL deadlocks per <c>SPEC-08</c> Section 7.1).
@@ -222,5 +192,35 @@ public static class SqlTransientErrorDetector
         double halfFloorMs = Math.Min(minMs, ceilingMs);
         double jitteredMs = halfFloorMs + (sample * Math.Max(0.0, ceilingMs - halfFloorMs));
         return TimeSpan.FromMilliseconds(jitteredMs);
+    }
+
+    private static bool MatchesSqlErrorNumber(Exception exception, Func<int, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        return exception switch
+        {
+            SqlException sqlEx => MatchesSqlErrorNumber(sqlEx, predicate),
+            ISqlErrorCodeProvider errorProvider => predicate(errorProvider.SqlErrorNumber),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesSqlErrorNumber(SqlException exception, Func<int, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (predicate(exception.Number))
+        {
+            return true;
+        }
+
+        foreach (SqlError error in exception.Errors)
+        {
+            if (predicate(error.Number))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

@@ -7,11 +7,16 @@ namespace ServiceBroker.Net.Service.Configuration;
 public sealed class ServiceBrokerHealthCheckOptions
 {
     /// <summary>
+    /// Default <c>sys.transmission_queue</c> row count threshold at or above which the health check reports <c>Degraded</c>.
+    /// </summary>
+    public const int DefaultDegradedTransmissionQueueThreshold = 100;
+
+    /// <summary>
     /// Gets or sets the <c>sys.transmission_queue</c> row count threshold at or above which the health check
     /// reports <c>Degraded</c> (default <c>100</c>). Any row with a non-empty <c>transmission_status</c> error
     /// immediately transitions the health check to <c>Degraded</c>.
     /// </summary>
-    public int DegradedTransmissionQueueThreshold { get; set; } = 100;
+    public int DegradedTransmissionQueueThreshold { get; set; } = DefaultDegradedTransmissionQueueThreshold;
 
     /// <summary>
     /// Gets or sets an optional aggregate dead-letter queue row count threshold at or above which the health check

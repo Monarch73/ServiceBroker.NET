@@ -66,20 +66,13 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        try
-        {
-            await _topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
+        ITopologyModel? model = await SqlQueueReceiveLoop
+            .TryInitializeTopologyAsync(_topologyStateProvider, stoppingToken)
+            .ConfigureAwait(false);
+        if (model is null)
         {
             return;
         }
-
-        TopologyModel model = _topologyStateProvider.CurrentModel;
 
         await SqlQueueReceiveLoop.RunAsync(
             _transactionFactory,
@@ -149,15 +142,9 @@ public sealed partial class DelayedRetryWorker : BackgroundService
             Interlocked.Increment(ref _redeliveredCount);
         }
 
-        try
-        {
-            await _transport.EndConversationAsync(transaction, timerHandle, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
-        {
-            // Already ended.
-        }
+        await _transport
+            .TryEndConversationIgnoringDialogErrorsAsync(transaction, timerHandle, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     [LoggerMessage(

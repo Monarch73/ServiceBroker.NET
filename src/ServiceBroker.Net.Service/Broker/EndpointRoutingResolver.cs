@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Service.Configuration;
-using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 
 namespace ServiceBroker.Net.Service.Broker;

@@ -23,6 +23,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Remove="WebUi\monitoring.html" />
+    <EmbeddedResource Include="WebUi\monitoring.html" LogicalName="ServiceBroker.Net.Service.WebUi.monitoring.html" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="ServiceBroker.Net.Tests" />
   </ItemGroup>
 

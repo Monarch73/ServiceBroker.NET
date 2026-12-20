@@ -2,7 +2,7 @@ using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
-internal sealed class RetryConfiguratorImpl : IRetryConfigurator
+internal sealed class RetryConfigurator : IRetryConfigurator
 {
     private RetryPolicyKind _kind = RetryPolicyKind.None;
     private int _retryLimit;

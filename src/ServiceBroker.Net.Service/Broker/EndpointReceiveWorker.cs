@@ -244,7 +244,6 @@ internal sealed partial class EndpointReceiveWorker
             EnvelopeJsonUtf8: message.MessageBody,
             ServiceName: message.ServiceName,
             ContractName: message.ContractName,
-            RetryAttempt: 0,
             RedeliveryAttempt: redeliveryAttempt,
             LeaseExpiresAt: initialLeaseExpiry,
             ExpectsResponse: expectsResponse);
@@ -304,7 +303,7 @@ internal sealed partial class EndpointReceiveWorker
                 stopAcceptingToken).ConfigureAwait(false);
             if (batch is null)
             {
-                return new ReceiveIterationOutcome(ShouldBreak: true, CreditsDelegated: false, outageAttempt);
+                return new ReceiveIterationOutcome(ShouldBreak: true, outageAttempt);
             }
 
             _pipelineState.ClearQueueDisabledState(workerContext.Endpoint.EndpointName);
@@ -317,7 +316,7 @@ internal sealed partial class EndpointReceiveWorker
             if (batch.Count == 0)
             {
                 await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-                return new ReceiveIterationOutcome(ShouldBreak: false, CreditsDelegated: false, outageAttempt);
+                return new ReceiveIterationOutcome(ShouldBreak: false, outageAttempt);
             }
 
             creditsDelegatedToBatch = true;
@@ -327,7 +326,7 @@ internal sealed partial class EndpointReceiveWorker
                 batch,
                 acquiredCredits,
                 abortToken).ConfigureAwait(false);
-            return new ReceiveIterationOutcome(ShouldBreak: false, CreditsDelegated: true, outageAttempt);
+            return new ReceiveIterationOutcome(ShouldBreak: false, outageAttempt);
         }
         finally
         {
@@ -730,6 +729,5 @@ internal sealed partial class EndpointReceiveWorker
 
     private readonly record struct ReceiveIterationOutcome(
         bool ShouldBreak,
-        bool CreditsDelegated,
         int OutageAttempt);
 }
