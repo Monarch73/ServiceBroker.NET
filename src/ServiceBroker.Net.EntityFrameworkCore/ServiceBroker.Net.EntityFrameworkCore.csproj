@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>ServiceBroker.Net.EntityFrameworkCore</RootNamespace>
+    <PackageId>ServiceBroker.Net.EntityFrameworkCore</PackageId>
+    <Description>EF Core transactional outbox and consumer inbox integration for ServiceBroker.Net.Client (provider-agnostic Relational package supporting SQL Server, PostgreSQL, SQLite, and generic polling).</Description>
+    <IsPackable>true</IsPackable>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <MinVerTagPrefix>outbox/v</MinVerTagPrefix>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ServiceBroker.Net.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ServiceBroker.Net.Abstractions\ServiceBroker.Net.Abstractions.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Outbox.Abstractions\ServiceBroker.Net.Outbox.Abstractions.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <PackageReference Include="MinVer" PrivateAssets="All" />
+  </ItemGroup>
+
+</Project>

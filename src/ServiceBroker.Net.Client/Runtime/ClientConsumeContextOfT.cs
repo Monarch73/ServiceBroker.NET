@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Client.Extensibility;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
@@ -15,6 +16,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     private readonly IServiceProvider _scopedProvider;
     private readonly OutgoingMessagePipeline _pipeline;
     private readonly AtomicOutgoingBuffer _outgoingBuffer;
+    private readonly ConsumeContextAccessor? _accessor;
     private readonly bool _expectsResponse;
 
     public ClientConsumeContext(
@@ -25,7 +27,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         OutgoingMessagePipeline pipeline,
         AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ConsumeContextAccessor? accessor = null)
     {
         ArgumentNullException.ThrowIfNull(message);
         ArgumentNullException.ThrowIfNull(envelope);
@@ -40,6 +43,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         _scopedProvider = scopedProvider;
         _pipeline = pipeline;
         _outgoingBuffer = outgoingBuffer;
+        _accessor = accessor ?? scopedProvider.GetService(typeof(ConsumeContextAccessor)) as ConsumeContextAccessor;
         _expectsResponse = expectsResponse;
         CancellationToken = cancellationToken;
     }
@@ -69,7 +73,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             this,
             _scopedProvider,
             _pipeline,
-            _outgoingBuffer));
+            _outgoingBuffer,
+            _accessor));
     }
 
     public Task PublishAsync<TEvent>(TEvent message, CancellationToken cancellationToken = default) where TEvent : class =>
@@ -109,16 +114,22 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             message,
             publishContext,
             OutgoingDispatchSpec.Publish(_scopedProvider),
-            _outgoingBuffer,
-            static (prepared, buffer, _) =>
+            (Buffer: _outgoingBuffer, Accessor: _accessor),
+            static async (prepared, state, ct) =>
             {
-                buffer.AddPublish(new OutgoingTransportMessage(
+                if (state.Accessor?.CurrentSink is { } sink)
+                {
+                    await sink.CaptureAsync(
+                        prepared.ToPreparedOutgoingEnvelope(BrokerOutgoingOperationKind.Publish, string.Empty),
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+
+                state.Buffer.AddPublish(new OutgoingTransportMessage(
                     string.Empty,
                     prepared.Context.PartitionKey,
                     prepared.Envelope.MessageTypes,
                     prepared.EnvelopeBytes));
-
-                return Task.CompletedTask;
             },
             cancellationToken);
     }

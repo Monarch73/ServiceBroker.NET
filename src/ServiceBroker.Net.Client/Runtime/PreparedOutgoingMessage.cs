@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Client.Extensibility;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -10,4 +11,25 @@ internal readonly record struct PreparedOutgoingMessage(
     MessageEnvelope Envelope,
     ReadOnlyMemory<byte> EnvelopeBytes,
     RegisteredMessageType MessageType,
-    SendContext Context);
+    SendContext Context)
+{
+    public PreparedOutgoingEnvelope ToPreparedOutgoingEnvelope(
+        BrokerOutgoingOperationKind operationKind,
+        string endpointName)
+    {
+        Envelope.Headers.TryGetValue(ServiceBrokerHeaders.TraceParent, out string? traceParent);
+        Envelope.Headers.TryGetValue(ServiceBrokerHeaders.TraceState, out string? traceState);
+
+        return new PreparedOutgoingEnvelope(
+            Envelope.MessageId,
+            operationKind,
+            endpointName,
+            Context.PartitionKey,
+            Envelope.MessageType,
+            Envelope.MessageTypes,
+            EnvelopeBytes,
+            Envelope.SentAt,
+            traceParent,
+            traceState);
+    }
+}

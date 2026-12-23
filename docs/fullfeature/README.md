@@ -22,7 +22,7 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 | # | Feature Plan | Status | Multiplier | Effort | Release Wave | Target Projects / Packages | Key Dependencies |
 | :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
 | **01** | [In-Memory Test Harness (`ITestHarness`)](./01-in-memory-test-harness.md) | **Done** | **10 / 10** | `M` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Testing` | None |
-| **02** | [Transactional Outbox & Consumer Inbox](./02-transactional-outbox-and-inbox.md) | Planned | **10 / 10** | `L` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Outbox.Abstractions`, `ServiceBroker.Net.EntityFrameworkCore` | `01` (testing) |
+| **02** | [Transactional Outbox & Consumer Inbox](./02-transactional-outbox-and-inbox.md) | **Done** | **10 / 10** | `L` | `v2.1` Adoption Essentials | New `ServiceBroker.Net.Outbox.Abstractions`, `ServiceBroker.Net.EntityFrameworkCore` | `01` (testing) |
 | **03** | [Public Message Scheduling (`IMessageScheduler`)](./03-message-scheduling.md) | Planned | **9 / 10** | `M` | `v2.1` Adoption Essentials | `Abstractions`, `Client`, `Service`, `protos` | None |
 | **04** | [gRPC Client AuthN & Per-Endpoint ACLs](./04-grpc-auth-and-endpoint-acls.md) | Planned | **9 / 10** | `M–L` | `v2.2` Security & Core Parity | `Client`, `Service` | None |
 | **05** | [Circuit Breaker, Kill Switch, Rate Limiting & `ConsumerDefinition<T>`](./05-resilience-kill-switch-and-rate-limiting.md) | Planned | **8.5 / 10** | `M` | `v2.1` Adoption Essentials | `Client` | None |

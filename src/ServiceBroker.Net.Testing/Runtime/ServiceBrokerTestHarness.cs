@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Hosting;
+using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Testing.Observation;
@@ -15,7 +16,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     private readonly ConsumedMessageList _consumed;
     private readonly FaultedMessageList _faulted;
     private readonly DeadLetteredMessageList _deadLettered;
-    private readonly IReadOnlyList<ServiceBrokerClientHostedService> _clientHostedServices;
+    private readonly IReadOnlyList<IServiceBrokerHostedService> _serviceBrokerHostedServices;
     private readonly IEndpointStreamStateProvider? _streamStateProvider;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
@@ -53,7 +54,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         _consumed = consumed;
         _faulted = faulted;
         _deadLettered = deadLettered;
-        _clientHostedServices = [.. hostedServices.OfType<ServiceBrokerClientHostedService>()];
+        _serviceBrokerHostedServices = [.. hostedServices.OfType<IServiceBrokerHostedService>()];
         _streamStateProvider = streamStateProvider;
     }
 
@@ -84,12 +85,15 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
                 return;
             }
 
-            if (!IsHostedServiceAlreadyRunning())
+            bool clientAlreadyRunning = IsHostedServiceAlreadyRunning();
+            foreach (IServiceBrokerHostedService hostedService in _serviceBrokerHostedServices)
             {
-                foreach (ServiceBrokerClientHostedService hostedService in _clientHostedServices)
+                if (clientAlreadyRunning && hostedService is ServiceBrokerClientHostedService)
                 {
-                    await hostedService.StartAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
                 }
+
+                await hostedService.StartAsync(cancellationToken).ConfigureAwait(false);
             }
 
             _started = true;
@@ -185,9 +189,9 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
             return;
         }
 
-        foreach (ServiceBrokerClientHostedService hostedService in _clientHostedServices)
+        for (int i = _serviceBrokerHostedServices.Count - 1; i >= 0; i--)
         {
-            await hostedService.StopAsync(cancellationToken).ConfigureAwait(false);
+            await _serviceBrokerHostedServices[i].StopAsync(cancellationToken).ConfigureAwait(false);
         }
 
         _started = false;

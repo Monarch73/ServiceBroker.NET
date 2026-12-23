@@ -1,13 +1,17 @@
 using System.Reflection;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
-internal sealed class ServiceBrokerClientConfigurator : IServiceBrokerClientConfigurator
+internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? services = null)
+    : IServiceBrokerClientConfigurator, IServiceBrokerClientServiceConfigurator
 {
+    private readonly IServiceCollection? _services = services;
+    private readonly List<Action<IServiceCollection>> _postRegistrationCallbacks = [];
     private readonly List<Action<ServiceBrokerClientOptions>> _optionCallbacks = [];
     private readonly List<Action<JsonSerializerOptions>> _jsonCallbacks = [];
     private readonly List<Type> _registeredConsumerTypes = [];
@@ -31,6 +35,16 @@ internal sealed class ServiceBrokerClientConfigurator : IServiceBrokerClientConf
     public IReadOnlyList<Type> GlobalSendFilters => _globalSendFilters;
     public IReadOnlyList<Type> GlobalPublishFilters => _globalPublishFilters;
     public IReadOnlyList<Action<JsonSerializerOptions>> JsonCallbacks => _jsonCallbacks;
+    public IReadOnlyList<Action<IServiceCollection>> PostRegistrationCallbacks => _postRegistrationCallbacks;
+
+    public IServiceCollection Services =>
+        _services ?? throw new InvalidOperationException("IServiceCollection was not supplied to this ServiceBrokerClientConfigurator instance.");
+
+    public void ConfigurePostRegistration(Action<IServiceCollection> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        _postRegistrationCallbacks.Add(configure);
+    }
 
     public IServiceBrokerClientConfigurator UseBrokerService(Action<ServiceBrokerClientOptions> configure)
     {

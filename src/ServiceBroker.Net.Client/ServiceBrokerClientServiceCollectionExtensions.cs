@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Extensibility;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Exceptions;
@@ -30,7 +31,7 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
 
-        var configurator = new ServiceBrokerClientConfigurator();
+        var configurator = new ServiceBrokerClientConfigurator(services);
         configure(configurator);
 
         // Resolve formatters early so startup validation & duplicate URN checks fail fast (SPEC-03 Section 7.2)
@@ -90,7 +91,10 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetRequiredService<ServiceBrokerClientOptions>(),
             sp.GetService<TimeProvider>()));
         services.AddScoped<ConsumeContextAccessor>();
+        services.AddScoped<IBrokerConsumeOutgoingScope>(static sp => sp.GetRequiredService<ConsumeContextAccessor>());
         services.TryAddSingleton<OutgoingMessagePipeline>();
+        services.TryAddSingleton<IBrokerEnvelopePreparer, BrokerEnvelopePreparer>();
+        services.TryAddSingleton<IRawBrokerTransportDispatcher, RawBrokerTransportDispatcher>();
         services.TryAddSingleton<RequestClientFactory>();
         services.TryAddSingleton<IScopedClientDispatcher, OutgoingMessageDispatcher>();
         services.AddSingleton<IBus, ClientBus>();
@@ -107,6 +111,11 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.TryAddSingleton<EndpointStreamStateTracker>();
         services.TryAddSingleton<IEndpointStreamStateProvider>(static sp => sp.GetRequiredService<EndpointStreamStateTracker>());
         services.AddHostedService<ServiceBrokerClientHostedService>();
+
+        foreach (Action<IServiceCollection> callback in configurator.PostRegistrationCallbacks)
+        {
+            callback(services);
+        }
 
         return services;
     }

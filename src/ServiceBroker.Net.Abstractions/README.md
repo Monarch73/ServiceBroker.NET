@@ -42,6 +42,8 @@ public sealed record OrderSubmitted(string OrderId, decimal TotalAmount, DateTim
 
 - **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
 - **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
+- **Outbox Abstractions Package (upcoming NuGet):** [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md) — Provider-agnostic transactional outbox & consumer inbox contracts, options, and metrics.
+- **EF Core Outbox/Inbox Package (upcoming NuGet):** [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) — Bring-your-own-driver EF Core transactional outbox & consumer inbox integration.
 - **Repository & Quickstart:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
 - **Technical Specification:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)
 - **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)

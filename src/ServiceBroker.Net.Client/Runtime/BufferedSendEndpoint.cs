@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Client.Extensibility;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
@@ -15,13 +16,15 @@ internal sealed class BufferedSendEndpoint : ISendEndpoint
     private readonly IServiceProvider _scopedProvider;
     private readonly OutgoingMessagePipeline _pipeline;
     private readonly AtomicOutgoingBuffer _outgoingBuffer;
+    private readonly ConsumeContextAccessor? _accessor;
 
     public BufferedSendEndpoint(
         string endpointName,
         ConsumeContext incomingContext,
         IServiceProvider scopedProvider,
         OutgoingMessagePipeline pipeline,
-        AtomicOutgoingBuffer outgoingBuffer)
+        AtomicOutgoingBuffer outgoingBuffer,
+        ConsumeContextAccessor? accessor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         ArgumentNullException.ThrowIfNull(incomingContext);
@@ -34,6 +37,7 @@ internal sealed class BufferedSendEndpoint : ISendEndpoint
         _scopedProvider = scopedProvider;
         _pipeline = pipeline;
         _outgoingBuffer = outgoingBuffer;
+        _accessor = accessor ?? scopedProvider.GetService(typeof(ConsumeContextAccessor)) as ConsumeContextAccessor;
     }
 
     public string EndpointName => _endpointName;
@@ -75,16 +79,22 @@ internal sealed class BufferedSendEndpoint : ISendEndpoint
             message,
             sendContext,
             OutgoingDispatchSpec.Send(_endpointName, _scopedProvider),
-            (Buffer: _outgoingBuffer, EndpointName: _endpointName),
-            static (prepared, state, _) =>
+            (Buffer: _outgoingBuffer, EndpointName: _endpointName, Accessor: _accessor),
+            static async (prepared, state, ct) =>
             {
+                if (state.Accessor?.CurrentSink is { } sink)
+                {
+                    await sink.CaptureAsync(
+                        prepared.ToPreparedOutgoingEnvelope(BrokerOutgoingOperationKind.Send, state.EndpointName),
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+
                 state.Buffer.AddSend(new OutgoingTransportMessage(
                     state.EndpointName,
                     prepared.Context.PartitionKey,
                     prepared.Envelope.MessageTypes,
                     prepared.EnvelopeBytes));
-
-                return Task.CompletedTask;
             },
             cancellationToken);
     }

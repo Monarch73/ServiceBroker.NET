@@ -26,6 +26,7 @@
     <MinVerDefaultPreReleaseIdentifiers>alpha.0</MinVerDefaultPreReleaseIdentifiers>
     <MinVerVersionOverride Condition="'$(TestingMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Testing'">$(TestingMinVerVersionOverride)</MinVerVersionOverride>
     <MinVerVersionOverride Condition="'$(ClientMinVerVersionOverride)' != '' and ('$(MSBuildProjectName)' == 'ServiceBroker.Net.Abstractions' or '$(MSBuildProjectName)' == 'ServiceBroker.Net.Client')">$(ClientMinVerVersionOverride)</MinVerVersionOverride>
+    <MinVerVersionOverride Condition="'$(OutboxMinVerVersionOverride)' != '' and ('$(MSBuildProjectName)' == 'ServiceBroker.Net.Outbox.Abstractions' or '$(MSBuildProjectName)' == 'ServiceBroker.Net.EntityFrameworkCore')">$(OutboxMinVerVersionOverride)</MinVerVersionOverride>
   </PropertyGroup>
 
   <ItemGroup>

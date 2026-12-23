@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
@@ -10,7 +9,7 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// Hosted background service managing multi-endpoint <see cref="ConsumeStreamWorker"/> lifecycles,
 /// non-blocking startup (<c>FR-024</c>), and coordinated 4-phase graceful shutdown draining (<c>FR-018</c>, <c>NFR-019</c>).
 /// </summary>
-internal sealed partial class ServiceBrokerClientHostedService : IHostedService, IDisposable
+internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerHostedService, IDisposable
 {
     private static readonly TimeSpan ImmediateRetryWarningThreshold = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan FinalCleanupWaitTimeout = TimeSpan.FromSeconds(2);

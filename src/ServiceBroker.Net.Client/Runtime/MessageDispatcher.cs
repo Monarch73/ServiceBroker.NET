@@ -28,6 +28,7 @@ internal sealed partial class MessageDispatcher
         CancellationToken cancellationToken);
 
     private readonly record struct AttemptDispatchContext(
+        string EndpointName,
         MessageEnvelope Envelope,
         ServiceBrokerReceiveInfo BrokerInfo,
         IReadOnlyList<Type> ConsumerTypes,
@@ -391,6 +392,7 @@ internal sealed partial class MessageDispatcher
         try
         {
             await InvokeConsumerGroupsAsync(
+                endpoint.EndpointName,
                 scope.ServiceProvider,
                 envelope,
                 attemptBrokerInfo,
@@ -415,6 +417,7 @@ internal sealed partial class MessageDispatcher
     }
 
     private Task InvokeConsumerGroupsAsync(
+        string endpointName,
         IServiceProvider scopedProvider,
         MessageEnvelope envelope,
         ServiceBrokerReceiveInfo attemptBrokerInfo,
@@ -426,6 +429,7 @@ internal sealed partial class MessageDispatcher
         if (plan.SingleConsumerTypes is not null && plan.SingleMessageType is not null)
         {
             return DispatchMessageGroupAsync(
+                endpointName,
                 scopedProvider,
                 envelope,
                 attemptBrokerInfo,
@@ -440,6 +444,7 @@ internal sealed partial class MessageDispatcher
         if (plan.ConsumerGroups is not null)
         {
             return InvokeMultipleConsumerGroupsAsync(
+                endpointName,
                 scopedProvider,
                 envelope,
                 attemptBrokerInfo,
@@ -454,6 +459,7 @@ internal sealed partial class MessageDispatcher
     }
 
     private async Task InvokeMultipleConsumerGroupsAsync(
+        string endpointName,
         IServiceProvider scopedProvider,
         MessageEnvelope envelope,
         ServiceBrokerReceiveInfo attemptBrokerInfo,
@@ -466,6 +472,7 @@ internal sealed partial class MessageDispatcher
         foreach ((Type messageType, Type[] consumerTypes) in consumerGroups)
         {
             await DispatchMessageGroupAsync(
+                endpointName,
                 scopedProvider,
                 envelope,
                 attemptBrokerInfo,
@@ -568,19 +575,22 @@ internal sealed partial class MessageDispatcher
 
         ConsumeContextAccessor accessor = scopedProvider.GetRequiredService<ConsumeContextAccessor>();
         ConsumeContext? previous = accessor.Current;
+        string? previousEndpointName = accessor.CurrentEndpointName;
         accessor.Current = consumeContext;
+        accessor.CurrentEndpointName = context.EndpointName;
         try
         {
             await FilterPipelineExecutor.ExecuteConsumeFiltersAsync(
                 scopedProvider,
                 context.FilterTypes,
                 consumeContext,
-                async (_, ct) =>
+                async (ctx, ct) =>
                 {
+                    ConsumeContext<TMessage> effectiveContext = ctx as ConsumeContext<TMessage> ?? consumeContext;
                     foreach (Type consumerType in context.ConsumerTypes)
                     {
                         var consumer = (IConsumer<TMessage>)scopedProvider.GetRequiredService(consumerType);
-                        await consumer.ConsumeAsync(consumeContext, ct).ConfigureAwait(false);
+                        await consumer.ConsumeAsync(effectiveContext, ct).ConfigureAwait(false);
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
@@ -588,10 +598,12 @@ internal sealed partial class MessageDispatcher
         finally
         {
             accessor.Current = previous;
+            accessor.CurrentEndpointName = previousEndpointName;
         }
     }
 
     private Task DispatchMessageGroupAsync(
+        string endpointName,
         IServiceProvider scopedProvider,
         MessageEnvelope envelope,
         ServiceBrokerReceiveInfo brokerInfo,
@@ -607,6 +619,7 @@ internal sealed partial class MessageDispatcher
             static type => DispatchTypedMethod.MakeGenericMethod(type).CreateDelegate<DispatchTypedDelegate>());
 
         var context = new AttemptDispatchContext(
+            endpointName,
             envelope,
             brokerInfo,
             consumerTypes,

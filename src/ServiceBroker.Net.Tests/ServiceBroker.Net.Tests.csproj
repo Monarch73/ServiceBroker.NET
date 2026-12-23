@@ -11,6 +11,8 @@
     <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj">
       <Aliases>global,ClientAsm</Aliases>
     </ProjectReference>
+    <ProjectReference Include="..\ServiceBroker.Net.EntityFrameworkCore\ServiceBroker.Net.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Outbox.Abstractions\ServiceBroker.Net.Outbox.Abstractions.csproj" />
     <ProjectReference Include="..\ServiceBroker.Net.Service\ServiceBroker.Net.Service.csproj">
       <Aliases>global,ServiceAsm</Aliases>
     </ProjectReference>
@@ -21,6 +23,8 @@
   <ItemGroup>
     <PackageReference Include="MSTest" />
     <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Testcontainers.MsSql" />
     <PackageReference Include="coverlet.collector" />

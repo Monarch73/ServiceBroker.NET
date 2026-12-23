@@ -127,8 +127,14 @@ services.AddServiceBrokerTestHarness(
 - **gRPC HTTP/2 framing & TLS:** Network disconnects, mTLS handshakes, HTTP/2 flow control, and Protobuf serialization are bypassed in favor of the in-memory `IBrokerGrpcTransport`.
 - **Simulated abandons & multi-consumer fault attribution:** `SimulateDeliveryAbandonAsync` assumes the abandoned consumer execution is held or canceled by the test (in memory it does not sever a TCP/HTTP2 stream), and when multiple consumers share the exact same endpoint and message type, `Faulted` records attribute the attempt to all bound consumer types on that message contract.
 
+## Testing EF Core Outbox & Consumer Inbox Flows
+
+When combining `AddServiceBrokerTestHarness(...)` with [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) (for example, backed by SQLite in-memory), `ITestHarness.StartAsync()` and `StopAsync()` automatically manage all registered `IServiceBrokerHostedService` instances—starting and stopping `OutboxDeliveryService<TDbContext>` and `InboxCleanupService<TDbContext>` alongside the in-memory client stream without starting unrelated user `IHostedService` registrations.
+
 ## Documentation & Resources
 
+- **EF Core Outbox/Inbox Package (upcoming NuGet):** [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md)
+- **Outbox Abstractions Package (upcoming NuGet):** [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md)
 - **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
 - **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
 - **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)

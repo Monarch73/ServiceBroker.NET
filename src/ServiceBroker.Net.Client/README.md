@@ -30,9 +30,10 @@ dotnet add package ServiceBroker.Net.Client
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions & client runtime |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, and receive endpoint configurators |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions, client runtime & `IServiceBrokerHostedService` marker |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer`, `IRawBrokerTransportDispatcher`, `PreparedOutgoingEnvelope`, `BrokerOutgoingOperationKind`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`, `[MessageType]` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException` |
@@ -199,6 +200,7 @@ await host.RunAsync();
 
 ## Documentation & Resources
 
+- **Transactional Outbox & Consumer Inbox:** Add `cfg.AddEntityFrameworkOutbox<TDbContext>(...)` and `ep.UseEntityFrameworkInbox<TDbContext>()` (or global `cfg.UseEntityFrameworkInbox<TDbContext>()`) to eliminate dual-writes and deduplicate deliveries in your application's own database. See [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) and [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md) *(upcoming NuGet packages; use project references until published)*.
 - **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
 - **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
 - **Technical Specification & ADRs:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)

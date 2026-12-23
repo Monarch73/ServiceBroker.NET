@@ -1,7 +1,8 @@
-# 02 — Transactional Outbox & Consumer Inbox (`ServiceBroker.Net.EntityFrameworkCore`)
+# 02 — Transactional Outbox & Consumer Inbox (`ServiceBroker.Net.EntityFrameworkCore`) [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented in [`src/ServiceBroker.Net.Outbox.Abstractions`](../../src/ServiceBroker.Net.Outbox.Abstractions/ServiceBroker.Net.Outbox.Abstractions.csproj) and [`src/ServiceBroker.Net.EntityFrameworkCore`](../../src/ServiceBroker.Net.EntityFrameworkCore/ServiceBroker.Net.EntityFrameworkCore.csproj) (see execution plan [`docs/fullfeature/2/`](./2/README.md)). |
 | **Priority** | **#2** (`v2.1` Adoption Essentials) |
 | **Estimated Adoption Multiplier** | **10 / 10** — Solves the single hardest distributed-systems problem left open by `ADR-011` (atomically saving domain DB changes + publishing messages, plus automatic idempotent deduplication). |
 | **Relative Effort** | `L` |

@@ -52,6 +52,8 @@ flowchart LR
 | `src/ServiceBroker.Net.Abstractions` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions) | Public interfaces, message envelopes, `[MessageType]`, OTel diagnostics, Management DTOs, exceptions. Zero SQL/gRPC dependencies. |
 | `src/ServiceBroker.Net.Client` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Client) | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
 | `src/ServiceBroker.Net.Testing` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Testing) ([README](src/ServiceBroker.Net.Testing/README.md)) | Zero-Docker in-memory test harness (`ITestHarness`) for testing consumers, publishers, and request clients through the real `Client` pipeline. |
+| `src/ServiceBroker.Net.Outbox.Abstractions` | Project / Upcoming NuGet ([README](src/ServiceBroker.Net.Outbox.Abstractions/README.md)) | Provider-agnostic transactional outbox & consumer inbox contracts, records, options, and OTel metrics (`ADR-011`). Zero EF Core/SQL/gRPC dependencies. |
+| `src/ServiceBroker.Net.EntityFrameworkCore` | Project / Upcoming NuGet ([README](src/ServiceBroker.Net.EntityFrameworkCore/README.md)) | Bring-your-own-driver EF Core (`Relational` only) transactional outbox & consumer inbox provider for SQL Server, PostgreSQL, SQLite, and generic polling. |
 | `src/ServiceBroker.Net.Service` | Linux Docker Image | Production broker service (gRPC `:5001` + Monitoring WebUI / Management REST / Health `:5000`). Runs non-root. |
 | `src/ServiceBroker.Net.TestBench` | Linux Docker Image *(non-prod)* | E2E orchestration REST API + **Streamable HTTP MCP server** (`/mcp`) for automated tests & AI agents. |
 | `src/ServiceBroker.Net.Tests` | MSTest 4.x Host | Unified `Unit`, `Integration` (SQL 2019 & 2022), `E2E` (Docker), and `Performance` test suites. |
@@ -254,6 +256,12 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI registration & client runtime |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, and receive endpoint configurators |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive extensibility seams for outbox/inbox providers (`IBrokerOutgoingSink`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer`, `IRawBrokerTransportDispatcher`) |
+| `ServiceBroker.Net.Outbox.Abstractions` | `ServiceBroker.Net.Outbox` | Provider-agnostic outbox/inbox contracts (`IOutboxStore`, `IInboxStore`, `IOutboxMessageBuffer`, `IOutboxDeliveryService`), records, `OutboxOptions`, and `ServiceBrokerOutboxMetrics` |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore` | `AddEntityFrameworkOutbox<TDbContext>(...)` and `UseEntityFrameworkInbox<TDbContext>()` fluent registration extensions |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Configuration` | `AddServiceBrokerOutboxInboxEntities(...)`, `OutboxModelOptions`, `IEntityFrameworkOutboxConfigurator`, `EfCoreOutboxOptions` |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Entities` | `OutboxMessage` and `InboxState` EF Core persistence entities |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Locking` | `IOutboxLockStrategy`, `SqlServerOutboxLockStrategy`, `PostgresOutboxLockStrategy`, `GenericOutboxLockStrategy`, `AutoDetectOutboxLockStrategy` |
 | `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, and awaitable probe lists (`Sent`, `Published`, `Consumed`, `Faulted`, `DeadLettered`) |
 
 ```bash
@@ -265,6 +273,10 @@ dotnet add package ServiceBroker.Net.Abstractions
 
 # For zero-Docker in-memory consumer/publisher unit tests:
 dotnet add package ServiceBroker.Net.Testing
+
+# Transactional Outbox & Consumer Inbox (upcoming NuGet packages; use ProjectReference until published):
+# dotnet add package ServiceBroker.Net.Outbox.Abstractions
+# dotnet add package ServiceBroker.Net.EntityFrameworkCore
 ```
 
 ### Step 1: Define Shared Message Contracts (`ServiceBroker.Net.Abstractions`)
@@ -482,6 +494,35 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<OrderSubmitted>(m => m.OrderId == 
 ```
 
 See [`src/ServiceBroker.Net.Testing/README.md`](src/ServiceBroker.Net.Testing/README.md) for virtual `TimeProvider` delayed-retry testing, overriding an existing `AddServiceBrokerClient(...)` registration, poison-message simulation, and raw corrupt-envelope injection.
+
+### Optional: Transactional Outbox & Consumer Inbox (`ServiceBroker.Net.EntityFrameworkCore`)
+
+To eliminate dual-writes between your application's own database and ServiceBroker.NET (strictly inside your app's `DbContext`, never inside `[sb]`, per `ADR-011` / `ADR-001`), map `OutboxMessages` and `InboxStates` and enable the EF Core outbox/inbox middleware:
+
+```csharp
+// In your domain DbContext.OnModelCreating:
+modelBuilder.AddServiceBrokerOutboxInboxEntities();
+
+// In Program.cs:
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("http://localhost:5001"));
+
+    cfg.AddEntityFrameworkOutbox<OrdersDbContext>(o =>
+    {
+        o.UseBusOutbox();  // Scoped IPublishEndpoint / ISendEndpointProvider write to OutboxMessages; singleton IBus bypasses
+        o.UseSqlServer();  // Or UsePostgres(), UseGenericPolling(), AutoDetect (default), UseLockStrategy<T>()
+    });
+
+    cfg.ReceiveEndpoint("orders", ep =>
+    {
+        ep.ConfigureConsumer<OrderCommandConsumer>();
+        ep.UseEntityFrameworkInbox<OrdersDbContext>(); // Deduplicates by (MessageId, EndpointName); zero double-send
+    });
+});
+```
+
+Inside `UseEntityFrameworkInbox<TDbContext>()`, downstream `context.*` and DI-injected `IPublishEndpoint` / `ISendEndpointProvider` calls write exclusively to `OutboxMessages` (zero piggybacked sends/publishes on `DeliveryAck`), while `context.RespondAsync(...)` remains buffered on `DeliveryAck`. See [`src/ServiceBroker.Net.EntityFrameworkCore/README.md`](src/ServiceBroker.Net.EntityFrameworkCore/README.md) and [`src/ServiceBroker.Net.Outbox.Abstractions/README.md`](src/ServiceBroker.Net.Outbox.Abstractions/README.md) for full details.
 
 ---
 

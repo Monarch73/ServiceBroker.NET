@@ -2,7 +2,9 @@ using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.EntityFrameworkCore.Entities;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Outbox;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.TestBench;
 using ServiceBroker.Net.Testing;
@@ -35,6 +37,9 @@ public sealed partial class ArchitectureGuardTests
         Assert.IsFalse(
             referencedNames.Any(static name => name.Contains("TestBench", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Abstractions MUST NEVER reference ServiceBroker.Net.TestBench (NFR-022).");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Abstractions MUST NEVER reference EntityFrameworkCore (ADR-011).");
     }
 
     [TestMethod]
@@ -50,11 +55,131 @@ public sealed partial class ArchitectureGuardTests
             referencedNames.Any(static name => name.Contains("SqlClient", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference Microsoft.Data.SqlClient (ADR-011, NFR-009).");
         Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Client MUST NEVER reference EntityFrameworkCore (ADR-011).");
+        Assert.IsFalse(
             referencedNames.Any(static name => name.Contains("TestBench", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference ServiceBroker.Net.TestBench (NFR-022).");
         Assert.IsFalse(
             referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference ServiceBroker.Net.Service directly.");
+    }
+
+    [TestMethod]
+    public void OutboxAbstractionsAssemblyHasZeroInfrastructureAndClientDependencies()
+    {
+        Assembly outboxAbstractionsAssembly = typeof(IOutboxStore).Assembly;
+        Assert.AreEqual("ServiceBroker.Net.Outbox.Abstractions", outboxAbstractionsAssembly.GetName().Name);
+
+        string[] referencedNames = outboxAbstractionsAssembly
+            .GetReferencedAssemblies()
+            .Select(static a => a.Name ?? string.Empty)
+            .ToArray();
+
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Outbox.Abstractions MUST NEVER reference EntityFrameworkCore.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("SqlClient", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Outbox.Abstractions MUST NEVER reference SqlClient.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("Grpc", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Outbox.Abstractions MUST NEVER reference gRPC packages.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Client", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Outbox.Abstractions MUST NEVER reference ServiceBroker.Net.Client.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Outbox.Abstractions MUST NEVER reference ServiceBroker.Net.Service.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("TestBench", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Outbox.Abstractions MUST NEVER reference ServiceBroker.Net.TestBench.");
+    }
+
+    [TestMethod]
+    public void EntityFrameworkCoreAssemblyHasZeroProviderDriverServiceAndTestBenchDependencies()
+    {
+        Assembly efCoreAssembly = typeof(OutboxMessage).Assembly;
+        Assert.AreEqual("ServiceBroker.Net.EntityFrameworkCore", efCoreAssembly.GetName().Name);
+
+        string[] referencedNames = efCoreAssembly
+            .GetReferencedAssemblies()
+            .Select(static a => a.Name ?? string.Empty)
+            .ToArray();
+
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("Microsoft.Data.SqlClient", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.EntityFrameworkCore MUST NEVER reference Microsoft.Data.SqlClient.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.EntityFrameworkCore MUST NEVER reference Npgsql.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("Microsoft.Data.Sqlite", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.EntityFrameworkCore MUST NEVER reference Microsoft.Data.Sqlite.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.EntityFrameworkCore MUST NEVER reference ServiceBroker.Net.Service.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.TestBench", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.EntityFrameworkCore MUST NEVER reference ServiceBroker.Net.TestBench.");
+    }
+
+    [TestMethod]
+    public void EntityFrameworkCoreInternalNamespacesHaveZeroCyclesAndRespectLayeredDependencies()
+    {
+        const string nsPrefix = "ServiceBroker.Net.EntityFrameworkCore";
+        Dictionary<string, HashSet<string>> allowedByNamespace = new(StringComparer.Ordinal)
+        {
+            [$"{nsPrefix}.Entities"] = [],
+            [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Entities"],
+            [$"{nsPrefix}.Locking"] = [$"{nsPrefix}.Entities"],
+            [$"{nsPrefix}.Stores"] = [$"{nsPrefix}.Entities", $"{nsPrefix}.Configuration", $"{nsPrefix}.Locking"],
+            [$"{nsPrefix}.Runtime"] = [$"{nsPrefix}.Entities", $"{nsPrefix}.Configuration", $"{nsPrefix}.Locking", $"{nsPrefix}.Stores"],
+            [nsPrefix] = [$"{nsPrefix}.Configuration", $"{nsPrefix}.Locking", $"{nsPrefix}.Stores", $"{nsPrefix}.Runtime"],
+        };
+
+        Dictionary<string, HashSet<string>> graph = BuildProjectNamespaceDependencyGraph(
+            Path.Combine("src", "ServiceBroker.Net.EntityFrameworkCore"),
+            nsPrefix);
+
+        var color = new Dictionary<string, int>(StringComparer.Ordinal);
+        var stack = new List<string>();
+        var cycles = new List<string>();
+        foreach (string node in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (color.GetValueOrDefault(node) == 0)
+            {
+                DetectCycles(node, graph, color, stack, cycles);
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            cycles.Count,
+            $"Detected circular internal namespace dependencies in ServiceBroker.Net.EntityFrameworkCore:{Environment.NewLine}{string.Join(Environment.NewLine, cycles)}");
+
+        var violations = new List<string>();
+        foreach (string sourceNs in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (!allowedByNamespace.TryGetValue(sourceNs, out HashSet<string>? allowedTargets))
+            {
+                violations.Add($"Undeclared EntityFrameworkCore internal namespace '{sourceNs}' is not in the layered DAG matrix.");
+                continue;
+            }
+
+            foreach (string targetNs in graph[sourceNs].OrderBy(static k => k, StringComparer.Ordinal))
+            {
+                if (!allowedByNamespace.ContainsKey(targetNs) || !allowedTargets.Contains(targetNs))
+                {
+                    violations.Add($"{sourceNs} -> {targetNs}: prohibited dependency edge (violates EntityFrameworkCore layered namespace DAG).");
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found layered namespace dependency violations in ServiceBroker.Net.EntityFrameworkCore:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
     [TestMethod]
