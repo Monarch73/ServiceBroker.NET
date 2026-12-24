@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Security;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
@@ -29,6 +30,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     public Type? CustomSerializerType { get; private set; }
     public Type? CustomEndpointNameFormatterType { get; private set; }
     public Type? CustomMessageTypeNameFormatterType { get; private set; }
+    public Type? CustomCredentialsProviderType { get; private set; }
     public IReadOnlyList<Type> RegisteredConsumerTypes => _registeredConsumerTypes;
     public IReadOnlyList<Type> UpcasterTypes => _upcasterTypes;
     public IReadOnlyList<Type> GlobalConsumeFilters => _globalConsumeFilters;
@@ -75,6 +77,13 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     public IServiceBrokerClientConfigurator UseMessageTypeNameFormatter<TFormatter>() where TFormatter : class, IMessageTypeNameFormatter
     {
         CustomMessageTypeNameFormatterType = typeof(TFormatter);
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator UseCredentialsProvider<TProvider>()
+        where TProvider : class, IClientCredentialsProvider
+    {
+        CustomCredentialsProviderType = typeof(TProvider);
         return this;
     }
 
@@ -237,7 +246,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             cb(options);
         }
 
-        ClientConfigurationValidator.ValidateOptions(options);
+        ClientConfigurationValidator.ValidateOptions(options, hasCredentialsProvider: CustomCredentialsProviderType is not null);
 
         if (string.IsNullOrWhiteSpace(options.ApplicationName))
         {

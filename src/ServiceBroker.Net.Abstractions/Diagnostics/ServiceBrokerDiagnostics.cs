@@ -73,6 +73,15 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Unique cancellation token identifier (UUIDv7) of a scheduled message.</summary>
         public const string ServiceBrokerScheduleTokenId = "servicebroker.schedule.token_id";
+
+        /// <summary>Authentication scheme used on a gRPC call or stream (bounded cardinality).</summary>
+        public const string ServiceBrokerAuthScheme = "servicebroker.auth.scheme";
+
+        /// <summary>Authentication attempt outcome classification (bounded cardinality).</summary>
+        public const string ServiceBrokerAuthOutcome = "servicebroker.auth.outcome";
+
+        /// <summary>Authorization ACL operation evaluated for a gRPC call or downstream settlement (bounded cardinality).</summary>
+        public const string ServiceBrokerAclOperation = "servicebroker.acl.operation";
     }
 
     /// <summary>Component identifier values for <see cref="Tags.ServiceBrokerComponent"/>.</summary>

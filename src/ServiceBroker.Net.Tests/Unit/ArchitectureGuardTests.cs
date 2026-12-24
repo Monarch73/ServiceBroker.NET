@@ -36,6 +36,9 @@ public sealed partial class ArchitectureGuardTests
             referencedNames.Any(static name => name.Contains("Grpc", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Abstractions MUST remain free of gRPC runtime dependencies (SPEC-03).");
         Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("AspNetCore", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Abstractions MUST remain free of ASP.NET Core dependencies.");
+        Assert.IsFalse(
             referencedNames.Any(static name => name.Contains("TestBench", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Abstractions MUST NEVER reference ServiceBroker.Net.TestBench (NFR-022).");
         Assert.IsFalse(
@@ -64,6 +67,9 @@ public sealed partial class ArchitectureGuardTests
         Assert.IsFalse(
             referencedNames.Any(static name => name.Contains("TestBench", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference ServiceBroker.Net.TestBench (NFR-022).");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("Microsoft.AspNetCore.Authentication", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Client MUST NEVER reference Microsoft.AspNetCore.Authentication assemblies.");
         Assert.IsFalse(
             referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference ServiceBroker.Net.Service directly.");
@@ -479,11 +485,12 @@ public sealed partial class ArchitectureGuardTests
         {
             [$"{nsPrefix}.Infrastructure"] = [],
             [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Infrastructure"],
+            [$"{nsPrefix}.Security"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration"],
             [$"{nsPrefix}.Topology"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration"],
             [$"{nsPrefix}.Transport"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration"],
             [$"{nsPrefix}.Persistence"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport"],
-            [$"{nsPrefix}.Broker"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport", $"{nsPrefix}.Persistence"],
-            [$"{nsPrefix}.Grpc"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure"],
+            [$"{nsPrefix}.Broker"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration", $"{nsPrefix}.Security", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport", $"{nsPrefix}.Persistence"],
+            [$"{nsPrefix}.Grpc"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Security"],
             [$"{nsPrefix}.Health"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Topology"],
             [$"{nsPrefix}.Management"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport"],
             [$"{nsPrefix}.WebUi"] = [$"{nsPrefix}.Configuration"],
@@ -491,6 +498,7 @@ public sealed partial class ArchitectureGuardTests
             [
                 $"{nsPrefix}.Infrastructure",
                 $"{nsPrefix}.Configuration",
+                $"{nsPrefix}.Security",
                 $"{nsPrefix}.Topology",
                 $"{nsPrefix}.Transport",
                 $"{nsPrefix}.Persistence",
@@ -532,6 +540,39 @@ public sealed partial class ArchitectureGuardTests
             0,
             violations.Count,
             $"Found layered namespace dependency violations in ServiceBroker.Net.Service:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [TestMethod]
+    public void ServiceBrokerNamespaceHasZeroAspNetCoreAndZeroGrpcImports()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string brokerDir = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Broker");
+        var violations = new List<string>();
+
+        foreach (string filePath in Directory.EnumerateFiles(brokerDir, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string source = File.ReadAllText(filePath);
+            string cleaned = StripCommentsAndStrings(source);
+            string relativePath = Path.GetRelativePath(repoRoot, filePath);
+
+            if (ProhibitedBrokerUsingRegex().IsMatch(cleaned))
+            {
+                violations.Add($"{relativePath}: contains prohibited 'using Microsoft.AspNetCore' or 'using Grpc' directive.");
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"ServiceBroker.Net.Service.Broker must remain free of ASP.NET Core and gRPC imports:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
     private static Dictionary<string, HashSet<string>> BuildServiceNamespaceDependencyGraph() =>
@@ -678,6 +719,9 @@ public sealed partial class ArchitectureGuardTests
         stack.RemoveAt(stack.Count - 1);
         color[node] = 2;
     }
+
+    [GeneratedRegex(@"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:Microsoft\.AspNetCore|Grpc)(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*;")]
+    private static partial Regex ProhibitedBrokerUsingRegex();
 
     [GeneratedRegex(@"(?m)^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:\r?\n\s*)?\{")]
     private static partial Regex BlockScopedNamespaceRegex();

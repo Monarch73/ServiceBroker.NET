@@ -106,6 +106,16 @@ public static class ServiceBrokerMetrics
         unit: "{message}",
         description: "Number of messages returned per non-empty SQL RECEIVE batch.");
 
+    private static readonly Counter<long> AuthAttemptsCounter = Meter.CreateCounter<long>(
+        "servicebroker.auth.attempts",
+        unit: "{attempt}",
+        description: "Total gRPC client authentication attempts grouped by scheme and outcome.");
+
+    private static readonly Counter<long> AuthzDeniedCounter = Meter.CreateCounter<long>(
+        "servicebroker.authz.denied",
+        unit: "{event}",
+        description: "Total gRPC authorization denials grouped by ACL operation and scheme.");
+
     /// <summary>Records one or more point-to-point sent messages.</summary>
     public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
         MessagesSentCounter.Add(
@@ -221,4 +231,28 @@ public static class ServiceBrokerMetrics
         SqlReceiveBatchSizeHistogram.Record(
             batchSize,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>
+    /// Records a gRPC client authentication attempt using bounded-cardinality scheme and outcome tags only.
+    /// Never pass raw principal identifiers, tokens, or dynamic targets.
+    /// </summary>
+    /// <param name="scheme">The authentication scheme name.</param>
+    /// <param name="outcome">The bounded authentication outcome (for example <c>"succeeded"</c> or <c>"failed"</c>).</param>
+    public static void RecordAuthenticationAttempt(string scheme, string outcome) =>
+        AuthAttemptsCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerAuthScheme, scheme),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerAuthOutcome, outcome));
+
+    /// <summary>
+    /// Records a gRPC client authorization denial using bounded-cardinality operation and scheme tags only.
+    /// Never pass raw principal identifiers, ACL rules, or dynamic targets.
+    /// </summary>
+    /// <param name="operation">The ACL operation identifier that was denied.</param>
+    /// <param name="scheme">The authentication scheme name.</param>
+    public static void RecordAuthorizationDenied(string operation, string scheme) =>
+        AuthzDeniedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerAclOperation, operation),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerAuthScheme, scheme));
 }

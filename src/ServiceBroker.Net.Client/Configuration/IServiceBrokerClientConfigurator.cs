@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Security;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
@@ -24,6 +25,15 @@ public interface IServiceBrokerClientConfigurator
 
     /// <summary>Replaces the default <see cref="IMessageTypeNameFormatter"/>.</summary>
     IServiceBrokerClientConfigurator UseMessageTypeNameFormatter<TFormatter>() where TFormatter : class, IMessageTypeNameFormatter;
+
+    /// <summary>
+    /// Registers a DI-managed <see cref="IClientCredentialsProvider"/> implementation as a singleton
+    /// to attach per-call authentication metadata to outgoing gRPC calls.
+    /// </summary>
+    /// <typeparam name="TProvider">The credentials provider implementation type.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator UseCredentialsProvider<TProvider>()
+        where TProvider : class, IClientCredentialsProvider;
 
     /// <summary>Registers a schema upcaster executed prior to payload deserialization (<c>FR-005</c>).</summary>
     IServiceBrokerClientConfigurator AddMessageUpcaster<TUpcaster>() where TUpcaster : class, IMessageUpcaster;

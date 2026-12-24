@@ -1,12 +1,13 @@
 extern alias ServiceAsm;
-
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Management;
@@ -17,6 +18,7 @@ using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -426,7 +428,8 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
             dlqRouter,
             retryScheduler,
             poisonGuard,
-            pipelineState);
+            pipelineState,
+            new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance));
         var receiveWorker = new EndpointReceiveWorker(
             topologyProvider,
             txFactory,
@@ -584,6 +587,9 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
 
         public string ResolveTargetServiceUri(string endpointName) =>
             model.Endpoints[0].ServiceUri;
+
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class RecordingTransactionContext(RecordingTransactionFactory owner) : IBrokerTransactionContext

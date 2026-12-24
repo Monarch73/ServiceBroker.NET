@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -10,6 +11,7 @@ using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -334,6 +336,7 @@ public sealed class ScheduledMessageServiceTests
             new DelayedRetryScheduler(new StubDelayedRetryStore(), fixture.Transport, fixture.Serializer),
             new PoisonMessageGuard(),
             pipelineState,
+            new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance),
             NullLogger<MessageSettlementProcessor>.Instance,
             fixture.TimeProvider);
 
@@ -753,6 +756,8 @@ public sealed class ScheduledMessageServiceTests
             Task.FromResult(model.Endpoints.Single(e => e.EndpointName == endpointName));
         public string ResolveTargetServiceUri(string endpointName) =>
             TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, endpointName);
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class InMemoryScheduledMessageStore : IScheduledMessageStore

@@ -1,7 +1,8 @@
-# 04 — gRPC Client Authentication & Per-Endpoint ACLs
+# 04 — gRPC Client Authentication & Per-Endpoint ACLs [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented across `Abstractions`, `Client`, and `Service` with dual-port TLS/mTLS, `ApiKey`/`JwtBearer`/`MutualTls`, linear-time glob ACLs (including Feature #03 scheduling & `DeliveryAck` downstream checks), and `WebUi/monitoring.html` principal attribution (see execution plan [`docs/fullfeature/4/`](./4/README.md)). |
 | **Priority** | **#4** (`v2.2` Security & Core Parity) |
 | **Estimated Adoption Multiplier** | **9 / 10** — Hard production/compliance blocker for regulated enterprises, multi-team clusters, and zero-trust Kubernetes environments where any pod reaching `:5001` must not be allowed to read/write every queue. |
 | **Relative Effort** | `M–L` |

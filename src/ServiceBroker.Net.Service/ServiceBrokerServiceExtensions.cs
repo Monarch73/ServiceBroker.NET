@@ -7,6 +7,7 @@ using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -25,11 +26,13 @@ public static class ServiceBrokerServiceExtensions
     /// <param name="services">The target service collection.</param>
     /// <param name="configure">Configuration callback for <see cref="SqlServerTransportOptions"/>.</param>
     /// <param name="configureManagement">Optional configuration callback for <see cref="ManagementOptions"/>.</param>
+    /// <param name="configureSecurity">Optional configuration callback for <see cref="BrokerSecurityOptions"/>.</param>
     /// <returns>The updated <see cref="IServiceCollection"/>.</returns>
     public static IServiceCollection AddServiceBrokerService(
         this IServiceCollection services,
         Action<SqlServerTransportOptions> configure,
-        Action<ManagementOptions>? configureManagement = null)
+        Action<ManagementOptions>? configureManagement = null,
+        Action<BrokerSecurityOptions>? configureSecurity = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
@@ -48,6 +51,19 @@ public static class ServiceBrokerServiceExtensions
         managementOptions.ValidateOnStart();
         services.AddSingleton<IValidateOptions<ManagementOptions>, ManagementOptionsValidator>();
 
+        OptionsBuilder<BrokerSecurityOptions> securityOptionsBuilder = services.AddOptions<BrokerSecurityOptions>();
+        var previewSecurity = new BrokerSecurityOptions();
+        if (configureSecurity is not null)
+        {
+            configureSecurity(previewSecurity);
+            securityOptionsBuilder.Configure(configureSecurity);
+        }
+
+        securityOptionsBuilder.ValidateOnStart();
+        services.AddSingleton<IValidateOptions<BrokerSecurityOptions>, BrokerSecurityOptionsValidator>();
+        services.AddServiceBrokerGrpcSecurity(previewSecurity.Grpc.Mode);
+        services.AddSingleton<BrokerAuthorizationInterceptor>();
+
         services.AddGrpc();
         services.AddOptions<GrpcServiceOptions>()
             .Configure<IOptions<SqlServerTransportOptions>>((grpc, transportOptions) =>
@@ -57,6 +73,7 @@ public static class ServiceBrokerServiceExtensions
                     + ServiceBrokerServiceDefaults.GrpcFramingOverheadBytes;
                 grpc.MaxReceiveMessageSize = maxGrpcMessageSize;
                 grpc.MaxSendMessageSize = maxGrpcMessageSize;
+                grpc.Interceptors.Add<BrokerAuthorizationInterceptor>();
             });
 
         services.AddSingleton<ISqlConnectionFactory>(sp =>

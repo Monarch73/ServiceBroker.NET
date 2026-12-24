@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Reflection;
 using Microsoft.AspNetCore.Builder;
@@ -26,6 +27,7 @@ using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -77,8 +79,9 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         Assert.AreSame(engine, provider.GetRequiredService<IBrokerMessageDispatcher>());
 
         IHostedService[] hostedServices = provider.GetServices<IHostedService>().ToArray();
-        Assert.AreEqual(4, hostedServices.Length, "Expected exactly 4 IHostedService registrations with zero duplicates.");
+        Assert.AreEqual(5, hostedServices.Length, "Expected exactly 5 IHostedService registrations with zero duplicates.");
         Assert.AreEqual(1, hostedServices.OfType<InitiatorBusCleanerWorker>().Count());
+        Assert.AreEqual(1, hostedServices.OfType<GrpcSecurityStartupHostedService>().Count());
 
         DelayedRetryWorker[] retryWorkers = hostedServices.OfType<DelayedRetryWorker>().ToArray();
         Assert.AreEqual(1, retryWorkers.Length);
@@ -388,6 +391,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             new DelayedRetryScheduler(new StubDelayedRetryStore(), transport, serializer),
             poisonGuard,
             pipelineState,
+            new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance),
             NullLogger<MessageSettlementProcessor>.Instance);
         var receiveWorker = new EndpointReceiveWorker(
             topologyProvider,
@@ -583,6 +587,9 @@ public sealed class ServiceBrokerAbstractionsUnitTests
 
         public string ResolveTargetServiceUri(string endpointName) =>
             TopologyModel.FormatEndpointServiceUri(CurrentModel.ServicePrefix, endpointName);
+
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class StubBrokerMessageDispatcher : IBrokerMessageDispatcher

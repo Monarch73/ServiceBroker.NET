@@ -28,6 +28,7 @@ internal sealed partial class ConsumeStreamWorker
 
     private IBrokerConsumeStream? _currentStream;
     private StreamDeliveryTracker? _activeTracker;
+    private int _lastFailureWasAuthorizationDenied;
 
     public ConsumeStreamWorker(
         ClientEndpointRegistration endpoint,
@@ -68,8 +69,19 @@ internal sealed partial class ConsumeStreamWorker
                 .OpenConsumeStreamAsync(_endpoint, abortExecutionToken, startupToken)
                 .ConfigureAwait(false);
         }
+        catch (BrokerAuthorizationException ex)
+        {
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 1);
+            LogAuthorizationDenied(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+        }
+        catch (BrokerAuthenticationException ex)
+        {
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
+            LogAuthenticationFailed(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+        }
         catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException and not ServiceBrokerConfigurationException)
         {
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
             LogStreamError(_logger, _endpoint.EndpointName, ex);
         }
 
@@ -158,7 +170,9 @@ internal sealed partial class ConsumeStreamWorker
         CancellationToken stopAcceptingToken,
         CancellationToken abortExecutionToken)
     {
-        TimeSpan delay = ClientReconnectBackoff.ComputeDelay(attemptIndex, _reconnectMinDelay, _reconnectMaxDelay);
+        TimeSpan delay = Volatile.Read(ref _lastFailureWasAuthorizationDenied) != 0
+            ? _reconnectMaxDelay
+            : ClientReconnectBackoff.ComputeDelay(attemptIndex, _reconnectMinDelay, _reconnectMaxDelay);
         LogReconnectAttempt(_logger, _endpoint.EndpointName, attemptIndex + 1, (long)delay.TotalMilliseconds);
 
         try
@@ -199,14 +213,28 @@ internal sealed partial class ConsumeStreamWorker
                 return (null, true);
             }
 
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
             return (reconnected, false);
         }
         catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
         {
             return (null, true);
         }
+        catch (BrokerAuthorizationException ex)
+        {
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 1);
+            LogAuthorizationDenied(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+            return (null, false);
+        }
+        catch (BrokerAuthenticationException ex)
+        {
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
+            LogAuthenticationFailed(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+            return (null, false);
+        }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
             LogStreamError(_logger, _endpoint.EndpointName, ex);
             return (null, false);
         }
@@ -247,6 +275,32 @@ internal sealed partial class ConsumeStreamWorker
             shouldExit = true;
             return false;
         }
+        catch (BrokerAuthorizationException ex)
+        {
+            if (stopAcceptingToken.IsCancellationRequested)
+            {
+                cancelStreamAbort = true;
+                inFlightWaitToken = CancellationToken.None;
+                shouldExit = true;
+                return false;
+            }
+
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 1);
+            LogAuthorizationDenied(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+        }
+        catch (BrokerAuthenticationException ex)
+        {
+            if (stopAcceptingToken.IsCancellationRequested)
+            {
+                cancelStreamAbort = true;
+                inFlightWaitToken = CancellationToken.None;
+                shouldExit = true;
+                return false;
+            }
+
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
+            LogAuthenticationFailed(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+        }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             if (stopAcceptingToken.IsCancellationRequested)
@@ -257,6 +311,7 @@ internal sealed partial class ConsumeStreamWorker
                 return false;
             }
 
+            Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
             LogStreamError(_logger, _endpoint.EndpointName, ex);
         }
         finally
@@ -455,4 +510,18 @@ internal sealed partial class ConsumeStreamWorker
         Level = LogLevel.Warning,
         Message = "Server signalled draining on endpoint '{EndpointName}' ({Reason}); pausing credit replenishment.")]
     private static partial void LogServerDrainingReceived(ILogger logger, string endpointName, string reason);
+
+    [LoggerMessage(
+        EventId = 4006,
+        EventName = "StreamAuthenticationFailed",
+        Level = LogLevel.Error,
+        Message = "gRPC ConsumeStream authentication failed for endpoint '{EndpointName}': {Reason}")]
+    private static partial void LogAuthenticationFailed(ILogger logger, string endpointName, string reason);
+
+    [LoggerMessage(
+        EventId = 4007,
+        EventName = "StreamAuthorizationDenied",
+        Level = LogLevel.Error,
+        Message = "gRPC ConsumeStream authorization denied for endpoint '{EndpointName}'; backing off to max reconnect delay: {Reason}")]
+    private static partial void LogAuthorizationDenied(ILogger logger, string endpointName, string reason);
 }

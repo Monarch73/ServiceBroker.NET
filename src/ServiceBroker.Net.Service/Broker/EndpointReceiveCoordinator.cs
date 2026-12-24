@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -89,7 +91,9 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
             EndpointName: endpoint.EndpointName,
             InitialCredits: initialCredits,
             ReceiveBatchSize: effectiveBatchSize,
-            ConnectedAtUtc: _timeProvider.GetUtcNow()));
+            ConnectedAtUtc: _timeProvider.GetUtcNow(),
+            PrincipalId: init.Principal?.IsAuthenticated == true ? init.Principal.PrincipalId : null,
+            AuthenticationScheme: init.Principal?.IsAuthenticated == true ? init.Principal.AuthenticationScheme : null));
 
         ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, +1);
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
@@ -113,7 +117,34 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
             () => ReadClientEventsLoopAsync(session, creditWindow, pending, stopAcceptingCts, readerCts.Token, callCancellationToken),
             CancellationToken.None);
 
-        var workerContext = new ReceiveWorkerContext(endpoint, session, creditWindow, pending, effectiveBatchSize);
+        var workerContext = new ReceiveWorkerContext(
+            endpoint,
+            session,
+            creditWindow,
+            pending,
+            effectiveBatchSize,
+            OnAuthFault: () =>
+            {
+                try
+                {
+                    stopAcceptingCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Stream teardown already disposed stopAcceptingCts.
+                }
+
+                try
+                {
+                    abortCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Stream teardown already disposed abortCts.
+                }
+
+                AbandonAllPending(pending);
+            });
         Task[] workerTasks = Enumerable.Range(0, workerCount)
             .Select(_ => _receiveWorker.RunAsync(workerContext, stopAcceptingCts.Token, abortCts.Token))
             .ToArray();
@@ -279,14 +310,45 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
             try
             {
                 await allWorkers.WaitAsync(_options.ShutdownTimeout, _timeProvider, callCancellationToken).ConfigureAwait(false);
+                return;
             }
             catch (TimeoutException)
             {
                 await abortCts.CancelAsync().ConfigureAwait(false);
                 AbandonAllPending(pending);
-                await allWorkers.ConfigureAwait(false);
+            }
+            catch (BrokerAuthorizationException)
+            {
+                // Re-inspect aggregate exceptions below so authorization denial always wins over sibling cancellations.
+            }
+            catch (OperationCanceledException) when (allWorkers.IsFaulted)
+            {
+                // Re-inspect aggregate exceptions below so authorization denial always wins over sibling cancellations.
             }
         }
+
+        await AwaitAllWorkersPropagatingAuthzAsync(allWorkers).ConfigureAwait(false);
+    }
+
+    private static async Task AwaitAllWorkersPropagatingAuthzAsync(Task allWorkers)
+    {
+        if (!allWorkers.IsCompleted)
+        {
+            await allWorkers.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        if (allWorkers.IsFaulted && allWorkers.Exception is not null)
+        {
+            BrokerAuthorizationException? authzEx = allWorkers.Exception.InnerExceptions
+                .OfType<BrokerAuthorizationException>()
+                .FirstOrDefault();
+            if (authzEx is not null)
+            {
+                ExceptionDispatchInfo.Capture(authzEx).Throw();
+            }
+        }
+
+        await allWorkers.ConfigureAwait(false);
     }
 
     [LoggerMessage(

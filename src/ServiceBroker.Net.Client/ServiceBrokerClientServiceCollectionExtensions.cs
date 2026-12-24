@@ -10,6 +10,7 @@ using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Security;
 
 namespace ServiceBroker.Net.Client;
 
@@ -87,9 +88,19 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             services.TryAddScoped(filterType);
         }
 
-        services.TryAddSingleton<IBrokerGrpcTransport>(sp => new GrpcBrokerTransport(
-            sp.GetRequiredService<ServiceBrokerClientOptions>(),
-            sp.GetService<TimeProvider>()));
+        if (configurator.CustomCredentialsProviderType is { } providerType)
+        {
+            services.TryAddSingleton(typeof(IClientCredentialsProvider), providerType);
+        }
+
+        services.TryAddSingleton<IBrokerGrpcTransport>(sp =>
+        {
+            ServiceBrokerClientOptions clientOptions = sp.GetRequiredService<ServiceBrokerClientOptions>();
+            return new GrpcBrokerTransport(
+                clientOptions,
+                sp.GetService<TimeProvider>(),
+                sp.GetService<IClientCredentialsProvider>() ?? clientOptions.CredentialsProvider);
+        });
         services.AddScoped<ConsumeContextAccessor>();
         services.AddScoped<IBrokerConsumeOutgoingScope>(static sp => sp.GetRequiredService<ConsumeContextAccessor>());
         services.TryAddSingleton(static sp => new OutgoingMessagePipeline(

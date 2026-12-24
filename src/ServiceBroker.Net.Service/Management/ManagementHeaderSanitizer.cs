@@ -5,26 +5,6 @@ namespace ServiceBroker.Net.Service.Management;
 
 internal static class ManagementHeaderSanitizer
 {
-    private static readonly HashSet<string> SensitiveHeaderExactNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "api-key",
-        "x-auth-token",
-        "x-access-token",
-        ServiceBrokerHeaders.FaultStackTrace,
-    };
-
-    private static readonly string[] SensitiveHeaderSubstrings =
-    [
-        "secret",
-        "password",
-        "token",
-    ];
-
     internal static IReadOnlyDictionary<string, string>? SanitizeHeadersForDto(
         IReadOnlyDictionary<string, string>? headers,
         bool includePayload)
@@ -46,6 +26,6 @@ internal static class ManagementHeaderSanitizer
     }
 
     internal static bool IsSensitiveHeaderKey(string key) =>
-        SensitiveHeaderExactNames.Contains(key)
-        || SensitiveHeaderSubstrings.Any(s => key.Contains(s, StringComparison.OrdinalIgnoreCase));
+        SensitiveDataRedactor.IsSensitiveHeaderName(key)
+        || string.Equals(key, ServiceBrokerHeaders.FaultStackTrace, StringComparison.OrdinalIgnoreCase);
 }

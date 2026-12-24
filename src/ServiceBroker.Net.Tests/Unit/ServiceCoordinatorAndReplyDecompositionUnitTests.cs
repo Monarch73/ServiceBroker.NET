@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -606,6 +607,8 @@ public sealed class ServiceCoordinatorAndReplyDecompositionUnitTests
             Task.FromResult(model.Endpoints.First(e => e.EndpointName.Equals(endpointName, StringComparison.OrdinalIgnoreCase)));
         public string ResolveTargetServiceUri(string endpointName) =>
             model.Endpoints.First(e => e.EndpointName.Equals(endpointName, StringComparison.OrdinalIgnoreCase)).ServiceUri;
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class EmptySubscriptionRegistry : ISubscriptionRegistry

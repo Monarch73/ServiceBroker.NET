@@ -118,7 +118,7 @@
           <h2>Connected gRPC Client Streams</h2>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Endpoint</th><th>Application</th><th>Client Instance</th><th>Credits</th><th>Batch</th></tr></thead>
+              <thead><tr><th>Endpoint</th><th>Application</th><th>Client Instance</th><th>Principal</th><th>Credits</th><th>Batch</th></tr></thead>
               <tbody id="clientsBody"></tbody>
             </table>
           </div>
@@ -331,11 +331,12 @@
       document.getElementById('btnCleanup').disabled = d.readOnlyMode || !d.allowAdministrativeDialogCleanup;
 
       document.getElementById('clientsBody').innerHTML = (d.connectedClients || []).length === 0
-        ? '<tr><td colspan="5" class="muted">No active gRPC consumer streams connected.</td></tr>'
+        ? '<tr><td colspan="6" class="muted">No active gRPC consumer streams connected.</td></tr>'
         : d.connectedClients.map(c => `<tr>
             <td class="mono nowrap">${esc(c.endpointName)}</td>
             <td class="nowrap">${esc(c.applicationName)}</td>
             <td class="mono nowrap" title="${esc(c.clientInstanceId)}">${esc(c.clientInstanceId)}</td>
+            <td class="mono nowrap" title="${esc(c.authenticationScheme || 'None')}">${esc(c.principalId || '(anonymous)')}</td>
             <td class="nowrap">${c.initialCredits}</td>
             <td class="nowrap">${c.receiveBatchSize}</td>
           </tr>`).join('');

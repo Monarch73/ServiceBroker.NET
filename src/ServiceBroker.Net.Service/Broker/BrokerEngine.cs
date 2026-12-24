@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Exceptions;
@@ -177,6 +178,12 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// </summary>
     public string ResolveTargetServiceUri(string endpointName) =>
         TopologyModel.FormatEndpointServiceUri(_currentModel.ServicePrefix, endpointName);
+
+    /// <summary>
+    /// Attempts to extract the logical endpoint name from a SQL Service Broker service URI.
+    /// </summary>
+    public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+        TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
 
     /// <summary>
     /// Sends a serialized canonical JSON envelope point-to-point to <paramref name="endpointName"/> inside a committed SQL transaction,

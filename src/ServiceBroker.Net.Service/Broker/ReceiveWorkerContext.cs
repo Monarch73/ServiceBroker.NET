@@ -8,4 +8,18 @@ internal sealed record ReceiveWorkerContext(
     IConsumeDeliverySession Session,
     CreditWindow CreditWindow,
     ConcurrentDictionary<string, PendingDelivery> Pending,
-    int MaxBatchSize);
+    int MaxBatchSize,
+    Action? OnAuthFault = null)
+{
+    private int _authFaulted;
+
+    public bool IsAuthFaulted => Volatile.Read(ref _authFaulted) != 0;
+
+    public void SignalAuthFault()
+    {
+        if (Interlocked.Exchange(ref _authFaulted, 1) == 0)
+        {
+            OnAuthFault?.Invoke();
+        }
+    }
+}

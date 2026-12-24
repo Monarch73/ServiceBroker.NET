@@ -2,9 +2,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -26,6 +28,7 @@ internal sealed partial class MessageSettlementProcessor
     private readonly DelayedRetryScheduler _delayedRetryScheduler;
     private readonly PoisonMessageGuard _poisonGuard;
     private readonly ReceivePipelineState _pipelineState;
+    private readonly IBrokerAuthorizer _authorizer;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
 
@@ -40,6 +43,7 @@ internal sealed partial class MessageSettlementProcessor
         DelayedRetryScheduler delayedRetryScheduler,
         PoisonMessageGuard poisonGuard,
         ReceivePipelineState pipelineState,
+        IBrokerAuthorizer authorizer,
         ILogger<MessageSettlementProcessor>? logger = null,
         TimeProvider? timeProvider = null)
     {
@@ -53,6 +57,7 @@ internal sealed partial class MessageSettlementProcessor
         ArgumentNullException.ThrowIfNull(delayedRetryScheduler);
         ArgumentNullException.ThrowIfNull(poisonGuard);
         ArgumentNullException.ThrowIfNull(pipelineState);
+        ArgumentNullException.ThrowIfNull(authorizer);
 
         _topologyStateProvider = topologyStateProvider;
         _transport = transport;
@@ -64,6 +69,7 @@ internal sealed partial class MessageSettlementProcessor
         _delayedRetryScheduler = delayedRetryScheduler;
         _poisonGuard = poisonGuard;
         _pipelineState = pipelineState;
+        _authorizer = authorizer;
         _logger = logger ?? (ILogger)NullLogger<MessageSettlementProcessor>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -117,7 +123,9 @@ internal sealed partial class MessageSettlementProcessor
         DeliverySettlement settlement,
         CreditWindow creditWindow,
         ISet<Guid> endedHandles,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        BrokerPrincipal? principal = null,
+        bool suppressPoisonRecording = false)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(transaction);
@@ -128,10 +136,12 @@ internal sealed partial class MessageSettlementProcessor
         ArgumentNullException.ThrowIfNull(creditWindow);
         ArgumentNullException.ThrowIfNull(endedHandles);
 
+        BrokerPrincipal effectivePrincipal = principal ?? BrokerPrincipal.Anonymous;
+
         return settlement.Kind switch
         {
             SettlementKind.Ack when settlement.Ack is not null =>
-                ProcessAckAsync(transaction, message, settlement.Ack, endedHandles, cancellationToken),
+                ProcessAckAsync(transaction, message, settlement.Ack, effectivePrincipal, endedHandles, cancellationToken),
             SettlementKind.Nack when settlement.Nack is not null =>
                 ProcessNackAsync(
                     endpoint,
@@ -144,7 +154,7 @@ internal sealed partial class MessageSettlementProcessor
                     settlement.Nack,
                     endedHandles,
                     cancellationToken),
-            _ => Task.FromResult(ProcessExpiredOrAbandoned(endpoint, message, deliveryId, settlement.Kind, creditWindow)),
+            _ => Task.FromResult(ProcessExpiredOrAbandoned(endpoint, message, deliveryId, settlement.Kind, creditWindow, suppressPoisonRecording)),
         };
     }
 
@@ -162,9 +172,14 @@ internal sealed partial class MessageSettlementProcessor
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
         DeliveryAckPayload ack,
+        BrokerPrincipal principal,
         ISet<Guid> endedHandles,
         CancellationToken cancellationToken)
     {
+        // Authorize ALL downstream operations BEFORE executing any SQL send, publish, or schedule
+        // so a denied item never produces partial side effects.
+        IReadOnlyList<string>[] resolvedPublishTypes = AuthorizeDownstreamAckOperations(principal, ack);
+
         foreach (DownstreamSendItem downstream in ack.DownstreamSends)
         {
             string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(downstream.EndpointName);
@@ -179,14 +194,15 @@ internal sealed partial class MessageSettlementProcessor
                 cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (DownstreamPublishItem downstreamPublish in ack.DownstreamPublishes)
+        for (int i = 0; i < ack.DownstreamPublishes.Count; i++)
         {
+            DownstreamPublishItem downstreamPublish = ack.DownstreamPublishes[i];
             string? partitionKey = string.IsNullOrEmpty(downstreamPublish.PartitionKey)
                 ? null
                 : downstreamPublish.PartitionKey;
             await _dispatcher.PublishOnTransactionAsync(
                 transaction,
-                downstreamPublish.MessageTypes,
+                resolvedPublishTypes[i],
                 downstreamPublish.EnvelopeJsonUtf8,
                 partitionKey,
                 cancellationToken).ConfigureAwait(false);
@@ -367,12 +383,70 @@ internal sealed partial class MessageSettlementProcessor
         return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
     }
 
+    private IReadOnlyList<string>[] AuthorizeDownstreamAckOperations(BrokerPrincipal principal, DeliveryAckPayload ack)
+    {
+        for (int i = 0; i < ack.DownstreamSends.Count; i++)
+        {
+            DownstreamSendItem downstreamSend = ack.DownstreamSends[i];
+            _authorizer.Authorize(principal, BrokerAclOperation.Send, downstreamSend.EndpointName);
+        }
+
+        IReadOnlyList<string>[] resolvedPublishTypes = ack.DownstreamPublishes.Count == 0
+            ? []
+            : new IReadOnlyList<string>[ack.DownstreamPublishes.Count];
+
+        for (int i = 0; i < ack.DownstreamPublishes.Count; i++)
+        {
+            DownstreamPublishItem downstreamPublish = ack.DownstreamPublishes[i];
+            IReadOnlyList<string> effectiveTypes = ResolveEffectiveMessageTypes(
+                downstreamPublish.MessageTypes,
+                downstreamPublish.EnvelopeJsonUtf8);
+            _authorizer.AuthorizeAllMessageTypes(principal, BrokerAclOperation.Publish, effectiveTypes);
+            resolvedPublishTypes[i] = effectiveTypes;
+        }
+
+        if (ack.DownstreamSchedules is { Count: > 0 })
+        {
+            for (int i = 0; i < ack.DownstreamSchedules.Count; i++)
+            {
+                DownstreamScheduleItem downstreamSchedule = ack.DownstreamSchedules[i];
+                if (downstreamSchedule.OperationKind == ScheduledMessageOperationKind.Send)
+                {
+                    _authorizer.Authorize(principal, BrokerAclOperation.ScheduleSend, downstreamSchedule.EndpointName);
+                }
+                else
+                {
+                    IReadOnlyList<string> effectiveTypes = ResolveEffectiveMessageTypes(
+                        downstreamSchedule.MessageTypes,
+                        downstreamSchedule.EnvelopeJsonUtf8);
+                    _authorizer.AuthorizeAllMessageTypes(principal, BrokerAclOperation.SchedulePublish, effectiveTypes);
+                }
+            }
+        }
+
+        return resolvedPublishTypes;
+    }
+
+    private IReadOnlyList<string> ResolveEffectiveMessageTypes(
+        IReadOnlyList<string> messageTypes,
+        ReadOnlyMemory<byte> envelopeJsonUtf8)
+    {
+        if (messageTypes.Count > 0)
+        {
+            return messageTypes;
+        }
+
+        MessageEnvelope? envelope = EndpointReceiveWorker.TryPeekEnvelope(_serializer, envelopeJsonUtf8);
+        return envelope?.MessageTypes ?? [];
+    }
+
     private SettlementOutcome ProcessExpiredOrAbandoned(
         EndpointTopologyModel endpoint,
         ReceivedBrokerMessage message,
         string deliveryId,
         SettlementKind settlementKind,
-        CreditWindow creditWindow)
+        CreditWindow creditWindow,
+        bool suppressPoisonRecording)
     {
         creditWindow.TryReclaimOne();
 
@@ -381,14 +455,18 @@ internal sealed partial class MessageSettlementProcessor
             _pipelineState.IncrementLeaseExpiration();
             ServiceBrokerMetrics.RecordLeaseExpired(endpoint.EndpointName);
             int leaseTimeoutSeconds = (int)_options.DeliveryLeaseTimeout.TotalSeconds;
-            _poisonGuard.RecordFailure(
-                message.ConversationHandle,
-                message.MessageSequenceNumber,
-                isDeadlock: false,
-                $"Delivery lease expired after {leaseTimeoutSeconds}s without client settlement.");
+            if (!suppressPoisonRecording)
+            {
+                _poisonGuard.RecordFailure(
+                    message.ConversationHandle,
+                    message.MessageSequenceNumber,
+                    isDeadlock: false,
+                    $"Delivery lease expired after {leaseTimeoutSeconds}s without client settlement.");
+            }
+
             LogDeliveryLeaseExpired(_logger, endpoint.EndpointName, deliveryId, leaseTimeoutSeconds);
         }
-        else
+        else if (!suppressPoisonRecording)
         {
             _poisonGuard.RecordFailure(
                 message.ConversationHandle,

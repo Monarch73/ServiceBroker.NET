@@ -20,7 +20,7 @@ internal static partial class ClientConfigurationValidator
         }
     }
 
-    public static void ValidateOptions(ServiceBrokerClientOptions options)
+    public static void ValidateOptions(ServiceBrokerClientOptions options, bool hasCredentialsProvider = false)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -57,6 +57,32 @@ internal static partial class ClientConfigurationValidator
         if (options.GrpcKeepAlivePingTimeout <= TimeSpan.Zero)
         {
             throw new ServiceBrokerConfigurationException("ServiceBrokerClientOptions.GrpcKeepAlivePingTimeout must be greater than zero.");
+        }
+
+        bool hasAnyCredentials = options.CredentialsProvider is not null || hasCredentialsProvider;
+        if (hasAnyCredentials
+            && options.ServiceAddress.IsAbsoluteUri
+            && string.Equals(options.ServiceAddress.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !options.AllowInsecureCredentials)
+        {
+            throw new ServiceBrokerConfigurationException(
+                "Client credentials cannot be sent over an insecure 'http://' ServiceAddress unless ServiceBrokerClientOptions.AllowInsecureCredentials is explicitly set to true.");
+        }
+
+        if (options.ClientCertificate is not null)
+        {
+            if (!options.ServiceAddress.IsAbsoluteUri
+                || !string.Equals(options.ServiceAddress.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    "ServiceBrokerClientOptions.ClientCertificate requires an 'https://' ServiceAddress.");
+            }
+
+            if (!options.ClientCertificate.HasPrivateKey)
+            {
+                throw new ServiceBrokerConfigurationException(
+                    "ServiceBrokerClientOptions.ClientCertificate must include a private key.");
+            }
         }
     }
 

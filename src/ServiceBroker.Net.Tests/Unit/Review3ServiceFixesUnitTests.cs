@@ -26,6 +26,7 @@ using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -250,6 +251,7 @@ public sealed class Review3ServiceFixesUnitTests
             new DelayedRetryScheduler(delayedRetryStore, transport, serializer),
             poisonGuard,
             pipelineState,
+            new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance),
             NullLogger<MessageSettlementProcessor>.Instance);
         var receiveWorker = new EndpointReceiveWorker(
             engine,
@@ -384,12 +386,14 @@ public sealed class Review3ServiceFixesUnitTests
                 DelayedRedeliveryPolicy: RetryPolicyDefinition.Disabled),
             TestContext.CancellationToken);
 
-        RpcException rpcEx = await Assert.ThrowsExactlyAsync<RpcException>(async () =>
+        ServiceBrokerConfigurationException configEx = await Assert.ThrowsExactlyAsync<ServiceBrokerConfigurationException>(async () =>
         {
             await foreach (ConsumeServerEvent _ in stream.ReadEventsAsync(TestContext.CancellationToken))
             {
             }
         });
+        RpcException? rpcEx = configEx.InnerException as RpcException;
+        Assert.IsNotNull(rpcEx);
         Assert.AreEqual(StatusCode.InvalidArgument, rpcEx.StatusCode);
         await testApp.StopAsync(TestContext.CancellationToken);
     }

@@ -9,6 +9,7 @@ using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Security;
 
 namespace ServiceBroker.Net.Service.Grpc;
 
@@ -370,7 +371,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         try
         {
             using GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession
-                .AcceptAsync(requestStream, responseStream, context.CancellationToken)
+                .AcceptAsync(requestStream, responseStream, context.CancellationToken, context.GetBrokerPrincipal())
                 .ConfigureAwait(false);
             if (session is null)
             {
@@ -389,6 +390,10 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
     internal static RpcException? MapToRpcException(Exception exception) => exception switch
     {
+        BrokerAuthenticationException =>
+            new RpcException(new Status(StatusCode.Unauthenticated, "Authentication required.")),
+        BrokerAuthorizationException =>
+            new RpcException(new Status(StatusCode.PermissionDenied, BrokerAuthorizer.GenericDeniedMessage)),
         RequestTimeoutException => new RpcException(new Status(StatusCode.DeadlineExceeded, exception.Message)),
         ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException =>
             new RpcException(new Status(StatusCode.InvalidArgument, exception.Message)),

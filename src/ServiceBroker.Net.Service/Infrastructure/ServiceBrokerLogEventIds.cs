@@ -41,4 +41,11 @@ internal static class ServiceBrokerLogEventIds
 
     public const int QueueDisabledDetected = 5001;
     public const int PoisonMessageQuarantined = 5002;
+
+    public const int AnonymousGrpcAuthWarning = 6001;
+    public const int InsecureGrpcCredentialsWarning = 6002;
+    public const int GrpcAuthenticationSucceeded = 6003;
+    public const int GrpcAuthenticationFailed = 6004;
+    public const int GrpcAuthorizationDenied = 6005;
+    public const int GrpcConsumeStreamTerminatedForAuthz = 6006;
 }

@@ -14,8 +14,14 @@ internal static class ServiceBrokerServiceDefaults
     public const string GrpcPortConfigKey = "ServiceBroker:GrpcPort";
     public const string ManagementSectionKey = "ServiceBroker:Management";
     public const string HealthCheckSectionKey = "ServiceBroker:HealthCheck";
+    public const string SecuritySectionKey = "ServiceBroker:Security";
+    public const string GrpcSecuritySectionKey = "ServiceBroker:Security:Grpc";
     public const string AspNetCoreUrlsConfigKey = "ASPNETCORE_URLS";
     public const string UrlsConfigKey = "URLS";
+
+    public const int Sha256HexLength = 64;
+    public const string DefaultJwtRoleClaimType = "role";
+    public const string DefaultJwtScopeClaimType = "scope";
 
     public const string DefaultSchemaName = "sb";
     public const string DefaultServicePrefix = "//servicebroker.net";
@@ -65,4 +71,5 @@ internal static class ServiceBrokerServiceDefaults
     public static readonly TimeSpan DefaultSqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultSubscriptionCacheTtl = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+    public static readonly IReadOnlyList<string> DefaultJwtPrincipalClaimTypes = ["client_id", "azp", "sub"];
 }

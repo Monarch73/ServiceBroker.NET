@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
+using ServiceBroker.Net.Diagnostics;
 
 namespace ServiceBroker.Net.Client.Runtime;
 
@@ -54,6 +55,16 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         if (_config.Options.LogMessagePayloads)
         {
             LogPayloadLoggingEnabledWarning(_logger, _config.Options.ApplicationName);
+        }
+
+        if (_config.Options.AllowInsecureCredentials
+            && _config.Options.ServiceAddress.IsAbsoluteUri
+            && string.Equals(_config.Options.ServiceAddress.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            LogInsecureCredentialsWarning(
+                _logger,
+                _config.Options.ApplicationName,
+                SensitiveDataRedactor.SanitizeUri(_config.Options.ServiceAddress));
         }
 
         if (_config.Endpoints.Count == 0)
@@ -242,4 +253,11 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         Level = LogLevel.Warning,
         Message = "ServiceBroker.Net.Client '{ApplicationName}' has LogMessagePayloads enabled; disable this diagnostic option in production to prevent sensitive data leakage (NFR-011).")]
     private static partial void LogPayloadLoggingEnabledWarning(ILogger logger, string applicationName);
+
+    [LoggerMessage(
+        EventId = 1012,
+        EventName = "InsecureCredentialsWarning",
+        Level = LogLevel.Warning,
+        Message = "ServiceBroker.Net.Client '{ApplicationName}' has AllowInsecureCredentials enabled against cleartext endpoint '{ServiceAddress}'. Use HTTPS in production to protect credentials in transit.")]
+    private static partial void LogInsecureCredentialsWarning(ILogger logger, string applicationName, string serviceAddress);
 }

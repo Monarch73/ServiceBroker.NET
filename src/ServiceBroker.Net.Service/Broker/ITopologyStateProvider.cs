@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using ServiceBroker.Net.Service.Topology;
 
 namespace ServiceBroker.Net.Service.Broker;
@@ -39,4 +40,12 @@ public interface ITopologyStateProvider
     /// <param name="endpointName">The logical endpoint name.</param>
     /// <returns>The target Service Broker service URI.</returns>
     string ResolveTargetServiceUri(string endpointName);
+
+    /// <summary>
+    /// Attempts to extract the logical endpoint name from a SQL Service Broker service URI.
+    /// </summary>
+    /// <param name="serviceUri">The full Service Broker service URI.</param>
+    /// <param name="endpointName">The extracted logical endpoint name when successful.</param>
+    /// <returns><see langword="true"/> if an endpoint name was extracted; otherwise <see langword="false"/>.</returns>
+    bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName);
 }

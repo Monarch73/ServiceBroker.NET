@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -368,6 +369,8 @@ public sealed class ScheduledMessageManagementTests
             Task.FromResult(model.Endpoints.Single(e => e.EndpointName == endpointName));
         public string ResolveTargetServiceUri(string endpointName) =>
             TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, endpointName);
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class InMemoryScheduledStore : IScheduledMessageStore

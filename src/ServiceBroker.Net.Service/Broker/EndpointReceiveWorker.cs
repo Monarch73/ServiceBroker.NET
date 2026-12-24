@@ -8,6 +8,7 @@ using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -125,6 +126,17 @@ internal sealed partial class EndpointReceiveWorker
                     {
                         break;
                     }
+                }
+                catch (BrokerAuthorizationException)
+                {
+                    workerContext.SignalAuthFault();
+                    BrokerPrincipal principal = workerContext.Session.Init.Principal ?? BrokerPrincipal.Anonymous;
+                    LogConsumeStreamTerminatedForAuthz(
+                        _logger,
+                        workerContext.Endpoint.EndpointName,
+                        principal.PrincipalId,
+                        principal.AuthenticationScheme);
+                    throw;
                 }
                 catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested)
                 {
@@ -600,7 +612,9 @@ internal sealed partial class EndpointReceiveWorker
                 settlement,
                 workerContext.CreditWindow,
                 endedHandles,
-                abortToken).ConfigureAwait(false);
+                abortToken,
+                principal: workerContext.Session.Init.Principal ?? BrokerPrincipal.Anonymous,
+                suppressPoisonRecording: workerContext.IsAuthFaulted).ConfigureAwait(false);
         }
         catch (Exception ex) when (SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out int sqlErrorNumber))
         {
@@ -611,7 +625,7 @@ internal sealed partial class EndpointReceiveWorker
                 $"SQL error {sqlErrorNumber}: {ex.Message}");
             throw;
         }
-        catch (Exception ex) when (deliverySent && ex is not OutOfMemoryException and not OperationCanceledException)
+        catch (Exception ex) when (deliverySent && ex is not OutOfMemoryException and not OperationCanceledException and not BrokerAuthorizationException)
         {
             _poisonGuard.RecordFailure(
                 message.ConversationHandle,
@@ -726,6 +740,17 @@ internal sealed partial class EndpointReceiveWorker
         Level = LogLevel.Critical,
         Message = "Service Broker queue '{QueueName}' for endpoint '{EndpointName}' is disabled (SQL error 9617 / is_receive_enabled = 0). Inspect poison messages and re-enable via ALTER QUEUE WITH STATUS = ON.")]
     private static partial void LogQueueDisabledDetected(ILogger logger, string endpointName, string queueName);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.GrpcConsumeStreamTerminatedForAuthz,
+        EventName = "GrpcConsumeStreamTerminatedForAuthz",
+        Level = LogLevel.Warning,
+        Message = "Terminating gRPC ConsumeStream on endpoint '{EndpointName}' for principal '{PrincipalId}' (scheme '{AuthenticationScheme}') after downstream authorization denial during DeliveryAck.")]
+    private static partial void LogConsumeStreamTerminatedForAuthz(
+        ILogger logger,
+        string endpointName,
+        string principalId,
+        string authenticationScheme);
 
     private readonly record struct ReceiveIterationOutcome(
         bool ShouldBreak,

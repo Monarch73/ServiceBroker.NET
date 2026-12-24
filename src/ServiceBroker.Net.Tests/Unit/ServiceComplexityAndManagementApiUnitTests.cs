@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
@@ -23,6 +24,7 @@ using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 using ServiceBroker.Net.Service.WebUi;
@@ -920,6 +922,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
                 new DelayedRetryScheduler(new StubDelayedRetryStore(), Transport, serializer),
                 PoisonGuard,
                 PipelineState,
+                new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance),
                 NullLogger<MessageSettlementProcessor>.Instance,
                 timeProvider);
 
@@ -1138,6 +1141,8 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
             bool enableNativePoisonHandling = true,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public string ResolveTargetServiceUri(string endpointName) => throw new NotSupportedException();
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class FakeBrokerCatalogStore : IBrokerCatalogStore

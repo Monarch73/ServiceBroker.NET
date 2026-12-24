@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
@@ -828,6 +829,8 @@ public sealed class Round3MinorPolishUnitTests
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
         public string ResolveTargetServiceUri(string endpointName) => throw new NotSupportedException();
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class FakeReadinessCatalogStore : IBrokerCatalogStore
@@ -879,6 +882,9 @@ public sealed class Round3MinorPolishUnitTests
             throw new NotSupportedException();
 
         public string ResolveTargetServiceUri(string endpointName) => throw new NotSupportedException();
+
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class RecordingLoggerProvider : ILoggerProvider

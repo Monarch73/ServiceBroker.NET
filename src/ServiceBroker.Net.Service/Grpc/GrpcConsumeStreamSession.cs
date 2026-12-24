@@ -3,6 +3,7 @@ using Google.Protobuf;
 using Grpc.Core;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
+using ServiceBroker.Net.Service.Security;
 
 namespace ServiceBroker.Net.Service.Grpc;
 
@@ -33,7 +34,8 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
     public static async Task<GrpcConsumeStreamSession?> AcceptAsync(
         IAsyncStreamReader<ConsumeClientFrame> requestStream,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        BrokerPrincipal? principal = null)
     {
         ArgumentNullException.ThrowIfNull(requestStream);
         ArgumentNullException.ThrowIfNull(responseStream);
@@ -55,7 +57,8 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             InitialCredits: wireInit.InitialCredits,
             ReceiveBatchSize: wireInit.ReceiveBatchSize,
             ClientInstanceId: wireInit.ClientInstanceId,
-            ApplicationName: wireInit.ApplicationName);
+            ApplicationName: wireInit.ApplicationName,
+            Principal: principal ?? BrokerPrincipal.Anonymous);
 
         return new GrpcConsumeStreamSession(requestStream, responseStream, init);
     }

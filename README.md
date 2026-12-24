@@ -44,6 +44,7 @@ flowchart LR
   3. **Tier 3 (Service):** `PoisonMessageGuard` quarantines crash/lease/doomed-tx loops at attempt `3` (strictly below SQL Server's 5-rollback queue shutdown threshold) and raises Critical `EventId 5001` + `/health/ready = 503` if SQL disables a queue (`9617`).
   4. **Tier 4 (Service):** Per-endpoint native SQL DLQ (`[sb].[q_{endpoint}_dlq]`) with fault headers, metadata-only inspection, and transactional replay/purge.
 - **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded unauthenticated SPA at `/` (metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`).
+- **gRPC Client Authentication & Per-Endpoint ACLs:** Pluggable data-plane authentication (`None`, `ApiKey`, `JwtBearer`, `MutualTls`) with TLS/mTLS isolated strictly to `:5001`, deny-by-default linear-time glob ACLs (`*` / `?`, zero Regex/ReDoS), Feature #03 scheduling/cancellation ACLs (`AllowScheduleSend`, `AllowSchedulePublish`, `AllowCancelSchedule`), and atomic in-stream `DeliveryAck` downstream ACL enforcement (clean SQL rollback with zero message poisoning).
 - **Wire-Safe Contracts:** Canonical UTF-8 JSON envelopes using logical URN message types (`urn:message:namespace:type:v1`)—never CLR `AssemblyQualifiedName`.
 
 ### Repository Projects
@@ -254,6 +255,70 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `GET /api/v1/subscriptions` / `DELETE /api/v1/subscriptions` | Lists or removes durable Pub/Sub subscriptions. |
 | `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v2 T-SQL + least-privilege grants, or validates database topology. |
 | `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `AllowAdministrativeDialogCleanup=true`). |
+
+### Securing the gRPC Data Plane
+
+Configure `ServiceBroker:Security:Grpc` on `ServiceBroker.Net.Service` to protect the gRPC listener (`:5001`) with `ApiKey` (constant-time SHA-256 verification), `JwtBearer`, or `MutualTls`. **`Mode = None` remains the default** for backward compatibility and emits a startup `Warning` (`EventId 6001`) outside `Development`.
+
+```json
+{
+  "ServiceBroker": {
+    "HttpPort": 5000,
+    "GrpcPort": 5001,
+    "Security": {
+      "Grpc": {
+        "Mode": "JwtBearer",
+        "RequireTls": true,
+        "ImplicitRegisterEndpointForConsumers": true,
+        "Tls": {
+          "CertificatePath": "/certs/broker.pfx",
+          "CertificatePassword": ""
+        },
+        "JwtBearer": {
+          "Authority": "https://login.example.com",
+          "Audience": "servicebroker-api",
+          "RequireHttpsMetadata": true
+        },
+        "Policies": [
+          {
+            "Principal": "checkout-api",
+            "AllowSend": ["orders", "payments-*"],
+            "AllowPublish": ["urn:message:orders:*"],
+            "AllowRequest": ["orders"],
+            "AllowScheduleSend": ["orders"],
+            "AllowSchedulePublish": ["urn:message:orders:*"],
+            "AllowCancelSchedule": true
+          },
+          {
+            "Principal": "orders-worker",
+            "AllowConsume": ["orders"],
+            "AllowPublish": ["urn:message:orders:*"]
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+> **Dual-Port Kubernetes Guidance:** Keep `:5000` (anonymous `/health/live`, `/health/ready`, `/`, `/api/v1/*`) isolated on an internal control-plane network and expose `:5001` as the TLS/mTLS gRPC data plane. TLS and client certificate requirements apply **strictly** to `:5001`, so Kubernetes kubelet probes continue working without client certificates. `MutualTls` mode **requires separate ports** (`GrpcPort != HttpPort`) and fails startup validation otherwise. When `RequireTls` is `true`, cleartext `ApiKey`/`JwtBearer` startup fails validation; when `false`, cleartext mode emits a startup `Warning` (`EventId 6002`).
+
+Once `Mode != None`, authorization is **deny-by-default**: every unary RPC (including `ScheduleMessage` and `CancelScheduledMessage`), `ConsumeStream` handshake, and in-stream `DeliveryAck` downstream send/publish/schedule is authorized against the stream's authenticated principal before SQL execution. Setting `ImplicitRegisterEndpointForConsumers = false` requires explicit `AllowRegisterEndpoint` grants instead of inferring them from `AllowConsume`.
+
+Configure matching credentials on `ServiceBroker.Net.Client` (credentials require `https://` unless `AllowInsecureCredentials = true`):
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri("https://broker.internal:5001");
+        opt.UseApiKey(apiKey);                                         // x-sb-api-key header
+        // opt.UseBearerTokenProvider(ct => tokenService.GetTokenAsync(ct)); // live per-call JWT rotation
+        // opt.UseClientCertificate(clientCert);                       // mTLS (caller-owned cert)
+    });
+});
+```
 
 ---
 

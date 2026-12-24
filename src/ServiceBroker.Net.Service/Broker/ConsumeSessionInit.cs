@@ -1,3 +1,5 @@
+using ServiceBroker.Net.Service.Security;
+
 namespace ServiceBroker.Net.Service.Broker;
 
 internal sealed record ConsumeSessionInit(
@@ -5,4 +7,5 @@ internal sealed record ConsumeSessionInit(
     int InitialCredits,
     int ReceiveBatchSize,
     string ClientInstanceId,
-    string ApplicationName);
+    string ApplicationName,
+    BrokerPrincipal? Principal = null);

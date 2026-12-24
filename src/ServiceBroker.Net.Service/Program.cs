@@ -2,13 +2,18 @@ using System.Net;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Service.Management;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.WebUi;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
+
+var securityOptions = new BrokerSecurityOptions();
+builder.Configuration.GetSection(ServiceBrokerServiceDefaults.SecuritySectionKey).Bind(securityOptions);
 
 // Dual independent HTTP control-plane (:5000 WebUI/REST/Health) & gRPC HTTP/2 (:5001) listeners (NFR-021, ADR-012)
 int? configuredHttpPort = builder.Configuration.GetValue<int?>(ServiceBrokerServiceDefaults.HttpPortConfigKey);
@@ -23,6 +28,13 @@ if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue || string.IsNullO
 {
     int httpPort = configuredHttpPort ?? ServiceBrokerServiceDefaults.DefaultHttpPort;
     int grpcPort = configuredGrpcPort ?? ServiceBrokerServiceDefaults.DefaultGrpcPort;
+
+    if (securityOptions.Grpc.Mode == GrpcAuthMode.MutualTls && grpcPort == httpPort)
+    {
+        throw new ServiceBrokerConfigurationException(
+            "MutualTls mode requires separate HTTP control-plane and gRPC data-plane ports (ServiceBroker:GrpcPort must differ from ServiceBroker:HttpPort).");
+    }
+
     isolatedHttpPort = httpPort;
     isolatedGrpcPort = grpcPort;
     builder.WebHost.ConfigureKestrel(kestrel =>
@@ -30,9 +42,18 @@ if (configuredHttpPort.HasValue || configuredGrpcPort.HasValue || string.IsNullO
         kestrel.Listen(IPAddress.Any, httpPort, static listen => listen.Protocols = HttpProtocols.Http1AndHttp2);
         if (grpcPort != httpPort)
         {
-            kestrel.Listen(IPAddress.Any, grpcPort, static listen => listen.Protocols = HttpProtocols.Http2);
+            kestrel.Listen(IPAddress.Any, grpcPort, listen =>
+            {
+                listen.Protocols = HttpProtocols.Http2;
+                GrpcKestrelTlsConfigurator.Configure(listen, securityOptions.Grpc);
+            });
         }
     });
+}
+else if (securityOptions.Grpc.Mode == GrpcAuthMode.MutualTls)
+{
+    throw new ServiceBrokerConfigurationException(
+        "MutualTls mode requires isolated HTTP control-plane and gRPC data-plane listeners; configure distinct ServiceBroker:HttpPort and ServiceBroker:GrpcPort values instead of a single URL.");
 }
 
 builder.Services.AddOpenApi();
@@ -50,6 +71,10 @@ if (!string.IsNullOrWhiteSpace(sqlConnection))
         mgmt =>
         {
             builder.Configuration.GetSection(ServiceBrokerServiceDefaults.ManagementSectionKey).Bind(mgmt);
+        },
+        security =>
+        {
+            builder.Configuration.GetSection(ServiceBrokerServiceDefaults.SecuritySectionKey).Bind(security);
         });
     healthChecks.AddServiceBrokerHealthCheck(options =>
     {

@@ -37,11 +37,36 @@ internal sealed class GrpcBrokerConsumeStream : IBrokerConsumeStream
     public async IAsyncEnumerable<ConsumeServerEvent> ReadEventsAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        await foreach (ConsumeServerFrame frame in _call.ResponseStream.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        IAsyncEnumerator<ConsumeServerFrame> enumerator = _call.ResponseStream
+            .ReadAllAsync(cancellationToken)
+            .GetAsyncEnumerator(cancellationToken);
+        await using (enumerator.ConfigureAwait(false))
         {
-            if (GrpcProtoMapper.TryToConsumeServerEvent(frame, out ConsumeServerEvent? serverEvent))
+            while (true)
             {
-                yield return serverEvent;
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                catch (RpcException ex)
+                {
+                    throw GrpcRpcExceptionMapper.Translate(ex, "ConsumeStream failed.");
+                }
+
+                if (!hasNext)
+                {
+                    yield break;
+                }
+
+                if (GrpcProtoMapper.TryToConsumeServerEvent(enumerator.Current, out ConsumeServerEvent? serverEvent))
+                {
+                    yield return serverEvent;
+                }
             }
         }
     }

@@ -1,5 +1,8 @@
+using System.Security.Cryptography.X509Certificates;
 using Grpc.Net.Client;
+using ServiceBroker.Net.Client.Security;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Security;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
@@ -65,12 +68,80 @@ public sealed class ServiceBrokerClientOptions
     public bool LogMessagePayloads { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional per-call credentials provider invoked to attach authentication metadata
+    /// (for example <c>x-sb-api-key</c> or <c>authorization</c>) to outgoing gRPC calls.
+    /// When a provider is also registered in DI via <see cref="IServiceBrokerClientConfigurator.UseCredentialsProvider{TProvider}"/>,
+    /// the DI-registered provider takes precedence.
+    /// </summary>
+    public IClientCredentialsProvider? CredentialsProvider { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional TLS client certificate for mutual TLS (mTLS) connections over <c>https://</c>.
+    /// The caller retains ownership of the certificate instance; <c>GrpcBrokerTransport</c> does <b>not</b> dispose it.
+    /// </summary>
+    public X509Certificate2? ClientCertificate { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether credentials may be transmitted over an insecure <c>http://</c> <see cref="ServiceAddress"/>
+    /// (default <see langword="false"/>). Leave <see langword="false"/> in production to prevent credential exposure in transit.
+    /// </summary>
+    public bool AllowInsecureCredentials { get; set; }
+
+    /// <summary>
     /// Gets or sets an optional callback to customize the underlying <see cref="GrpcChannelOptions"/> (e.g., TLS/mTLS or test handler).
     /// If the callback sets <see cref="GrpcChannelOptions.HttpHandler"/> or <see cref="GrpcChannelOptions.HttpClient"/>,
     /// the custom handler or client takes precedence and <see cref="GrpcKeepAlivePingDelay"/> /
     /// <see cref="GrpcKeepAlivePingTimeout"/> are not applied automatically.
     /// </summary>
     public Action<GrpcChannelOptions>? ConfigureGrpcChannel { get; set; }
+
+    /// <summary>
+    /// Configures a static API key sent via the <c>x-sb-api-key</c> metadata header on every outgoing gRPC call.
+    /// </summary>
+    /// <param name="apiKey">The non-whitespace API key value.</param>
+    /// <returns>The updated <see cref="ServiceBrokerClientOptions"/> instance.</returns>
+    public ServiceBrokerClientOptions UseApiKey(string apiKey)
+    {
+        CredentialsProvider = new StaticApiKeyCredentialsProvider(apiKey);
+        return this;
+    }
+
+    /// <summary>
+    /// Configures a delegate invoked on every outgoing gRPC call to attach a Bearer token in the <c>authorization</c> header,
+    /// enabling live token rotation without recreating the underlying gRPC channel.
+    /// </summary>
+    /// <param name="tokenProvider">Delegate returning a raw or <c>Bearer</c>-prefixed access token.</param>
+    /// <returns>The updated <see cref="ServiceBrokerClientOptions"/> instance.</returns>
+    public ServiceBrokerClientOptions UseBearerTokenProvider(Func<CancellationToken, ValueTask<string>> tokenProvider)
+    {
+        CredentialsProvider = new DelegateBearerTokenCredentialsProvider(tokenProvider);
+        return this;
+    }
+
+    /// <summary>
+    /// Configures a custom <see cref="IClientCredentialsProvider"/> instance for outgoing gRPC calls.
+    /// </summary>
+    /// <param name="provider">The credentials provider instance.</param>
+    /// <returns>The updated <see cref="ServiceBrokerClientOptions"/> instance.</returns>
+    public ServiceBrokerClientOptions UseCredentialsProvider(IClientCredentialsProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        CredentialsProvider = provider;
+        return this;
+    }
+
+    /// <summary>
+    /// Configures a TLS client certificate for mutual TLS (mTLS) authentication over <c>https://</c>.
+    /// The caller retains ownership of <paramref name="certificate"/>; it is not disposed by the transport.
+    /// </summary>
+    /// <param name="certificate">An <see cref="X509Certificate2"/> containing a private key.</param>
+    /// <returns>The updated <see cref="ServiceBrokerClientOptions"/> instance.</returns>
+    public ServiceBrokerClientOptions UseClientCertificate(X509Certificate2 certificate)
+    {
+        ArgumentNullException.ThrowIfNull(certificate);
+        ClientCertificate = certificate;
+        return this;
+    }
 
     private static string CreateDefaultClientInstanceId()
     {

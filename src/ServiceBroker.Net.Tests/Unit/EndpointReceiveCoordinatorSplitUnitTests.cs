@@ -1,5 +1,6 @@
 extern alias ServiceAsm;
 
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Grpc.Core;
@@ -12,6 +13,7 @@ using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Grpc;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 using ServiceProto = ServiceAsm::ServiceBroker.Net.Protocol.V1;
@@ -450,6 +452,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             retryScheduler,
             poisonGuard,
             pipelineState,
+            new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance),
             NullLogger<MessageSettlementProcessor>.Instance);
         var receiveWorker = new EndpointReceiveWorker(
             topologyProvider,
@@ -559,6 +562,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
                 new DelayedRetryScheduler(RetryStore, Transport, Serializer),
                 PoisonGuard,
                 PipelineState,
+                new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance),
                 NullLogger<MessageSettlementProcessor>.Instance,
                 TimeProvider.System);
         }
@@ -658,6 +662,9 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         }
 
         public string ResolveTargetServiceUri(string endpointName) => $"//servicebroker.net/services/{endpointName}";
+
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class StubHostApplicationLifetime : IHostApplicationLifetime, IDisposable

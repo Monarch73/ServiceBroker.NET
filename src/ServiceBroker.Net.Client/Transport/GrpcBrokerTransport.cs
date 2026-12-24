@@ -1,10 +1,12 @@
 using System.Diagnostics;
+using System.Security.Cryptography.X509Certificates;
 using Grpc.Core;
 using Grpc.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
+using ServiceBroker.Net.Security;
 
 namespace ServiceBroker.Net.Client.Transport;
 
@@ -23,37 +25,89 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
     private readonly BrokerService.BrokerServiceClient _client;
     private int _disposed;
 
-    public GrpcBrokerTransport(ServiceBrokerClientOptions options, TimeProvider? timeProvider = null)
+    public GrpcBrokerTransport(
+        ServiceBrokerClientOptions options,
+        TimeProvider? timeProvider = null,
+        IClientCredentialsProvider? credentialsProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         _options = options;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _clientHostName = Environment.MachineName;
 
+        GrpcChannelOptions channelOptions = BuildChannelOptions(options, credentialsProvider);
+        _channel = GrpcChannel.ForAddress(options.ServiceAddress, channelOptions);
+        _client = new BrokerService.BrokerServiceClient(_channel);
+    }
+
+    internal static GrpcChannelOptions BuildChannelOptions(
+        ServiceBrokerClientOptions options,
+        IClientCredentialsProvider? credentialsProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        IClientCredentialsProvider? effectiveProvider = credentialsProvider ?? options.CredentialsProvider;
         int maxGrpcSize = Math.Max(options.MaxMessageSizeBytes, options.MaxBatchPayloadBytes) + ServiceBrokerClientDefaults.GrpcFramingHeadroomBytes;
         var channelOptions = new GrpcChannelOptions
         {
             MaxReceiveMessageSize = maxGrpcSize,
             MaxSendMessageSize = maxGrpcSize,
         };
+
+        ConfigureChannelCredentials(channelOptions, options, effectiveProvider);
         options.ConfigureGrpcChannel?.Invoke(channelOptions);
 
-        // Preserve custom handler precedence: only construct the default SocketsHttpHandler (with keep-alive
-        // settings from ServiceBrokerClientOptions) when the callback left both HttpHandler and HttpClient null.
-        if (channelOptions.HttpHandler is null && channelOptions.HttpClient is null)
+        // Preserve ConfigureGrpcChannel precedence:
+        // - Custom Credentials set by callback remain intact.
+        // - SocketsHttpHandler set by callback gets ClientCertificate appended only if not already present.
+        // - Non-SocketsHttpHandler or custom HttpClient is left untouched.
+        // - When both HttpHandler and HttpClient remain null, build the default SocketsHttpHandler with keep-alive settings.
+        if (channelOptions.HttpHandler is SocketsHttpHandler existingSocketsHandler && options.ClientCertificate is not null)
         {
-            channelOptions.HttpHandler = new SocketsHttpHandler
+            EnsureClientCertificateAttached(existingSocketsHandler, options.ClientCertificate);
+        }
+        else if (channelOptions.HttpHandler is null && channelOptions.HttpClient is null)
+        {
+            var socketsHandler = new SocketsHttpHandler
             {
                 EnableMultipleHttp2Connections = true,
                 PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
                 KeepAlivePingDelay = options.GrpcKeepAlivePingDelay,
                 KeepAlivePingTimeout = options.GrpcKeepAlivePingTimeout,
             };
+
+            if (options.ClientCertificate is not null)
+            {
+                EnsureClientCertificateAttached(socketsHandler, options.ClientCertificate);
+            }
+
+            channelOptions.HttpHandler = socketsHandler;
             channelOptions.DisposeHttpClient = true;
         }
 
-        _channel = GrpcChannel.ForAddress(options.ServiceAddress, channelOptions);
-        _client = new BrokerService.BrokerServiceClient(_channel);
+        return channelOptions;
+    }
+
+    internal static async Task ApplyCallCredentialsAsync(
+        IClientCredentialsProvider provider,
+        Metadata metadata,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentNullException.ThrowIfNull(metadata);
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        await provider.ApplyCredentialsAsync(headers, cancellationToken).ConfigureAwait(false);
+
+        foreach ((string key, string value) in headers)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                continue;
+            }
+
+            metadata.Add(key.Trim().ToLowerInvariant(), value);
+        }
     }
 
     public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
@@ -250,7 +304,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         catch (RpcException ex)
         {
             call?.Dispose();
-            throw TranslateRpcException(ex, $"Failed to open ConsumeStream for endpoint '{endpoint.EndpointName}'.");
+            throw GrpcRpcExceptionMapper.Translate(ex, $"Failed to open ConsumeStream for endpoint '{endpoint.EndpointName}'.");
         }
         catch
         {
@@ -315,7 +369,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         }
         catch (RpcException ex)
         {
-            throw TranslateRpcException(ex, errorContextFactory(state));
+            throw GrpcRpcExceptionMapper.Translate(ex, errorContextFactory(state));
         }
     }
 
@@ -343,7 +397,7 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
                 throw mappedException;
             }
 
-            throw TranslateRpcException(ex, errorContextFactory(state));
+            throw GrpcRpcExceptionMapper.Translate(ex, errorContextFactory(state));
         }
     }
 
@@ -368,13 +422,48 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         return metadata;
     }
 
-    private static Exception TranslateRpcException(RpcException ex, string contextMessage) =>
-        ex.StatusCode switch
+    private static void ConfigureChannelCredentials(
+        GrpcChannelOptions channelOptions,
+        ServiceBrokerClientOptions options,
+        IClientCredentialsProvider? credentialsProvider)
+    {
+        if (credentialsProvider is null)
         {
-            StatusCode.Unavailable or StatusCode.DeadlineExceeded =>
-                new BrokerUnavailableException($"{contextMessage} ({ex.Status.Detail})", ex),
-            StatusCode.InvalidArgument =>
-                new ServiceBrokerConfigurationException($"{contextMessage} ({ex.Status.Detail})", ex),
-            _ => new BrokerUnavailableException($"{contextMessage} [gRPC {ex.StatusCode}: {ex.Status.Detail}]", ex),
-        };
+            return;
+        }
+
+        CallCredentials callCredentials = CallCredentials.FromInterceptor(async (context, metadata) =>
+        {
+            await ApplyCallCredentialsAsync(credentialsProvider, metadata, context.CancellationToken).ConfigureAwait(false);
+        });
+
+        if (options.ServiceAddress.IsAbsoluteUri
+            && string.Equals(options.ServiceAddress.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            channelOptions.Credentials = ChannelCredentials.Create(ChannelCredentials.SecureSsl, callCredentials);
+            return;
+        }
+
+        if (options.ServiceAddress.IsAbsoluteUri
+            && string.Equals(options.ServiceAddress.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && options.AllowInsecureCredentials)
+        {
+            channelOptions.Credentials = ChannelCredentials.Create(ChannelCredentials.Insecure, callCredentials);
+            channelOptions.UnsafeUseInsecureChannelCallCredentials = true;
+            return;
+        }
+
+        throw new ServiceBrokerConfigurationException(
+            "Client credentials cannot be sent over an insecure 'http://' ServiceAddress unless ServiceBrokerClientOptions.AllowInsecureCredentials is explicitly set to true.");
+    }
+
+    private static void EnsureClientCertificateAttached(SocketsHttpHandler handler, X509Certificate2 certificate)
+    {
+        // Caller retains ownership of certificate; SocketsHttpHandler does not dispose entries in ClientCertificates.
+        handler.SslOptions.ClientCertificates ??= new X509CertificateCollection();
+        if (!handler.SslOptions.ClientCertificates.Contains(certificate))
+        {
+            handler.SslOptions.ClientCertificates.Add(certificate);
+        }
+    }
 }

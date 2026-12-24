@@ -211,6 +211,44 @@ await host.RunAsync();
   - Past or zero delays (`scheduledUtc <= nowUtc` or `delay <= TimeSpan.Zero`) dispatch immediately via the normal send/publish path and return a `ScheduledMessageHandle` whose `CancelScheduledAsync(handle.TokenId)` returns `false`.
   - When `SendContext.TimeToLive` is combined with a future `ScheduledEnqueueTime`, `MessageEnvelope.ExpiresAt` is computed as `scheduledUtc + TimeToLive` so messages do not expire while waiting to enqueue.
 
+## Client Authentication & mTLS
+
+Configure outgoing gRPC authentication directly on `ServiceBrokerClientOptions` or via DI. Credentials are applied per call via gRPC `CallCredentials.FromInterceptor` with header keys normalized to lowercase.
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri("https://broker.internal:5001");
+
+        // Choose one credential mechanism (or register via DI below):
+        opt.UseApiKey(apiKey);                                               // x-sb-api-key header
+        // opt.UseBearerTokenProvider(ct => tokenService.GetAccessToken(ct)); // live per-call JWT rotation
+        // opt.UseCredentialsProvider(customProvider);                       // custom IClientCredentialsProvider
+        // opt.UseClientCertificate(clientCert);                             // mTLS (caller-owned cert)
+    });
+
+    // Optional DI-managed Singleton registration (takes precedence over opt.CredentialsProvider):
+    // cfg.UseCredentialsProvider<MyCustomCredentialsProvider>();
+});
+```
+
+- **`UseApiKey(string apiKey)`:** Sends the static key in the `x-sb-api-key` metadata header on every outgoing gRPC call.
+- **`UseBearerTokenProvider(Func<CancellationToken, ValueTask<string>>)`:** Invoked on every outgoing gRPC call to attach a raw or `Bearer `-prefixed token in the `authorization` header, enabling **live token rotation without recreating `GrpcChannel`**.
+- **`UseCredentialsProvider(IClientCredentialsProvider)`:** Uses a caller-supplied provider instance to populate per-call metadata headers.
+- **`IServiceBrokerClientConfigurator.UseCredentialsProvider<TProvider>()`:** Registers a DI-managed `IClientCredentialsProvider` as **`Singleton`**; when registered, it takes precedence over `ServiceBrokerClientOptions.CredentialsProvider`.
+- **`UseClientCertificate(X509Certificate2)`:** Attaches a TLS client certificate containing a private key for mutual TLS over `https://`. **Caller retains ownership** of the certificate instance—`GrpcBrokerTransport` does **not** dispose it.
+- **`AllowInsecureCredentials` (default `false`):** Configuring credentials against an `http://` `ServiceAddress` fails fast with `ServiceBrokerConfigurationException` unless `AllowInsecureCredentials = true` is explicitly set (which enables `UnsafeUseInsecureChannelCallCredentials` and emits a startup `Warning`). Always use `https://` in production.
+- **`ConfigureGrpcChannel` precedence rules:**
+  - Custom `GrpcChannelOptions.Credentials` set in `ConfigureGrpcChannel` remain intact.
+  - Custom `SocketsHttpHandler` receives `ClientCertificate` (if not already present in `SslOptions.ClientCertificates`).
+  - Non-`SocketsHttpHandler` `HttpHandler` implementations and custom `HttpClient` instances are left untouched (neither `ClientCertificate` nor default keep-alive settings are applied automatically).
+  - When both `HttpHandler` and `HttpClient` remain `null`, a default `SocketsHttpHandler` is built with `ClientCertificate` (when configured) and `GrpcKeepAlivePingDelay` / `GrpcKeepAlivePingTimeout`.
+- **Exception mapping & `ConsumeStreamWorker` backoff:**
+  - gRPC `StatusCode.Unauthenticated` maps to `BrokerAuthenticationException` and `StatusCode.PermissionDenied` maps to `BrokerAuthorizationException` (with secret-scrubbed details) across unary RPCs and `ConsumeStream`.
+  - On `ConsumeStream` failure, `ConsumeStreamWorker` logs an `Error` (with secrets redacted) and keeps the host running: `BrokerAuthenticationException` uses **normal exponential backoff** (allowing automatic recovery after token rotation/refresh), while `BrokerAuthorizationException` caps reconnect backoff at `ReconnectMaxDelay` to prevent tight retry storms.
+
 ## Documentation & Resources
 
 - **Transactional Outbox & Consumer Inbox:** Add `cfg.AddEntityFrameworkOutbox<TDbContext>(...)` and `ep.UseEntityFrameworkInbox<TDbContext>()` (or global `cfg.UseEntityFrameworkInbox<TDbContext>()`) to eliminate dual-writes and deduplicate deliveries in your application's own database. See [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) and [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md) *(upcoming NuGet packages; use project references until published)*.

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Reflection;
 using System.Text.RegularExpressions;
@@ -1115,6 +1116,9 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public string ResolveTargetServiceUri(string endpointName) =>
             TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, endpointName);
+
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
+            TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
     }
 
     private sealed class FakeBrokerMessageDispatcher(IDialogPool dialogPool, TopologyModel model) : IBrokerMessageDispatcher
