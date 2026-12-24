@@ -12,6 +12,8 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
     Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken);
     Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
     Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken);
+    Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken);
+    Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken);
     Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,

@@ -73,4 +73,41 @@ internal sealed class StubConsumeContext : ConsumeContext
     public Task RespondAsync<TResponse>(TResponse response, Action<SendContext<TResponse>> configure, CancellationToken cancellationToken = default)
         where TResponse : class =>
         Task.CompletedTask;
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+        string endpointName,
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class =>
+        throw new NotSupportedException();
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+        string endpointName,
+        TimeSpan delay,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class =>
+        throw new NotSupportedException();
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class =>
+        throw new NotSupportedException();
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+        TimeSpan delay,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class =>
+        throw new NotSupportedException();
+
+    public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
 }

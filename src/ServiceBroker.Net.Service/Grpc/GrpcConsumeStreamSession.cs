@@ -11,6 +11,9 @@ namespace ServiceBroker.Net.Service.Grpc;
 /// </summary>
 internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
 {
+    private static readonly long MinUnixTimeMilliseconds = DateTimeOffset.MinValue.ToUnixTimeMilliseconds();
+    private static readonly long MaxUnixTimeMilliseconds = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+
     private readonly IAsyncStreamReader<ConsumeClientFrame> _requestStream;
     private readonly IServerStreamWriter<ConsumeServerFrame> _responseStream;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -168,11 +171,65 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
                 string.IsNullOrEmpty(p.PartitionKey) ? null : p.PartitionKey,
                 p.EnvelopeJsonUtf8.Memory))];
 
+        DownstreamScheduleItem[]? schedules = ack.DownstreamSchedules.Count == 0
+            ? null
+            : [.. ack.DownstreamSchedules.Select(MapScheduledOutgoingMessage)];
+
         return new DeliveryAckPayload(
             ack.DeliveryId,
             sends,
             publishes,
-            ack.ResponseEnvelopeJsonUtf8.Memory);
+            ack.ResponseEnvelopeJsonUtf8.Memory,
+            schedules);
+    }
+
+    internal static DownstreamScheduleItem MapScheduledOutgoingMessage(ScheduledOutgoingMessage? scheduled)
+    {
+        if (scheduled is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "ScheduledOutgoingMessage is required."));
+        }
+
+        if (scheduled.Message is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "ScheduledOutgoingMessage.Message is required."));
+        }
+
+        Guid tokenId = Guid.Empty;
+        if (!string.IsNullOrWhiteSpace(scheduled.TokenId)
+            && (!Guid.TryParse(scheduled.TokenId, out tokenId) || tokenId == Guid.Empty))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "ScheduledOutgoingMessage.TokenId must be a valid non-empty GUID when provided."));
+        }
+
+        ServiceBroker.Net.Management.ScheduledMessageOperationKind operationKind = scheduled.OperationKind switch
+        {
+            ScheduledOperationKind.Send => ServiceBroker.Net.Management.ScheduledMessageOperationKind.Send,
+            ScheduledOperationKind.Publish => ServiceBroker.Net.Management.ScheduledMessageOperationKind.Publish,
+            _ => throw new RpcException(new Status(StatusCode.InvalidArgument, $"Unsupported ScheduledOperationKind '{scheduled.OperationKind}'.")),
+        };
+
+        long unixMs = scheduled.ScheduledEnqueueUnixMs;
+        if (unixMs < MinUnixTimeMilliseconds || unixMs > MaxUnixTimeMilliseconds)
+        {
+            throw new RpcException(new Status(
+                StatusCode.InvalidArgument,
+                $"ScheduledOutgoingMessage.ScheduledEnqueueUnixMs ({unixMs}) is outside the valid DateTimeOffset range [{MinUnixTimeMilliseconds}, {MaxUnixTimeMilliseconds}]."));
+        }
+
+        OutgoingMessage msg = scheduled.Message;
+        string? endpointName = string.IsNullOrEmpty(msg.EndpointName) ? null : msg.EndpointName;
+        string? partitionKey = string.IsNullOrEmpty(msg.PartitionKey) ? null : msg.PartitionKey;
+        IReadOnlyList<string> messageTypes = msg.MessageTypes.Count == 0 ? [] : [.. msg.MessageTypes];
+
+        return new DownstreamScheduleItem(
+            tokenId,
+            operationKind,
+            endpointName,
+            partitionKey,
+            messageTypes,
+            msg.EnvelopeJsonUtf8.Memory,
+            DateTimeOffset.FromUnixTimeMilliseconds(unixMs));
     }
 
     private static DeliveryNackPayload MapNack(DeliveryNack nack) =>

@@ -104,7 +104,7 @@ public sealed partial class Phase11ManagementIntegrationTests
         TopologyValidationReport? report = await valResp.Content.ReadFromJsonAsync<TopologyValidationReport>(JsonOptions, TestContext.CancellationToken);
         Assert.IsNotNull(report);
         Assert.IsTrue(report.IsValid, $"Expected valid topology after executing exported script; errors: {string.Join("; ", report.Errors)}");
-        Assert.AreEqual(1, report.SchemaVersion);
+        Assert.AreEqual(TopologyModel.CurrentSchemaVersion, report.SchemaVersion);
     }
 
     [TestMethod]

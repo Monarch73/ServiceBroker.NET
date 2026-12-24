@@ -20,6 +20,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     private readonly IInMemoryBrokerObserver _observer;
     private readonly TimeProvider _timeProvider;
     private readonly InMemoryDelayedRedeliveryScheduler _delayedScheduler;
+    private readonly InMemoryMessageScheduler _messageScheduler;
     private readonly ConcurrentDictionary<string, InMemoryEndpointQueue> _queues = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<Guid, InMemoryPendingRequest> _pendingRequests = new();
 
@@ -46,9 +47,12 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         _timeProvider = timeProvider;
         _observer = observer;
         _delayedScheduler = new InMemoryDelayedRedeliveryScheduler(timeProvider);
+        _messageScheduler = new InMemoryMessageScheduler(timeProvider);
     }
 
     public TimeProvider TimeProvider => _timeProvider;
+
+    public int PendingScheduledCount => _messageScheduler.PendingCount;
 
     public void RegisterEndpoint(ClientEndpointRegistration endpoint)
     {
@@ -113,6 +117,16 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             EnqueuePublishedMessage(messages[i], fromConsumerAck: false);
         }
     }
+
+    public ScheduledTransportResult ScheduleMessage(ScheduledTransportMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        _sizeValidator.ValidateMessageSize(message.Message.EnvelopeJsonUtf8.Length);
+        return ScheduleNormalized(message, fromConsumerAck: false);
+    }
+
+    public bool CancelScheduledMessage(Guid tokenId) =>
+        _messageScheduler.TryCancel(tokenId);
 
     public InMemoryPendingRequest EnqueueRequest(
         string? destinationEndpoint,
@@ -309,6 +323,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             return;
         }
 
+        await _messageScheduler.DisposeAsync().ConfigureAwait(false);
         await _delayedScheduler.DisposeAsync().ConfigureAwait(false);
 
         foreach (KeyValuePair<Guid, InMemoryPendingRequest> pair in _pendingRequests)
@@ -333,6 +348,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     {
         IReadOnlyList<OutgoingTransportMessage>? sends = settlement.DownstreamSends;
         IReadOnlyList<OutgoingTransportMessage>? publishes = settlement.DownstreamPublishes;
+        IReadOnlyList<ScheduledTransportMessage>? schedules = settlement.DownstreamSchedules;
 
         if (sends is { Count: > 0 })
         {
@@ -342,6 +358,11 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         if (publishes is { Count: > 0 })
         {
             _sizeValidator.ValidateBatchSizes(publishes);
+        }
+
+        if (schedules is { Count: > 0 })
+        {
+            _sizeValidator.ValidateBatchSizes([.. schedules.Select(static s => s.Message)]);
         }
 
         if (sends is { Count: > 0 })
@@ -357,6 +378,14 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             for (int i = 0; i < publishes.Count; i++)
             {
                 EnqueuePublishedMessage(publishes[i], fromConsumerAck: true);
+            }
+        }
+
+        if (schedules is { Count: > 0 })
+        {
+            for (int i = 0; i < schedules.Count; i++)
+            {
+                _ = ScheduleNormalized(schedules[i], fromConsumerAck: true);
             }
         }
 
@@ -526,6 +555,41 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             RawBodyBase64: rawBodyBase64);
 
         _observer.OnDeadLettered(dlqEnvelope, enrichedEnvelope);
+    }
+
+    private ScheduledTransportResult ScheduleNormalized(ScheduledTransportMessage message, bool fromConsumerAck)
+    {
+        MessageEnvelope? envelope = _codec.TryDeserialize(message.Message.EnvelopeJsonUtf8);
+        Guid tokenId = message.TokenId == Guid.Empty ? Guid.CreateVersion7() : message.TokenId;
+        DateTimeOffset scheduledUtc = message.ScheduledEnqueueTimeUtc.ToUniversalTime();
+        ScheduledTransportMessage normalized = message.TokenId == tokenId && message.ScheduledEnqueueTimeUtc == scheduledUtc
+            ? message
+            : message with { TokenId = tokenId, ScheduledEnqueueTimeUtc = scheduledUtc };
+
+        _observer.OnScheduled(normalized, envelope, fromConsumerAck);
+        _messageScheduler.Schedule(normalized, fromConsumerAck, DispatchScheduledMessage);
+
+        return new ScheduledTransportResult(
+            tokenId,
+            envelope?.MessageId ?? Guid.Empty,
+            scheduledUtc);
+    }
+
+    private void DispatchScheduledMessage(ScheduledTransportMessage item, bool fromConsumerAck)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (item.OperationKind == ScheduledTransportOperationKind.Send)
+        {
+            EnqueueSentMessage(item.Message, isBatch: false, fromConsumerAck);
+        }
+        else
+        {
+            EnqueuePublishedMessage(item.Message, fromConsumerAck);
+        }
     }
 
     private void EnqueueSentMessage(OutgoingTransportMessage message, bool isBatch, bool fromConsumerAck)

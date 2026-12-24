@@ -32,7 +32,7 @@ public static class TopologyScriptGenerator
 
         var sb = new StringBuilder(ProvisioningScriptInitialCapacity);
         sb.AppendLine("-- =============================================================================");
-        sb.AppendLine("-- ServiceBroker.NET Idempotent Topology Provisioning Script (Schema v1)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"-- ServiceBroker.NET Idempotent Topology Provisioning Script (Schema v{TopologyModel.CurrentSchemaVersion})");
         sb.AppendLine("-- Safe to execute repeatedly; contains zero environment credentials.");
         sb.AppendLine("-- Prerequisite: ALTER DATABASE [<DatabaseName>] SET ENABLE_BROKER;");
         sb.AppendLine("-- =============================================================================");
@@ -67,7 +67,7 @@ public static class TopologyScriptGenerator
             $"    INSERT INTO {versionsTable} ([Version], [Description], [LibraryVersion], [ServiceBrokerGuid], [AppliedAtUtc])"));
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"    SELECT {TopologyModel.CurrentSchemaVersion}, N'{EscapeSqlStringLiteral(TopologyModel.InitialSchemaDescription)}', N'{EscapeSqlStringLiteral(TopologyModel.LibraryVersion)}', d.service_broker_guid, SYSUTCDATETIME()"));
+            $"    SELECT {TopologyModel.CurrentSchemaVersion}, N'{EscapeSqlStringLiteral(TopologyModel.CurrentSchemaDescription)}', N'{EscapeSqlStringLiteral(TopologyModel.LibraryVersion)}', d.service_broker_guid, SYSUTCDATETIME()"));
         sb.AppendLine("    FROM sys.databases AS d WHERE d.database_id = DB_ID();");
         sb.AppendLine("END;");
         sb.AppendLine();
@@ -107,6 +107,7 @@ public static class TopologyScriptGenerator
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DialogPoolTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SubscriptionsTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DelayedRetryStateTableName)} TO {escapedRole};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.ScheduledMessagesTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SchemaVersionsTableName)} TO {escapedRole};");
 
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -192,11 +193,12 @@ public static class TopologyScriptGenerator
                 $"IF NOT EXISTS (SELECT 1 FROM sys.service_contracts WHERE name = N'{uriLiteral}')\n    CREATE CONTRACT {escapedUri} (\n        {bindings}\n    );");
         }
 
-        // 4. Four Permitted Non-Queue Operational Metadata Tables (ADR-001)
+        // 4. Five Permitted Non-Queue Operational Metadata Tables (ADR-001)
         statements.Add(BuildSchemaVersionsTableSql(model.SchemaName));
         statements.Add(BuildSubscriptionsTableSql(model.SchemaName));
         statements.Add(BuildDialogPoolTableSql(model.SchemaName));
         statements.Add(BuildDelayedRetryStateTableSql(model.SchemaName));
+        statements.Add(BuildScheduledMessagesTableSql(model.SchemaName));
 
         // 5. Native Service Broker Queues (STATUS = ON, RETENTION = OFF, NO ACTIVATION per ADR-010)
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -358,6 +360,39 @@ public static class TopologyScriptGenerator
                 [AttemptNumber]      INT              NOT NULL,
                 CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([ConversationHandle])
             );
+            """;
+    }
+
+    private static string BuildScheduledMessagesTableSql(string schemaName)
+    {
+        string schemaLiteral = EscapeSqlStringLiteral(schemaName);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.ScheduledMessagesTableName);
+        string pkName = SqlIdentifierValidator.EscapeBracketIdentifier($"PK_{schemaName}_{TopologyModel.ScheduledMessagesTableName}");
+        string uqName = SqlIdentifierValidator.EscapeBracketIdentifier($"UQ_{schemaName}_{TopologyModel.ScheduledMessagesTableName}_ConversationHandle");
+        string ixNameLiteral = EscapeSqlStringLiteral($"IX_{schemaName}_{TopologyModel.ScheduledMessagesTableName}_Status_ScheduledEnqueueTimeUtc");
+        string ixName = SqlIdentifierValidator.EscapeBracketIdentifier($"IX_{schemaName}_{TopologyModel.ScheduledMessagesTableName}_Status_ScheduledEnqueueTimeUtc");
+
+        return $"""
+            IF NOT EXISTS (SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.ScheduledMessagesTableName}')
+            CREATE TABLE {tableName} (
+                [TokenId]                 UNIQUEIDENTIFIER NOT NULL,
+                [ConversationHandle]      UNIQUEIDENTIFIER NOT NULL,
+                [OperationKind]           TINYINT          NOT NULL,
+                [TargetEndpoint]          NVARCHAR(128)    NULL,
+                [PartitionKey]            NVARCHAR(256)    NULL,
+                [MessageTypesJson]        NVARCHAR(MAX)    NULL,
+                [EnvelopeJsonUtf8]        VARBINARY(MAX)   NOT NULL,
+                [ScheduledEnqueueTimeUtc] DATETIME2(3)     NOT NULL,
+                [Status]                  TINYINT          NOT NULL DEFAULT (0),
+                [CreatedAtUtc]            DATETIME2(3)     NOT NULL,
+                [DispatchedAtUtc]         DATETIME2(3)     NULL,
+                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([TokenId]),
+                CONSTRAINT {uqName} UNIQUE NONCLUSTERED ([ConversationHandle])
+            );
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.ScheduledMessagesTableName}' AND i.name = N'{ixNameLiteral}')
+                CREATE NONCLUSTERED INDEX {ixName}
+                ON {tableName} ([Status], [ScheduledEnqueueTimeUtc] ASC)
+                INCLUDE ([TokenId], [OperationKind], [TargetEndpoint], [PartitionKey], [CreatedAtUtc], [DispatchedAtUtc]);
             """;
     }
 

@@ -287,6 +287,8 @@ public sealed class Review3TestBenchUnitTests
             ActiveSqlWorkers: 2,
             RetryQueueDepth: 0,
             BusQueueDepth: 0,
+            SchedulerQueueDepth: 0,
+            PendingScheduledMessageCount: 0,
             Endpoints:
             [
                 new EndpointDiagnosticsDto(

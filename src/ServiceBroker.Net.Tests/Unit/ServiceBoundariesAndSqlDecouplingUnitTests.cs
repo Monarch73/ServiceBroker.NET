@@ -420,6 +420,7 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
             topologyProvider,
             transport,
             failingDispatcher,
+            new StubScheduledMessageService(),
             options,
             serializer,
             dlqRouter,
@@ -446,6 +447,7 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
         var grpcService = new BrokerGrpcService(
             topologyProvider,
             failingDispatcher,
+            new StubScheduledMessageService(),
             subscriptions,
             new StubRequestCoordinator(),
             coordinator,
@@ -936,5 +938,17 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
 
         protected override Task WriteResponseHeadersAsyncCore(Metadata responseHeaders) =>
             Task.CompletedTask;
+    }
+
+    private sealed class StubScheduledMessageService : IScheduledMessageService
+    {
+        public Task<ScheduledMessageResult> ScheduleAsync(ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<ScheduledMessageResult> ScheduleOnTransactionAsync(IBrokerTransactionContext transaction, ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<bool> CancelAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

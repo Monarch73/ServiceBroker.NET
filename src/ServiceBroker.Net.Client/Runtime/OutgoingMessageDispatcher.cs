@@ -13,16 +13,19 @@ internal sealed class OutgoingMessageDispatcher : IScopedClientDispatcher
 {
     private readonly IBrokerGrpcTransport _transport;
     private readonly OutgoingMessagePipeline _pipeline;
+    private readonly TimeProvider _timeProvider;
 
     public OutgoingMessageDispatcher(
         IBrokerGrpcTransport transport,
-        OutgoingMessagePipeline pipeline)
+        OutgoingMessagePipeline pipeline,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(pipeline);
 
         _transport = transport;
         _pipeline = pipeline;
+        _timeProvider = timeProvider ?? pipeline.TimeProvider;
     }
 
     public ValueTask<ISendEndpoint> GetSendEndpointAsync(
@@ -53,18 +56,15 @@ internal sealed class OutgoingMessageDispatcher : IScopedClientDispatcher
             message,
             publishContext,
             OutgoingDispatchSpec.Publish(activeScopeProvider),
-            _transport,
-            static async (prepared, transport, ct) =>
-            {
-                await transport.PublishAsync(
-                    new OutgoingTransportMessage(
-                        string.Empty,
-                        prepared.Context.PartitionKey,
-                        prepared.Envelope.MessageTypes,
-                        prepared.EnvelopeBytes),
-                    ct).ConfigureAwait(false);
-                ServiceBrokerMetrics.RecordMessagePublished(prepared.Envelope.MessageType, ServiceBrokerDiagnostics.Components.Client);
-            },
+            (Transport: _transport, TimeProvider: _timeProvider),
+            static (prepared, state, ct) =>
+                ClientTransportScheduleHelper.DispatchOrScheduleAsync(
+                    prepared,
+                    ScheduledTransportOperationKind.Publish,
+                    string.Empty,
+                    state.Transport,
+                    state.TimeProvider,
+                    ct),
             cancellationToken);
     }
 
@@ -84,20 +84,139 @@ internal sealed class OutgoingMessageDispatcher : IScopedClientDispatcher
                 return publishContext;
             };
 
-        return _pipeline.ExecuteBatchAsync(
+        return _pipeline.ExecuteBatchWithScheduleAsync(
             messages,
             createContext,
             OutgoingDispatchSpec.Publish(activeScopeProvider),
-            _transport,
-            static async (outgoing, publishedMessageTypes, transport, ct) =>
-            {
-                await transport.PublishBatchAsync(outgoing, ct).ConfigureAwait(false);
-
-                foreach (string msgType in publishedMessageTypes)
-                {
-                    ServiceBrokerMetrics.RecordMessagePublished(msgType, ServiceBrokerDiagnostics.Components.Client);
-                }
-            },
+            (Transport: _transport, TimeProvider: _timeProvider),
+            static (items, state, ct) =>
+                ClientTransportScheduleHelper.DispatchBatchAsync(
+                    items,
+                    ScheduledTransportOperationKind.Publish,
+                    string.Empty,
+                    state.Transport,
+                    state.TimeProvider,
+                    ct),
             cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+        string endpointName,
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure = null,
+        IServiceProvider? activeScopeProvider = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(message);
+
+        ScheduleDelayPolicy.ValidateAndClassify(scheduledEnqueueTime, _timeProvider, out DateTimeOffset validatedUtc, out _);
+
+        var sendContext = new SendContext<TMessage>(message)
+        {
+            ScheduledEnqueueTime = validatedUtc,
+        };
+        configure?.Invoke(sendContext);
+
+        return _pipeline.ExecuteSingleWithResultAsync(
+            message,
+            sendContext,
+            OutgoingDispatchSpec.Send(endpointName, activeScopeProvider),
+            (Transport: _transport, TimeProvider: _timeProvider, EndpointName: endpointName),
+            static (prepared, state, ct) =>
+                ClientTransportScheduleHelper.ScheduleWithHandleAsync(
+                    prepared,
+                    ScheduledTransportOperationKind.Send,
+                    state.EndpointName,
+                    state.Transport,
+                    state.TimeProvider,
+                    ct),
+            OutgoingMessagePipeline.ScheduleSendShortCircuitMessage,
+            cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+        string endpointName,
+        TimeSpan delay,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure = null,
+        IServiceProvider? activeScopeProvider = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(message);
+
+        DateTimeOffset scheduledUtc = ScheduleDelayPolicy.ValidateDelay(delay, _timeProvider);
+        return ScheduleSendAsync(endpointName, scheduledUtc, message, configure, activeScopeProvider, cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure = null,
+        IServiceProvider? activeScopeProvider = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        ScheduleDelayPolicy.ValidateAndClassify(scheduledEnqueueTime, _timeProvider, out DateTimeOffset validatedUtc, out _);
+
+        var publishContext = new PublishContext<TMessage>(message)
+        {
+            ScheduledEnqueueTime = validatedUtc,
+        };
+        configure?.Invoke(publishContext);
+
+        return _pipeline.ExecuteSingleWithResultAsync(
+            message,
+            publishContext,
+            OutgoingDispatchSpec.Publish(activeScopeProvider),
+            (Transport: _transport, TimeProvider: _timeProvider),
+            static (prepared, state, ct) =>
+                ClientTransportScheduleHelper.ScheduleWithHandleAsync(
+                    prepared,
+                    ScheduledTransportOperationKind.Publish,
+                    string.Empty,
+                    state.Transport,
+                    state.TimeProvider,
+                    ct),
+            OutgoingMessagePipeline.SchedulePublishShortCircuitMessage,
+            cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+        TimeSpan delay,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure = null,
+        IServiceProvider? activeScopeProvider = null,
+        CancellationToken cancellationToken = default)
+        where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        DateTimeOffset scheduledUtc = ScheduleDelayPolicy.ValidateDelay(delay, _timeProvider);
+        return SchedulePublishAsync(scheduledUtc, message, configure, activeScopeProvider, cancellationToken);
+    }
+
+    public async Task<bool> CancelScheduledAsync(
+        Guid tokenId,
+        CancellationToken cancellationToken = default)
+    {
+        if (tokenId == Guid.Empty)
+        {
+            return false;
+        }
+
+        bool cancelled = await _transport.CancelScheduledMessageAsync(tokenId, cancellationToken).ConfigureAwait(false);
+        if (cancelled)
+        {
+            ServiceBrokerMetrics.RecordScheduledMessageCancelled(ServiceBrokerDiagnostics.Components.Client);
+        }
+
+        return cancelled;
     }
 }

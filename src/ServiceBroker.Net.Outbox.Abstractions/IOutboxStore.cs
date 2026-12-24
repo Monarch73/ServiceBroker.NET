@@ -74,4 +74,17 @@ public interface IOutboxStore
         DateTimeOffset olderThanUtc,
         int batchSize,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Atomically cancels a committed, pending, unlocked scheduled outbox message matching <paramref name="tokenId"/>
+    /// so it will never be dispatched by the outbox delivery service.
+    /// </summary>
+    /// <param name="tokenId">The UUIDv7 schedule cancellation token identifier.</param>
+    /// <param name="cancelledAtUtc">UTC timestamp recorded as the completion/cancellation timestamp.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns><see langword="true"/> if a pending unlocked row was cancelled; otherwise <see langword="false"/>.</returns>
+    Task<bool> TryCancelScheduledAsync(
+        Guid tokenId,
+        DateTimeOffset cancelledAtUtc,
+        CancellationToken cancellationToken = default);
 }

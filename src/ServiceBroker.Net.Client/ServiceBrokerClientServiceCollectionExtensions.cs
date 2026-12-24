@@ -92,16 +92,35 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetService<TimeProvider>()));
         services.AddScoped<ConsumeContextAccessor>();
         services.AddScoped<IBrokerConsumeOutgoingScope>(static sp => sp.GetRequiredService<ConsumeContextAccessor>());
-        services.TryAddSingleton<OutgoingMessagePipeline>();
-        services.TryAddSingleton<IBrokerEnvelopePreparer, BrokerEnvelopePreparer>();
+        services.TryAddSingleton(static sp => new OutgoingMessagePipeline(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<ClientConfigurationSnapshot>(),
+            sp.GetRequiredService<MessageTypeRegistry>(),
+            sp.GetRequiredService<IMessageSerializer>(),
+            sp.GetService<TimeProvider>()));
+        services.TryAddSingleton<IBrokerEnvelopePreparer>(static sp => new BrokerEnvelopePreparer(
+            sp.GetRequiredService<OutgoingMessagePipeline>(),
+            sp.GetService<TimeProvider>()));
         services.TryAddSingleton<IRawBrokerTransportDispatcher, RawBrokerTransportDispatcher>();
         services.TryAddSingleton<RequestClientFactory>();
-        services.TryAddSingleton<IScopedClientDispatcher, OutgoingMessageDispatcher>();
+        services.TryAddSingleton<IScopedClientDispatcher>(static sp => new OutgoingMessageDispatcher(
+            sp.GetRequiredService<IBrokerGrpcTransport>(),
+            sp.GetRequiredService<OutgoingMessagePipeline>(),
+            sp.GetService<TimeProvider>()));
         services.AddSingleton<IBus, ClientBus>();
         services.AddScoped<ISendEndpointProvider, ScopedSendEndpointProvider>();
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();
+        services.AddScoped<IMessageScheduler, ScopedMessageScheduler>();
         services.AddScoped(typeof(IRequestClient<>), typeof(ScopedRequestClient<>));
-        services.AddSingleton<MessageDispatcher>();
+        services.AddSingleton(static sp => new MessageDispatcher(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<ClientConfigurationSnapshot>(),
+            sp.GetRequiredService<MessageTypeRegistry>(),
+            sp.GetRequiredService<IMessageSerializer>(),
+            sp.GetRequiredService<MessageUpcasterPipeline>(),
+            sp.GetRequiredService<ILogger<MessageDispatcher>>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetRequiredService<OutgoingMessagePipeline>()));
         services.TryAddSingleton(static sp => new DeliveryLeaseHeartbeater(sp.GetService<TimeProvider>() ?? TimeProvider.System));
         services.TryAddSingleton(static sp => new DeliveryExecutionCoordinator(
             sp.GetRequiredService<MessageDispatcher>(),

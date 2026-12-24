@@ -34,16 +34,20 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("//servicebroker.net/v1/contracts/messaging", model.MessagingContractUri);
         Assert.AreEqual("//servicebroker.net/v1/contracts/dlq", model.DlqContractUri);
         Assert.AreEqual("//servicebroker.net/v1/contracts/retry", model.RetryContractUri);
+        Assert.AreEqual("//servicebroker.net/v1/contracts/scheduler", model.SchedulerContractUri);
         Assert.AreEqual("q_broker_bus", model.BusInitiatorQueueName);
         Assert.AreEqual("//servicebroker.net/services/broker/bus", model.BusInitiatorServiceUri);
         Assert.AreEqual("q_retry", model.RetryQueueName);
         Assert.AreEqual("//servicebroker.net/services/system/retry", model.RetryServiceUri);
+        Assert.AreEqual("q_scheduler", model.SchedulerQueueName);
+        Assert.AreEqual("//servicebroker.net/services/system/scheduler", model.SchedulerServiceUri);
         Assert.AreEqual("q_reply_pod_0", model.StaticReplyQueueName);
         Assert.AreEqual("//servicebroker.net/services/broker/reply/pod-0", model.StaticReplyServiceUri);
 
+        Assert.AreEqual(2, TopologyModel.CurrentSchemaVersion);
         Assert.AreEqual(3, model.MessageTypes.Count);
-        Assert.AreEqual(3, model.Contracts.Count);
-        Assert.AreEqual(4, model.MetadataTables.Count);
+        Assert.AreEqual(4, model.Contracts.Count);
+        Assert.AreEqual(5, model.MetadataTables.Count);
         Assert.AreEqual(2, model.Endpoints.Count);
 
         // Sorted deterministically: analytics before order-billing
@@ -54,9 +58,9 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("q_order_billing", model.Endpoints[1].QueueName);
         Assert.IsFalse(model.Endpoints[1].EnableNativePoisonMessageHandling);
 
-        // Queues: bus + retry + static reply + 2 * (primary + dlq) = 7
-        Assert.AreEqual(7, model.Queues.Count);
-        Assert.AreEqual(7, model.Services.Count);
+        // Queues: bus + retry + scheduler + static reply + 2 * (primary + dlq) = 8
+        Assert.AreEqual(8, model.Queues.Count);
+        Assert.AreEqual(8, model.Services.Count);
     }
 
     [TestMethod]
@@ -96,7 +100,14 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_orders]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_orders_dlq]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_reply_svc_0]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_scheduler]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE CONTRACT [//servicebroker.net/v1/contracts/scheduler]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE SERVICE [//servicebroker.net/services/system/scheduler]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE SERVICE [//servicebroker.net/services/orders]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE TABLE [sb].[ScheduledMessages]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "UQ_sb_ScheduledMessages_ConversationHandle", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "IX_sb_ScheduledMessages_Status_ScheduledEnqueueTimeUtc", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "Schema v2", StringComparison.Ordinal);
     }
 
     [TestMethod]
@@ -114,6 +125,10 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(grantsWithoutDlq, "GRANT RECEIVE ON [sb].[q_orders] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT SEND ON SERVICE::[//servicebroker.net/services/orders/dlq] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT VIEW DEFINITION ON SCHEMA::[sb] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[ScheduledMessages] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT RECEIVE ON [sb].[q_scheduler] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT SEND ON SERVICE::[//servicebroker.net/services/system/scheduler] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT VIEW DEFINITION ON CONTRACT::[//servicebroker.net/v1/contracts/scheduler] TO [sb_service_runtime];", StringComparison.Ordinal);
         Assert.IsFalse(grantsWithDlq.Contains("CREATE QUEUE", StringComparison.OrdinalIgnoreCase));
         Assert.IsFalse(grantsWithDlq.Contains("db_ddladmin", StringComparison.OrdinalIgnoreCase));
 

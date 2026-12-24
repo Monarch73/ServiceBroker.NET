@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.EntityFrameworkCore.Entities;
+using ServiceBroker.Net.EntityFrameworkCore.Runtime;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Outbox;
 using ServiceBroker.Net.Service;
@@ -40,6 +41,9 @@ public sealed partial class ArchitectureGuardTests
         Assert.IsFalse(
             referencedNames.Any(static name => name.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Abstractions MUST NEVER reference EntityFrameworkCore (ADR-011).");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Abstractions MUST NEVER reference ServiceBroker.Net.Service (ADR-011).");
     }
 
     [TestMethod]
@@ -128,6 +132,11 @@ public sealed partial class ArchitectureGuardTests
     public void EntityFrameworkCoreInternalNamespacesHaveZeroCyclesAndRespectLayeredDependencies()
     {
         const string nsPrefix = "ServiceBroker.Net.EntityFrameworkCore";
+        Assert.AreEqual(
+            $"{nsPrefix}.Runtime",
+            typeof(OutboxMessageScheduler<>).Namespace,
+            "OutboxMessageScheduler<TDbContext> must reside in ServiceBroker.Net.EntityFrameworkCore.Runtime.");
+
         Dictionary<string, HashSet<string>> allowedByNamespace = new(StringComparer.Ordinal)
         {
             [$"{nsPrefix}.Entities"] = [],
@@ -232,6 +241,9 @@ public sealed partial class ArchitectureGuardTests
         Assert.IsFalse(
             referencedNames.Any(static name => name.Contains("SqlClient", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Testing MUST NEVER reference Microsoft.Data.SqlClient.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Testing MUST NEVER reference EntityFrameworkCore.");
         Assert.IsFalse(
             referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Testing MUST NEVER reference ServiceBroker.Net.Service.");
@@ -353,6 +365,48 @@ public sealed partial class ArchitectureGuardTests
             0,
             violations.Count,
             $"Found prohibited non-comment 'WITH CLEANUP' outside SqlDialogMaintenanceStore.cs: {string.Join(", ", violations)}");
+
+        // Explicitly confirm scheduled message runtime files are present and scanned without exemption.
+        Assert.IsTrue(
+            File.Exists(Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Persistence", "SqlScheduledMessageStore.cs")),
+            "Expected SqlScheduledMessageStore.cs to exist and be covered by the WITH CLEANUP guard.");
+        Assert.IsTrue(
+            File.Exists(Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Broker", "ScheduledMessageService.cs")),
+            "Expected ScheduledMessageService.cs to exist and be covered by the WITH CLEANUP guard.");
+    }
+
+    [TestMethod]
+    public void SourceFilesHaveAtMostOneTopLevelTypePerFile()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string srcRoot = Path.Combine(repoRoot, "src");
+        var violations = new List<string>();
+
+        foreach (string filePath in Directory.EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string source = File.ReadAllText(filePath);
+            string cleaned = StripCommentsAndStrings(source);
+            int topLevelTypeCount = CountTopLevelTypes(cleaned);
+
+            if (topLevelTypeCount > 1)
+            {
+                string relativePath = Path.GetRelativePath(repoRoot, filePath);
+                violations.Add($"{relativePath}: declares {topLevelTypeCount} top-level types (RCS1060 requires at most 1).");
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found files declaring multiple top-level types:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
     [TestMethod]
@@ -633,6 +687,44 @@ public sealed partial class ArchitectureGuardTests
 
     [GeneratedRegex(@"(?m)^\s*(?:(?:public|internal|private|protected|file|static|sealed|abstract|readonly|partial|ref|unsafe|new)\s+)*(?:class|interface|struct|record(?:\s+(?:class|struct))?|enum|delegate)\s+[A-Za-z_]")]
     private static partial Regex TopLevelTypeDeclarationRegex();
+
+    [GeneratedRegex(@"^\s*(?:(?:public|internal|private|protected|file|static|sealed|abstract|readonly|partial|ref|unsafe|new)\s+)*(?:class|interface|struct|record(?:\s+(?:class|struct))?|enum|delegate)\s+([A-Za-z_][A-Za-z0-9_]*)")]
+    private static partial Regex TopLevelTypeNameRegex();
+
+    private static int CountTopLevelTypes(string cleanedSource)
+    {
+        int braceDepth = 0;
+        int count = 0;
+        string[] lines = cleanedSource.Split('\n');
+        var typeNames = new HashSet<string>(StringComparer.Ordinal);
+        Regex nameRegex = TopLevelTypeNameRegex();
+
+        foreach (string line in lines)
+        {
+            if (braceDepth == 0)
+            {
+                Match match = nameRegex.Match(line);
+                if (match.Success && typeNames.Add(match.Groups[1].Value))
+                {
+                    count++;
+                }
+            }
+
+            foreach (char c in line)
+            {
+                if (c == '{')
+                {
+                    braceDepth++;
+                }
+                else if (c == '}')
+                {
+                    braceDepth = Math.Max(0, braceDepth - 1);
+                }
+            }
+        }
+
+        return count;
+    }
 
     private static string StripCommentsAndStrings(string source)
     {

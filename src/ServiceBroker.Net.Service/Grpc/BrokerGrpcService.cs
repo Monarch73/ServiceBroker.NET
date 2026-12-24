@@ -19,6 +19,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 {
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly IScheduledMessageService _scheduledMessageService;
     private readonly ISubscriptionRegistry _subscriptionRegistry;
     private readonly IRequestCoordinator _requestCoordinator;
     private readonly IEndpointReceiveCoordinator _receiveCoordinator;
@@ -29,6 +30,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     public BrokerGrpcService(
         ITopologyStateProvider topologyStateProvider,
         IBrokerMessageDispatcher dispatcher,
+        IScheduledMessageService scheduledMessageService,
         ISubscriptionRegistry subscriptionRegistry,
         IRequestCoordinator requestCoordinator,
         IEndpointReceiveCoordinator receiveCoordinator,
@@ -38,6 +40,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(scheduledMessageService);
         ArgumentNullException.ThrowIfNull(subscriptionRegistry);
         ArgumentNullException.ThrowIfNull(requestCoordinator);
         ArgumentNullException.ThrowIfNull(receiveCoordinator);
@@ -46,6 +49,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
         _topologyStateProvider = topologyStateProvider;
         _dispatcher = dispatcher;
+        _scheduledMessageService = scheduledMessageService;
         _subscriptionRegistry = subscriptionRegistry;
         _requestCoordinator = requestCoordinator;
         _receiveCoordinator = receiveCoordinator;
@@ -284,6 +288,73 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 IsFault = faultResult.IsFault,
                 EnvelopeJsonUtf8 = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(faultResult.EnvelopeJsonUtf8),
             };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<ScheduleMessageResponse> ScheduleMessage(
+        ScheduleMessageRequest request,
+        ServerCallContext context)
+    {
+        DownstreamScheduleItem item = GrpcConsumeStreamSession.MapScheduledOutgoingMessage(request.ScheduledMessage);
+
+        try
+        {
+            MessageEnvelope envelope = _serializer.DeserializeEnvelope(item.EnvelopeJsonUtf8);
+            ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
+            string destination = item.OperationKind == ServiceBroker.Net.Management.ScheduledMessageOperationKind.Send
+                ? item.EndpointName ?? string.Empty
+                : envelope.MessageType;
+            using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
+                ServiceBrokerDiagnostics.Operations.Schedule,
+                destination,
+                envelope,
+                grpcParent,
+                item.EnvelopeJsonUtf8.Length);
+
+            ScheduledMessageResult result = await _scheduledMessageService.ScheduleAsync(
+                new ScheduleMessageCommand(
+                    TokenId: item.TokenId,
+                    OperationKind: item.OperationKind,
+                    EndpointName: item.EndpointName,
+                    PartitionKey: item.PartitionKey,
+                    MessageTypes: item.MessageTypes,
+                    EnvelopeJsonUtf8: item.EnvelopeJsonUtf8,
+                    ScheduledEnqueueTimeUtc: item.ScheduledEnqueueTimeUtc),
+                context.CancellationToken).ConfigureAwait(false);
+
+            activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerScheduleTokenId, result.TokenId.ToString("D"));
+            return new ScheduleMessageResponse
+            {
+                TokenId = result.TokenId.ToString("D"),
+                MessageId = result.MessageId.ToString("D"),
+                ScheduledEnqueueUnixMs = result.ScheduledEnqueueTimeUtc.ToUnixTimeMilliseconds(),
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<CancelScheduledMessageResponse> CancelScheduledMessage(
+        CancelScheduledMessageRequest request,
+        ServerCallContext context)
+    {
+        if (!Guid.TryParse(request.TokenId, out Guid tokenId) || tokenId == Guid.Empty)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "CancelScheduledMessageRequest.TokenId must be a valid non-empty GUID."));
+        }
+
+        try
+        {
+            bool cancelled = await _scheduledMessageService
+                .CancelAsync(tokenId, context.CancellationToken)
+                .ConfigureAwait(false);
+            return new CancelScheduledMessageResponse { Cancelled = cancelled };
         }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
         {

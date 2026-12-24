@@ -77,12 +77,16 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         Assert.AreSame(engine, provider.GetRequiredService<IBrokerMessageDispatcher>());
 
         IHostedService[] hostedServices = provider.GetServices<IHostedService>().ToArray();
-        Assert.AreEqual(3, hostedServices.Length, "Expected exactly 3 IHostedService registrations with zero duplicates.");
+        Assert.AreEqual(4, hostedServices.Length, "Expected exactly 4 IHostedService registrations with zero duplicates.");
         Assert.AreEqual(1, hostedServices.OfType<InitiatorBusCleanerWorker>().Count());
 
         DelayedRetryWorker[] retryWorkers = hostedServices.OfType<DelayedRetryWorker>().ToArray();
         Assert.AreEqual(1, retryWorkers.Length);
         Assert.AreSame(provider.GetRequiredService<DelayedRetryWorker>(), retryWorkers[0]);
+
+        ScheduledMessageWorker[] scheduledWorkers = hostedServices.OfType<ScheduledMessageWorker>().ToArray();
+        Assert.AreEqual(1, scheduledWorkers.Length);
+        Assert.AreSame(provider.GetRequiredService<ScheduledMessageWorker>(), scheduledWorkers[0]);
 
         ReplyEndpointManager[] replyHosted = hostedServices.OfType<ReplyEndpointManager>().ToArray();
         Assert.AreEqual(1, replyHosted.Length);
@@ -377,6 +381,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             topologyProvider,
             transport,
             dispatcher,
+            new StubScheduledMessageService(),
             options,
             serializer,
             new DeadLetterRouter(dialogPool),
@@ -411,6 +416,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         builder.Services.AddGrpc();
         builder.Services.AddSingleton<ITopologyStateProvider>(topologyProvider);
         builder.Services.AddSingleton<IBrokerMessageDispatcher>(dispatcher);
+        builder.Services.AddSingleton<IScheduledMessageService>(new StubScheduledMessageService());
         builder.Services.AddSingleton<ISubscriptionRegistry>(subscriptions);
         builder.Services.AddSingleton<IRequestCoordinator>(requestCoordinator);
         builder.Services.AddSingleton<IEndpointReceiveCoordinator>(coordinator);
@@ -831,5 +837,17 @@ public sealed class ServiceBrokerAbstractionsUnitTests
 
         public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+    }
+
+    private sealed class StubScheduledMessageService : IScheduledMessageService
+    {
+        public Task<ScheduledMessageResult> ScheduleAsync(ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<ScheduledMessageResult> ScheduleOnTransactionAsync(IBrokerTransactionContext transaction, ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<bool> CancelAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

@@ -18,10 +18,10 @@ dotnet add package ServiceBroker.Net.Client
 
 Types are organized into focused, folder-aligned domain namespaces:
 
-- **`ServiceBroker.Net.Messaging`:** Messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `ISendEndpoint`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`).
-- **`ServiceBroker.Net.Protocol`:** Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType("urn:message:...")]`).
-- **`ServiceBroker.Net.Diagnostics`:** OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) and `System.Diagnostics.Metrics` instrument definitions.
-- **`ServiceBroker.Net.Management`:** Typed Management REST API & diagnostics DTOs for `ServiceBroker.Net.Service`.
+- **`ServiceBroker.Net.Messaging`:** Messaging contracts (`IBus : IMessageScheduler`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `ISendEndpoint`, `IConsumer<TMessage>`, `ConsumeContext : IMessageScheduler`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`).
+- **`ServiceBroker.Net.Protocol`:** Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext` with `DateTimeOffset? ScheduledEnqueueTime`, `PublishContext<TMessage>`, `ServiceBrokerHeaders` including `ScheduledEnqueueTime = "sb-scheduled-enqueue-time"`) and URN message identity (`[MessageType("urn:message:...")]`).
+- **`ServiceBroker.Net.Diagnostics`:** OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) and `System.Diagnostics.Metrics` instrument definitions, including scheduling operations (`Operations.Schedule`, `Operations.CancelSchedule`), `Tags.ServiceBrokerScheduleTokenId`, and metrics (`servicebroker.messages.scheduled`, `servicebroker.messages.schedule_dispatched`, `servicebroker.messages.schedule_cancelled`).
+- **`ServiceBroker.Net.Management`:** Typed Management REST API & diagnostics DTOs for `ServiceBroker.Net.Service`, including `ScheduledMessageDto`, `ScheduledMessagesResponse`, `CancelScheduledMessageResponse`, `ScheduledMessageOperationKind`, `ScheduledMessageStatus`, and `PipelineOverviewDto` (with positional `SchedulerQueueDepth` and `PendingScheduledMessageCount` right after `BusQueueDepth`).
 - **`ServiceBroker.Net.Exceptions`:** Domain exceptions (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`).
 
 ## Defining Message Contracts

@@ -37,6 +37,7 @@ flowchart LR
 - **Zero SQL Credentials on Clients:** `ServiceBroker.Net.Service` is the **sole** runtime component connecting to SQL Server (`Microsoft.Data.SqlClient`). Application services using `ServiceBroker.Net.Client` communicate exclusively over HTTP/2 gRPC with zero SQL dependencies or firewall routes to port `1433`.
 - **Broker-Held Transactional `RECEIVE` & Atomic Consume-and-Forward:** `ServiceBroker.Net.Service` holds the SQL `RECEIVE` transaction open while streaming a message to a connected client. Downstream `context.SendAsync`, `context.PublishAsync`, and `context.RespondAsync` calls inside `IConsumer<T>` buffer on the client and piggyback on the gRPC `ACK` frame—committing incoming `RECEIVE` + all downstream sends in **one single ACID SQL Server transaction**. If the consumer throws, crashes, or exceeds its delivery lease, buffers discard and SQL rolls back cleanly (`0%` committed message loss).
 - **High-Throughput Concurrency & Strict Partition Ordering:** Pooled recycled dialogs create independent Service Broker conversation groups for parallel consumption, while optional `PartitionKey` hashing (`XxHash32`) pins related messages (e.g., `OrderId`) to strict FIFO ordering even across multiple `Service` and `Client` replicas.
+- **Native Message Scheduling & Cancellation (`IMessageScheduler`):** Schedule durable point-to-point commands and multicast events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on `[sb].[q_scheduler]` and `[sb].[ScheduledMessages]` (Schema v2)—zero table polling, survives `Service` host restarts, supports deadlock-free cancellation, atomic consume-and-schedule on `DeliveryAck`, and first-class transactional EF Core Outbox & Inbox scheduling.
 - **Four-Tier Reliability:**
   1. **Tier 1 (Client):** In-process immediate retries (`Immediate`, `Interval`, `Intervals`, `Exponential` + jitter, `Handle<T>` / `Ignore<T>`) with `0` SQL rollbacks.
   2. **Tier 2 (Service):** Durable delayed redelivery via native `BEGIN CONVERSATION TIMER` (survives Client & Service restarts and immediately releases conversation-group locks).
@@ -226,17 +227,33 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `ServiceBroker__ProvisioningMode` | `AutoCreate` | `AutoCreate` (dev/staging), `ValidateOnly` (recommended for production with zero-DDL SQL login), or `None`. |
 | `ServiceBroker__HttpPort` / `ServiceBroker__GrpcPort` | `5000` / `5001` | Independent HTTP control-plane and gRPC HTTP/2 ports. |
 | `ServiceBroker__ReplyEndpointName` | *(null)* | Static pre-provisioned reply queue slug per replica (e.g., StatefulSet pod name) for zero-DDL Request/Response. |
-| `ServiceBroker__Management__ReadOnlyMode` | `false` | Set `true` to disable DLQ replay/purge & subscription deletion while keeping full live monitoring active. |
+| `ServiceBroker__Management__ReadOnlyMode` | `false` | Set `true` to disable DLQ replay/purge, scheduled message cancellation, & subscription deletion while keeping full live monitoring active. |
 | `ServiceBroker__Management__EnablePayloadInspection` | `false` | Keep `false` in production so raw message payloads stay redacted on WebUI/REST API. |
 | `ServiceBroker__Management__AllowAdministrativeDialogCleanup` | `false` | Set `true` to allow administrative SQL dialog cleanup endpoints in Management API. |
 | `ServiceBroker__Management__DefaultDeadLetterPeekCount` | `50` | Default number of dead-letter messages returned when `maxCount` is omitted on `GET /api/v1/endpoints/{name}/dlq`. |
 | `ServiceBroker__Management__MaxDeadLetterPeekCount` | `500` | Upper bound for `maxCount` accepted by dead-letter peek operations. |
+| `ServiceBroker__Management__DefaultScheduledPeekCount` | `50` | Default number of pending scheduled messages returned when `maxCount` is omitted on `GET /api/v1/scheduled`. |
+| `ServiceBroker__Management__MaxScheduledPeekCount` | `500` | Upper bound for `maxCount` accepted by scheduled message listing operations. |
 | `ServiceBroker__Management__MaxDeadLetterReplayCount` | `500` | Upper bound for `MaxCount` accepted by dead-letter replay operations. |
 | `ServiceBroker__Management__MaxDeadLetterPurgeCount` | `5000` | Upper bound for `MaxCount` accepted by dead-letter purge operations. |
 | `ServiceBroker__Management__MaxDialogCleanupCount` | `500` | Upper bound for `MaxDialogs` accepted by administrative dialog cleanup operations. |
 | `ServiceBroker__Management__MaxTransmissionQueueErrorsCount` | `50` | Maximum number of `sys.transmission_queue` error rows returned in management overview diagnostics. |
 
-> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
+> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. Schema v2 includes `[sb].[ScheduledMessages]`, `[sb].[q_scheduler]`, and the dedicated scheduler contract/service (`//servicebroker.net/v1/contracts/scheduler`). See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
+
+### Management API Summary (`:5000`)
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `GET /api/v1/diagnostics/overview` | Live pipeline snapshot (`PipelineOverviewDto`, including `SchedulerQueueDepth` and `PendingScheduledMessageCount`). |
+| `GET /api/v1/scheduled?maxCount=50` | Lists pending scheduled messages ordered by `ScheduledEnqueueTimeUtc ASC` (payloads/headers redacted unless `EnablePayloadInspection=true`). |
+| `DELETE /api/v1/scheduled/{tokenId}` | Cancels a pending scheduled message (`403` in `ReadOnlyMode`, `400` on invalid GUID, `404` if not pending/unknown). |
+| `GET /api/v1/endpoints/{name}/dlq` | Peeks dead-letter queue entries for an endpoint (metadata-only by default). |
+| `POST /api/v1/endpoints/{name}/dlq/replay` | Replays dead-lettered messages back to the primary queue. |
+| `DELETE /api/v1/endpoints/{name}/dlq` | Purges dead-lettered messages from the endpoint DLQ. |
+| `GET /api/v1/subscriptions` / `DELETE /api/v1/subscriptions` | Lists or removes durable Pub/Sub subscriptions. |
+| `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v2 T-SQL + least-privilege grants, or validates database topology. |
+| `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `AllowAdministrativeDialogCleanup=true`). |
 
 ---
 
@@ -248,7 +265,7 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics instrumentation |
@@ -262,7 +279,7 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Configuration` | `AddServiceBrokerOutboxInboxEntities(...)`, `OutboxModelOptions`, `IEntityFrameworkOutboxConfigurator`, `EfCoreOutboxOptions` |
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Entities` | `OutboxMessage` and `InboxState` EF Core persistence entities |
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Locking` | `IOutboxLockStrategy`, `SqlServerOutboxLockStrategy`, `PostgresOutboxLockStrategy`, `GenericOutboxLockStrategy`, `AutoDetectOutboxLockStrategy` |
-| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, and awaitable probe lists (`Sent`, `Published`, `Consumed`, `Faulted`, `DeadLettered`) |
+| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, and awaitable probe lists (`Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`) |
 
 ```bash
 # For publisher, sender, and consumer applications:
@@ -464,6 +481,39 @@ await host.RunAsync();
 ```
 
 When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
+
+### Message Scheduling & Cancellation (`IMessageScheduler`)
+
+Schedule durable delayed sends and publishes directly via `IBus` (singleton), scoped `IMessageScheduler`, `ConsumeContext` inside `IConsumer<T>`, or by setting `SendContext.ScheduledEnqueueTime`. Backed natively by SQL Server `BEGIN CONVERSATION TIMER` on `[sb].[q_scheduler]` with zero polling:
+
+```csharp
+// 1. Schedule & cancel via IBus (singleton) or scoped IMessageScheduler
+ScheduledMessageHandle sendHandle = await bus.ScheduleSendAsync(
+    "orders",
+    TimeSpan.FromMinutes(15),
+    new SubmitOrder("ORD-42", "CUST-7", 89.50m));
+
+ScheduledMessageHandle publishHandle = await bus.SchedulePublishAsync(
+    DateTimeOffset.UtcNow.AddHours(1),
+    new OrderSubmitted("ORD-42", 89.50m, DateTimeOffset.UtcNow));
+
+bool cancelled = await bus.CancelScheduledAsync(sendHandle.TokenId);
+
+// 2. Transparent scheduling via SendContext.ScheduledEnqueueTime
+ISendEndpoint orders = await endpoints.GetSendEndpointAsync("orders");
+await orders.SendAsync(
+    new SubmitOrder("ORD-43", "CUST-7", 25.00m),
+    ctx => ctx.ScheduledEnqueueTime = DateTimeOffset.UtcNow.AddMinutes(5));
+
+// 3. Atomic consume-and-schedule inside IConsumer<T> (commits on DeliveryAck)
+public async Task ConsumeAsync(ConsumeContext<SubmitOrder> context, CancellationToken ct = default)
+{
+    await context.SchedulePublishAsync(
+        TimeSpan.FromMinutes(30),
+        new OrderSubmitted(context.Message.OrderId, context.Message.TotalAmount, DateTimeOffset.UtcNow),
+        cancellationToken: ct);
+}
+```
 
 ### Step 4: Fast In-Memory Unit Testing (`ServiceBroker.Net.Testing`)
 

@@ -34,26 +34,6 @@ public sealed class DeadLetterManagementService
         ServiceBrokerHeaders.RetryCount,
     ];
 
-    private static readonly HashSet<string> SensitiveHeaderExactNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "api-key",
-        "x-auth-token",
-        "x-access-token",
-        ServiceBrokerHeaders.FaultStackTrace,
-    };
-
-    private static readonly string[] SensitiveHeaderSubstrings =
-    [
-        "secret",
-        "password",
-        "token",
-    ];
-
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerMessageDispatcher _dispatcher;
     private readonly IBrokerTransactionFactory _transactionFactory;
@@ -377,35 +357,11 @@ public sealed class DeadLetterManagementService
             RetryAttempts: parsed.Fault.RetryAttempts,
             RedeliveryAttempts: parsed.Fault.RedeliveryAttempts,
             HostName: parsed.Fault.HostName,
-            Headers: SanitizeHeadersForDto(parsed.OriginalEnvelope?.Headers, includePayload),
+            Headers: ManagementHeaderSanitizer.SanitizeHeadersForDto(parsed.OriginalEnvelope?.Headers, includePayload),
             Payload: includePayload ? parsed.OriginalEnvelope?.Payload : null,
             RawBodyBase64: includePayload ? parsed.RawBodyBase64 : null,
             PayloadRedacted: !includePayload);
     }
-
-    private static IReadOnlyDictionary<string, string>? SanitizeHeadersForDto(
-        IReadOnlyDictionary<string, string>? headers,
-        bool includePayload)
-    {
-        if (headers is null || headers.Count == 0)
-        {
-            return headers;
-        }
-
-        var sanitized = new Dictionary<string, string>(headers.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, string> kvp in headers)
-        {
-            sanitized[kvp.Key] = !includePayload && IsSensitiveHeaderKey(kvp.Key)
-                ? SensitiveDataRedactor.RedactedPlaceholder
-                : SensitiveDataRedactor.ScrubSecrets(kvp.Value);
-        }
-
-        return sanitized;
-    }
-
-    private static bool IsSensitiveHeaderKey(string key) =>
-        SensitiveHeaderExactNames.Contains(key)
-        || SensitiveHeaderSubstrings.Any(s => key.Contains(s, StringComparison.OrdinalIgnoreCase));
 
     private static MessageEnvelope PrepareReplayedEnvelope(MessageEnvelope original, DateTimeOffset replayedAtUtc)
     {

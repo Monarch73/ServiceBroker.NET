@@ -1,0 +1,205 @@
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
+
+namespace ServiceBroker.Net.Service.Broker;
+
+/// <summary>
+/// Event-driven background worker awaiting native SQL Server <c>DialogTimer</c> wakeups on
+/// <c>[sb].[q_scheduler]</c> via <c>WAITFOR (RECEIVE)</c> (strictly zero table polling, zero <c>WITH CLEANUP</c>).
+/// </summary>
+public sealed partial class ScheduledMessageWorker : BackgroundService
+{
+    private readonly ITopologyStateProvider _topologyStateProvider;
+    private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly IScheduledMessageStore _store;
+    private readonly IBrokerTransactionFactory _transactionFactory;
+    private readonly IServiceBrokerTransport _transport;
+    private readonly SqlServerTransportOptions _options;
+    private readonly ServiceBrokerSystemMessageHandler _systemHandler;
+    private readonly ILogger<ScheduledMessageWorker> _logger;
+    private readonly TimeProvider _timeProvider;
+    private long _dispatchedCount;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ScheduledMessageWorker"/> class.
+    /// </summary>
+    public ScheduledMessageWorker(
+        ITopologyStateProvider topologyStateProvider,
+        IBrokerMessageDispatcher dispatcher,
+        IScheduledMessageStore store,
+        IBrokerTransactionFactory transactionFactory,
+        IServiceBrokerTransport transport,
+        IOptions<SqlServerTransportOptions> options,
+        ServiceBrokerSystemMessageHandler systemHandler,
+        ILogger<ScheduledMessageWorker> logger,
+        TimeProvider? timeProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(transactionFactory);
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(systemHandler);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        _topologyStateProvider = topologyStateProvider;
+        _dispatcher = dispatcher;
+        _store = store;
+        _transactionFactory = transactionFactory;
+        _transport = transport;
+        _options = options.Value;
+        _systemHandler = systemHandler;
+        _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    /// <summary>Gets the cumulative count of scheduled messages dispatched upon <c>DialogTimer</c> expiration.</summary>
+    public long DispatchedCount => Volatile.Read(ref _dispatchedCount);
+
+    /// <inheritdoc />
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        ITopologyModel? model = await SqlQueueReceiveLoop
+            .TryInitializeTopologyAsync(_topologyStateProvider, stoppingToken)
+            .ConfigureAwait(false);
+        if (model is null)
+        {
+            return;
+        }
+
+        await SqlQueueReceiveLoop.RunAsync(
+            _transactionFactory,
+            _transport,
+            _options,
+            model.SchemaName,
+            model.SchedulerQueueName,
+            _logger,
+            _timeProvider,
+            static logger => LogWorkerRecovered(logger),
+            static (logger, delayMs, ex) => LogWorkerError(logger, delayMs, ex),
+            (transaction, batch, postCommitActions, ct) =>
+                ProcessBatchAsync(transaction, model.SchemaName, batch, postCommitActions, ct),
+            stoppingToken).ConfigureAwait(false);
+    }
+
+    private async Task ProcessBatchAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        IReadOnlyList<ReceivedBrokerMessage> batch,
+        List<Action> postCommitActions,
+        CancellationToken cancellationToken)
+    {
+        var endedHandles = new HashSet<Guid>();
+        foreach (ReceivedBrokerMessage message in batch)
+        {
+            if (endedHandles.Contains(message.ConversationHandle))
+            {
+                continue;
+            }
+
+            if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.DialogTimer, StringComparison.Ordinal))
+            {
+                await ProcessDialogTimerAsync(
+                    transaction,
+                    schemaName,
+                    message.ConversationHandle,
+                    postCommitActions,
+                    cancellationToken).ConfigureAwait(false);
+                endedHandles.Add(message.ConversationHandle);
+                continue;
+            }
+
+            if (await _systemHandler.TryHandleAsync(
+                    transaction,
+                    message,
+                    cancellationToken: cancellationToken).ConfigureAwait(false))
+            {
+                endedHandles.Add(message.ConversationHandle);
+            }
+        }
+    }
+
+    private async Task ProcessDialogTimerAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        Guid timerHandle,
+        List<Action> postCommitActions,
+        CancellationToken cancellationToken)
+    {
+        ScheduledMessageEntry? entry = await _store
+            .ClaimForDispatchAsync(
+                transaction,
+                schemaName,
+                timerHandle,
+                _options.DeleteCompletedScheduledMessages,
+                _timeProvider.GetUtcNow().UtcDateTime,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (entry is not null)
+        {
+            string metricTarget;
+            if (entry.OperationKind == ScheduledMessageOperationKind.Send)
+            {
+                if (string.IsNullOrWhiteSpace(entry.TargetEndpoint))
+                {
+                    throw new InvalidOperationException(
+                        $"Persisted scheduled Send message '{entry.TokenId}' is missing a target endpoint.");
+                }
+
+                string targetEndpoint = entry.TargetEndpoint;
+                string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(targetEndpoint);
+                await _dispatcher.SendOnTransactionAsync(
+                    transaction,
+                    targetServiceUri,
+                    entry.EnvelopeJsonUtf8,
+                    entry.PartitionKey,
+                    cancellationToken).ConfigureAwait(false);
+                metricTarget = targetEndpoint;
+            }
+            else
+            {
+                await _dispatcher.PublishOnTransactionAsync(
+                    transaction,
+                    entry.MessageTypes,
+                    entry.EnvelopeJsonUtf8,
+                    entry.PartitionKey,
+                    cancellationToken).ConfigureAwait(false);
+                metricTarget = entry.MessageTypes.Count > 0
+                    ? entry.MessageTypes[0]
+                    : ServiceBrokerServiceDefaults.UnknownMessageType;
+            }
+
+            postCommitActions.Add(() =>
+            {
+                Interlocked.Increment(ref _dispatchedCount);
+                ServiceBrokerMetrics.RecordScheduledMessageDispatched(metricTarget);
+            });
+        }
+
+        await _transport
+            .TryEndConversationIgnoringDialogErrorsAsync(transaction, timerHandle, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.ScheduledMessageWorkerTransientOutage,
+        Level = LogLevel.Warning,
+        Message = "ScheduledMessageWorker encountered a transient SQL outage; retrying in {DelayMs} ms.")]
+    private static partial void LogWorkerError(ILogger logger, int delayMs, Exception exception);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.ScheduledMessageWorkerConnectivityRecovered,
+        Level = LogLevel.Information,
+        Message = "ScheduledMessageWorker recovered SQL connectivity cleanly.")]
+    private static partial void LogWorkerRecovered(ILogger logger);
+}

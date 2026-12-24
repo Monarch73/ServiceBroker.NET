@@ -52,6 +52,11 @@ public interface ITopologyModel
     string RetryContractUri { get; }
 
     /// <summary>
+    /// Gets the v1 scheduled-message timer contract URI.
+    /// </summary>
+    string SchedulerContractUri { get; }
+
+    /// <summary>
     /// Gets the initiator bus queue name.
     /// </summary>
     string BusInitiatorQueueName { get; }
@@ -70,6 +75,16 @@ public interface ITopologyModel
     /// Gets the delayed-retry timer service URI.
     /// </summary>
     string RetryServiceUri { get; }
+
+    /// <summary>
+    /// Gets the scheduled-message timer queue name.
+    /// </summary>
+    string SchedulerQueueName { get; }
+
+    /// <summary>
+    /// Gets the scheduled-message timer service URI.
+    /// </summary>
+    string SchedulerServiceUri { get; }
 
     /// <summary>
     /// Gets the optional pre-provisioned static reply queue name, or <see langword="null"/> if not configured.

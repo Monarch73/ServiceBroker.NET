@@ -73,9 +73,14 @@ public sealed class EfCoreBrokerOutgoingSink<TDbContext> : IBrokerOutgoingSink
             EnvelopeJsonUtf8: envelope.EnvelopeJsonUtf8,
             CreatedAtUtc: envelope.CreatedAtUtc.ToUniversalTime(),
             TraceParent: envelope.TraceParent,
-            TraceState: envelope.TraceState);
+            TraceState: envelope.TraceState,
+            ScheduleTokenId: envelope.ScheduleTokenId,
+            ScheduledEnqueueTimeUtc: envelope.ScheduledEnqueueTimeUtc?.ToUniversalTime());
 
         await _buffer.EnqueueAsync(record, cancellationToken).ConfigureAwait(false);
         Interlocked.Increment(ref _capturedCount);
     }
+
+    /// <inheritdoc />
+    public bool TryRemoveScheduled(Guid tokenId) => _buffer.TryRemoveScheduled(tokenId);
 }

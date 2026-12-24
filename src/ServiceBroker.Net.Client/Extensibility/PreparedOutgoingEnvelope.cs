@@ -14,6 +14,8 @@ namespace ServiceBroker.Net.Client.Extensibility;
 /// <param name="CreatedAtUtc">UTC timestamp when the envelope was created.</param>
 /// <param name="TraceParent">Optional W3C <c>traceparent</c> value captured at envelope creation time.</param>
 /// <param name="TraceState">Optional W3C <c>tracestate</c> value captured at envelope creation time.</param>
+/// <param name="ScheduleTokenId">Optional UUIDv7 cancellation token identifier when the envelope is scheduled for future delivery.</param>
+/// <param name="ScheduledEnqueueTimeUtc">Optional normalized UTC target enqueue timestamp when the envelope is scheduled for future delivery.</param>
 public sealed record PreparedOutgoingEnvelope(
     Guid MessageId,
     BrokerOutgoingOperationKind OperationKind,
@@ -24,4 +26,6 @@ public sealed record PreparedOutgoingEnvelope(
     ReadOnlyMemory<byte> EnvelopeJsonUtf8,
     DateTimeOffset CreatedAtUtc,
     string? TraceParent = null,
-    string? TraceState = null);
+    string? TraceState = null,
+    Guid? ScheduleTokenId = null,
+    DateTimeOffset? ScheduledEnqueueTimeUtc = null);

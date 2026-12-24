@@ -13,4 +13,12 @@ public interface IBrokerOutgoingSink
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A <see cref="ValueTask"/> completing once the envelope has been captured.</returns>
     ValueTask CaptureAsync(PreparedOutgoingEnvelope envelope, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Attempts to remove an uncommitted scheduled envelope matching <paramref name="tokenId"/>
+    /// captured during the current attempt.
+    /// </summary>
+    /// <param name="tokenId">The UUIDv7 schedule cancellation token identifier.</param>
+    /// <returns><see langword="true"/> if a matching uncommitted scheduled envelope was removed; otherwise <see langword="false"/>.</returns>
+    bool TryRemoveScheduled(Guid tokenId);
 }

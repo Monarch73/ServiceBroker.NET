@@ -25,6 +25,39 @@ internal static class GrpcProtoMapper
         return proto;
     }
 
+    internal static ScheduledOutgoingMessage ToProtoScheduled(ScheduledTransportMessage scheduled)
+    {
+        ArgumentNullException.ThrowIfNull(scheduled);
+
+        return new ScheduledOutgoingMessage
+        {
+            TokenId = scheduled.TokenId.ToString("D"),
+            OperationKind = MapScheduledOperationKind(scheduled.OperationKind),
+            Message = ToProtoOutgoing(scheduled.Message),
+            ScheduledEnqueueUnixMs = scheduled.ScheduledEnqueueTimeUtc.ToUniversalTime().ToUnixTimeMilliseconds(),
+        };
+    }
+
+    internal static ScheduleMessageRequest ToScheduleMessageRequest(ScheduledTransportMessage scheduled)
+    {
+        ArgumentNullException.ThrowIfNull(scheduled);
+
+        return new ScheduleMessageRequest
+        {
+            ScheduledMessage = ToProtoScheduled(scheduled),
+        };
+    }
+
+    internal static ScheduledTransportResult ToScheduledTransportResult(ScheduleMessageResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        return new ScheduledTransportResult(
+            Guid.TryParse(response.TokenId, out Guid tokenId) ? tokenId : Guid.Empty,
+            Guid.TryParse(response.MessageId, out Guid messageId) ? messageId : Guid.Empty,
+            DateTimeOffset.FromUnixTimeMilliseconds(response.ScheduledEnqueueUnixMs));
+    }
+
     internal static RegisterEndpointRequest ToRegisterEndpointRequest(
         ServiceBrokerClientOptions options,
         ClientEndpointRegistration endpoint,
@@ -107,6 +140,14 @@ internal static class GrpcProtoMapper
                 foreach (OutgoingTransportMessage pub in settlement.DownstreamPublishes)
                 {
                     ack.DownstreamPublishes.Add(ToProtoOutgoing(pub));
+                }
+            }
+
+            if (settlement.DownstreamSchedules is not null)
+            {
+                foreach (ScheduledTransportMessage scheduled in settlement.DownstreamSchedules)
+                {
+                    ack.DownstreamSchedules.Add(ToProtoScheduled(scheduled));
                 }
             }
 
@@ -204,6 +245,14 @@ internal static class GrpcProtoMapper
                 return false;
         }
     }
+
+    private static ScheduledOperationKind MapScheduledOperationKind(ScheduledTransportOperationKind kind) =>
+        kind switch
+        {
+            ScheduledTransportOperationKind.Send => ScheduledOperationKind.Send,
+            ScheduledTransportOperationKind.Publish => ScheduledOperationKind.Publish,
+            _ => ScheduledOperationKind.Unspecified,
+        };
 
     private static NackAction MapNackAction(ClientNackAction action) =>
         action switch

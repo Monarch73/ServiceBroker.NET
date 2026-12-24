@@ -76,6 +76,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IDialogPoolStore, SqlDialogPoolStore>();
         services.AddSingleton<ISubscriptionStore, SqlSubscriptionStore>();
         services.AddSingleton<IDelayedRetryStore, SqlDelayedRetryStore>();
+        services.AddSingleton<IScheduledMessageStore, SqlScheduledMessageStore>();
         services.AddSingleton<IDynamicReplyTopologyStore, SqlDynamicReplyTopologyStore>();
         services.AddSingleton<IDeadLetterQueueStore, SqlDeadLetterQueueStore>();
         services.AddSingleton<IDialogMaintenanceStore, SqlDialogMaintenanceStore>();
@@ -93,6 +94,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IBrokerMessageDispatcher>(sp => sp.GetRequiredService<BrokerEngine>());
         services.AddSingleton<DeadLetterRouter>();
         services.AddSingleton<DelayedRetryScheduler>();
+        services.AddSingleton<IScheduledMessageService, ScheduledMessageService>();
         services.AddSingleton<PoisonMessageGuard>();
         services.AddSingleton<ReceivePipelineState>();
         services.AddSingleton<IReceiveEndpointDiagnostics>(sp => sp.GetRequiredService<ReceivePipelineState>());
@@ -107,13 +109,16 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<RequestReplyCoordinator>();
         services.AddSingleton<IRequestCoordinator>(sp => sp.GetRequiredService<RequestReplyCoordinator>());
         services.AddSingleton<DelayedRetryWorker>();
+        services.AddSingleton<ScheduledMessageWorker>();
         services.AddSingleton<PipelineDiagnosticsService>();
         services.AddSingleton<TopologyManagementService>();
         services.AddSingleton<DeadLetterManagementService>();
+        services.AddSingleton<ScheduledMessageManagementService>();
         services.AddSingleton<SubscriptionManagementService>();
         services.AddSingleton<DialogMaintenanceService>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
+        services.AddHostedService(sp => sp.GetRequiredService<ScheduledMessageWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());
 
         return services;

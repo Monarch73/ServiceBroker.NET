@@ -145,6 +145,48 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
             cancellationToken);
     }
 
+    public Task<ScheduledTransportResult> ScheduleMessageAsync(
+        ScheduledTransportMessage message,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        ScheduleMessageRequest request = GrpcProtoMapper.ToScheduleMessageRequest(message);
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, message.TokenId, message.Message.EndpointName),
+            static async (client, state, headers, ct) =>
+            {
+                ScheduleMessageResponse response = await client
+                    .ScheduleMessageAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return GrpcProtoMapper.ToScheduledTransportResult(response);
+            },
+            static state => string.IsNullOrEmpty(state.EndpointName)
+                ? $"Failed to schedule published message '{state.TokenId}'."
+                : $"Failed to schedule message '{state.TokenId}' to endpoint '{state.EndpointName}'.",
+            cancellationToken);
+    }
+
+    public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken)
+    {
+        var request = new CancelScheduledMessageRequest
+        {
+            TokenId = tokenId.ToString("D"),
+        };
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, TokenId: tokenId),
+            static async (client, state, headers, ct) =>
+            {
+                CancelScheduledMessageResponse response = await client
+                    .CancelScheduledMessageAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return response.Cancelled;
+            },
+            static state => $"Failed to cancel scheduled message '{state.TokenId}'.",
+            cancellationToken);
+    }
+
     public Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,

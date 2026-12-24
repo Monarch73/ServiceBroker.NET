@@ -17,6 +17,9 @@ public static class ServiceBrokerHeaders
     /// <summary>Partition key used for deterministic dialog-slot FIFO ordering.</summary>
     public const string PartitionKey = "sb-partition-key";
 
+    /// <summary>ISO-8601 UTC timestamp indicating when a scheduled message is due to be enqueued.</summary>
+    public const string ScheduledEnqueueTime = "sb-scheduled-enqueue-time";
+
     /// <summary>Integer count of delayed redeliveries attempted.</summary>
     public const string RedeliveryCount = "sb-redelivery-count";
 

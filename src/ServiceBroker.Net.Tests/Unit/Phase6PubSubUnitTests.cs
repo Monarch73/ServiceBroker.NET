@@ -261,6 +261,12 @@ public sealed class Phase6PubSubUnitTests
             return Task.CompletedTask;
         }
 
+        public Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken) =>
+            throw new NotImplementedException();
+
+        public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken) =>
+            throw new NotImplementedException();
+
         public Task<BrokerRequestTransportResponse> RequestAsync(
             string? destinationEndpoint,
             Guid requestMessageId,

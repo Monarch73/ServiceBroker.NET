@@ -243,6 +243,7 @@ public sealed class Review3ServiceFixesUnitTests
             engine,
             transport,
             engine,
+            new StubScheduledMessageService(),
             options,
             serializer,
             new DeadLetterRouter(dialogPool),
@@ -298,6 +299,7 @@ public sealed class Review3ServiceFixesUnitTests
         var grpcService = new BrokerGrpcService(
             engine,
             engine,
+            new StubScheduledMessageService(),
             subscriptions,
             requestCoordinator,
             coordinator,
@@ -350,6 +352,7 @@ public sealed class Review3ServiceFixesUnitTests
         builder.Services.AddGrpc();
         builder.Services.AddSingleton<ITopologyStateProvider>(engine);
         builder.Services.AddSingleton<IBrokerMessageDispatcher>(engine);
+        builder.Services.AddSingleton<IScheduledMessageService>(new StubScheduledMessageService());
         builder.Services.AddSingleton<ISubscriptionRegistry>(subscriptions);
         builder.Services.AddSingleton<IRequestCoordinator>(requestCoordinator);
         builder.Services.AddSingleton<IEndpointReceiveCoordinator>(coordinator);
@@ -584,5 +587,17 @@ public sealed class Review3ServiceFixesUnitTests
             _stopping.Dispose();
             _stopped.Dispose();
         }
+    }
+
+    private sealed class StubScheduledMessageService : IScheduledMessageService
+    {
+        public Task<ScheduledMessageResult> ScheduleAsync(ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<ScheduledMessageResult> ScheduleOnTransactionAsync(IBrokerTransactionContext transaction, ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<bool> CancelAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

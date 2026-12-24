@@ -10,9 +10,13 @@ internal sealed class RecordingRawTransportDispatcher : IRawBrokerTransportDispa
 
     public List<IReadOnlyList<PreparedOutgoingEnvelope>> PublishBatches { get; } = [];
 
+    public List<PreparedOutgoingEnvelope> ScheduledMessages { get; } = [];
+
     public Func<IReadOnlyList<PreparedOutgoingEnvelope>, CancellationToken, Task>? OnSendBatchAsync { get; set; }
 
     public Func<IReadOnlyList<PreparedOutgoingEnvelope>, CancellationToken, Task>? OnPublishBatchAsync { get; set; }
+
+    public Func<PreparedOutgoingEnvelope, CancellationToken, Task>? OnScheduleAsync { get; set; }
 
     public async Task SendRawBatchAsync(
         IReadOnlyList<PreparedOutgoingEnvelope> messages,
@@ -36,5 +40,17 @@ internal sealed class RecordingRawTransportDispatcher : IRawBrokerTransportDispa
         }
 
         PublishBatches.Add([.. messages]);
+    }
+
+    public async Task ScheduleRawAsync(
+        PreparedOutgoingEnvelope message,
+        CancellationToken cancellationToken = default)
+    {
+        if (OnScheduleAsync is not null)
+        {
+            await OnScheduleAsync(message, cancellationToken);
+        }
+
+        ScheduledMessages.Add(message);
     }
 }

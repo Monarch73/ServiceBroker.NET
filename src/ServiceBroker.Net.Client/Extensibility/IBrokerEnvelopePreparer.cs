@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Extensibility;
@@ -76,6 +77,48 @@ public interface IBrokerEnvelopePreparer
     Task PreparePublishBatchAsync<TMessage>(
         IEnumerable<TMessage> messages,
         Action<PublishContext<TMessage>>? configureEach,
+        IServiceProvider? activeScopeProvider,
+        IBrokerOutgoingSink sink,
+        CancellationToken cancellationToken = default)
+        where TMessage : class;
+
+    /// <summary>
+    /// Prepares a single scheduled point-to-point send message and captures it into <paramref name="sink"/>.
+    /// </summary>
+    /// <typeparam name="TMessage">The message contract type.</typeparam>
+    /// <param name="endpointName">The target endpoint name.</param>
+    /// <param name="scheduledEnqueueTime">The target enqueue time (normalized to UTC).</param>
+    /// <param name="message">The message payload.</param>
+    /// <param name="configure">Optional callback to customize the outgoing <see cref="SendContext{TMessage}"/>.</param>
+    /// <param name="activeScopeProvider">Optional scoped <see cref="IServiceProvider"/> used to resolve filters.</param>
+    /// <param name="sink">The sink receiving the prepared envelope.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="ScheduledMessageHandle"/> representing the prepared scheduled (or immediate) message.</returns>
+    Task<ScheduledMessageHandle> PrepareScheduleSendAsync<TMessage>(
+        string endpointName,
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure,
+        IServiceProvider? activeScopeProvider,
+        IBrokerOutgoingSink sink,
+        CancellationToken cancellationToken = default)
+        where TMessage : class;
+
+    /// <summary>
+    /// Prepares a single scheduled publish event and captures it into <paramref name="sink"/>.
+    /// </summary>
+    /// <typeparam name="TMessage">The event contract type.</typeparam>
+    /// <param name="scheduledEnqueueTime">The target enqueue time (normalized to UTC).</param>
+    /// <param name="message">The event payload.</param>
+    /// <param name="configure">Optional callback to customize the outgoing <see cref="PublishContext{TMessage}"/>.</param>
+    /// <param name="activeScopeProvider">Optional scoped <see cref="IServiceProvider"/> used to resolve filters.</param>
+    /// <param name="sink">The sink receiving the prepared envelope.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="ScheduledMessageHandle"/> representing the prepared scheduled (or immediate) event.</returns>
+    Task<ScheduledMessageHandle> PrepareSchedulePublishAsync<TMessage>(
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure,
         IServiceProvider? activeScopeProvider,
         IBrokerOutgoingSink sink,
         CancellationToken cancellationToken = default)

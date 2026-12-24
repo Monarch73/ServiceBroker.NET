@@ -25,6 +25,7 @@ public static class ManagementApiEndpoints
 
         MapDiagnosticsAndTopologyEndpoints(group);
         MapDeadLetterEndpoints(group);
+        MapScheduledMessageEndpoints(group);
         MapSubscriptionEndpoints(group);
         MapAdminEndpoints(group);
 
@@ -75,6 +76,26 @@ public static class ManagementApiEndpoints
             .WithName("PurgeEndpointDlq")
             .WithMetadata(new ManagementEndpointErrorMetadata("DLQ purge failed"))
             .Produces<DeadLetterPurgeResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static void MapScheduledMessageEndpoints(RouteGroupBuilder group)
+    {
+        group.MapGet("/scheduled", ListScheduledMessagesAsync)
+            .WithName("ListScheduledMessages")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Scheduled message listing failed"))
+            .Produces<ScheduledMessagesResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapDelete("/scheduled/{tokenId}", CancelScheduledMessageAsync)
+            .WithName("CancelScheduledMessage")
+            .WithMetadata(new ManagementEndpointErrorMetadata("Scheduled message cancellation failed"))
+            .Produces<CancelScheduledMessageResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
@@ -169,6 +190,38 @@ public static class ManagementApiEndpoints
             .PurgeDeadLettersAsync(name, request, ct)
             .ConfigureAwait(false);
         return Results.Ok(result);
+    }
+
+    private static async Task<IResult> ListScheduledMessagesAsync(
+        [FromQuery] int? maxCount,
+        [FromServices] ScheduledMessageManagementService scheduledMessages,
+        CancellationToken ct)
+    {
+        ScheduledMessagesResponse result = await scheduledMessages
+            .ListScheduledMessagesAsync(maxCount, ct)
+            .ConfigureAwait(false);
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> CancelScheduledMessageAsync(
+        string tokenId,
+        [FromServices] ScheduledMessageManagementService scheduledMessages,
+        CancellationToken ct)
+    {
+        CancelScheduledMessageResponse result = await scheduledMessages
+            .CancelScheduledMessageAsync(tokenId, ct)
+            .ConfigureAwait(false);
+        return result.Cancelled
+            ? Results.Ok(result)
+            : Results.Problem(
+                title: "Scheduled message not found",
+                detail: $"No pending scheduled message matching token '{result.TokenId}' was found.",
+                statusCode: StatusCodes.Status404NotFound,
+                extensions: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["tokenId"] = result.TokenId,
+                    ["cancelled"] = false,
+                });
     }
 
     private static async Task<IResult> ListSubscriptionsAsync(

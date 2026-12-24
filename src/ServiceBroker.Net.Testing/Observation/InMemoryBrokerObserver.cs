@@ -12,6 +12,7 @@ internal sealed class InMemoryBrokerObserver : IInMemoryBrokerObserver
     private readonly TimeProvider _timeProvider;
     private readonly SentMessageList _sent;
     private readonly PublishedMessageList _published;
+    private readonly ScheduledMessageList _scheduled;
     private readonly ConsumedMessageList _consumed;
     private readonly FaultedMessageList _faulted;
     private readonly DeadLetteredMessageList _deadLettered;
@@ -25,6 +26,7 @@ internal sealed class InMemoryBrokerObserver : IInMemoryBrokerObserver
         TimeProvider timeProvider,
         SentMessageList sent,
         PublishedMessageList published,
+        ScheduledMessageList scheduled,
         ConsumedMessageList consumed,
         FaultedMessageList faulted,
         DeadLetteredMessageList deadLettered)
@@ -35,6 +37,7 @@ internal sealed class InMemoryBrokerObserver : IInMemoryBrokerObserver
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(sent);
         ArgumentNullException.ThrowIfNull(published);
+        ArgumentNullException.ThrowIfNull(scheduled);
         ArgumentNullException.ThrowIfNull(consumed);
         ArgumentNullException.ThrowIfNull(faulted);
         ArgumentNullException.ThrowIfNull(deadLettered);
@@ -45,6 +48,7 @@ internal sealed class InMemoryBrokerObserver : IInMemoryBrokerObserver
         _timeProvider = timeProvider;
         _sent = sent;
         _published = published;
+        _scheduled = scheduled;
         _consumed = consumed;
         _faulted = faulted;
         _deadLettered = deadLettered;
@@ -100,6 +104,36 @@ internal sealed class InMemoryBrokerObserver : IInMemoryBrokerObserver
             envelope,
             _timeProvider.GetUtcNow(),
             subscriberCount,
+            fromConsumerAck));
+    }
+
+    public void OnScheduled(
+        ScheduledTransportMessage message,
+        MessageEnvelope? envelope,
+        bool fromConsumerAck)
+    {
+        if (Volatile.Read(ref _detached) != 0)
+        {
+            return;
+        }
+
+        object? payload = InMemoryEnvelopeDeserializer.TryDeserializePayload(envelope, _registry, _serializer);
+        IReadOnlyList<string> messageTypes = ResolveMessageTypes(message.Message.MessageTypes, envelope);
+        string? endpointName = message.OperationKind == ScheduledTransportOperationKind.Send
+            ? message.Message.EndpointName
+            : null;
+
+        _scheduled.Add(new ScheduledMessageRecord(
+            message.TokenId,
+            envelope?.MessageId,
+            endpointName,
+            envelope?.MessageType,
+            messageTypes,
+            message.Message.PartitionKey,
+            payload,
+            envelope,
+            message.ScheduledEnqueueTimeUtc.ToUniversalTime(),
+            _timeProvider.GetUtcNow(),
             fromConsumerAck));
     }
 

@@ -1,5 +1,4 @@
 using ServiceBroker.Net.Client.Extensibility;
-using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -17,6 +16,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
     private readonly OutgoingMessagePipeline _pipeline;
     private readonly AtomicOutgoingBuffer _outgoingBuffer;
     private readonly ConsumeContextAccessor? _accessor;
+    private readonly IScopedClientDispatcher? _dispatcher;
     private readonly bool _expectsResponse;
 
     public ClientConsumeContext(
@@ -28,7 +28,8 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
         CancellationToken cancellationToken,
-        ConsumeContextAccessor? accessor = null)
+        ConsumeContextAccessor? accessor = null,
+        IScopedClientDispatcher? dispatcher = null)
     {
         ArgumentNullException.ThrowIfNull(message);
         ArgumentNullException.ThrowIfNull(envelope);
@@ -44,6 +45,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         _pipeline = pipeline;
         _outgoingBuffer = outgoingBuffer;
         _accessor = accessor ?? scopedProvider.GetService(typeof(ConsumeContextAccessor)) as ConsumeContextAccessor;
+        _dispatcher = dispatcher ?? scopedProvider.GetService(typeof(IScopedClientDispatcher)) as IScopedClientDispatcher;
         _expectsResponse = expectsResponse;
         CancellationToken = cancellationToken;
     }
@@ -114,24 +116,145 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
             message,
             publishContext,
             OutgoingDispatchSpec.Publish(_scopedProvider),
-            (Buffer: _outgoingBuffer, Accessor: _accessor),
-            static async (prepared, state, ct) =>
-            {
-                if (state.Accessor?.CurrentSink is { } sink)
-                {
-                    await sink.CaptureAsync(
-                        prepared.ToPreparedOutgoingEnvelope(BrokerOutgoingOperationKind.Publish, string.Empty),
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                state.Buffer.AddPublish(new OutgoingTransportMessage(
+            (Buffer: _outgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
+            static (prepared, state, ct) =>
+                ConsumerOutgoingDispatch.DispatchAsync(
+                    prepared,
+                    BrokerOutgoingOperationKind.Publish,
                     string.Empty,
-                    prepared.Context.PartitionKey,
-                    prepared.Envelope.MessageTypes,
-                    prepared.EnvelopeBytes));
-            },
+                    state.Buffer,
+                    state.Accessor,
+                    state.TimeProvider,
+                    ct),
             cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TCommand>(
+        string endpointName,
+        DateTimeOffset scheduledEnqueueTime,
+        TCommand message,
+        Action<SendContext<TCommand>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TCommand : class
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(message);
+
+        ScheduleDelayPolicy.ValidateAndClassify(scheduledEnqueueTime, _pipeline.TimeProvider, out DateTimeOffset validatedUtc, out _);
+
+        var sendContext = new SendContext<TCommand>(message)
+        {
+            ScheduledEnqueueTime = validatedUtc,
+        };
+        OutgoingMessagePipeline.ApplyAmbientCorrelation(sendContext, this);
+        configure?.Invoke(sendContext);
+
+        return _pipeline.ExecuteSingleWithResultAsync(
+            message,
+            sendContext,
+            OutgoingDispatchSpec.Send(endpointName, _scopedProvider),
+            (Buffer: _outgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider, EndpointName: endpointName),
+            static (prepared, state, ct) =>
+                ConsumerOutgoingDispatch.DispatchScheduledAsync(
+                    prepared,
+                    BrokerOutgoingOperationKind.Send,
+                    state.EndpointName,
+                    state.Buffer,
+                    state.Accessor,
+                    state.TimeProvider,
+                    ct),
+            OutgoingMessagePipeline.ScheduleSendShortCircuitMessage,
+            cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TCommand>(
+        string endpointName,
+        TimeSpan delay,
+        TCommand message,
+        Action<SendContext<TCommand>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TCommand : class
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(message);
+
+        DateTimeOffset scheduledUtc = ScheduleDelayPolicy.ValidateDelay(delay, _pipeline.TimeProvider);
+        return ScheduleSendAsync(endpointName, scheduledUtc, message, configure, cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TEvent>(
+        DateTimeOffset scheduledEnqueueTime,
+        TEvent message,
+        Action<PublishContext<TEvent>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TEvent : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        ScheduleDelayPolicy.ValidateAndClassify(scheduledEnqueueTime, _pipeline.TimeProvider, out DateTimeOffset validatedUtc, out _);
+
+        var publishContext = new PublishContext<TEvent>(message)
+        {
+            ScheduledEnqueueTime = validatedUtc,
+        };
+        OutgoingMessagePipeline.ApplyAmbientCorrelation(publishContext, this);
+        configure?.Invoke(publishContext);
+
+        return _pipeline.ExecuteSingleWithResultAsync(
+            message,
+            publishContext,
+            OutgoingDispatchSpec.Publish(_scopedProvider),
+            (Buffer: _outgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
+            static (prepared, state, ct) =>
+                ConsumerOutgoingDispatch.DispatchScheduledAsync(
+                    prepared,
+                    BrokerOutgoingOperationKind.Publish,
+                    string.Empty,
+                    state.Buffer,
+                    state.Accessor,
+                    state.TimeProvider,
+                    ct),
+            OutgoingMessagePipeline.SchedulePublishShortCircuitMessage,
+            cancellationToken);
+    }
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TEvent>(
+        TimeSpan delay,
+        TEvent message,
+        Action<PublishContext<TEvent>>? configure = null,
+        CancellationToken cancellationToken = default)
+        where TEvent : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        DateTimeOffset scheduledUtc = ScheduleDelayPolicy.ValidateDelay(delay, _pipeline.TimeProvider);
+        return SchedulePublishAsync(scheduledUtc, message, configure, cancellationToken);
+    }
+
+    public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default)
+    {
+        if (tokenId == Guid.Empty)
+        {
+            return Task.FromResult(false);
+        }
+
+        if (_accessor?.CurrentSink is { } sink && sink.TryRemoveScheduled(tokenId))
+        {
+            return Task.FromResult(true);
+        }
+
+        if (_outgoingBuffer.TryRemoveScheduled(tokenId))
+        {
+            return Task.FromResult(true);
+        }
+
+        if (_dispatcher is null)
+        {
+            throw new InvalidOperationException(
+                "Cannot cancel cross-transaction scheduled messages because no IScopedClientDispatcher is available in the current scope.");
+        }
+
+        return _dispatcher.CancelScheduledAsync(tokenId, cancellationToken);
     }
 
     public Task RespondAsync<TResponse>(TResponse response, CancellationToken cancellationToken = default) where TResponse : class =>

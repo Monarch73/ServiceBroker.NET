@@ -88,6 +88,13 @@ public sealed class SqlServerTransportOptions
     /// <summary>Gets or sets whether raw message payloads may be emitted to debug diagnostics (default <see langword="false"/>, <c>NFR-011</c>).</summary>
     public bool LogMessagePayloads { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether completed (dispatched or cancelled) scheduled message rows are deleted atomically
+    /// upon completion (default <see langword="true"/>). Set to <see langword="false"/> to retain completed rows
+    /// for audit inspection by updating <c>Status</c> and <c>DispatchedAtUtc</c>.
+    /// </summary>
+    public bool DeleteCompletedScheduledMessages { get; set; } = true;
+
     /// <summary>Gets the pre-configured receive endpoints.</summary>
     public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
 

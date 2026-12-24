@@ -1,5 +1,4 @@
 using ServiceBroker.Net.Client.Extensibility;
-using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -79,23 +78,16 @@ internal sealed class BufferedSendEndpoint : ISendEndpoint
             message,
             sendContext,
             OutgoingDispatchSpec.Send(_endpointName, _scopedProvider),
-            (Buffer: _outgoingBuffer, EndpointName: _endpointName, Accessor: _accessor),
-            static async (prepared, state, ct) =>
-            {
-                if (state.Accessor?.CurrentSink is { } sink)
-                {
-                    await sink.CaptureAsync(
-                        prepared.ToPreparedOutgoingEnvelope(BrokerOutgoingOperationKind.Send, state.EndpointName),
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                state.Buffer.AddSend(new OutgoingTransportMessage(
+            (Buffer: _outgoingBuffer, EndpointName: _endpointName, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
+            static (prepared, state, ct) =>
+                ConsumerOutgoingDispatch.DispatchAsync(
+                    prepared,
+                    BrokerOutgoingOperationKind.Send,
                     state.EndpointName,
-                    prepared.Context.PartitionKey,
-                    prepared.Envelope.MessageTypes,
-                    prepared.EnvelopeBytes));
-            },
+                    state.Buffer,
+                    state.Accessor,
+                    state.TimeProvider,
+                    ct),
             cancellationToken);
     }
 }

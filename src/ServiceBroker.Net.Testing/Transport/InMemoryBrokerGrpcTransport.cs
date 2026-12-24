@@ -58,6 +58,22 @@ internal sealed class InMemoryBrokerGrpcTransport : IBrokerGrpcTransport
         return Task.CompletedTask;
     }
 
+    public Task<ScheduledTransportResult> ScheduleMessageAsync(
+        ScheduledTransportMessage message,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return Task.FromResult(_state.ScheduleMessage(message));
+    }
+
+    public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_state.CancelScheduledMessage(tokenId));
+    }
+
     public async Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,

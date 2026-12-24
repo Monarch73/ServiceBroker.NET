@@ -26,6 +26,21 @@ public static class ServiceBrokerMetrics
         unit: "{message}",
         description: "Total events published.");
 
+    private static readonly Counter<long> MessagesScheduledCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.scheduled",
+        unit: "{message}",
+        description: "Total messages scheduled for future delivery.");
+
+    private static readonly Counter<long> ScheduledMessagesDispatchedCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.schedule_dispatched",
+        unit: "{message}",
+        description: "Total scheduled messages dispatched upon timer expiration.");
+
+    private static readonly Counter<long> ScheduledMessagesCancelledCounter = Meter.CreateCounter<long>(
+        "servicebroker.messages.schedule_cancelled",
+        unit: "{message}",
+        description: "Total pending scheduled messages cancelled prior to dispatch.");
+
     private static readonly Counter<long> PublishUnsubscribedCounter = Meter.CreateCounter<long>(
         "servicebroker.publish.unsubscribed",
         unit: "{message}",
@@ -103,6 +118,25 @@ public static class ServiceBrokerMetrics
         MessagesPublishedCounter.Add(
             count,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerMessageType, messageType),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>Records a message scheduled for future delivery.</summary>
+    public static void RecordMessageScheduled(string destinationOrMessageType, string component) =>
+        MessagesScheduledCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationOrMessageType),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>Records a scheduled message dispatched after its timer fired.</summary>
+    public static void RecordScheduledMessageDispatched(string destinationOrMessageType) =>
+        ScheduledMessagesDispatchedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationOrMessageType));
+
+    /// <summary>Records a pending scheduled message cancelled before dispatch.</summary>
+    public static void RecordScheduledMessageCancelled(string component) =>
+        ScheduledMessagesCancelledCounter.Add(
+            1,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
 
     /// <summary>Records an event published with zero registered subscribers (<c>FR-025</c>).</summary>

@@ -67,4 +67,10 @@ public sealed class OutboxMessage
 
     /// <summary>Gets or sets the optional secret-redacted diagnostic message from the last failed delivery attempt.</summary>
     public string? LastError { get; set; }
+
+    /// <summary>Gets or sets the optional UUIDv7 cancellation token identifier for a scheduled outbox message.</summary>
+    public Guid? ScheduleTokenId { get; set; }
+
+    /// <summary>Gets or sets the optional UTC target enqueue timestamp for a scheduled outbox message.</summary>
+    public DateTime? ScheduledEnqueueTimeUtc { get; set; }
 }

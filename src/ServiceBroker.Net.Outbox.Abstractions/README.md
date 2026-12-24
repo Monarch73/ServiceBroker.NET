@@ -35,11 +35,11 @@ All types live in the `ServiceBroker.Net.Outbox` namespace:
 
 | Type | Kind | Purpose |
 | :--- | :--- | :--- |
-| `IOutboxStore` | `interface` | Atomically claims pending batches (`ClaimBatchAsync`), marks delivered (`MarkDeliveredAsync`), records failures with backoff (`RecordDeliveryFailureAsync`), releases unattempted leases (`ReleaseLockAsync`), and purges expired delivered rows (`PurgeDeliveredAsync`). |
+| `IOutboxStore` | `interface` | Atomically claims pending batches (`ClaimBatchAsync`), marks delivered (`MarkDeliveredAsync`), records failures with backoff (`RecordDeliveryFailureAsync`), releases unattempted leases (`ReleaseLockAsync`), atomically cancels committed pending unlocked scheduled rows (`TryCancelScheduledAsync`), and purges expired delivered rows (`PurgeDeliveredAsync`). |
 | `IInboxStore` | `interface` | Queries deduplication state by `(MessageId, EndpointName)` (`FindAsync`) and purges expired processed inbox records (`PurgeExpiredAsync`). |
-| `IOutboxMessageBuffer` | `interface` | Scoped unit-of-work buffer staging `OutboxMessageRecord` entries (`EnqueueAsync`) to commit atomically alongside domain changes. |
+| `IOutboxMessageBuffer` | `interface` | Scoped unit-of-work buffer staging `OutboxMessageRecord` entries (`EnqueueAsync`) and removing uncommitted scheduled entries (`TryRemoveScheduled`) before persistence. |
 | `IOutboxDeliveryService` | `interface` | On-demand delivery trigger (`DeliverNextBatchAsync`) allowing hosts or deterministic tests to flush one batch of pending outbox messages. |
-| `OutboxMessageRecord` | `sealed record` | Immutable snapshot of a persisted outbox row (`SequenceNumber`, `MessageId`, `OutboxId`, `InboxMessageId`, `InboxEndpointName`, `OperationKind`, `EndpointName`, `PartitionKey`, `PrimaryMessageType`, `MessageTypes`, `EnvelopeJsonUtf8`, `CreatedAtUtc`, `DeliveredAtUtc`, `LockId`, `LockedUntilUtc`, `AttemptCount`, `NextAttemptAtUtc`, `LastError`, `TraceParent`, `TraceState`). |
+| `OutboxMessageRecord` | `sealed record` | Immutable snapshot of a persisted outbox row (`SequenceNumber`, `MessageId`, `OutboxId`, `InboxMessageId`, `InboxEndpointName`, `OperationKind`, `EndpointName`, `PartitionKey`, `PrimaryMessageType`, `MessageTypes`, `EnvelopeJsonUtf8`, `CreatedAtUtc`, `DeliveredAtUtc`, `LockId`, `LockedUntilUtc`, `AttemptCount`, `NextAttemptAtUtc`, `LastError`, `TraceParent`, `TraceState`, `ScheduleTokenId`, `ScheduledEnqueueTimeUtc`). |
 | `InboxStateRecord` | `sealed record` | Immutable snapshot of a consumer inbox deduplication record (`Id`, `MessageId`, `EndpointName`, `ReceivedAtUtc`, `ProcessedAtUtc`, `LockId`, `ConcurrencyToken`). |
 | `OutboxOperationKind` | `enum` | Outgoing operation kind persisted in the outbox (`Send = 1`, `Publish = 2`). |
 | `OutboxConcurrencyException` | `sealed class` | Exception (deriving from `ServiceBrokerException`) thrown on transient concurrency conflicts such as an in-flight duplicate delivery on the same inbox key. |

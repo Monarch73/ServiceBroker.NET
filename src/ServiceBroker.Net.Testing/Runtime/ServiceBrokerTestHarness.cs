@@ -13,6 +13,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     private readonly InMemoryBrokerObserver _observer;
     private readonly SentMessageList _sent;
     private readonly PublishedMessageList _published;
+    private readonly ScheduledMessageList _scheduled;
     private readonly ConsumedMessageList _consumed;
     private readonly FaultedMessageList _faulted;
     private readonly DeadLetteredMessageList _deadLettered;
@@ -30,6 +31,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         InMemoryBrokerObserver observer,
         SentMessageList sent,
         PublishedMessageList published,
+        ScheduledMessageList scheduled,
         ConsumedMessageList consumed,
         FaultedMessageList faulted,
         DeadLetteredMessageList deadLettered,
@@ -41,6 +43,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         ArgumentNullException.ThrowIfNull(observer);
         ArgumentNullException.ThrowIfNull(sent);
         ArgumentNullException.ThrowIfNull(published);
+        ArgumentNullException.ThrowIfNull(scheduled);
         ArgumentNullException.ThrowIfNull(consumed);
         ArgumentNullException.ThrowIfNull(faulted);
         ArgumentNullException.ThrowIfNull(deadLettered);
@@ -51,6 +54,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         _observer = observer;
         _sent = sent;
         _published = published;
+        _scheduled = scheduled;
         _consumed = consumed;
         _faulted = faulted;
         _deadLettered = deadLettered;
@@ -63,6 +67,8 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     public ISentMessageList Sent => _sent;
 
     public IPublishedMessageList Published => _published;
+
+    public IScheduledMessageList Scheduled => _scheduled;
 
     public IConsumedMessageList Consumed => _consumed;
 
@@ -158,6 +164,9 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
 
     public int GetPendingDeliveryCount(string endpointName) =>
         _state.GetPendingDeliveryCount(endpointName);
+
+    public int GetPendingScheduledMessageCount() =>
+        _state.PendingScheduledCount;
 
     public async ValueTask DisposeAsync()
     {

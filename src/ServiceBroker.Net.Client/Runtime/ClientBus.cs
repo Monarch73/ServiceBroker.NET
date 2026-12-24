@@ -41,6 +41,39 @@ internal sealed class ClientBus : IBus
         CancellationToken cancellationToken = default) where TMessage : class =>
         _dispatcher.PublishBatchAsync(messages, configureEach, activeScopeProvider: null, cancellationToken);
 
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+        string endpointName,
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default) where TMessage : class =>
+        _dispatcher.ScheduleSendAsync(endpointName, scheduledEnqueueTime, message, configure, activeScopeProvider: null, cancellationToken);
+
+    public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+        string endpointName,
+        TimeSpan delay,
+        TMessage message,
+        Action<SendContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default) where TMessage : class =>
+        _dispatcher.ScheduleSendAsync(endpointName, delay, message, configure, activeScopeProvider: null, cancellationToken);
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+        DateTimeOffset scheduledEnqueueTime,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default) where TMessage : class =>
+        _dispatcher.SchedulePublishAsync(scheduledEnqueueTime, message, configure, activeScopeProvider: null, cancellationToken);
+
+    public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+        TimeSpan delay,
+        TMessage message,
+        Action<PublishContext<TMessage>>? configure = null,
+        CancellationToken cancellationToken = default) where TMessage : class =>
+        _dispatcher.SchedulePublishAsync(delay, message, configure, activeScopeProvider: null, cancellationToken);
+
+    public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+        _dispatcher.CancelScheduledAsync(tokenId, cancellationToken);
+
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(string? destinationEndpoint = null, TimeSpan? timeout = null) where TRequest : class =>
         _requestClientFactory.Create<TRequest>(destinationEndpoint, timeout);
 }

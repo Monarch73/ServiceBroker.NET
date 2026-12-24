@@ -107,6 +107,78 @@ internal sealed class RawBrokerTransportDispatcher(
         }
     }
 
+    public async Task ScheduleRawAsync(
+        PreparedOutgoingEnvelope message,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        if (message.ScheduleTokenId is not { } tokenId || tokenId == Guid.Empty)
+        {
+            throw new ArgumentException("Scheduled envelope must specify a non-empty ScheduleTokenId.", nameof(message));
+        }
+
+        if (message.ScheduledEnqueueTimeUtc is not { } scheduledEnqueueTimeUtc)
+        {
+            throw new ArgumentException("Scheduled envelope must specify ScheduledEnqueueTimeUtc.", nameof(message));
+        }
+
+        ScheduledTransportOperationKind operationKind = message.OperationKind switch
+        {
+            BrokerOutgoingOperationKind.Send => ScheduledTransportOperationKind.Send,
+            BrokerOutgoingOperationKind.Publish => ScheduledTransportOperationKind.Publish,
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(message),
+                message.OperationKind,
+                $"Unsupported outgoing operation kind '{message.OperationKind}'."),
+        };
+
+        string endpointName = operationKind == ScheduledTransportOperationKind.Publish
+            ? string.Empty
+            : message.EndpointName;
+
+        string destinationOrMessageType = operationKind == ScheduledTransportOperationKind.Publish
+            ? message.PrimaryMessageType
+            : message.EndpointName;
+
+        List<ActivityLink>? links = null;
+        if (ServiceBrokerDiagnostics.TryParseTraceContext(message.TraceParent, message.TraceState, out ActivityContext linkedContext))
+        {
+            links = [new ActivityLink(linkedContext)];
+        }
+
+        using Activity? activity = StartRawDispatchActivity(
+            ServiceBrokerDiagnostics.Operations.Schedule,
+            destinationOrMessageType,
+            [message],
+            links,
+            message.EnvelopeJsonUtf8.Length);
+        activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerScheduleTokenId, tokenId.ToString("D"));
+
+        var outgoing = new OutgoingTransportMessage(
+            endpointName,
+            message.PartitionKey,
+            message.MessageTypes,
+            message.EnvelopeJsonUtf8);
+
+        var scheduled = new ScheduledTransportMessage(
+            tokenId,
+            operationKind,
+            outgoing,
+            scheduledEnqueueTimeUtc.ToUniversalTime());
+
+        try
+        {
+            _ = await _transport.ScheduleMessageAsync(scheduled, cancellationToken).ConfigureAwait(false);
+            ServiceBrokerMetrics.RecordMessageScheduled(destinationOrMessageType, ServiceBrokerDiagnostics.Components.Client);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ServiceBrokerDiagnostics.RecordException(activity, ex);
+            throw;
+        }
+    }
+
     private static (OutgoingTransportMessage[] TransportMessages, List<ActivityLink>? Links, long TotalBytes) BuildTransportBatch(
         IReadOnlyList<PreparedOutgoingEnvelope> messages,
         BrokerOutgoingOperationKind operationKind)

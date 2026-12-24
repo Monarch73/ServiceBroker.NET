@@ -13,6 +13,7 @@ internal sealed class AtomicOutgoingBuffer
     private readonly int _maxBatchPayloadBytes;
     private List<OutgoingTransportMessage>? _sends;
     private List<OutgoingTransportMessage>? _publishes;
+    private List<ScheduledTransportMessage>? _schedules;
     private ReadOnlyMemory<byte>? _responseEnvelopeBytes;
     private long _totalBufferedBytes;
 
@@ -60,6 +61,14 @@ internal sealed class AtomicOutgoingBuffer
         }
     }
 
+    public IReadOnlyList<ScheduledTransportMessage> SnapshotSchedules()
+    {
+        lock (_lock)
+        {
+            return _schedules is { Count: > 0 } ? [.. _schedules] : [];
+        }
+    }
+
     public void AddSend(OutgoingTransportMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);
@@ -81,6 +90,47 @@ internal sealed class AtomicOutgoingBuffer
             EnsureWithinLimit(message.EnvelopeJsonUtf8.Length);
             (_publishes ??= []).Add(message);
             _totalBufferedBytes += message.EnvelopeJsonUtf8.Length;
+        }
+    }
+
+    public void AddScheduled(ScheduledTransportMessage scheduled)
+    {
+        ArgumentNullException.ThrowIfNull(scheduled);
+
+        lock (_lock)
+        {
+            int length = scheduled.Message.EnvelopeJsonUtf8.Length;
+            EnsureWithinLimit(length);
+            (_schedules ??= []).Add(scheduled);
+            _totalBufferedBytes += length;
+        }
+    }
+
+    public bool TryRemoveScheduled(Guid tokenId)
+    {
+        if (tokenId == Guid.Empty)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            if (_schedules is null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < _schedules.Count; i++)
+            {
+                if (_schedules[i].TokenId == tokenId)
+                {
+                    _totalBufferedBytes -= _schedules[i].Message.EnvelopeJsonUtf8.Length;
+                    _schedules.RemoveAt(i);
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 
@@ -117,6 +167,7 @@ internal sealed class AtomicOutgoingBuffer
         {
             _sends?.Clear();
             _publishes?.Clear();
+            _schedules?.Clear();
             _responseEnvelopeBytes = null;
             _totalBufferedBytes = 0;
         }
@@ -130,7 +181,8 @@ internal sealed class AtomicOutgoingBuffer
         {
             IReadOnlyList<OutgoingTransportMessage> sends = _sends is { Count: > 0 } ? [.. _sends] : [];
             IReadOnlyList<OutgoingTransportMessage> publishes = _publishes is { Count: > 0 } ? [.. _publishes] : [];
-            return DeliverySettlementRequest.Ack(deliveryId, sends, publishes, _responseEnvelopeBytes);
+            IReadOnlyList<ScheduledTransportMessage> schedules = _schedules is { Count: > 0 } ? [.. _schedules] : [];
+            return DeliverySettlementRequest.Ack(deliveryId, sends, publishes, _responseEnvelopeBytes, schedules);
         }
     }
 

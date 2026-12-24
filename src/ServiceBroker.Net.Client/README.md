@@ -7,7 +7,8 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 ## Key Features
 
 - **Zero SQL Credentials in Apps:** Only `ServiceBroker.Net.Service` talks to SQL Server; clients connect over gRPC (port `5001`).
-- **Familiar Ergonomics:** `IBus`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with scoped DI lifetimes.
+- **Familiar Ergonomics:** `IBus`, `IMessageScheduler`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with scoped DI lifetimes.
+- **Native Message Scheduling & Cancellation:** Schedule commands/events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on the broker with zero table polling, atomic consume-and-schedule via `DeliveryAck.downstream_schedules`, and deadlock-free cancellation.
 - **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
 - **Atomic Consume-and-Forward:** `context.SendAsync` / `context.PublishAsync` called inside a consumer commit atomically in the exact same SQL `RECEIVE` transaction on `ACK`—and discard cleanly on retry or failure.
 - **Four-Tier Reliability:** Fast in-process immediate retries (`UseImmediateRetry`), durable SQL `DialogTimer` delayed redelivery (`UseDelayedRedelivery`), automatic poison-message quarantine, and native Dead-Letter Queues (DLQs).
@@ -33,9 +34,9 @@ dotnet add package ServiceBroker.Net.Client
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions, client runtime & `IServiceBrokerHostedService` marker |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer`, `IRawBrokerTransportDispatcher`, `PreparedOutgoingEnvelope`, `BrokerOutgoingOperationKind`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>` |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`, `[MessageType]` |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext.ScheduledEnqueueTime`, `ServiceBrokerHeaders`, `[MessageType]` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTOs |
@@ -197,6 +198,18 @@ builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
 var host = builder.Build();
 await host.RunAsync();
 ```
+
+## Message Scheduling & Cancellation (`IMessageScheduler`)
+
+- **DI Lifetimes:** `IMessageScheduler` is registered **Scoped** (matching `IPublishEndpoint` and `ISendEndpointProvider`). Inside `IConsumer<T>`, prefer `context.ScheduleSendAsync` / `context.SchedulePublishAsync` / `context.CancelScheduledAsync` (the scoped `IMessageScheduler` also delegates automatically to the active `ConsumeContext`). From singleton services (e.g., `BackgroundService`), call `IBus.Schedule*` / `IBus.CancelScheduledAsync` directly.
+- **Transparent `SendContext.ScheduledEnqueueTime` Routing:** Setting `ctx.ScheduledEnqueueTime` to a future timestamp on `SendAsync`, `PublishAsync`, `SendBatchAsync`, or `PublishBatchAsync` transparently routes those messages through durable scheduling; `null` or `<= nowUtc` preserves immediate delivery. Global `ISendFilter` / `IPublishFilter` pipelines execute first, and short-circuiting prevents scheduling (`IMessageScheduler` throws `InvalidOperationException` if a filter suppresses terminal execution).
+- **Atomic Consume-and-Schedule:** Inside `IConsumer<T>`, scheduled messages propagate ambient `CorrelationId`, `CausationId`, and `ConversationId`, return a `ScheduledMessageHandle` with a client-generated UUIDv7 `TokenId`, and buffer in `AtomicOutgoingBuffer` -> `DeliveryAck.downstream_schedules` (or capture into the active `IBrokerOutgoingSink` when `UseEntityFrameworkInbox<TDbContext>()` is enabled). On consumer failure, buffered schedules are discarded cleanly with zero timers created.
+- **Same-Attempt vs Cross-Transaction Cancellation:** Calling `context.CancelScheduledAsync(handle.TokenId)` inside the same consumer attempt removes the uncommitted entry locally and returns `true` without an RPC; unknown/earlier tokens fall through to broker cancellation via `IScopedClientDispatcher.CancelScheduledAsync`.
+- **Bounds, Past/Zero Delays & TTL:**
+  - `scheduledEnqueueTime` is always normalized to UTC.
+  - Delays exceeding `MaxScheduleDelay` (`TimeSpan.FromSeconds(int.MaxValue)`, ~68 years) throw `ArgumentOutOfRangeException`.
+  - Past or zero delays (`scheduledUtc <= nowUtc` or `delay <= TimeSpan.Zero`) dispatch immediately via the normal send/publish path and return a `ScheduledMessageHandle` whose `CancelScheduledAsync(handle.TokenId)` returns `false`.
+  - When `SendContext.TimeToLive` is combined with a future `ScheduledEnqueueTime`, `MessageEnvelope.ExpiresAt` is computed as `scheduledUtc + TimeToLive` so messages do not expire while waiting to enqueue.
 
 ## Documentation & Resources
 

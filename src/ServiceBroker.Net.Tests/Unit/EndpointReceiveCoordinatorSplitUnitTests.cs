@@ -60,6 +60,38 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
     }
 
     [TestMethod]
+    public void GrpcConsumeStreamSession_MapScheduledOutgoingMessage_OutOfRangeUnixMs_ThrowsInvalidArgument()
+    {
+        long[] invalidTimestamps =
+        [
+            DateTimeOffset.MinValue.ToUnixTimeMilliseconds() - 1,
+            DateTimeOffset.MaxValue.ToUnixTimeMilliseconds() + 1,
+            long.MinValue,
+            long.MaxValue,
+        ];
+
+        foreach (long unixMs in invalidTimestamps)
+        {
+            var scheduled = new ServiceProto.ScheduledOutgoingMessage
+            {
+                TokenId = Guid.CreateVersion7().ToString("D"),
+                OperationKind = ServiceProto.ScheduledOperationKind.Send,
+                ScheduledEnqueueUnixMs = unixMs,
+                Message = new ServiceProto.OutgoingMessage
+                {
+                    EndpointName = "orders",
+                    EnvelopeJsonUtf8 = Google.Protobuf.ByteString.CopyFromUtf8("{}"),
+                },
+            };
+
+            RpcException ex = Assert.ThrowsExactly<RpcException>(
+                () => GrpcConsumeStreamSession.MapScheduledOutgoingMessage(scheduled));
+
+            Assert.AreEqual(StatusCode.InvalidArgument, ex.StatusCode);
+        }
+    }
+
+    [TestMethod]
     public async Task GrpcConsumeStreamSession_SendLeaseExtendedAsync_ToleratesClosedStreamExceptions()
     {
         Exception[] toleratedExceptions =
@@ -411,6 +443,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             topologyProvider,
             transport,
             dispatcher,
+            new StubScheduledMessageService(),
             options,
             serializer,
             dlqRouter,
@@ -519,6 +552,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
                 TopologyProvider,
                 Transport,
                 Dispatcher,
+                new StubScheduledMessageService(),
                 wrappedOptions,
                 Serializer,
                 new DeadLetterRouter(DialogPool),
@@ -792,5 +826,17 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
 
         public Task<DelayedRetryEntry?> DeleteAndReturnAsync(IBrokerTransactionContext transaction, string schemaName, Guid conversationHandle, CancellationToken cancellationToken = default) =>
             Task.FromResult<DelayedRetryEntry?>(null);
+    }
+
+    private sealed class StubScheduledMessageService : IScheduledMessageService
+    {
+        public Task<ScheduledMessageResult> ScheduleAsync(ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<ScheduledMessageResult> ScheduleOnTransactionAsync(IBrokerTransactionContext transaction, ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<bool> CancelAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

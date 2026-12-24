@@ -49,6 +49,17 @@ public sealed class ManagementOptions
     public int MaxDeadLetterPeekCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterPeekCount;
 
     /// <summary>
+    /// Gets or sets the default number of pending scheduled messages returned when <c>maxCount</c> is omitted on
+    /// <c>GET /api/v1/scheduled</c> (default <c>50</c>).
+    /// </summary>
+    public int DefaultScheduledPeekCount { get; set; } = ServiceBrokerServiceDefaults.DefaultScheduledPeekCount;
+
+    /// <summary>
+    /// Gets or sets the upper bound for <c>maxCount</c> accepted by scheduled message listing operations (default <c>500</c>).
+    /// </summary>
+    public int MaxScheduledPeekCount { get; set; } = ServiceBrokerServiceDefaults.MaxScheduledPeekCount;
+
+    /// <summary>
     /// Gets or sets the upper bound for <c>MaxCount</c> accepted by dead-letter replay operations (default <c>500</c>).
     /// </summary>
     public int MaxDeadLetterReplayCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterReplayCount;

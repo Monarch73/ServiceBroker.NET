@@ -23,6 +23,8 @@ namespace ServiceBroker.Net.Outbox;
 /// <param name="LastError">Optional secret-redacted diagnostic message from the last failed delivery attempt.</param>
 /// <param name="TraceParent">Optional W3C <c>traceparent</c> value captured at outbox enqueue time.</param>
 /// <param name="TraceState">Optional W3C <c>tracestate</c> value captured at outbox enqueue time.</param>
+/// <param name="ScheduleTokenId">Optional UUIDv7 cancellation token identifier when the outbox row is scheduled for future delivery.</param>
+/// <param name="ScheduledEnqueueTimeUtc">Optional normalized UTC target enqueue timestamp when the outbox row is scheduled for future delivery.</param>
 public sealed record OutboxMessageRecord(
     long SequenceNumber,
     Guid MessageId,
@@ -43,4 +45,6 @@ public sealed record OutboxMessageRecord(
     DateTimeOffset? NextAttemptAtUtc = null,
     string? LastError = null,
     string? TraceParent = null,
-    string? TraceState = null);
+    string? TraceState = null,
+    Guid? ScheduleTokenId = null,
+    DateTimeOffset? ScheduledEnqueueTimeUtc = null);

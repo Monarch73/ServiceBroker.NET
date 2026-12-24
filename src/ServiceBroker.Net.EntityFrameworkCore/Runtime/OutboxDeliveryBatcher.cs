@@ -27,6 +27,25 @@ internal static class OutboxDeliveryBatcher
         {
             OutboxMessageRecord message = ordered[i];
             int messageBytes = message.EnvelopeJsonUtf8.Length;
+            bool isScheduled = message.ScheduledEnqueueTimeUtc is not null;
+
+            if (isScheduled)
+            {
+                if (currentChunk.Count > 0)
+                {
+                    chunks.Add(currentChunk);
+                    currentChunk = [];
+                    currentBytes = 0;
+                }
+
+                chunks.Add([message]);
+                if (i + 1 < ordered.Count)
+                {
+                    currentKind = ordered[i + 1].OperationKind;
+                }
+
+                continue;
+            }
 
             bool mustStartNewChunk = currentChunk.Count > 0
                 && (message.OperationKind != currentKind
@@ -38,6 +57,10 @@ internal static class OutboxDeliveryBatcher
                 currentChunk = [];
                 currentKind = message.OperationKind;
                 currentBytes = 0;
+            }
+            else if (currentChunk.Count == 0)
+            {
+                currentKind = message.OperationKind;
             }
 
             currentChunk.Add(message);

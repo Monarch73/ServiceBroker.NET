@@ -32,7 +32,7 @@ public sealed class EfCoreModelAndLockStrategyTests
             Assert.AreEqual("InboxStates", inboxType.GetTableName());
             Assert.IsNull(inboxType.GetSchema());
 
-            Assert.AreEqual(20, outboxType.GetProperties().Count());
+            Assert.AreEqual(22, outboxType.GetProperties().Count());
             Assert.AreEqual(7, inboxType.GetProperties().Count());
 
             IIndex pendingIndex = outboxType.GetIndexes().Single(i => i.GetDatabaseName() == "IX_OutboxMessages_Pending");
@@ -41,6 +41,8 @@ public sealed class EfCoreModelAndLockStrategyTests
             Assert.AreEqual(OutboxModelOptions.DefaultDeliveredOutboxIndexFilter, deliveredIndex.GetFilter());
             IIndex lockedIndex = outboxType.GetIndexes().Single(i => i.GetDatabaseName() == "IX_OutboxMessages_LockId");
             Assert.AreEqual(OutboxModelOptions.DefaultLockedOutboxIndexFilter, lockedIndex.GetFilter());
+            IIndex scheduleTokenIndex = outboxType.GetIndexes().Single(i => i.GetDatabaseName() == "IX_OutboxMessages_ScheduleTokenId");
+            Assert.IsNull(scheduleTokenIndex.GetFilter());
 
             IIndex inboxUnique = inboxType.GetIndexes().Single(i => i.GetDatabaseName() == "IX_InboxStates_MessageId_EndpointName");
             Assert.IsTrue(inboxUnique.IsUnique);

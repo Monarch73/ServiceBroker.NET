@@ -110,6 +110,8 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
         services.TryAddSingleton<ISentMessageList>(static sp => sp.GetRequiredService<SentMessageList>());
         services.TryAddSingleton<PublishedMessageList>();
         services.TryAddSingleton<IPublishedMessageList>(static sp => sp.GetRequiredService<PublishedMessageList>());
+        services.TryAddSingleton<ScheduledMessageList>();
+        services.TryAddSingleton<IScheduledMessageList>(static sp => sp.GetRequiredService<ScheduledMessageList>());
         services.TryAddSingleton<ConsumedMessageList>();
         services.TryAddSingleton<IConsumedMessageList>(static sp => sp.GetRequiredService<ConsumedMessageList>());
         services.TryAddSingleton<FaultedMessageList>();
@@ -136,6 +138,7 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
                 timeProvider,
                 sp.GetRequiredService<SentMessageList>(),
                 sp.GetRequiredService<PublishedMessageList>(),
+                sp.GetRequiredService<ScheduledMessageList>(),
                 sp.GetRequiredService<ConsumedMessageList>(),
                 sp.GetRequiredService<FaultedMessageList>(),
                 sp.GetRequiredService<DeadLetteredMessageList>());
@@ -171,6 +174,7 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
             sp.GetRequiredService<InMemoryBrokerObserver>(),
             sp.GetRequiredService<SentMessageList>(),
             sp.GetRequiredService<PublishedMessageList>(),
+            sp.GetRequiredService<ScheduledMessageList>(),
             sp.GetRequiredService<ConsumedMessageList>(),
             sp.GetRequiredService<FaultedMessageList>(),
             sp.GetRequiredService<DeadLetteredMessageList>(),

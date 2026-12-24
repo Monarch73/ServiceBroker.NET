@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Extensibility;
 using ServiceBroker.Net.EntityFrameworkCore.Configuration;
 using ServiceBroker.Net.EntityFrameworkCore.Locking;
 using ServiceBroker.Net.EntityFrameworkCore.Runtime;
@@ -103,8 +104,17 @@ public static class EntityFrameworkOutboxConfiguratorExtensions
             {
                 postServices.RemoveAll<IPublishEndpoint>();
                 postServices.RemoveAll<ISendEndpointProvider>();
+                postServices.RemoveAll<IMessageScheduler>();
                 postServices.AddScoped<IPublishEndpoint, OutboxPublishEndpoint<TDbContext>>();
                 postServices.AddScoped<ISendEndpointProvider, OutboxSendEndpointProvider<TDbContext>>();
+                postServices.AddScoped<IMessageScheduler>(static sp => new OutboxMessageScheduler<TDbContext>(
+                    sp,
+                    sp.GetRequiredService<IBrokerConsumeOutgoingScope>(),
+                    sp.GetRequiredService<IBrokerEnvelopePreparer>(),
+                    sp.GetRequiredService<EfCoreOutboxMessageBuffer<TDbContext>>(),
+                    sp.GetRequiredService<EfCoreOutboxStore<TDbContext>>(),
+                    sp.GetRequiredService<IBus>(),
+                    sp.GetRequiredService<TimeProvider>()));
             });
         }
 

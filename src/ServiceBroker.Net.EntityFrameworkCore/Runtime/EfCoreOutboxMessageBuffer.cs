@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using ServiceBroker.Net.EntityFrameworkCore.Entities;
 using ServiceBroker.Net.EntityFrameworkCore.Stores;
 using ServiceBroker.Net.Outbox;
@@ -42,5 +43,25 @@ public sealed class EfCoreOutboxMessageBuffer<TDbContext> : IOutboxMessageBuffer
         ServiceBrokerOutboxMetrics.RecordOutboxEnqueued(message.OperationKind);
 
         return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public bool TryRemoveScheduled(Guid tokenId)
+    {
+        if (tokenId == Guid.Empty)
+        {
+            return false;
+        }
+
+        foreach (EntityEntry<OutboxMessage> entry in _dbContext.ChangeTracker.Entries<OutboxMessage>())
+        {
+            if (entry.State == EntityState.Added && entry.Entity.ScheduleTokenId == tokenId)
+            {
+                entry.State = EntityState.Detached;
+                return true;
+            }
+        }
+
+        return false;
     }
 }

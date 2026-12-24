@@ -303,7 +303,7 @@ public sealed class TopologyProvisioner
             throw new IncompatibleSchemaVersionException(appliedVersion.Value, TopologyModel.CurrentSchemaVersion);
         }
 
-        if (appliedVersion is null)
+        if (appliedVersion is null or < TopologyModel.CurrentSchemaVersion)
         {
             missing.Add($"SCHEMA VERSION:{TopologyModel.CurrentSchemaVersion}");
         }
@@ -421,8 +421,11 @@ public sealed class TopologyProvisioner
         string delayedRetryTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
             schemaName,
             TopologyModel.DelayedRetryStateTableName);
+        string scheduledMessagesTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            schemaName,
+            TopologyModel.ScheduledMessagesTableName);
         await using var purgeCommand = new SqlCommand(
-            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};",
+            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};",
             connection,
             transaction);
         await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -471,6 +474,13 @@ public sealed class TopologyProvisioner
             schemaName,
             TopologyModel.SchemaVersionsTableName);
 
+        await using var latestGuidCmd = new SqlCommand(
+            $"SELECT TOP (1) [ServiceBrokerGuid] FROM {versionsTable} ORDER BY [Version] DESC;",
+            connection,
+            transaction);
+        object? latestGuidObj = await latestGuidCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        bool brokerGuidChanged = latestGuidObj is Guid latestStoredGuid && latestStoredGuid != currentBrokerGuid;
+
         await using var selectCmd = new SqlCommand(
             $"SELECT [ServiceBrokerGuid] FROM {versionsTable} WHERE [Version] = @Version;",
             connection,
@@ -486,11 +496,11 @@ public sealed class TopologyProvisioner
                 """;
             await using var insertCmd = new SqlCommand(insertSql, connection, transaction);
             insertCmd.Parameters.Add("@Version", SqlDbType.Int).Value = TopologyModel.CurrentSchemaVersion;
-            insertCmd.Parameters.Add("@Description", SqlDbType.NVarChar, MaxDescriptionLength).Value = TopologyModel.InitialSchemaDescription;
+            insertCmd.Parameters.Add("@Description", SqlDbType.NVarChar, MaxDescriptionLength).Value = TopologyModel.CurrentSchemaDescription;
             insertCmd.Parameters.Add("@LibraryVersion", SqlDbType.NVarChar, MaxLibraryVersionLength).Value = TopologyModel.LibraryVersion;
             insertCmd.Parameters.Add("@ServiceBrokerGuid", SqlDbType.UniqueIdentifier).Value = currentBrokerGuid;
             await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            return false;
+            return brokerGuidChanged;
         }
 
         Guid storedGuid = (Guid)existingGuidObj;
@@ -511,7 +521,7 @@ public sealed class TopologyProvisioner
             return true;
         }
 
-        return false;
+        return brokerGuidChanged;
     }
 
     private static async Task<int?> ReadMaxSchemaVersionAsync(

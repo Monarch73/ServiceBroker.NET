@@ -205,6 +205,37 @@ public sealed class EfCoreOutboxStore<TDbContext> : IOutboxStore
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc />
+    public async Task<bool> TryCancelScheduledAsync(
+        Guid tokenId,
+        DateTimeOffset cancelledAtUtc,
+        CancellationToken cancellationToken = default)
+    {
+        if (tokenId == Guid.Empty)
+        {
+            return false;
+        }
+
+        DateTime nowUtc = OutboxEntityMapper.ToUtcDateTime(cancelledAtUtc);
+
+        return await _dbContext.Database.CreateExecutionStrategy().ExecuteAsync(async ct =>
+        {
+            int affected = await _dbContext.Set<OutboxMessage>()
+                .Where(m =>
+                    m.ScheduleTokenId == tokenId
+                    && m.DeliveredAtUtc == null
+                    && (m.LockId == null || m.LockedUntilUtc <= nowUtc))
+                .ExecuteUpdateAsync(
+                    setters => setters
+                        .SetProperty(m => m.DeliveredAtUtc, nowUtc)
+                        .SetProperty(m => m.LockId, (Guid?)null)
+                        .SetProperty(m => m.LockedUntilUtc, (DateTime?)null),
+                    ct).ConfigureAwait(false);
+
+            return affected > 0;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     private static string? SanitizeError(string? lastError)
     {
         if (lastError is null)

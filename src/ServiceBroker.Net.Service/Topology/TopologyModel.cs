@@ -13,7 +13,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Current framework metadata schema version stored in <c>[sb].[SchemaVersions]</c>.
     /// </summary>
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     /// <summary>
     /// Default SQL Server schema owning Service Broker queues and metadata tables.
@@ -33,12 +33,17 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string LibraryVersion = "2.0.0";
+    public const string LibraryVersion = "2.1.0";
 
     /// <summary>
-    /// Canonical schema version description recorded in <c>[sb].[SchemaVersions]</c>.
+    /// Canonical initial schema version description preserved for historical reference.
     /// </summary>
     public const string InitialSchemaDescription = "Initial ServiceBroker.NET v2.0 topology";
+
+    /// <summary>
+    /// Canonical current schema version description recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
+    /// </summary>
+    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.1 topology with native message scheduling";
 
     /// <summary>
     /// Metadata table tracking applied topology schema versions and <c>service_broker_guid</c>.
@@ -61,6 +66,11 @@ public sealed class TopologyModel : ITopologyModel
     public const string DelayedRetryStateTableName = "DelayedRetryState";
 
     /// <summary>
+    /// Metadata table storing durable public scheduled messages keyed by <c>TokenId</c>.
+    /// </summary>
+    public const string ScheduledMessagesTableName = "ScheduledMessages";
+
+    /// <summary>
     /// SQL Server queue name prefix for Service Broker queues.
     /// </summary>
     public const string QueuePrefix = "q_";
@@ -79,6 +89,11 @@ public sealed class TopologyModel : ITopologyModel
     /// Default SQL Server queue name for delayed conversation timer redeliveries.
     /// </summary>
     public const string DefaultRetryQueueName = "q_retry";
+
+    /// <summary>
+    /// Default SQL Server queue name for public scheduled message conversation timers.
+    /// </summary>
+    public const string DefaultSchedulerQueueName = "q_scheduler";
 
     /// <summary>
     /// Service Broker URI path segment preceding logical service slugs.
@@ -130,6 +145,8 @@ public sealed class TopologyModel : ITopologyModel
     private const string DlqContractPath = "/v1/contracts/dlq";
     private const string RetryContractPath = "/v1/contracts/retry";
     private const string RetryServicePath = "/services/system/retry";
+    private const string SchedulerContractPath = "/v1/contracts/scheduler";
+    private const string SchedulerServicePath = "/services/system/scheduler";
 
     private static readonly IReadOnlyList<string> FixedMetadataTables =
     [
@@ -137,6 +154,7 @@ public sealed class TopologyModel : ITopologyModel
         SubscriptionsTableName,
         DialogPoolTableName,
         DelayedRetryStateTableName,
+        ScheduledMessagesTableName,
     ];
 
     private TopologyModel(
@@ -149,10 +167,13 @@ public sealed class TopologyModel : ITopologyModel
         string messagingContractUri,
         string dlqContractUri,
         string retryContractUri,
+        string schedulerContractUri,
         string busInitiatorQueueName,
         string busInitiatorServiceUri,
         string retryQueueName,
         string retryServiceUri,
+        string schedulerQueueName,
+        string schedulerServiceUri,
         string? staticReplyQueueName,
         string? staticReplyServiceUri,
         IReadOnlyList<ServiceBrokerMessageTypeDefinition> messageTypes,
@@ -170,10 +191,13 @@ public sealed class TopologyModel : ITopologyModel
         MessagingContractUri = messagingContractUri;
         DlqContractUri = dlqContractUri;
         RetryContractUri = retryContractUri;
+        SchedulerContractUri = schedulerContractUri;
         BusInitiatorQueueName = busInitiatorQueueName;
         BusInitiatorServiceUri = busInitiatorServiceUri;
         RetryQueueName = retryQueueName;
         RetryServiceUri = retryServiceUri;
+        SchedulerQueueName = schedulerQueueName;
+        SchedulerServiceUri = schedulerServiceUri;
         StaticReplyQueueName = staticReplyQueueName;
         StaticReplyServiceUri = staticReplyServiceUri;
         MessageTypes = messageTypes;
@@ -211,6 +235,9 @@ public sealed class TopologyModel : ITopologyModel
     public string RetryContractUri { get; }
 
     /// <inheritdoc />
+    public string SchedulerContractUri { get; }
+
+    /// <inheritdoc />
     public string BusInitiatorQueueName { get; }
 
     /// <inheritdoc />
@@ -221,6 +248,12 @@ public sealed class TopologyModel : ITopologyModel
 
     /// <inheritdoc />
     public string RetryServiceUri { get; }
+
+    /// <inheritdoc />
+    public string SchedulerQueueName { get; }
+
+    /// <inheritdoc />
+    public string SchedulerServiceUri { get; }
 
     /// <inheritdoc />
     public string? StaticReplyQueueName { get; }
@@ -267,6 +300,7 @@ public sealed class TopologyModel : ITopologyModel
         string messagingContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{MessagingContractPath}");
         string dlqContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{DlqContractPath}");
         string retryContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{RetryContractPath}");
+        string schedulerContractUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{SchedulerContractPath}");
 
         ServiceBrokerMessageTypeDefinition[] messageTypes =
         [
@@ -293,6 +327,11 @@ public sealed class TopologyModel : ITopologyModel
                 [
                     new(controlUri, SentByInitiator),
                 ]),
+            new(
+                schedulerContractUri,
+                [
+                    new(controlUri, SentByInitiator),
+                ]),
         ];
 
         var queues = new List<ServiceBrokerQueueDefinition>();
@@ -309,7 +348,12 @@ public sealed class TopologyModel : ITopologyModel
         queues.Add(new ServiceBrokerQueueDefinition(schemaName, DefaultRetryQueueName, EnableNativePoisonMessageHandling: true));
         services.Add(new ServiceBrokerServiceDefinition(retryServiceUri, schemaName, DefaultRetryQueueName, [retryContractUri]));
 
-        // 3. Optional pre-provisioned static reply queue & service (OQ-03)
+        // 3. Scheduled message timer queue & service (q_scheduler)
+        string schedulerServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{SchedulerServicePath}");
+        queues.Add(new ServiceBrokerQueueDefinition(schemaName, DefaultSchedulerQueueName, EnableNativePoisonMessageHandling: true));
+        services.Add(new ServiceBrokerServiceDefinition(schedulerServiceUri, schemaName, DefaultSchedulerQueueName, [schedulerContractUri]));
+
+        // 4. Optional pre-provisioned static reply queue & service (OQ-03)
         string? staticReplyQueueName = null;
         string? staticReplyServiceUri = null;
         if (!string.IsNullOrWhiteSpace(options.ReplyEndpointName))
@@ -321,7 +365,7 @@ public sealed class TopologyModel : ITopologyModel
             services.Add(new ServiceBrokerServiceDefinition(staticReplyServiceUri, schemaName, staticReplyQueueName, [messagingContractUri]));
         }
 
-        // 4. Configured receive endpoints (sorted deterministically by EndpointName)
+        // 5. Configured receive endpoints (sorted deterministically by EndpointName)
         var seenEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenQueueNames = new HashSet<string>(
             queues.Select(static q => q.QueueName),
@@ -369,10 +413,13 @@ public sealed class TopologyModel : ITopologyModel
             messagingContractUri,
             dlqContractUri,
             retryContractUri,
+            schedulerContractUri,
             busQueueName,
             busServiceUri,
             DefaultRetryQueueName,
             retryServiceUri,
+            DefaultSchedulerQueueName,
+            schedulerServiceUri,
             staticReplyQueueName,
             staticReplyServiceUri,
             messageTypes,

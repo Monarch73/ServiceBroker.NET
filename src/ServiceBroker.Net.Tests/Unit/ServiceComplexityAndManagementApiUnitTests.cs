@@ -172,6 +172,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         builder.Services.AddSingleton(new PipelineDiagnosticsService(
             topologyProvider,
             catalogStore,
+            new FakeScheduledMessageStore(),
             subscriptions,
             receiveDiagnostics,
             mutableOptions,
@@ -257,7 +258,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         Assert.DoesNotContain("d.error ||", htmlWithoutHelper, StringComparison.Ordinal);
 
         int callCount = html.Split("formatApiError(d, res.status)", StringSplitOptions.None).Length - 1;
-        Assert.AreEqual(8, callCount, "All 8 management API error sites must call formatApiError(d, res.status).");
+        Assert.AreEqual(10, callCount, "All 10 management API error sites must call formatApiError(d, res.status).");
 
         await app.StopAsync(ct);
     }
@@ -297,6 +298,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         var diagnostics = new PipelineDiagnosticsService(
             new FakeTopologyStateProvider(model),
             new FakeBrokerCatalogStore { Snapshot = snapshot },
+            new FakeScheduledMessageStore(),
             new FakeSubscriptionRegistry(),
             new FakeReceiveEndpointDiagnostics(),
             Options.Create(new ManagementOptions()),
@@ -339,6 +341,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         var diagnostics = new PipelineDiagnosticsService(
             new FakeTopologyStateProvider(model),
             catalogStore,
+            new FakeScheduledMessageStore(),
             new FakeSubscriptionRegistry(),
             new FakeReceiveEndpointDiagnostics(),
             Options.Create(new ManagementOptions()),
@@ -910,6 +913,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
                 topologyProvider,
                 Transport,
                 new StubBrokerMessageDispatcher(),
+                new StubScheduledMessageService(),
                 wrappedOptions,
                 serializer,
                 new DeadLetterRouter(DialogPool),
@@ -1219,5 +1223,35 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         public bool IsQueueDisabled(string endpointName) => false;
         public IReadOnlyList<string> GetDisabledEndpoints() => [];
         public IReadOnlyList<ConnectedClientStreamDto> GetConnectedClients() => [];
+    }
+
+    private sealed class FakeScheduledMessageStore : IScheduledMessageStore
+    {
+        public Task InsertAsync(IBrokerTransactionContext transaction, string schemaName, Guid tokenId, Guid conversationHandle, ScheduledMessageOperationKind operationKind, string? targetEndpoint, string? partitionKey, IReadOnlyList<string>? messageTypes, ReadOnlyMemory<byte> envelopeJsonUtf8, DateTime scheduledEnqueueTimeUtc, DateTime createdAtUtc, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<ScheduledMessageEntry?> ClaimForDispatchAsync(IBrokerTransactionContext transaction, string schemaName, Guid conversationHandle, bool deleteOnCompletion, DateTime dispatchedAtUtc, CancellationToken cancellationToken = default) =>
+            Task.FromResult<ScheduledMessageEntry?>(null);
+
+        public Task<Guid?> CancelAsync(IBrokerTransactionContext transaction, string schemaName, Guid tokenId, bool deleteOnCompletion, CancellationToken cancellationToken = default) =>
+            Task.FromResult<Guid?>(null);
+
+        public Task<IReadOnlyList<ScheduledMessageRecord>> ListPendingAsync(string schemaName, int maxCount, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<ScheduledMessageRecord>>([]);
+
+        public Task<long> CountPendingAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0L);
+    }
+
+    private sealed class StubScheduledMessageService : IScheduledMessageService
+    {
+        public Task<ScheduledMessageResult> ScheduleAsync(ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<ScheduledMessageResult> ScheduleOnTransactionAsync(IBrokerTransactionContext transaction, ScheduleMessageCommand command, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ScheduledMessageResult(command.TokenId, Guid.Empty, command.ScheduledEnqueueTimeUtc, DispatchedImmediately: false));
+
+        public Task<bool> CancelAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

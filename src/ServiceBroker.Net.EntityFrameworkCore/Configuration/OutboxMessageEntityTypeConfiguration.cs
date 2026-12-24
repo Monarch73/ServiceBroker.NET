@@ -116,6 +116,10 @@ public sealed class OutboxMessageEntityTypeConfiguration : IEntityTypeConfigurat
             .HasIndex(m => m.LockId)
             .HasDatabaseName("IX_OutboxMessages_LockId");
 
+        builder
+            .HasIndex(m => m.ScheduleTokenId)
+            .HasDatabaseName("IX_OutboxMessages_ScheduleTokenId");
+
         if (_options.EnableFilteredIndexes)
         {
             pendingIndex.HasFilter(_options.PendingOutboxIndexFilter);

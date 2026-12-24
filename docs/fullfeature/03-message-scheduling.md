@@ -1,7 +1,8 @@
-# 03 — Public Message Scheduling & Cancellation (`IMessageScheduler`)
+# 03 — Public Message Scheduling & Cancellation (`IMessageScheduler`) [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented across `Abstractions`, `Client`, `Service`, `Testing`, `Outbox.Abstractions`, `EntityFrameworkCore`, and `protos` (see execution plan [`docs/fullfeature/3/`](./3/README.md)). |
 | **Priority** | **#3** (`v2.1` Adoption Essentials) |
 | **Estimated Adoption Multiplier** | **9 / 10** — Almost every business workflow needs delayed commands/events (payment reminders, trial expiry, SLA escalations), and ServiceBroker.NET already has the native SQL `BEGIN CONVERSATION TIMER` engine. |
 | **Relative Effort** | `M` |

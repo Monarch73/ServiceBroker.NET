@@ -24,4 +24,12 @@ public interface IRawBrokerTransportDispatcher
     /// <param name="messages">The envelopes to publish.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     Task PublishRawBatchAsync(IReadOnlyList<PreparedOutgoingEnvelope> messages, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Dispatches a single pre-serialized scheduled send or publish envelope directly to the broker transport
+    /// for native timer-backed delayed delivery.
+    /// </summary>
+    /// <param name="message">The scheduled envelope containing <see cref="PreparedOutgoingEnvelope.ScheduleTokenId"/> and <see cref="PreparedOutgoingEnvelope.ScheduledEnqueueTimeUtc"/>.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task ScheduleRawAsync(PreparedOutgoingEnvelope message, CancellationToken cancellationToken = default);
 }

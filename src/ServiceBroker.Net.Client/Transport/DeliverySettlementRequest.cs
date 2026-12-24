@@ -11,6 +11,7 @@ internal sealed record DeliverySettlementRequest(
     IReadOnlyList<OutgoingTransportMessage>? DownstreamSends = null,
     IReadOnlyList<OutgoingTransportMessage>? DownstreamPublishes = null,
     ReadOnlyMemory<byte>? ResponseEnvelopeBytes = null,
+    IReadOnlyList<ScheduledTransportMessage>? DownstreamSchedules = null,
     ClientNackAction NackAction = ClientNackAction.Unspecified,
     DeadLetterReason? DeadLetterReason = null,
     string? ExceptionType = null,
@@ -24,7 +25,8 @@ internal sealed record DeliverySettlementRequest(
         string deliveryId,
         IReadOnlyList<OutgoingTransportMessage>? downstreamSends = null,
         IReadOnlyList<OutgoingTransportMessage>? downstreamPublishes = null,
-        ReadOnlyMemory<byte>? responseEnvelopeBytes = null)
+        ReadOnlyMemory<byte>? responseEnvelopeBytes = null,
+        IReadOnlyList<ScheduledTransportMessage>? downstreamSchedules = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
 
@@ -33,7 +35,8 @@ internal sealed record DeliverySettlementRequest(
             IsAck: true,
             DownstreamSends: downstreamSends,
             DownstreamPublishes: downstreamPublishes,
-            ResponseEnvelopeBytes: responseEnvelopeBytes);
+            ResponseEnvelopeBytes: responseEnvelopeBytes,
+            DownstreamSchedules: downstreamSchedules);
     }
 
     public static DeliverySettlementRequest Discard(string deliveryId)

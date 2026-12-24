@@ -191,7 +191,11 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
 
             try
             {
-                if (operationKind == OutboxOperationKind.Send)
+                if (chunk[0].ScheduledEnqueueTimeUtc is not null)
+                {
+                    await _dispatcher.ScheduleRawAsync(envelopes[0], cancellationToken).ConfigureAwait(false);
+                }
+                else if (operationKind == OutboxOperationKind.Send)
                 {
                     await _dispatcher.SendRawBatchAsync(envelopes, cancellationToken).ConfigureAwait(false);
                 }
@@ -444,7 +448,9 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
                 EnvelopeJsonUtf8: record.EnvelopeJsonUtf8,
                 CreatedAtUtc: record.CreatedAtUtc,
                 TraceParent: record.TraceParent,
-                TraceState: record.TraceState);
+                TraceState: record.TraceState,
+                ScheduleTokenId: record.ScheduleTokenId,
+                ScheduledEnqueueTimeUtc: record.ScheduledEnqueueTimeUtc);
         }
 
         return envelopes;

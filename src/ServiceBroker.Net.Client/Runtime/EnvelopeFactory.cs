@@ -1,3 +1,4 @@
+using System.Globalization;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Protocol;
@@ -53,6 +54,15 @@ internal static class EnvelopeFactory
             ServiceBrokerDiagnostics.InjectTraceContext(headers);
         }
 
+        DateTimeOffset effectiveEnqueueTime = context.ScheduledEnqueueTime is { } scheduled && scheduled.ToUniversalTime() > now
+            ? scheduled.ToUniversalTime()
+            : now;
+
+        if (effectiveEnqueueTime > now)
+        {
+            headers[ServiceBrokerHeaders.ScheduledEnqueueTime] = effectiveEnqueueTime.ToString("O", CultureInfo.InvariantCulture);
+        }
+
         return new MessageEnvelope
         {
             EnvelopeVersion = MessageEnvelope.CurrentVersion,
@@ -64,7 +74,7 @@ internal static class EnvelopeFactory
             CausationId = context.CausationId,
             ConversationId = context.ConversationId,
             SentAt = now,
-            ExpiresAt = context.TimeToLive is { } ttl ? now.Add(ttl) : null,
+            ExpiresAt = context.TimeToLive is { } ttl ? effectiveEnqueueTime.Add(ttl) : null,
             SourceService = sourceService,
             DestinationService = destinationService,
             ContentType = serializer.ContentType,

@@ -13,6 +13,11 @@ internal interface IInMemoryBrokerObserver
         int subscriberCount,
         bool fromConsumerAck);
 
+    void OnScheduled(
+        ScheduledTransportMessage message,
+        MessageEnvelope? envelope,
+        bool fromConsumerAck);
+
     void OnDeadLettered(DeadLetterEnvelope deadLetterEnvelope, MessageEnvelope? enrichedEnvelope);
 
     void OnDeliverySettled(

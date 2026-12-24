@@ -299,10 +299,13 @@ public sealed class MinorItemsRegressionUnitTests
         public string MessagingContractUri => inner.MessagingContractUri;
         public string DlqContractUri => inner.DlqContractUri;
         public string RetryContractUri => inner.RetryContractUri;
+        public string SchedulerContractUri => inner.SchedulerContractUri;
         public string BusInitiatorQueueName => inner.BusInitiatorQueueName;
         public string BusInitiatorServiceUri => inner.BusInitiatorServiceUri;
         public string RetryQueueName => inner.RetryQueueName;
         public string RetryServiceUri => inner.RetryServiceUri;
+        public string SchedulerQueueName => inner.SchedulerQueueName;
+        public string SchedulerServiceUri => inner.SchedulerServiceUri;
         public string? StaticReplyQueueName => inner.StaticReplyQueueName;
         public string? StaticReplyServiceUri => inner.StaticReplyServiceUri;
         public IReadOnlyList<ServiceBrokerMessageTypeDefinition> MessageTypes { get; init; } = inner.MessageTypes;
@@ -331,6 +334,8 @@ public sealed class MinorItemsRegressionUnitTests
         public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.FromResult(0);
         public Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 

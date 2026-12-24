@@ -669,6 +669,12 @@ public sealed class ClientDuplicationAndConstantsUnitTests
             return Task.CompletedTask;
         }
 
+        public Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<BrokerRequestTransportResponse> RequestAsync(
             string? destinationEndpoint,
             Guid requestMessageId,

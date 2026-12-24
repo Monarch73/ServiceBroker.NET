@@ -15,7 +15,9 @@ internal readonly record struct PreparedOutgoingMessage(
 {
     public PreparedOutgoingEnvelope ToPreparedOutgoingEnvelope(
         BrokerOutgoingOperationKind operationKind,
-        string endpointName)
+        string endpointName,
+        Guid? scheduleTokenId = null,
+        DateTimeOffset? scheduledEnqueueTimeUtc = null)
     {
         Envelope.Headers.TryGetValue(ServiceBrokerHeaders.TraceParent, out string? traceParent);
         Envelope.Headers.TryGetValue(ServiceBrokerHeaders.TraceState, out string? traceState);
@@ -30,6 +32,8 @@ internal readonly record struct PreparedOutgoingMessage(
             EnvelopeBytes,
             Envelope.SentAt,
             traceParent,
-            traceState);
+            traceState,
+            scheduleTokenId,
+            scheduledEnqueueTimeUtc);
     }
 }

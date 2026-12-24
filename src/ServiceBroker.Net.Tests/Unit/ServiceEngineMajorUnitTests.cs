@@ -501,6 +501,8 @@ public sealed class ServiceEngineMajorUnitTests
                 ActiveSqlWorkers: 0,
                 RetryQueueDepth: 0,
                 BusQueueDepth: 0,
+                SchedulerQueueDepth: 0,
+                PendingScheduledMessageCount: 0,
                 Endpoints: [],
                 Subscriptions: [],
                 ConnectedClients: [],

@@ -24,6 +24,11 @@ public interface ITestHarness : IAsyncDisposable
     IPublishedMessageList Published { get; }
 
     /// <summary>
+    /// Gets the awaitable probe list of messages scheduled for future delivery.
+    /// </summary>
+    IScheduledMessageList Scheduled { get; }
+
+    /// <summary>
     /// Gets the awaitable probe list of successfully consumed deliveries.
     /// </summary>
     IConsumedMessageList Consumed { get; }
@@ -102,4 +107,10 @@ public interface ITestHarness : IAsyncDisposable
     /// <param name="endpointName">The endpoint name to inspect.</param>
     /// <returns>The pending delivery count, or <c>0</c> if the endpoint has not been created yet.</returns>
     int GetPendingDeliveryCount(string endpointName);
+
+    /// <summary>
+    /// Returns the number of pending scheduled messages waiting for virtual timer expiration.
+    /// </summary>
+    /// <returns>The pending scheduled message count.</returns>
+    int GetPendingScheduledMessageCount();
 }

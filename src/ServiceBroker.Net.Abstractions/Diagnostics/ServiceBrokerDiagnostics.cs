@@ -70,6 +70,9 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Retry tier classification (<c>"immediate"</c> or <c>"delayed"</c>).</summary>
         public const string ServiceBrokerRetryTier = "servicebroker.retry_tier";
+
+        /// <summary>Unique cancellation token identifier (UUIDv7) of a scheduled message.</summary>
+        public const string ServiceBrokerScheduleTokenId = "servicebroker.schedule.token_id";
     }
 
     /// <summary>Component identifier values for <see cref="Tags.ServiceBrokerComponent"/>.</summary>
@@ -99,6 +102,12 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Consumer message processing operation.</summary>
         public const string Process = "process";
+
+        /// <summary>Message scheduling operation.</summary>
+        public const string Schedule = "schedule";
+
+        /// <summary>Scheduled message cancellation operation.</summary>
+        public const string CancelSchedule = "cancel_schedule";
     }
 
     /// <summary>Retry tier values for <see cref="Tags.ServiceBrokerRetryTier"/>.</summary>

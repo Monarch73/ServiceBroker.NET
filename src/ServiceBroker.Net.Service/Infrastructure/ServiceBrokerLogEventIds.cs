@@ -20,6 +20,9 @@ internal static class ServiceBrokerLogEventIds
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;
     public const int SlowConsumerDetected = 2004;
+    public const int MessageScheduled = 2005;
+    public const int ScheduledMessageCancelled = 2006;
+    public const int ScheduledMessageCancelDialogCloseFailed = 2007;
 
     public const int MessageDeadLettered = 3001;
     public const int ServiceBrokerDialogError = 3002;
@@ -33,6 +36,8 @@ internal static class ServiceBrokerLogEventIds
     public const int ReplyWorkerTransientOutage = 4007;
     public const int ReplyWorkerConnectivityRecovered = 4008;
     public const int NewBrokerDetected = 4010;
+    public const int ScheduledMessageWorkerTransientOutage = 4011;
+    public const int ScheduledMessageWorkerConnectivityRecovered = 4012;
 
     public const int QueueDisabledDetected = 5001;
     public const int PoisonMessageQuarantined = 5002;

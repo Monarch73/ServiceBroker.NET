@@ -20,6 +20,7 @@ public sealed class PipelineDiagnosticsService
 
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerCatalogStore _catalogStore;
+    private readonly IScheduledMessageStore _scheduledMessageStore;
     private readonly ISubscriptionRegistry _subscriptions;
     private readonly IReceiveEndpointDiagnostics _receiveDiagnostics;
     private readonly ManagementOptions _options;
@@ -31,6 +32,7 @@ public sealed class PipelineDiagnosticsService
     public PipelineDiagnosticsService(
         ITopologyStateProvider topologyStateProvider,
         IBrokerCatalogStore catalogStore,
+        IScheduledMessageStore scheduledMessageStore,
         ISubscriptionRegistry subscriptions,
         IReceiveEndpointDiagnostics receiveDiagnostics,
         IOptions<ManagementOptions>? options = null,
@@ -38,11 +40,13 @@ public sealed class PipelineDiagnosticsService
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
+        ArgumentNullException.ThrowIfNull(scheduledMessageStore);
         ArgumentNullException.ThrowIfNull(subscriptions);
         ArgumentNullException.ThrowIfNull(receiveDiagnostics);
 
         _topologyStateProvider = topologyStateProvider;
         _catalogStore = catalogStore;
+        _scheduledMessageStore = scheduledMessageStore;
         _subscriptions = subscriptions;
         _receiveDiagnostics = receiveDiagnostics;
         _options = options?.Value ?? new ManagementOptions();
@@ -71,6 +75,9 @@ public sealed class PipelineDiagnosticsService
         List<EndpointDiagnosticsDto> endpoints = BuildEndpointDiagnostics(model, snapshot);
         long retryDepth = GetQueueRowCount(snapshot.QueueStats, model.RetryQueueName);
         long busDepth = GetQueueRowCount(snapshot.QueueStats, model.BusInitiatorQueueName);
+        long schedulerQueueDepth = GetQueueRowCount(snapshot.QueueStats, model.SchedulerQueueName);
+        long pendingScheduledCount = await TryCountPendingScheduledAsync(model.SchemaName, cancellationToken)
+            .ConfigureAwait(false);
         string healthStatus = DetermineHealthStatus(snapshot.IsBrokerEnabled, endpoints, snapshot);
 
         return new PipelineOverviewDto(
@@ -86,6 +93,8 @@ public sealed class PipelineDiagnosticsService
             ActiveSqlWorkers: _receiveDiagnostics.ActiveSqlWorkerCount,
             RetryQueueDepth: retryDepth,
             BusQueueDepth: busDepth,
+            SchedulerQueueDepth: schedulerQueueDepth,
+            PendingScheduledMessageCount: pendingScheduledCount,
             Endpoints: endpoints,
             Subscriptions: subscriptions,
             ConnectedClients: connectedClients,
@@ -147,6 +156,7 @@ public sealed class PipelineDiagnosticsService
         !seenQueueNames.Contains(queueName)
         && !string.Equals(queueName, model.RetryQueueName, StringComparison.OrdinalIgnoreCase)
         && !string.Equals(queueName, model.BusInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(queueName, model.SchedulerQueueName, StringComparison.OrdinalIgnoreCase)
         && !TopologyModel.IsReplyQueueName(queueName)
         && !TopologyModel.IsDeadLetterQueueName(queueName)
         && queueName.StartsWith(TopologyModel.QueuePrefix, StringComparison.OrdinalIgnoreCase);
@@ -208,6 +218,18 @@ public sealed class PipelineDiagnosticsService
         catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
         {
             return [];
+        }
+    }
+
+    private async Task<long> TryCountPendingScheduledAsync(string schemaName, CancellationToken ct)
+    {
+        try
+        {
+            return await _scheduledMessageStore.CountPendingAsync(schemaName, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
+        {
+            return 0;
         }
     }
 }

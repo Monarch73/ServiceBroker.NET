@@ -7,7 +7,7 @@ Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET
 ## Key Features
 
 - **Real Client Pipeline, Zero Mocks:** Runs `OutgoingMessagePipeline`, `MessageDispatcher`, `DeliveryExecutionCoordinator`, and `ConsumeStreamWorker` end-to-end against an in-memory broker.
-- **Awaitable Probe Lists:** `Sent`, `Published`, `Consumed`, `Faulted`, `DeadLettered`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
 - **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
 - **Fault & Edge-Case Simulation:** Inject raw/corrupt envelope bytes (`InjectRawEnvelopeAsync`) and simulate broker delivery rollbacks / poison-message quarantine (`SimulateDeliveryAbandonAsync`).
 - **Override Existing Registrations:** Call `AddServiceBrokerTestHarness()` after an app's `AddServiceBrokerClient(...)` setup (e.g., in `WebApplicationFactory`) to swap in the in-memory transport cleanly.
@@ -78,6 +78,7 @@ services.AddServiceBrokerTestHarness();
 | :--- | :--- | :--- |
 | `Sent` | `SentMessageRecord` | Point-to-point `SendAsync`, `SendBatchAsync`, and `RequestAsync` submissions (`IsBatch`, `IsRequest`, `FromConsumerAck`). |
 | `Published` | `PublishedMessageRecord` | Multicast `PublishAsync` / `PublishBatchAsync` events with exact matched `SubscriberCount` and `FromConsumerAck`. |
+| `Scheduled` | `ScheduledMessageRecord` | Scheduled sends and publishes with `TokenId`, `EndpointName`, `ScheduledEnqueueTimeUtc`, and `FromConsumerAck`. |
 | `Consumed` | `ConsumedMessageRecord` | Successfully consumed deliveries with deserialized payload, bound `ConsumerTypes`, `RetryAttempt`, and `RedeliveryAttempt`. |
 | `Faulted` | `FaultedMessageRecord` | Failed consumer/pipeline attempts with the original `Exception` instance, `RetryAttempt`, and `RedeliveryAttempt`. |
 | `DeadLettered` | `DeadLetteredMessageRecord` | Terminal DLQ deliveries with `DeadLetterReason`, `DeadLetterEnvelope`, `FaultMetadata`, and `RawBodyBase64` for corrupt payloads. |
@@ -104,6 +105,53 @@ services.AddServiceBrokerTestHarness(
 
 - **Broker timers** (delayed redeliveries, request timeouts, delivery lease expiry, message TTL checks, and record timestamps) use the harness's configured `TimeProvider`.
 - **Probe wait timeouts** (`TestHarnessOptions.TestTimeout` and `TestInactivityTimeout`) intentionally use wall-clock `TimeProvider.System` with event-driven signaling so tests using a frozen virtual clock never deadlock.
+
+## Virtual-Time Message Scheduling & Cancellation
+
+`ITestHarness` backs `IMessageScheduler`, `harness.Bus.Schedule*`, `ConsumeContext.Schedule*`, and future `SendContext.ScheduledEnqueueTime` with a `TimeProvider.CreateTimer` in-memory scheduler (`harness.Scheduled` and `harness.GetPendingScheduledMessageCount()`):
+
+```csharp
+var manualTime = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+
+services.AddServiceBrokerTestHarness(
+    cfg => cfg.ReceiveEndpoint("orders", ep => ep.ConfigureConsumer<OrderCommandConsumer>()),
+    harness => harness.TimeProvider = manualTime);
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+// Schedule a send and a publish
+ScheduledMessageHandle sendHandle = await harness.Bus.ScheduleSendAsync(
+    "orders",
+    TimeSpan.FromMinutes(10),
+    new SubmitOrder("ord-sched", "cust-1", 49.95m));
+
+ScheduledMessageHandle cancelHandle = await harness.Bus.SchedulePublishAsync(
+    TimeSpan.FromMinutes(5),
+    new OrderSubmitted("ord-cancel", 10.00m, manualTime.GetUtcNow()));
+
+Assert.IsTrue(await harness.Scheduled.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-sched"));
+Assert.AreEqual(2, harness.GetPendingScheduledMessageCount());
+
+// Cancel before timer expiration
+Assert.IsTrue(await harness.Bus.CancelScheduledAsync(cancelHandle.TokenId));
+Assert.AreEqual(1, harness.GetPendingScheduledMessageCount());
+
+// Advance virtual clock — only the uncancelled message delivers
+manualTime.Advance(TimeSpan.FromMinutes(10));
+Assert.IsTrue(await harness.Consumed.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-sched"));
+Assert.AreEqual(0, harness.GetPendingScheduledMessageCount());
+
+// Transparent scheduling via SendContext.ScheduledEnqueueTime
+ISendEndpoint orders = await harness.Bus.GetSendEndpointAsync("orders");
+await orders.SendAsync(
+    new SubmitOrder("ord-ctx", "cust-2", 19.95m),
+    ctx => ctx.ScheduledEnqueueTime = manualTime.GetUtcNow().AddMinutes(2));
+Assert.AreEqual(1, harness.GetPendingScheduledMessageCount());
+manualTime.Advance(TimeSpan.FromMinutes(2));
+Assert.IsTrue(await harness.Consumed.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-ctx"));
+```
 
 ## Options (`TestHarnessOptions`)
 

@@ -277,6 +277,36 @@ public sealed class ClientScopedDispatcherUnitTests
             return inner.PublishBatchAsync(messages, configureEach, cancellationToken);
         }
 
+        public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(string endpointName, DateTimeOffset scheduledEnqueueTime, TMessage message, Action<SendContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class
+        {
+            CallCount++;
+            return inner.ScheduleSendAsync(endpointName, scheduledEnqueueTime, message, configure, cancellationToken);
+        }
+
+        public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(string endpointName, TimeSpan delay, TMessage message, Action<SendContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class
+        {
+            CallCount++;
+            return inner.ScheduleSendAsync(endpointName, delay, message, configure, cancellationToken);
+        }
+
+        public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(DateTimeOffset scheduledEnqueueTime, TMessage message, Action<PublishContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class
+        {
+            CallCount++;
+            return inner.SchedulePublishAsync(scheduledEnqueueTime, message, configure, cancellationToken);
+        }
+
+        public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(TimeSpan delay, TMessage message, Action<PublishContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class
+        {
+            CallCount++;
+            return inner.SchedulePublishAsync(delay, message, configure, cancellationToken);
+        }
+
+        public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default)
+        {
+            CallCount++;
+            return inner.CancelScheduledAsync(tokenId, cancellationToken);
+        }
+
         public IRequestClient<TRequest> CreateRequestClient<TRequest>(string? destinationEndpoint = null, TimeSpan? timeout = null) where TRequest : class
         {
             CallCount++;
@@ -314,6 +344,12 @@ public sealed class ClientScopedDispatcherUnitTests
             PublishedMessages.AddRange(messages);
             return Task.CompletedTask;
         }
+
+        public Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken) =>
+            throw new NotSupportedException("Should not be called.");
+
+        public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException("Should not be called.");
 
         public Task<BrokerRequestTransportResponse> RequestAsync(
             string? destinationEndpoint,
@@ -376,6 +412,47 @@ public sealed class ClientScopedDispatcherUnitTests
             PublishBatchCalls.Add((activeScopeProvider, configureEach is not null));
             return Task.CompletedTask;
         }
+
+        public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+            string endpointName,
+            DateTimeOffset scheduledEnqueueTime,
+            TMessage message,
+            Action<SendContext<TMessage>>? configure = null,
+            IServiceProvider? activeScopeProvider = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), scheduledEnqueueTime.ToUniversalTime()));
+
+        public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(
+            string endpointName,
+            TimeSpan delay,
+            TMessage message,
+            Action<SendContext<TMessage>>? configure = null,
+            IServiceProvider? activeScopeProvider = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), DateTimeOffset.UtcNow.Add(delay)));
+
+        public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+            DateTimeOffset scheduledEnqueueTime,
+            TMessage message,
+            Action<PublishContext<TMessage>>? configure = null,
+            IServiceProvider? activeScopeProvider = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), scheduledEnqueueTime.ToUniversalTime()));
+
+        public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(
+            TimeSpan delay,
+            TMessage message,
+            Action<PublishContext<TMessage>>? configure = null,
+            IServiceProvider? activeScopeProvider = null,
+            CancellationToken cancellationToken = default)
+            where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), DateTimeOffset.UtcNow.Add(delay)));
+
+        public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 
     private sealed class NoOpSendEndpoint : ISendEndpoint
@@ -453,5 +530,20 @@ public sealed class ClientScopedDispatcherUnitTests
 
         public Task RespondAsync<TResponse>(TResponse response, Action<SendContext<TResponse>> configure, CancellationToken cancellationToken = default) where TResponse : class =>
             Task.CompletedTask;
+
+        public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(string endpointName, DateTimeOffset scheduledEnqueueTime, TMessage message, Action<SendContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), scheduledEnqueueTime.ToUniversalTime()));
+
+        public Task<ScheduledMessageHandle> ScheduleSendAsync<TMessage>(string endpointName, TimeSpan delay, TMessage message, Action<SendContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), DateTimeOffset.UtcNow.Add(delay)));
+
+        public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(DateTimeOffset scheduledEnqueueTime, TMessage message, Action<PublishContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), scheduledEnqueueTime.ToUniversalTime()));
+
+        public Task<ScheduledMessageHandle> SchedulePublishAsync<TMessage>(TimeSpan delay, TMessage message, Action<PublishContext<TMessage>>? configure = null, CancellationToken cancellationToken = default) where TMessage : class =>
+            Task.FromResult(new ScheduledMessageHandle(Guid.CreateVersion7(), Guid.CreateVersion7(), DateTimeOffset.UtcNow.Add(delay)));
+
+        public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

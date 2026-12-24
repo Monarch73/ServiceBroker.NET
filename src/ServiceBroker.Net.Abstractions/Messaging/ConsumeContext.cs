@@ -8,7 +8,7 @@ namespace ServiceBroker.Net.Messaging;
 /// </summary>
 [SuppressMessage("Naming", "CA1715:Identifiers should have correct prefix", Justification = "MassTransit-inspired public interface name mandated by SPEC-06.")]
 [SuppressMessage("Style", "IDE1006:Naming Styles", Justification = "MassTransit-inspired public interface name mandated by SPEC-06.")]
-public interface ConsumeContext : IPublishEndpoint, ISendEndpointProvider
+public interface ConsumeContext : IPublishEndpoint, ISendEndpointProvider, IMessageScheduler
 {
     /// <summary>Gets the unique message identifier.</summary>
     Guid MessageId { get; }

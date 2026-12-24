@@ -406,6 +406,10 @@ public sealed class Phase10ObservabilityUnitTests
             SentMessages.AddRange(messages);
             return Task.CompletedTask;
         }
+        public Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+        public Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
         public Task<BrokerRequestTransportResponse> RequestAsync(string? destinationEndpoint, Guid requestMessageId, ReadOnlyMemory<byte> requestEnvelopeJsonUtf8, TimeSpan timeout, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(

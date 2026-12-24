@@ -347,6 +347,8 @@ public sealed class ClientExtensibilitySeamTests
             captured.Enqueue(envelope);
             return ValueTask.CompletedTask;
         }
+
+        public bool TryRemoveScheduled(Guid tokenId) => false;
     }
 
     private sealed class SinkConsumeFilter(

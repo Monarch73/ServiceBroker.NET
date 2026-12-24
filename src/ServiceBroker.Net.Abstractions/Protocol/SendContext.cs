@@ -31,6 +31,12 @@ public class SendContext
     public TimeSpan? TimeToLive { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional future enqueue timestamp for durable scheduled delivery (normalized to UTC).
+    /// When <see langword="null"/> or less than or equal to the current UTC time, the message is dispatched immediately.
+    /// </summary>
+    public DateTimeOffset? ScheduledEnqueueTime { get; set; }
+
+    /// <summary>
     /// Gets or sets the optional partition key guaranteeing strict FIFO ordering across dialog pool slots.
     /// </summary>
     public string? PartitionKey { get; set; }

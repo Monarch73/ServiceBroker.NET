@@ -17,6 +17,11 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// </summary>
 internal sealed class OutgoingMessagePipeline
 {
+    internal const string ScheduleSendShortCircuitMessage =
+        "An ISendFilter short-circuited ScheduleSendAsync without invoking next().";
+    internal const string SchedulePublishShortCircuitMessage =
+        "An IPublishFilter short-circuited SchedulePublishAsync without invoking next().";
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ClientConfigurationSnapshot _config;
     private readonly MessageTypeRegistry _registry;
@@ -41,6 +46,8 @@ internal sealed class OutgoingMessagePipeline
         _serializer = serializer;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
+
+    internal TimeProvider TimeProvider => _timeProvider;
 
     public static void ApplyAmbientCorrelation(SendContext target, ConsumeContext? ambient)
     {
@@ -119,6 +126,37 @@ internal sealed class OutgoingMessagePipeline
         CancellationToken cancellationToken)
         where TMessage : class
     {
+        ArgumentNullException.ThrowIfNull(sendBatchTransportAsync);
+
+        return ExecuteBatchWithScheduleAsync(
+            messages,
+            createContext,
+            spec,
+            (State: state, Callback: sendBatchTransportAsync),
+            static (items, wrapper, ct) =>
+            {
+                var outgoing = new OutgoingTransportMessage[items.Count];
+                var messageTypes = new string[items.Count];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    outgoing[i] = items[i].TransportMessage;
+                    messageTypes[i] = items[i].EnvelopeMessageType;
+                }
+
+                return wrapper.Callback(outgoing, messageTypes, wrapper.State, ct);
+            },
+            cancellationToken);
+    }
+
+    public Task ExecuteBatchWithScheduleAsync<TMessage, TState>(
+        IEnumerable<TMessage> messages,
+        Func<TMessage, SendContext> createContext,
+        in OutgoingDispatchSpec spec,
+        TState state,
+        Func<IReadOnlyList<PreparedBatchItem>, TState, CancellationToken, Task> sendBatchTransportAsync,
+        CancellationToken cancellationToken)
+        where TMessage : class
+    {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(createContext);
         ArgumentException.ThrowIfNullOrWhiteSpace(spec.OperationType);
@@ -137,7 +175,7 @@ internal sealed class OutgoingMessagePipeline
         Func<TMessage, SendContext> createContext,
         OutgoingDispatchSpec spec,
         TState state,
-        Func<IReadOnlyList<OutgoingTransportMessage>, IReadOnlyList<string>, TState, CancellationToken, Task> sendBatchTransportAsync,
+        Func<IReadOnlyList<PreparedBatchItem>, TState, CancellationToken, Task> sendBatchTransportAsync,
         CancellationToken cancellationToken)
         where TMessage : class
     {
@@ -145,8 +183,7 @@ internal sealed class OutgoingMessagePipeline
             ? string.Empty
             : spec.ExplicitDestination ?? string.Empty;
 
-        var outgoing = new List<OutgoingTransportMessage>();
-        var envelopeMessageTypes = new List<string>();
+        var items = new List<PreparedBatchItem>();
         long totalBytes = 0;
 
         Activity? batchActivity = null;
@@ -183,18 +220,17 @@ internal sealed class OutgoingMessagePipeline
                         (OutgoingTransportMessage transportMessage, string envelopeMessageType, int serializedLength) =
                             SerializeBatchItem(message, ctx, spec.Kind, endpointName, totalBytes);
                         totalBytes += serializedLength;
-                        outgoing.Add(transportMessage);
-                        envelopeMessageTypes.Add(envelopeMessageType);
+                        items.Add(new PreparedBatchItem(transportMessage, envelopeMessageType, ctx.ScheduledEnqueueTime));
                         return Task.CompletedTask;
                     },
                     cancellationToken).ConfigureAwait(false);
             }
 
-            if (outgoing.Count > 0)
+            if (items.Count > 0)
             {
                 batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, totalBytes);
-                batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingBatchMessageCount, outgoing.Count);
-                await sendBatchTransportAsync(outgoing, envelopeMessageTypes, state, cancellationToken).ConfigureAwait(false);
+                batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingBatchMessageCount, items.Count);
+                await sendBatchTransportAsync(items, state, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

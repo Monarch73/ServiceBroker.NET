@@ -39,6 +39,8 @@ internal static class EfCoreRelationalMetadataHelper
         nameof(OutboxMessage.AttemptCount),
         nameof(OutboxMessage.NextAttemptAtUtc),
         nameof(OutboxMessage.LastError),
+        nameof(OutboxMessage.ScheduleTokenId),
+        nameof(OutboxMessage.ScheduledEnqueueTimeUtc),
     ];
 
     /// <summary>
@@ -221,6 +223,8 @@ internal static class EfCoreRelationalMetadataHelper
         AttemptCount = reader.GetInt32(17),
         NextAttemptAtUtc = reader.IsDBNull(18) ? null : NormalizeUtc(reader.GetDateTime(18)),
         LastError = reader.IsDBNull(19) ? null : reader.GetString(19),
+        ScheduleTokenId = reader.IsDBNull(20) ? null : reader.GetGuid(20),
+        ScheduledEnqueueTimeUtc = reader.IsDBNull(21) ? null : NormalizeUtc(reader.GetDateTime(21)),
     };
 
     private static byte[] ReadBytes(DbDataReader reader, int ordinal)

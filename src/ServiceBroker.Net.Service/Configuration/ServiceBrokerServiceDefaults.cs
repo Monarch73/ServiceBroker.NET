@@ -48,6 +48,8 @@ internal static class ServiceBrokerServiceDefaults
 
     public const int DefaultDeadLetterPeekCount = 50;
     public const int MaxDeadLetterPeekCount = 500;
+    public const int DefaultScheduledPeekCount = 50;
+    public const int MaxScheduledPeekCount = 500;
     public const int MaxDeadLetterReplayCount = 500;
     public const int MaxDeadLetterPurgeCount = 5_000;
     public const int MaxDialogCleanupCount = 500;

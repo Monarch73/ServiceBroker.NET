@@ -19,6 +19,7 @@ internal sealed partial class MessageSettlementProcessor
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IServiceBrokerTransport _transport;
     private readonly IBrokerMessageDispatcher _dispatcher;
+    private readonly IScheduledMessageService _scheduledMessageService;
     private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly DeadLetterRouter _deadLetterRouter;
@@ -32,6 +33,7 @@ internal sealed partial class MessageSettlementProcessor
         ITopologyStateProvider topologyStateProvider,
         IServiceBrokerTransport transport,
         IBrokerMessageDispatcher dispatcher,
+        IScheduledMessageService scheduledMessageService,
         IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         DeadLetterRouter deadLetterRouter,
@@ -44,6 +46,7 @@ internal sealed partial class MessageSettlementProcessor
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(scheduledMessageService);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(deadLetterRouter);
@@ -54,6 +57,7 @@ internal sealed partial class MessageSettlementProcessor
         _topologyStateProvider = topologyStateProvider;
         _transport = transport;
         _dispatcher = dispatcher;
+        _scheduledMessageService = scheduledMessageService;
         _options = options.Value;
         _serializer = serializer;
         _deadLetterRouter = deadLetterRouter;
@@ -186,6 +190,24 @@ internal sealed partial class MessageSettlementProcessor
                 downstreamPublish.EnvelopeJsonUtf8,
                 partitionKey,
                 cancellationToken).ConfigureAwait(false);
+        }
+
+        if (ack.DownstreamSchedules is { Count: > 0 })
+        {
+            foreach (DownstreamScheduleItem downstreamSchedule in ack.DownstreamSchedules)
+            {
+                await _scheduledMessageService.ScheduleOnTransactionAsync(
+                    transaction,
+                    new ScheduleMessageCommand(
+                        TokenId: downstreamSchedule.TokenId,
+                        OperationKind: downstreamSchedule.OperationKind,
+                        EndpointName: downstreamSchedule.EndpointName,
+                        PartitionKey: downstreamSchedule.PartitionKey,
+                        MessageTypes: downstreamSchedule.MessageTypes,
+                        EnvelopeJsonUtf8: downstreamSchedule.EnvelopeJsonUtf8,
+                        ScheduledEnqueueTimeUtc: downstreamSchedule.ScheduledEnqueueTimeUtc),
+                    cancellationToken).ConfigureAwait(false);
+            }
         }
 
         // Atomic Request/Response reply + graceful END CONVERSATION (ADR-009, FR-030)

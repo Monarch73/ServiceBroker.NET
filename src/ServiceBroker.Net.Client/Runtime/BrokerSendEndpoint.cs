@@ -1,5 +1,4 @@
 using ServiceBroker.Net.Client.Transport;
-using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
@@ -57,16 +56,19 @@ internal sealed class BrokerSendEndpoint : ISendEndpoint
                 return sendContext;
             };
 
-        return _pipeline.ExecuteBatchAsync(
+        return _pipeline.ExecuteBatchWithScheduleAsync(
             messages,
             createContext,
             OutgoingDispatchSpec.Send(_endpointName, _activeScopeProvider),
-            (Transport: _transport, EndpointName: _endpointName),
-            static async (outgoing, _, state, ct) =>
-            {
-                await state.Transport.SendBatchAsync(outgoing, ct).ConfigureAwait(false);
-                ServiceBrokerMetrics.RecordMessageSent(state.EndpointName, ServiceBrokerDiagnostics.Components.Client, outgoing.Count);
-            },
+            (Transport: _transport, TimeProvider: _pipeline.TimeProvider, EndpointName: _endpointName),
+            static (items, state, ct) =>
+                ClientTransportScheduleHelper.DispatchBatchAsync(
+                    items,
+                    ScheduledTransportOperationKind.Send,
+                    state.EndpointName,
+                    state.Transport,
+                    state.TimeProvider,
+                    ct),
             cancellationToken);
     }
 
@@ -83,18 +85,15 @@ internal sealed class BrokerSendEndpoint : ISendEndpoint
             message,
             sendContext,
             OutgoingDispatchSpec.Send(_endpointName, _activeScopeProvider),
-            (Transport: _transport, EndpointName: _endpointName),
-            static async (prepared, state, ct) =>
-            {
-                await state.Transport.SendAsync(
-                    new OutgoingTransportMessage(
-                        state.EndpointName,
-                        prepared.Context.PartitionKey,
-                        prepared.Envelope.MessageTypes,
-                        prepared.EnvelopeBytes),
-                    ct).ConfigureAwait(false);
-                ServiceBrokerMetrics.RecordMessageSent(state.EndpointName, ServiceBrokerDiagnostics.Components.Client);
-            },
+            (Transport: _transport, TimeProvider: _pipeline.TimeProvider, EndpointName: _endpointName),
+            static (prepared, state, ct) =>
+                ClientTransportScheduleHelper.DispatchOrScheduleAsync(
+                    prepared,
+                    ScheduledTransportOperationKind.Send,
+                    state.EndpointName,
+                    state.Transport,
+                    state.TimeProvider,
+                    ct),
             cancellationToken);
     }
 }

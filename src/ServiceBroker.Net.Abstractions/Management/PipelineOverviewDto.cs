@@ -17,6 +17,8 @@ public sealed record PipelineOverviewDto(
     long ActiveSqlWorkers,
     long RetryQueueDepth,
     long BusQueueDepth,
+    long SchedulerQueueDepth,
+    long PendingScheduledMessageCount,
     IReadOnlyList<EndpointDiagnosticsDto> Endpoints,
     IReadOnlyList<SubscriptionDto> Subscriptions,
     IReadOnlyList<ConnectedClientStreamDto> ConnectedClients,

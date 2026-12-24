@@ -85,6 +85,7 @@
       <div class="kpi"><div class="label">Queued Messages</div><div class="val" id="kpiQueued">-</div></div>
       <div class="kpi"><div class="label">Dead-Lettered</div><div class="val" id="kpiDlq">-</div></div>
       <div class="kpi"><div class="label">Retry Queue</div><div class="val" id="kpiRetry">-</div></div>
+      <div class="kpi"><div class="label">Scheduled</div><div class="val" id="kpiScheduled">-</div></div>
       <div class="kpi"><div class="label">gRPC Clients</div><div class="val" id="kpiStreams">-</div></div>
       <div class="kpi"><div class="label">SQL Workers</div><div class="val" id="kpiWorkers">-</div></div>
     </div>
@@ -92,6 +93,7 @@
     <div class="tabs" role="tablist" aria-label="Pipeline Monitoring Sections">
       <button id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview" onclick="switchTab('overview')">Pipeline Overview</button>
       <button id="tab-btn-dlq" class="tab" role="tab" aria-selected="false" aria-controls="tab-dlq" data-tab="dlq" onclick="switchTab('dlq')">Dead-Letter Queues</button>
+      <button id="tab-btn-scheduled" class="tab" role="tab" aria-selected="false" aria-controls="tab-scheduled" data-tab="scheduled" onclick="switchTab('scheduled')">Scheduled Messages</button>
       <button id="tab-btn-subscriptions" class="tab" role="tab" aria-selected="false" aria-controls="tab-subscriptions" data-tab="subscriptions" onclick="switchTab('subscriptions')">Subscriptions</button>
       <button id="tab-btn-topology" class="tab" role="tab" aria-selected="false" aria-controls="tab-topology" data-tab="topology" onclick="switchTab('topology')">Topology &amp; T-SQL Export</button>
       <button id="tab-btn-admin" class="tab" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin" onclick="switchTab('admin')">Admin Operations</button>
@@ -159,6 +161,25 @@
           <table>
             <thead><tr><th>Message ID</th><th>Type</th><th>Reason</th><th>Exception</th><th>Retries</th><th>Dead-Lettered (UTC)</th><th>Payload</th></tr></thead>
             <tbody id="dlqBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-scheduled" class="panel" role="tabpanel" aria-labelledby="tab-btn-scheduled">
+      <div class="card">
+        <div class="card-header">
+          <h2>Pending Scheduled Messages ([sb].[ScheduledMessages])</h2>
+          <div class="row-actions">
+            <button onclick="loadScheduled(false)" class="primary">Refresh Scheduled</button>
+          </div>
+        </div>
+        <div id="scheduledActionNotice" class="banner banner-info" role="status" aria-live="polite" style="display:none;margin-bottom:10px;"></div>
+        <div id="scheduledStatus" class="muted" style="margin-bottom:8px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Token ID</th><th>Kind</th><th>Target / Type</th><th>Scheduled (UTC)</th><th>Status</th><th>Payload</th><th>Action</th></tr></thead>
+            <tbody id="scheduledBody"></tbody>
           </table>
         </div>
       </div>
@@ -234,6 +255,14 @@
       });
       document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
       if (name === 'dlq') loadDlq(false);
+      else if (name === 'scheduled') loadScheduled(false);
+    }
+    function setScheduledNotice(message, isError) {
+      const el = document.getElementById('scheduledActionNotice');
+      if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
+      el.className = 'banner ' + (isError ? 'banner-err' : 'banner-info');
+      el.textContent = message;
+      el.style.display = 'flex';
     }
     async function refreshAll() {
       try {
@@ -274,6 +303,7 @@
       document.getElementById('kpiQueued').textContent = totalQ;
       document.getElementById('kpiDlq').textContent = totalDlq;
       document.getElementById('kpiRetry').textContent = d.retryQueueDepth;
+      document.getElementById('kpiScheduled').textContent = d.pendingScheduledMessageCount;
       document.getElementById('kpiStreams').textContent = d.activeGrpcStreams;
       document.getElementById('kpiWorkers').textContent = d.activeSqlWorkers;
 
@@ -432,6 +462,44 @@
         setDlqNotice('Purge failed: ' + e.message, true);
       }
     }
+    async function loadScheduled(preserveActionNotice = false) {
+      if (!preserveActionNotice) setScheduledNotice('', false);
+      try {
+        const res = await fetch('/api/v1/scheduled?maxCount=50');
+        const d = await readJsonSafe(res);
+        if (!res.ok) {
+          setScheduledNotice('Scheduled listing error: ' + formatApiError(d, res.status), true);
+          return;
+        }
+        const readOnly = Boolean(lastOverview && lastOverview.readOnlyMode);
+        document.getElementById('scheduledStatus').textContent = `Showing ${d.count} of ${d.totalPendingCount} pending scheduled message(s) (payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
+        document.getElementById('scheduledBody').innerHTML = (d.messages || []).length === 0
+          ? '<tr><td colspan="7" class="muted">No pending scheduled messages.</td></tr>'
+          : d.messages.map(m => `<tr>
+              <td class="mono nowrap">${esc(m.tokenId)}</td>
+              <td class="nowrap"><span class="badge badge-info">${esc(m.operationKind)}</span></td>
+              <td class="mono wrap-anywhere">${esc(m.targetEndpoint || m.primaryMessageType || '-')}</td>
+              <td class="mono nowrap">${esc(m.scheduledEnqueueTimeUtc)}</td>
+              <td class="nowrap">${esc(m.status)}</td>
+              <td class="mono wrap-anywhere">${m.payloadRedacted ? '<span class="muted">[REDACTED]</span>' : esc(m.payload ? JSON.stringify(m.payload) : '')}</td>
+              <td class="nowrap"><button ${readOnly ? 'disabled' : ''} data-action="cancel-scheduled" data-token-id="${esc(m.tokenId)}" class="danger">Cancel</button></td>
+            </tr>`).join('');
+      } catch (e) {
+        setScheduledNotice('Scheduled listing failed: ' + e.message, true);
+      }
+    }
+    async function cancelScheduled(tokenId) {
+      if (!confirm(`Cancel scheduled message '${tokenId}'?`)) return;
+      try {
+        const res = await fetch(`/api/v1/scheduled/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
+        const d = await readJsonSafe(res);
+        setScheduledNotice(res.ok ? `Cancelled scheduled message ${d.tokenId}.` : ('Cancel error: ' + formatApiError(d, res.status)), !res.ok);
+        await refreshAll();
+        await loadScheduled(true);
+      } catch (e) {
+        setScheduledNotice('Cancel failed: ' + e.message, true);
+      }
+    }
     async function deleteSub(mt, svc) {
       if (!confirm(`Retire subscription ${mt} -> ${svc}?`)) return;
       try {
@@ -489,6 +557,7 @@
       if (!btn) return;
       if (btn.dataset.action === 'inspect-dlq') openDlq(btn.dataset.endpoint);
       else if (btn.dataset.action === 'retire-sub') deleteSub(btn.dataset.messageType, btn.dataset.subscriberService);
+      else if (btn.dataset.action === 'cancel-scheduled') cancelScheduled(btn.dataset.tokenId);
     });
     refreshAll();
     setInterval(() => { if (document.getElementById('autoRefresh').checked) refreshAll(); }, 5000);

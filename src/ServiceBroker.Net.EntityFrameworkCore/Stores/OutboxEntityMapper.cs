@@ -33,6 +33,8 @@ internal static class OutboxEntityMapper
             AttemptCount = record.AttemptCount,
             NextAttemptAtUtc = record.NextAttemptAtUtc is { } nextAttemptAt ? ToUtcDateTime(nextAttemptAt) : null,
             LastError = record.LastError,
+            ScheduleTokenId = record.ScheduleTokenId,
+            ScheduledEnqueueTimeUtc = record.ScheduledEnqueueTimeUtc is { } scheduledAt ? ToUtcDateTime(scheduledAt) : null,
         };
     }
 
@@ -62,7 +64,9 @@ internal static class OutboxEntityMapper
             NextAttemptAtUtc: entity.NextAttemptAtUtc is { } nextAttemptAt ? ToUtcDateTimeOffset(nextAttemptAt) : null,
             LastError: entity.LastError,
             TraceParent: entity.TraceParent,
-            TraceState: entity.TraceState);
+            TraceState: entity.TraceState,
+            ScheduleTokenId: entity.ScheduleTokenId,
+            ScheduledEnqueueTimeUtc: entity.ScheduledEnqueueTimeUtc is { } scheduledAt ? ToUtcDateTimeOffset(scheduledAt) : null);
     }
 
     internal static InboxState ToEntity(InboxStateRecord record)

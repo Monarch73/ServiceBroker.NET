@@ -27,7 +27,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
         "Server=localhost;Database=sb_unit_tests;Integrated Security=true;TrustServerCertificate=true;";
 
     private static readonly string[] ExpectedPostCommitSequence = ["process:1", "commit", "postCommit"];
-    private static readonly int[] ExpectedFourThousandEventIds = [4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4010];
+    private static readonly int[] ExpectedFourThousandEventIds = [4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4010, 4011, 4012];
 
     public TestContext TestContext { get; set; } = null!;
 
