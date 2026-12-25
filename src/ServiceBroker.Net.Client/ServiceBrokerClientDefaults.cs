@@ -111,6 +111,51 @@ public static class ServiceBrokerClientDefaults
     public static readonly TimeSpan DefaultGrpcKeepAlivePingTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// Default number of completed deliveries required before the kill switch can evaluate tripping.
+    /// </summary>
+    public const int DefaultKillSwitchActivationThreshold = 10;
+
+    /// <summary>
+    /// Default tracked failure ratio threshold (15%) that trips the kill switch once activated.
+    /// </summary>
+    public const double DefaultKillSwitchTripThreshold = 0.15;
+
+    /// <summary>
+    /// Default wait duration before a tripped kill switch transitions to half-open for a single probe delivery.
+    /// </summary>
+    public static readonly TimeSpan DefaultKillSwitchRestartTimeout = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Default sliding tracking window for kill switch success/failure ratios.
+    /// </summary>
+    public static readonly TimeSpan DefaultKillSwitchTrackingPeriod = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Default number of completed deliveries required before the circuit breaker can evaluate opening.
+    /// </summary>
+    public const int DefaultCircuitBreakerActiveThreshold = 5;
+
+    /// <summary>
+    /// Default tracked failure ratio threshold (15%) that opens the circuit breaker once activated.
+    /// </summary>
+    public const double DefaultCircuitBreakerTripThreshold = 0.15;
+
+    /// <summary>
+    /// Default wait duration before an open circuit breaker transitions to half-open for a single probe attempt.
+    /// </summary>
+    public static readonly TimeSpan DefaultCircuitBreakerResetInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Default sliding tracking window for circuit breaker success/failure ratios.
+    /// </summary>
+    public static readonly TimeSpan DefaultCircuitBreakerTrackingPeriod = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Default number of segments per window for sliding-window rate limiting.
+    /// </summary>
+    public const int DefaultRateLimitSegmentsPerWindow = 4;
+
+    /// <summary>
     /// Gets the default maximum serialized message payload size in bytes (4 MiB).
     /// </summary>
     public static int DefaultMaxMessageSizeBytes => 4 * 1024 * 1024;

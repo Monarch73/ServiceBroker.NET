@@ -116,6 +116,26 @@ public static class ServiceBrokerMetrics
         unit: "{event}",
         description: "Total gRPC authorization denials grouped by ACL operation and scheme.");
 
+    private static readonly Counter<long> KillSwitchTransitionsCounter = Meter.CreateCounter<long>(
+        "servicebroker.kill_switch.transitions",
+        unit: "{transition}",
+        description: "Total kill switch state transitions grouped by endpoint and target state.");
+
+    private static readonly Counter<long> CircuitBreakerTransitionsCounter = Meter.CreateCounter<long>(
+        "servicebroker.circuit_breaker.transitions",
+        unit: "{transition}",
+        description: "Total circuit breaker state transitions grouped by endpoint and target state.");
+
+    private static readonly Counter<long> CircuitBreakerRejectedCounter = Meter.CreateCounter<long>(
+        "servicebroker.circuit_breaker.rejected",
+        unit: "{message}",
+        description: "Total message deliveries rejected immediately while a circuit breaker is open.");
+
+    private static readonly Histogram<double> RateLimitWaitDurationMsHistogram = Meter.CreateHistogram<double>(
+        "servicebroker.rate_limit.wait.duration",
+        unit: "ms",
+        description: "Duration spent waiting for a rate-limit permit in milliseconds.");
+
     /// <summary>Records one or more point-to-point sent messages.</summary>
     public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
         MessagesSentCounter.Add(
@@ -255,4 +275,45 @@ public static class ServiceBrokerMetrics
             1,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerAclOperation, operation),
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerAuthScheme, scheme));
+
+    /// <summary>
+    /// Records a kill switch state transition using bounded-cardinality endpoint and state tags.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name.</param>
+    /// <param name="state">The target resilience state (see <see cref="ServiceBrokerDiagnostics.ResilienceStates"/>).</param>
+    public static void RecordKillSwitchStateTransition(string endpointName, string state) =>
+        KillSwitchTransitionsCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerResilienceState, state));
+
+    /// <summary>
+    /// Records a circuit breaker state transition using bounded-cardinality endpoint and state tags.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name.</param>
+    /// <param name="state">The target resilience state (see <see cref="ServiceBrokerDiagnostics.ResilienceStates"/>).</param>
+    public static void RecordCircuitBreakerStateTransition(string endpointName, string state) =>
+        CircuitBreakerTransitionsCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerResilienceState, state));
+
+    /// <summary>
+    /// Records a message delivery rejected immediately because the endpoint circuit breaker is open.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name.</param>
+    public static void RecordCircuitBreakerRejected(string endpointName) =>
+        CircuitBreakerRejectedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>
+    /// Records the time spent waiting to acquire a rate-limit permit on a receive endpoint.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name.</param>
+    /// <param name="waitDurationMs">The wait duration in milliseconds.</param>
+    public static void RecordRateLimitWait(string endpointName, double waitDurationMs) =>
+        RateLimitWaitDurationMsHistogram.Record(
+            waitDurationMs,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
 }

@@ -1,5 +1,3 @@
-using ServiceBroker.Net.Exceptions;
-
 namespace ServiceBroker.Net.Client.Configuration;
 
 /// <summary>
@@ -32,7 +30,8 @@ internal sealed class RetryPolicyDefinition
         TimeSpan delta,
         bool useJitter,
         IReadOnlyList<ExceptionFilterRule> handleRules,
-        IReadOnlyList<ExceptionFilterRule> ignoreRules)
+        IReadOnlyList<ExceptionFilterRule> ignoreRules,
+        bool excludeCircuitBreakerOpenByDefault = false)
     {
         Kind = kind;
         RetryLimit = retryLimit;
@@ -44,6 +43,7 @@ internal sealed class RetryPolicyDefinition
         UseJitter = useJitter;
         HandleRules = handleRules;
         IgnoreRules = ignoreRules;
+        ExcludeCircuitBreakerOpenByDefault = excludeCircuitBreakerOpenByDefault;
     }
 
     public RetryPolicyKind Kind { get; }
@@ -56,6 +56,7 @@ internal sealed class RetryPolicyDefinition
     public bool UseJitter { get; }
     public IReadOnlyList<ExceptionFilterRule> HandleRules { get; }
     public IReadOnlyList<ExceptionFilterRule> IgnoreRules { get; }
+    public bool ExcludeCircuitBreakerOpenByDefault { get; }
 
     public bool IsEnabled => Kind != RetryPolicyKind.None && RetryLimit > 0;
 
@@ -72,33 +73,11 @@ internal sealed class RetryPolicyDefinition
             return false;
         }
 
-        if (exception is OutOfMemoryException or MessageSerializationException)
-        {
-            return false;
-        }
-
-        foreach (ExceptionFilterRule ignore in IgnoreRules)
-        {
-            if (ignore.Matches(exception))
-            {
-                return false;
-            }
-        }
-
-        if (HandleRules.Count > 0)
-        {
-            foreach (ExceptionFilterRule handle in HandleRules)
-            {
-                if (handle.Matches(exception))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        return true;
+        return ExceptionFilterMatcher.ShouldHandle(
+            exception,
+            HandleRules,
+            IgnoreRules,
+            ExcludeCircuitBreakerOpenByDefault);
     }
 
     /// <summary>

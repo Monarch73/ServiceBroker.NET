@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.EntityFrameworkCore.Entities;
 using ServiceBroker.Net.EntityFrameworkCore.Runtime;
@@ -71,8 +72,136 @@ public sealed partial class ArchitectureGuardTests
             referencedNames.Any(static name => name.Contains("Microsoft.AspNetCore.Authentication", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference Microsoft.AspNetCore.Authentication assemblies.");
         Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("System.Threading.RateLimiting", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Client MUST NEVER reference System.Threading.RateLimiting (uses TimeProvider-native EndpointRateLimiter).");
+        Assert.IsFalse(
             referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
             "ServiceBroker.Net.Client MUST NEVER reference ServiceBroker.Net.Service directly.");
+
+        string repoRoot = FindRepositoryRoot();
+        string clientDir = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Client");
+        string csprojPath = Path.Combine(clientDir, "ServiceBroker.Net.Client.csproj");
+        XDocument csproj = XDocument.Load(csprojPath);
+        string[] csprojReferences = csproj
+            .Descendants()
+            .Where(static el => el.Name.LocalName is "PackageReference" or "ProjectReference")
+            .Select(static el => el.Attribute("Include")?.Value ?? string.Empty)
+            .ToArray();
+
+        string[] prohibitedReferences =
+        [
+            "Microsoft.Data.SqlClient",
+            "EntityFrameworkCore",
+            "Microsoft.AspNetCore.Authentication",
+            "System.Threading.RateLimiting",
+            "ServiceBroker.Net.Service",
+        ];
+
+        foreach (string prohibited in prohibitedReferences)
+        {
+            Assert.IsFalse(
+                csprojReferences.Any(reference => reference.Contains(prohibited, StringComparison.OrdinalIgnoreCase)),
+                $"ServiceBroker.Net.Client.csproj MUST NOT reference '{prohibited}'.");
+        }
+
+        var importViolations = new List<string>();
+        foreach (string filePath in Directory.EnumerateFiles(clientDir, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string cleaned = StripCommentsAndStrings(File.ReadAllText(filePath));
+            if (ProhibitedClientUsingRegex().IsMatch(cleaned))
+            {
+                importViolations.Add(Path.GetRelativePath(repoRoot, filePath));
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            importViolations.Count,
+            $"ServiceBroker.Net.Client contains prohibited imports (Microsoft.Data.SqlClient, EntityFrameworkCore, Microsoft.AspNetCore.Authentication, System.Threading.RateLimiting, or ServiceBroker.Net.Service): {string.Join(", ", importViolations)}");
+    }
+
+    [TestMethod]
+    public void ClientInternalNamespacesHaveZeroCyclesAndRespectLayeredDependencies()
+    {
+        const string nsPrefix = "ServiceBroker.Net.Client";
+        Dictionary<string, HashSet<string>> allowedByNamespace = new(StringComparer.Ordinal)
+        {
+            [$"{nsPrefix}.Security"] = [],
+            [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Security", nsPrefix],
+            [$"{nsPrefix}.Resilience"] = [$"{nsPrefix}.Configuration", nsPrefix],
+            [$"{nsPrefix}.Extensibility"] = [],
+            [$"{nsPrefix}.Transport"] = [$"{nsPrefix}.Configuration", nsPrefix],
+            [$"{nsPrefix}.Runtime"] =
+            [
+                $"{nsPrefix}.Configuration",
+                $"{nsPrefix}.Extensibility",
+                $"{nsPrefix}.Resilience",
+                $"{nsPrefix}.Transport",
+                nsPrefix,
+            ],
+            [$"{nsPrefix}.Health"] = [$"{nsPrefix}.Configuration", $"{nsPrefix}.Runtime", nsPrefix],
+            [nsPrefix] =
+            [
+                $"{nsPrefix}.Configuration",
+                $"{nsPrefix}.Extensibility",
+                $"{nsPrefix}.Health",
+                $"{nsPrefix}.Resilience",
+                $"{nsPrefix}.Runtime",
+                $"{nsPrefix}.Security",
+                $"{nsPrefix}.Transport",
+            ],
+        };
+
+        Dictionary<string, HashSet<string>> graph = BuildProjectNamespaceDependencyGraph(
+            Path.Combine("src", "ServiceBroker.Net.Client"),
+            nsPrefix);
+
+        var color = new Dictionary<string, int>(StringComparer.Ordinal);
+        var stack = new List<string>();
+        var cycles = new List<string>();
+        foreach (string node in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (color.GetValueOrDefault(node) == 0)
+            {
+                DetectCycles(node, graph, color, stack, cycles);
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            cycles.Count,
+            $"Detected circular internal namespace dependencies in ServiceBroker.Net.Client:{Environment.NewLine}{string.Join(Environment.NewLine, cycles)}");
+
+        var violations = new List<string>();
+        foreach (string sourceNs in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (!allowedByNamespace.TryGetValue(sourceNs, out HashSet<string>? allowedTargets))
+            {
+                violations.Add($"Undeclared Client internal namespace '{sourceNs}' is not in the layered DAG matrix.");
+                continue;
+            }
+
+            foreach (string targetNs in graph[sourceNs].OrderBy(static k => k, StringComparer.Ordinal))
+            {
+                if (!allowedByNamespace.ContainsKey(targetNs) || !allowedTargets.Contains(targetNs))
+                {
+                    violations.Add($"{sourceNs} -> {targetNs}: prohibited dependency edge (violates Client layered namespace DAG).");
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found layered namespace dependency violations in ServiceBroker.Net.Client:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
     [TestMethod]
@@ -752,6 +881,9 @@ public sealed partial class ArchitectureGuardTests
         stack.RemoveAt(stack.Count - 1);
         color[node] = 2;
     }
+
+    [GeneratedRegex(@"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:Microsoft\.Data\.SqlClient|Microsoft\.EntityFrameworkCore|Microsoft\.AspNetCore\.Authentication|System\.Threading\.RateLimiting|ServiceBroker\.Net\.Service)(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*;")]
+    private static partial Regex ProhibitedClientUsingRegex();
 
     [GeneratedRegex(@"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:Microsoft\.AspNetCore|Grpc)(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*;")]
     private static partial Regex ProhibitedBrokerUsingRegex();

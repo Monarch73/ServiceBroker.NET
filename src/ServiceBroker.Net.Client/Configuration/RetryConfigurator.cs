@@ -112,19 +112,19 @@ internal sealed class RetryConfigurator : IRetryConfigurator
 
     public IRetryConfigurator Handle<TException>(Func<TException, bool>? predicate = null) where TException : Exception
     {
-        Func<Exception, bool>? wrapped = predicate is null ? null : ex => predicate((TException)ex);
-        _handleRules.Add(new ExceptionFilterRule(typeof(TException), wrapped));
+        _handleRules.Add(ExceptionFilterMatcher.CreateRule(predicate));
         return this;
     }
 
     public IRetryConfigurator Ignore<TException>(Func<TException, bool>? predicate = null) where TException : Exception
     {
-        Func<Exception, bool>? wrapped = predicate is null ? null : ex => predicate((TException)ex);
-        _ignoreRules.Add(new ExceptionFilterRule(typeof(TException), wrapped));
+        _ignoreRules.Add(ExceptionFilterMatcher.CreateRule(predicate));
         return this;
     }
 
-    public RetryPolicyDefinition Build() => new(
+    public RetryPolicyDefinition Build() => Build(excludeCircuitBreakerOpenByDefault: true);
+
+    public RetryPolicyDefinition Build(bool excludeCircuitBreakerOpenByDefault) => new(
         _kind,
         _retryLimit,
         _fixedInterval,
@@ -134,5 +134,6 @@ internal sealed class RetryConfigurator : IRetryConfigurator
         _delta,
         _useJitter,
         _handleRules.ToArray(),
-        _ignoreRules.ToArray());
+        _ignoreRules.ToArray(),
+        excludeCircuitBreakerOpenByDefault);
 }

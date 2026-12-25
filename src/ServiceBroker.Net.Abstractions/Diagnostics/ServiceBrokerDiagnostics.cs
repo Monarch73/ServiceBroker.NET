@@ -82,6 +82,22 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Authorization ACL operation evaluated for a gRPC call or downstream settlement (bounded cardinality).</summary>
         public const string ServiceBrokerAclOperation = "servicebroker.acl.operation";
+
+        /// <summary>Current resilience state for a kill switch or circuit breaker (bounded cardinality).</summary>
+        public const string ServiceBrokerResilienceState = "servicebroker.resilience.state";
+    }
+
+    /// <summary>Bounded resilience state values for <see cref="Tags.ServiceBrokerResilienceState"/>.</summary>
+    public static class ResilienceStates
+    {
+        /// <summary>Normal operating state allowing full message throughput.</summary>
+        public const string Closed = "closed";
+
+        /// <summary>Tripped state blocking or fast-failing message deliveries.</summary>
+        public const string Open = "open";
+
+        /// <summary>Recovery probing state allowing a single probe delivery.</summary>
+        public const string HalfOpen = "half_open";
     }
 
     /// <summary>Component identifier values for <see cref="Tags.ServiceBrokerComponent"/>.</summary>

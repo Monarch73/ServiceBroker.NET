@@ -37,6 +37,27 @@ public interface IReceiveEndpointConfigurator
     /// <summary>Configures an endpoint-specific Tier 2 durable delayed redelivery policy overriding the global default (<c>FR-037</c>).</summary>
     IReceiveEndpointConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
 
+    /// <summary>Configures an endpoint-specific kill switch policy overriding the global default (call <see cref="IKillSwitchConfigurator.None"/> to opt out).</summary>
+    /// <param name="configure">Configuration callback for <see cref="IKillSwitchConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator UseKillSwitch(Action<IKillSwitchConfigurator> configure);
+
+    /// <summary>Configures an endpoint-specific circuit breaker policy overriding the global default (call <see cref="ICircuitBreakerConfigurator.None"/> to opt out).</summary>
+    /// <param name="configure">Configuration callback for <see cref="ICircuitBreakerConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator UseCircuitBreaker(Action<ICircuitBreakerConfigurator> configure);
+
+    /// <summary>Configures an endpoint-specific sliding-window rate limit overriding the global default.</summary>
+    /// <param name="rateLimit">The maximum number of permits allowed per <paramref name="interval"/> (must be &gt;= 1).</param>
+    /// <param name="interval">The sliding window duration (must be greater than zero).</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator UseRateLimit(int rateLimit, TimeSpan interval);
+
+    /// <summary>Configures an endpoint-specific rate-limiting policy overriding the global default (call <see cref="IRateLimitConfigurator.None"/> to opt out).</summary>
+    /// <param name="configure">Configuration callback for <see cref="IRateLimitConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator UseRateLimit(Action<IRateLimitConfigurator> configure);
+
     /// <summary>Adds an endpoint-scoped consume filter executed after global consume filters.</summary>
     IReceiveEndpointConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter;
 }

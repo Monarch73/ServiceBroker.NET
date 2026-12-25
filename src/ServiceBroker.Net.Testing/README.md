@@ -153,6 +153,42 @@ manualTime.Advance(TimeSpan.FromMinutes(2));
 Assert.IsTrue(await harness.Consumed.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-ctx"));
 ```
 
+## Virtual-Time Resilience Testing (Kill Switch, Circuit Breaker, Rate Limit & `ConsumerDefinition<T>`)
+
+Because `EndpointResilienceRegistry` resolves the harness's `TimeProvider`, `UseKillSwitch`, `UseCircuitBreaker`, `UseRateLimit`, and `ConsumerDefinition<T>` all run deterministically under `TestHarnessOptions.TimeProvider` with zero `Thread.Sleep`:
+
+```csharp
+var manualTime = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.AddConsumer<OrderCommandConsumer, OrderCommandConsumerDefinition>();
+        cfg.UseKillSwitch(ks => ks
+            .SetActivationThreshold(2)
+            .SetTripThreshold(0.5)
+            .SetRestartTimeout(TimeSpan.FromSeconds(15)));
+        cfg.UseCircuitBreaker(cb =>
+        {
+            cb.ActiveThreshold = 2;
+            cb.TripThreshold = 0.5;
+            cb.ResetInterval = TimeSpan.FromSeconds(30);
+        });
+        cfg.UseRateLimit(rateLimit: 2, interval: TimeSpan.FromSeconds(1));
+        cfg.ConfigureEndpoints();
+    },
+    harness => harness.TimeProvider = manualTime);
+
+// Advance virtual time to release rate-limit permits, transition Open -> HalfOpen,
+// and trigger Kill Switch single-probe recovery deterministically:
+manualTime.Advance(TimeSpan.FromSeconds(1));  // Replenishes rate-limit window
+manualTime.Advance(TimeSpan.FromSeconds(15)); // Triggers Kill Switch HalfOpen probe
+manualTime.Advance(TimeSpan.FromSeconds(30)); // Allows Circuit Breaker HalfOpen probe
+```
+
+- **Circuit Breaker:** Fast-failed deliveries throw `CircuitBreakerOpenException` inside `IConsumeFilter`s, so `harness.Faulted` captures them directly.
+- **Kill Switch:** When tripped, the in-memory `ConsumeStream` receives zero `GrantCredits` frames and stops dispatching until `manualTime.Advance(...)` fires `RestartTimeout` for the single probe credit.
+
 ## Options (`TestHarnessOptions`)
 
 | Property | Default | Purpose |

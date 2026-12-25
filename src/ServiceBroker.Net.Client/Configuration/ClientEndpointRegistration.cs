@@ -14,4 +14,7 @@ internal sealed record ClientEndpointRegistration(
     IReadOnlyList<ConsumerMessageBinding> ConsumerBindings,
     IReadOnlyList<Type> EndpointConsumeFilterTypes,
     RetryPolicyDefinition ImmediateRetryPolicy,
-    RetryPolicyDefinition DelayedRedeliveryPolicy);
+    RetryPolicyDefinition DelayedRedeliveryPolicy,
+    KillSwitchPolicyDefinition? KillSwitchPolicy = null,
+    CircuitBreakerPolicyDefinition? CircuitBreakerPolicy = null,
+    RateLimitPolicyDefinition? RateLimitPolicy = null);

@@ -53,7 +53,18 @@ public interface IServiceBrokerClientConfigurator
     /// <summary>Explicitly registers a consumer class implementing one or more <see cref="IConsumer{TMessage}"/> interfaces (<c>FR-017</c>).</summary>
     IServiceBrokerClientConfigurator AddConsumer<TConsumer>() where TConsumer : class;
 
-    /// <summary>Scans the specified assemblies and registers all concrete non-abstract <see cref="IConsumer{TMessage}"/> types (<c>FR-017</c>).</summary>
+    /// <summary>
+    /// Explicitly registers a consumer class together with its convention-based <see cref="ConsumerDefinition{TConsumer}"/>,
+    /// overriding any scanned definition for <typeparamref name="TConsumer"/>.
+    /// </summary>
+    /// <typeparam name="TConsumer">The consumer class implementing one or more <see cref="IConsumer{TMessage}"/> interfaces.</typeparam>
+    /// <typeparam name="TDefinition">The concrete consumer definition type with a public parameterless constructor.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddConsumer<TConsumer, TDefinition>()
+        where TConsumer : class
+        where TDefinition : class, IConsumerDefinition;
+
+    /// <summary>Scans the specified assemblies and registers all concrete non-abstract <see cref="IConsumer{TMessage}"/> and <see cref="IConsumerDefinition"/> types (<c>FR-017</c>).</summary>
     IServiceBrokerClientConfigurator AddConsumers(params ReadOnlySpan<Assembly> assemblies);
 
     /// <summary>Explicitly configures a named receive endpoint and its bound consumers (<c>FR-017</c>).</summary>
@@ -67,6 +78,27 @@ public interface IServiceBrokerClientConfigurator
 
     /// <summary>Configures the default Tier 2 durable delayed redelivery policy applied to all receive endpoints (<c>FR-037</c>).</summary>
     IServiceBrokerClientConfigurator UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure);
+
+    /// <summary>Configures the default kill switch policy applied to all receive endpoints (each endpoint maintains independent state).</summary>
+    /// <param name="configure">Configuration callback for <see cref="IKillSwitchConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator UseKillSwitch(Action<IKillSwitchConfigurator> configure);
+
+    /// <summary>Configures the default circuit breaker policy applied to all receive endpoints (each endpoint maintains independent state).</summary>
+    /// <param name="configure">Configuration callback for <see cref="ICircuitBreakerConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator UseCircuitBreaker(Action<ICircuitBreakerConfigurator> configure);
+
+    /// <summary>Configures a default sliding-window rate limit applied to all receive endpoints (each endpoint maintains independent state).</summary>
+    /// <param name="rateLimit">The maximum number of permits allowed per <paramref name="interval"/> (must be &gt;= 1).</param>
+    /// <param name="interval">The sliding window duration (must be greater than zero).</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator UseRateLimit(int rateLimit, TimeSpan interval);
+
+    /// <summary>Configures the default rate-limiting policy applied to all receive endpoints (each endpoint maintains independent state).</summary>
+    /// <param name="configure">Configuration callback for <see cref="IRateLimitConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator UseRateLimit(Action<IRateLimitConfigurator> configure);
 
     /// <summary>Registers default destination endpoint routing and timeout for strongly typed <see cref="IRequestClient{TRequest}"/> resolution (<c>SPEC-06</c> §3.2).</summary>
     /// <typeparam name="TRequest">The request message contract type.</typeparam>

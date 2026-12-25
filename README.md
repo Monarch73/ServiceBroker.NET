@@ -43,6 +43,7 @@ flowchart LR
   2. **Tier 2 (Service):** Durable delayed redelivery via native `BEGIN CONVERSATION TIMER` (survives Client & Service restarts and immediately releases conversation-group locks).
   3. **Tier 3 (Service):** `PoisonMessageGuard` quarantines crash/lease/doomed-tx loops at attempt `3` (strictly below SQL Server's 5-rollback queue shutdown threshold) and raises Critical `EventId 5001` + `/health/ready = 503` if SQL disables a queue (`9617`).
   4. **Tier 4 (Service):** Per-endpoint native SQL DLQ (`[sb].[q_{endpoint}_dlq]`) with fault headers, metadata-only inspection, and transactional replay/purge.
+- **Client Resilience & Convention-Based Configuration:** Per-endpoint `Kill Switch` (credit-flow pause & single-probe recovery leaving backlog intact in SQL Server with zero DLQ storms and `Degraded`/`Paused` health reporting), `Circuit Breaker` (`Closed -> Open -> HalfOpen` fast-fail via `CircuitBreakerOpenException`), zero-dependency `TimeProvider`-native `Rate Limiting` (`FixedWindow`, `SlidingWindow`, `TokenBucket`), and `ConsumerDefinition<TConsumer>` discovery with deterministic precedence (`Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint(...)`).
 - **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded SPA at `/` with strict SHA-256 script-hash CSP (default `Anonymous` internal-network mode or opt-in `ApiKey`/`JwtBearer`/`OpenIdConnect`/`ForwardedHeaders` auth with `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC; metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, always-anonymous `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`).
 - **gRPC Client Authentication & Per-Endpoint ACLs:** Pluggable data-plane authentication (`None`, `ApiKey`, `JwtBearer`, `MutualTls`) with TLS/mTLS isolated strictly to `:5001`, deny-by-default linear-time glob ACLs (`*` / `?`, zero Regex/ReDoS), Feature #03 scheduling/cancellation ACLs (`AllowScheduleSend`, `AllowSchedulePublish`, `AllowCancelSchedule`), and atomic in-stream `DeliveryAck` downstream ACL enforcement (clean SQL rollback with zero message poisoning).
 - **Wire-Safe Contracts:** Canonical UTF-8 JSON envelopes using logical URN message types (`urn:message:namespace:type:v1`)—never CLR `AssemblyQualifiedName`.
@@ -366,11 +367,11 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics instrumentation |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, rejections & rate-limit waits), & secret redaction |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTO contracts |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI registration & client runtime |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, and receive endpoint configurators |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, kill switch, circuit breaker, rate limiting, `ConsumerDefinition<T>`, and receive endpoint configurators |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive extensibility seams for outbox/inbox providers (`IBrokerOutgoingSink`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer`, `IRawBrokerTransportDispatcher`) |
 | `ServiceBroker.Net.Outbox.Abstractions` | `ServiceBroker.Net.Outbox` | Provider-agnostic outbox/inbox contracts (`IOutboxStore`, `IInboxStore`, `IOutboxMessageBuffer`, `IOutboxDeliveryService`), records, `OutboxOptions`, and `ServiceBrokerOutboxMetrics` |
@@ -580,6 +581,8 @@ await host.RunAsync();
 ```
 
 When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
+
+For client-side resilience (**Kill Switch**, **Circuit Breaker**, **Rate Limiting** with `FixedWindow`/`SlidingWindow`/`TokenBucket` — zero extra NuGet packages, `TimeProvider`-native) and convention-based **`ConsumerDefinition<TConsumer>`** registration, see [`src/ServiceBroker.Net.Client/README.md`](src/ServiceBroker.Net.Client/README.md). Each resilience policy can be configured globally on `IServiceBrokerClientConfigurator` (with independent per-endpoint runtime state) or overridden/opted out via `.None()` per endpoint or consumer definition.
 
 ### Message Scheduling & Cancellation (`IMessageScheduler`)
 

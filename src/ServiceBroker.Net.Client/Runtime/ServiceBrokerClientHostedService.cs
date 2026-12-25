@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
 
@@ -13,6 +14,7 @@ namespace ServiceBroker.Net.Client.Runtime;
 internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerHostedService, IDisposable
 {
     private static readonly TimeSpan ImmediateRetryWarningThreshold = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RateLimitConcurrencyWarningThreshold = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan FinalCleanupWaitTimeout = TimeSpan.FromSeconds(2);
 
     private readonly ClientConfigurationSnapshot _config;
@@ -22,6 +24,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
     private readonly ILogger<ConsumeStreamWorker> _workerLogger;
     private readonly TimeProvider _timeProvider;
     private readonly DeliveryExecutionCoordinator _deliveryCoordinator;
+    private readonly EndpointResilienceRegistry? _resilienceRegistry;
 
     private readonly ConcurrentDictionary<string, ConsumeStreamWorker> _workers = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _stopAcceptingCts;
@@ -33,7 +36,8 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         DeliveryExecutionCoordinator deliveryCoordinator,
         EndpointStreamStateTracker stateTracker,
         ILoggerFactory loggerFactory,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        EndpointResilienceRegistry? resilienceRegistry = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(transport);
@@ -48,6 +52,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         _logger = loggerFactory.CreateLogger<ServiceBrokerClientHostedService>();
         _workerLogger = loggerFactory.CreateLogger<ConsumeStreamWorker>();
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _resilienceRegistry = resilienceRegistry;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -86,6 +91,24 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
                     LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (long)maxImmediateDelay.TotalSeconds);
                 }
 
+                if (endpoint.RateLimitPolicy is { IsEnabled: true } rateLimitPolicy && endpoint.ConcurrencyLimit > 1)
+                {
+                    double permitsPerSecond = rateLimitPolicy.GetPermitsPerSecond();
+                    if (permitsPerSecond > 0)
+                    {
+                        double estimatedBurstWaitSeconds = (endpoint.ConcurrencyLimit - 1) / permitsPerSecond;
+                        if (estimatedBurstWaitSeconds > RateLimitConcurrencyWarningThreshold.TotalSeconds)
+                        {
+                            LogRateLimitConcurrencyWarning(
+                                _logger,
+                                endpoint.EndpointName,
+                                endpoint.ConcurrencyLimit,
+                                permitsPerSecond,
+                                estimatedBurstWaitSeconds);
+                        }
+                    }
+                }
+
                 var worker = new ConsumeStreamWorker(
                     endpoint,
                     _transport,
@@ -94,7 +117,8 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
                     _config.Options.ReconnectMinDelay,
                     _config.Options.ReconnectMaxDelay,
                     _timeProvider,
-                    _workerLogger);
+                    _workerLogger,
+                    _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName));
 
                 await worker.ConnectInitialAsync(_abortExecutionCts.Token, cancellationToken).ConfigureAwait(false);
                 _workers[endpoint.EndpointName] = worker;
@@ -239,6 +263,18 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         Level = LogLevel.Warning,
         Message = "Endpoint '{EndpointName}' immediate retry total max delay ({TotalDelaySeconds}s) exceeds 30s; consider moving longer waits to Tier 2 UseDelayedRedelivery to avoid holding broker SQL transactions open.")]
     private static partial void LogLongImmediateRetryDelayWarning(ILogger logger, string endpointName, long totalDelaySeconds);
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.RateLimitConcurrencyWarning,
+        EventName = "RateLimitConcurrencyWarning",
+        Level = LogLevel.Warning,
+        Message = "Endpoint '{EndpointName}' has ConcurrencyLimit={ConcurrencyLimit} with rate limit {PermitsPerSecond:F2} permits/s (estimated worst-case initial burst wait {EstimatedWaitSeconds:F1}s > 30s). Consider lowering ConcurrencyLimit to avoid holding deliveries waiting in memory.")]
+    private static partial void LogRateLimitConcurrencyWarning(
+        ILogger logger,
+        string endpointName,
+        int concurrencyLimit,
+        double permitsPerSecond,
+        double estimatedWaitSeconds);
 
     [LoggerMessage(
         EventId = 1001,

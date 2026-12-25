@@ -6,6 +6,7 @@ using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -34,7 +35,8 @@ internal sealed partial class MessageDispatcher
         IReadOnlyList<Type> ConsumerTypes,
         IReadOnlyList<Type> FilterTypes,
         AtomicOutgoingBuffer OutgoingBuffer,
-        bool ExpectsResponse);
+        bool ExpectsResponse,
+        CircuitBreakerGate? CircuitBreaker);
 
     private readonly record struct RetryExecutionPlan(
         int CurrentRedeliveryAttempt,
@@ -58,6 +60,7 @@ internal sealed partial class MessageDispatcher
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<MessageDispatcher> _logger;
     private readonly OutgoingMessagePipeline _outgoingPipeline;
+    private readonly EndpointResilienceRegistry? _resilienceRegistry;
 
     public MessageDispatcher(
         IServiceScopeFactory scopeFactory,
@@ -67,7 +70,8 @@ internal sealed partial class MessageDispatcher
         MessageUpcasterPipeline upcasterPipeline,
         ILogger<MessageDispatcher> logger,
         TimeProvider? timeProvider = null,
-        OutgoingMessagePipeline? outgoingPipeline = null)
+        OutgoingMessagePipeline? outgoingPipeline = null,
+        EndpointResilienceRegistry? resilienceRegistry = null)
     {
         ArgumentNullException.ThrowIfNull(scopeFactory);
         ArgumentNullException.ThrowIfNull(config);
@@ -84,12 +88,23 @@ internal sealed partial class MessageDispatcher
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _outgoingPipeline = outgoingPipeline ?? new OutgoingMessagePipeline(scopeFactory, config, registry, serializer, _timeProvider);
+        _resilienceRegistry = resilienceRegistry;
     }
 
-    public Task<DeliverySettlementRequest> DispatchAsync(
+    public async Task<DeliverySettlementRequest> DispatchAsync(
         ClientEndpointRegistration endpoint,
         ReceivedClientDelivery delivery,
         CancellationToken cancellationToken)
+    {
+        DeliveryDispatchResult result = await DispatchWithOutcomeAsync(endpoint, delivery, cancellationToken).ConfigureAwait(false);
+        return result.Settlement;
+    }
+
+    public Task<DeliveryDispatchResult> DispatchWithOutcomeAsync(
+        ClientEndpointRegistration endpoint,
+        ReceivedClientDelivery delivery,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken = default)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(delivery);
@@ -104,7 +119,7 @@ internal sealed partial class MessageDispatcher
                 out MessageEnvelope? envelope,
                 out DeliverySettlementRequest? deserializationFailure))
         {
-            return Task.FromResult(deserializationFailure);
+            return Task.FromResult(new DeliveryDispatchResult(deserializationFailure, ResilienceOutcome.Ignored));
         }
 
         Activity? consumeActivity = ServiceBrokerDiagnostics.StartClientConsumeActivity(
@@ -118,7 +133,7 @@ internal sealed partial class MessageDispatcher
             if (EvaluateExpiredMessage(endpoint, delivery, envelope, consumeActivity, startTimestamp) is { } expiredSettlement)
             {
                 consumeActivity?.Dispose();
-                return Task.FromResult(expiredSettlement);
+                return Task.FromResult(new DeliveryDispatchResult(expiredSettlement, ResilienceOutcome.Ignored));
             }
 
             if (!TryMatchBindings(
@@ -128,8 +143,13 @@ internal sealed partial class MessageDispatcher
                     out List<ConsumerMessageBinding>? multipleBindings))
             {
                 consumeActivity?.Dispose();
-                return Task.FromResult(SettleUnhandledMessage(endpoint, delivery, envelope, startTimestamp));
+                return Task.FromResult(new DeliveryDispatchResult(
+                    SettleUnhandledMessage(endpoint, delivery, envelope, startTimestamp),
+                    ResilienceOutcome.Ignored));
             }
+
+            EndpointResiliencePipeline resiliencePipeline = _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName)
+                ?? EndpointResiliencePipeline.Empty;
 
             return ExecuteAttemptWithRetriesAsync(
                 endpoint,
@@ -137,9 +157,11 @@ internal sealed partial class MessageDispatcher
                 envelope,
                 singleBinding,
                 multipleBindings,
+                resiliencePipeline,
                 consumeActivity,
                 startTimestamp,
-                cancellationToken);
+                cancellationToken,
+                stopAcceptingToken);
         }
         catch
         {
@@ -268,15 +290,17 @@ internal sealed partial class MessageDispatcher
         return settlement;
     }
 
-    private async Task<DeliverySettlementRequest> ExecuteAttemptWithRetriesAsync(
+    private async Task<DeliveryDispatchResult> ExecuteAttemptWithRetriesAsync(
         ClientEndpointRegistration endpoint,
         ReceivedClientDelivery delivery,
         MessageEnvelope envelope,
         ConsumerMessageBinding singleBinding,
         List<ConsumerMessageBinding>? multipleBindings,
+        EndpointResiliencePipeline resiliencePipeline,
         Activity? consumeActivity,
         long startTimestamp,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken)
     {
         using Activity? activityScope = consumeActivity;
 
@@ -291,16 +315,37 @@ internal sealed partial class MessageDispatcher
 
         while (true)
         {
+            // Layer 4: acquire rate-limit permit BEFORE creating AsyncServiceScope (no held DB tx)
+            // and INSIDE Tier 1 immediate retry loop; skip when CircuitBreaker is already Open so
+            // fast-failed messages do not consume permits. Cancel immediately on stopAcceptingToken
+            // so deliveries not yet inside a consumer do not stall graceful shutdown.
+            if (resiliencePipeline.RateLimiter is { } rateLimiter
+                && !(resiliencePipeline.CircuitBreaker?.IsCurrentlyOpen() ?? false))
+            {
+                if (stopAcceptingToken.CanBeCanceled)
+                {
+                    using var acquireCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopAcceptingToken);
+                    await rateLimiter.AcquireAsync(acquireCts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await rateLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
             try
             {
-                return await ExecuteSingleAttemptAsync(
+                DeliverySettlementRequest ack = await ExecuteSingleAttemptAsync(
                     endpoint,
                     delivery,
                     envelope,
                     plan,
+                    resiliencePipeline.CircuitBreaker,
                     retryAttempt,
                     startTimestamp,
                     cancellationToken).ConfigureAwait(false);
+
+                return new DeliveryDispatchResult(ack, ResilienceOutcome.Success);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -328,6 +373,7 @@ internal sealed partial class MessageDispatcher
                     delivery,
                     unwrapped,
                     in plan,
+                    resiliencePipeline.KillSwitch,
                     consumeActivity,
                     retryAttempt,
                     startTimestamp);
@@ -372,6 +418,7 @@ internal sealed partial class MessageDispatcher
         ReceivedClientDelivery delivery,
         MessageEnvelope envelope,
         RetryExecutionPlan plan,
+        CircuitBreakerGate? circuitBreaker,
         int retryAttempt,
         long startTimestamp,
         CancellationToken cancellationToken)
@@ -399,6 +446,7 @@ internal sealed partial class MessageDispatcher
                 in plan,
                 outgoingBuffer,
                 delivery.ExpectsResponse,
+                circuitBreaker,
                 cancellationToken).ConfigureAwait(false);
 
             ServiceBrokerMetrics.RecordMessageConsumed(
@@ -424,6 +472,7 @@ internal sealed partial class MessageDispatcher
         in RetryExecutionPlan plan,
         AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
+        CircuitBreakerGate? circuitBreaker,
         CancellationToken cancellationToken)
     {
         if (plan.SingleConsumerTypes is not null && plan.SingleMessageType is not null)
@@ -438,6 +487,7 @@ internal sealed partial class MessageDispatcher
                 plan.CombinedFilters,
                 outgoingBuffer,
                 expectsResponse,
+                circuitBreaker,
                 cancellationToken);
         }
 
@@ -452,6 +502,7 @@ internal sealed partial class MessageDispatcher
                 plan.CombinedFilters,
                 outgoingBuffer,
                 expectsResponse,
+                circuitBreaker,
                 cancellationToken);
         }
 
@@ -467,6 +518,7 @@ internal sealed partial class MessageDispatcher
         IReadOnlyList<Type> combinedFilters,
         AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
+        CircuitBreakerGate? circuitBreaker,
         CancellationToken cancellationToken)
     {
         foreach ((Type messageType, Type[] consumerTypes) in consumerGroups)
@@ -481,6 +533,7 @@ internal sealed partial class MessageDispatcher
                 combinedFilters,
                 outgoingBuffer,
                 expectsResponse,
+                circuitBreaker,
                 cancellationToken).ConfigureAwait(false);
         }
     }
@@ -521,11 +574,12 @@ internal sealed partial class MessageDispatcher
         return true;
     }
 
-    private DeliverySettlementRequest SettleTerminalFailure(
+    private DeliveryDispatchResult SettleTerminalFailure(
         ClientEndpointRegistration endpoint,
         ReceivedClientDelivery delivery,
         Exception unwrapped,
         in RetryExecutionPlan plan,
+        KillSwitchCoordinator? killSwitch,
         Activity? consumeActivity,
         int retryAttempt,
         long startTimestamp)
@@ -552,7 +606,13 @@ internal sealed partial class MessageDispatcher
             metricOutcome,
             _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
-        return settlement;
+        ResilienceOutcome outcome = unwrapped is not MessageSerializationException
+            && killSwitch is not null
+            && killSwitch.ShouldTrackFailure(unwrapped)
+                ? ResilienceOutcome.TrackedFailure
+                : ResilienceOutcome.Ignored;
+
+        return new DeliveryDispatchResult(settlement, outcome);
     }
 
     private async Task DispatchTypedAsync<TMessage>(
@@ -587,10 +647,28 @@ internal sealed partial class MessageDispatcher
                 async (ctx, ct) =>
                 {
                     ConsumeContext<TMessage> effectiveContext = ctx as ConsumeContext<TMessage> ?? consumeContext;
-                    foreach (Type consumerType in context.ConsumerTypes)
+                    // Layer 7: run CircuitBreakerGate inside consume filters so observers/EF Core Inbox observe CircuitBreakerOpenException
+                    if (context.CircuitBreaker is { } circuitBreaker)
                     {
-                        var consumer = (IConsumer<TMessage>)scopedProvider.GetRequiredService(consumerType);
-                        await consumer.ConsumeAsync(effectiveContext, ct).ConfigureAwait(false);
+                        await circuitBreaker.ExecuteAsync(
+                            (scopedProvider, context.ConsumerTypes, effectiveContext),
+                            static async (state, innerCt) =>
+                            {
+                                foreach (Type consumerType in state.ConsumerTypes)
+                                {
+                                    var consumer = (IConsumer<TMessage>)state.scopedProvider.GetRequiredService(consumerType);
+                                    await consumer.ConsumeAsync(state.effectiveContext, innerCt).ConfigureAwait(false);
+                                }
+                            },
+                            ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        foreach (Type consumerType in context.ConsumerTypes)
+                        {
+                            var consumer = (IConsumer<TMessage>)scopedProvider.GetRequiredService(consumerType);
+                            await consumer.ConsumeAsync(effectiveContext, ct).ConfigureAwait(false);
+                        }
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
@@ -612,6 +690,7 @@ internal sealed partial class MessageDispatcher
         IReadOnlyList<Type> filterTypes,
         AtomicOutgoingBuffer outgoingBuffer,
         bool expectsResponse,
+        CircuitBreakerGate? circuitBreaker,
         CancellationToken cancellationToken)
     {
         DispatchTypedDelegate dispatch = DispatchDelegateCache.GetOrAdd(
@@ -625,7 +704,8 @@ internal sealed partial class MessageDispatcher
             consumerTypes,
             filterTypes,
             outgoingBuffer,
-            expectsResponse);
+            expectsResponse,
+            circuitBreaker);
 
         return dispatch(this, scopedProvider, context, cancellationToken);
     }

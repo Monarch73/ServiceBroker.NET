@@ -22,10 +22,15 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     private readonly List<Type> _globalSendFilters = [];
     private readonly List<Type> _globalPublishFilters = [];
     private readonly Dictionary<string, ReceiveEndpointConfigurator> _endpoints = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<Type, IConsumerDefinition> _explicitDefinitions = [];
+    private readonly Dictionary<Type, IConsumerDefinition> _scannedDefinitions = [];
     private readonly Dictionary<Type, RequestClientRegistration> _requestClients = [];
     private bool _configureEndpointsInvoked;
     private RetryPolicyDefinition _globalImmediateRetry = RetryPolicyDefinition.Disabled;
     private RetryPolicyDefinition _globalDelayedRedelivery = RetryPolicyDefinition.Disabled;
+    private KillSwitchPolicyDefinition _globalKillSwitch = KillSwitchPolicyDefinition.Disabled;
+    private CircuitBreakerPolicyDefinition _globalCircuitBreaker = CircuitBreakerPolicyDefinition.Disabled;
+    private RateLimitPolicyDefinition _globalRateLimit = RateLimitPolicyDefinition.Disabled;
 
     public Type? CustomSerializerType { get; private set; }
     public Type? CustomEndpointNameFormatterType { get; private set; }
@@ -127,6 +132,24 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         return this;
     }
 
+    public IServiceBrokerClientConfigurator AddConsumer<TConsumer, TDefinition>()
+        where TConsumer : class
+        where TDefinition : class, IConsumerDefinition
+    {
+        RegisterConsumerType(typeof(TConsumer));
+        IConsumerDefinition definition = CreateConsumerDefinition(typeof(TDefinition));
+        ValidateConsumerDefinition(definition);
+
+        if (definition.ConsumerType != typeof(TConsumer))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Consumer definition '{typeof(TDefinition).FullName}' targets consumer '{definition.ConsumerType.FullName}', expected '{typeof(TConsumer).FullName}'.");
+        }
+
+        _explicitDefinitions[typeof(TConsumer)] = definition;
+        return this;
+    }
+
     public IServiceBrokerClientConfigurator AddConsumers(params ReadOnlySpan<Assembly> assemblies)
     {
         foreach (Assembly assembly in assemblies)
@@ -134,10 +157,19 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             ArgumentNullException.ThrowIfNull(assembly);
             foreach (Type type in assembly.GetTypes())
             {
-                if (type is { IsClass: true, IsAbstract: false, IsGenericTypeDefinition: false }
-                    && ClientConfigurationValidator.GetConsumedMessageTypes(type).Count > 0)
+                if (type is not { IsClass: true, IsAbstract: false, IsGenericTypeDefinition: false })
+                {
+                    continue;
+                }
+
+                if (ClientConfigurationValidator.GetConsumedMessageTypes(type).Count > 0)
                 {
                     RegisterConsumerType(type);
+                }
+
+                if (typeof(IConsumerDefinition).IsAssignableFrom(type))
+                {
+                    RegisterScannedDefinition(type);
                 }
             }
         }
@@ -186,6 +218,36 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         return this;
     }
 
+    public IServiceBrokerClientConfigurator UseKillSwitch(Action<IKillSwitchConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new KillSwitchConfigurator();
+        configure(impl);
+        _globalKillSwitch = impl.Build();
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator UseCircuitBreaker(Action<ICircuitBreakerConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new CircuitBreakerConfigurator();
+        configure(impl);
+        _globalCircuitBreaker = impl.Build();
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator UseRateLimit(int rateLimit, TimeSpan interval) =>
+        UseRateLimit(cfg => cfg.SlidingWindow(rateLimit, interval));
+
+    public IServiceBrokerClientConfigurator UseRateLimit(Action<IRateLimitConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new RateLimitConfigurator();
+        configure(impl);
+        _globalRateLimit = impl.Build();
+        return this;
+    }
+
     public IServiceBrokerClientConfigurator AddRequestClient<TRequest>(
         string? destinationEndpoint = null,
         TimeSpan? timeout = null) where TRequest : class
@@ -204,13 +266,6 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         AddMessageType<TRequest>();
         return this;
     }
-
-    public IEnumerable<Type> GetAllFilterTypes() =>
-        _globalConsumeFilters
-            .Concat(_globalSendFilters)
-            .Concat(_globalPublishFilters)
-            .Concat(_endpoints.Values.SelectMany(static e => e.ConsumeFilterTypes))
-            .Distinct();
 
     public ClientConfigurationSnapshot BuildSnapshot(
         MessageTypeRegistry registry,
@@ -268,18 +323,32 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     private Dictionary<string, ReceiveEndpointConfigurator> ResolveEffectiveEndpoints(IEndpointNameFormatter endpointNameFormatter)
     {
         var effectiveEndpoints = new Dictionary<string, ReceiveEndpointConfigurator>(_endpoints.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
-        {
-            effectiveEndpoints[kvp.Key] = kvp.Value.Clone();
-        }
 
         if (!_configureEndpointsInvoked)
         {
+            foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
+            {
+                effectiveEndpoints[kvp.Key] = kvp.Value.Clone();
+            }
+
             return effectiveEndpoints;
         }
 
         var explicitlyBoundConsumers = new HashSet<Type>(
-            effectiveEndpoints.Values.SelectMany(static e => e.ConsumerTypes));
+            _endpoints.Values.SelectMany(static e => e.ConsumerTypes));
+        var endpointDefinitions = new Dictionary<string, List<IConsumerDefinition>>(StringComparer.OrdinalIgnoreCase);
+        var autoBoundConsumers = new Dictionary<string, List<Type>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
+        {
+            foreach (Type consumerType in kvp.Value.ConsumerTypes)
+            {
+                if (GetEffectiveDefinition(consumerType) is { } definition)
+                {
+                    AddEndpointDefinition(endpointDefinitions, kvp.Key, definition);
+                }
+            }
+        }
 
         foreach (Type consumerType in _registeredConsumerTypes)
         {
@@ -288,16 +357,53 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
                 continue;
             }
 
-            string conventionName = endpointNameFormatter.FormatEndpointName(consumerType);
-            ClientConfigurationValidator.ValidateEndpointName(conventionName);
+            IConsumerDefinition? definition = GetEffectiveDefinition(consumerType);
+            string endpointName = definition?.EndpointName ?? endpointNameFormatter.FormatEndpointName(consumerType);
+            ClientConfigurationValidator.ValidateEndpointName(endpointName);
 
-            if (!effectiveEndpoints.TryGetValue(conventionName, out ReceiveEndpointConfigurator? endpointCfg))
+            if (!autoBoundConsumers.TryGetValue(endpointName, out List<Type>? consumers))
             {
-                endpointCfg = new ReceiveEndpointConfigurator(conventionName, RegisterConsumerType);
-                effectiveEndpoints[conventionName] = endpointCfg;
+                consumers = [];
+                autoBoundConsumers[endpointName] = consumers;
             }
 
-            endpointCfg.AddConsumerType(consumerType);
+            consumers.Add(consumerType);
+
+            if (definition is not null)
+            {
+                AddEndpointDefinition(endpointDefinitions, endpointName, definition);
+            }
+        }
+
+        var allEndpointNames = new HashSet<string>(_endpoints.Keys, StringComparer.OrdinalIgnoreCase);
+        allEndpointNames.UnionWith(autoBoundConsumers.Keys);
+
+        foreach (string endpointName in allEndpointNames)
+        {
+            var merged = new ReceiveEndpointConfigurator(endpointName, RegisterConsumerType);
+
+            if (endpointDefinitions.TryGetValue(endpointName, out List<IConsumerDefinition>? definitions))
+            {
+                foreach (IConsumerDefinition definition in definitions)
+                {
+                    definition.Configure(merged);
+                }
+            }
+
+            if (_endpoints.TryGetValue(endpointName, out ReceiveEndpointConfigurator? explicitEndpoint))
+            {
+                explicitEndpoint.ApplyExplicitOverridesTo(merged);
+            }
+
+            if (autoBoundConsumers.TryGetValue(endpointName, out List<Type>? consumers))
+            {
+                foreach (Type consumerType in consumers)
+                {
+                    merged.AddConsumerType(consumerType);
+                }
+            }
+
+            effectiveEndpoints[endpointName] = merged;
         }
 
         return effectiveEndpoints;
@@ -317,6 +423,10 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             }
         }
 
+        KillSwitchPolicyDefinition killSwitch = ep.KillSwitchPolicy ?? _globalKillSwitch;
+        CircuitBreakerPolicyDefinition circuitBreaker = ep.CircuitBreakerPolicy ?? _globalCircuitBreaker;
+        RateLimitPolicyDefinition rateLimit = ep.RateLimitPolicy ?? _globalRateLimit;
+
         return new ClientEndpointRegistration(
             ep.EndpointName,
             ep.ConcurrencyLimit,
@@ -329,7 +439,10 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             bindings,
             [.. ep.ConsumeFilterTypes],
             ep.ImmediateRetryPolicy ?? _globalImmediateRetry,
-            ep.DelayedRedeliveryPolicy ?? _globalDelayedRedelivery);
+            ep.DelayedRedeliveryPolicy ?? _globalDelayedRedelivery,
+            killSwitch.IsEnabled ? killSwitch : null,
+            circuitBreaker.IsEnabled ? circuitBreaker : null,
+            rateLimit.IsEnabled ? rateLimit : null);
     }
 
     private void RegisterConsumerType(Type consumerType)
@@ -339,6 +452,104 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         if (!_registeredConsumerTypes.Contains(consumerType))
         {
             _registeredConsumerTypes.Add(consumerType);
+        }
+    }
+
+    private void RegisterScannedDefinition(Type definitionType)
+    {
+        IConsumerDefinition definition = CreateConsumerDefinition(definitionType);
+        ValidateConsumerDefinition(definition);
+
+        if (_scannedDefinitions.TryGetValue(definition.ConsumerType, out IConsumerDefinition? existing))
+        {
+            if (existing.GetType() != definition.GetType())
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Duplicate conflicting scanned consumer definitions found for consumer '{definition.ConsumerType.FullName}': " +
+                    $"'{existing.GetType().FullName}' and '{definition.GetType().FullName}'.");
+            }
+
+            return;
+        }
+
+        _scannedDefinitions[definition.ConsumerType] = definition;
+    }
+
+    private IConsumerDefinition? GetEffectiveDefinition(Type consumerType) =>
+        _explicitDefinitions.TryGetValue(consumerType, out IConsumerDefinition? explicitDef)
+            ? explicitDef
+            : _scannedDefinitions.GetValueOrDefault(consumerType);
+
+    private static void AddEndpointDefinition(
+        Dictionary<string, List<IConsumerDefinition>> endpointDefinitions,
+        string endpointName,
+        IConsumerDefinition definition)
+    {
+        if (!endpointDefinitions.TryGetValue(endpointName, out List<IConsumerDefinition>? list))
+        {
+            list = [];
+            endpointDefinitions[endpointName] = list;
+        }
+
+        if (!list.Contains(definition))
+        {
+            list.Add(definition);
+        }
+    }
+
+    private static IConsumerDefinition CreateConsumerDefinition(Type definitionType)
+    {
+        if (definitionType.IsAbstract || definitionType.IsInterface || definitionType.IsGenericTypeDefinition)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Consumer definition type '{definitionType.FullName}' must be a concrete non-generic class implementing IConsumerDefinition.");
+        }
+
+        object? instance;
+        try
+        {
+            instance = Activator.CreateInstance(definitionType);
+        }
+        catch (TargetInvocationException ex)
+        {
+            Exception inner = ex.InnerException ?? ex;
+            throw new ServiceBrokerConfigurationException(
+                $"Failed to instantiate consumer definition '{definitionType.FullName}': {inner.Message}",
+                inner);
+        }
+        catch (MemberAccessException ex)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Failed to instantiate consumer definition '{definitionType.FullName}'. Ensure it has a public parameterless constructor.",
+                ex);
+        }
+
+        if (instance is not IConsumerDefinition definition)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Consumer definition type '{definitionType.FullName}' does not implement IConsumerDefinition.");
+        }
+
+        return definition;
+    }
+
+    private static void ValidateConsumerDefinition(IConsumerDefinition definition)
+    {
+        if (definition.ConsumerType is null)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Consumer definition '{definition.GetType().FullName}' returned a null ConsumerType.");
+        }
+
+        if (definition.EndpointName is not null)
+        {
+            ClientConfigurationValidator.ValidateEndpointName(definition.EndpointName);
+        }
+
+        if (definition.ConcurrentMessageLimit is { } limit && limit < 1)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Consumer definition '{definition.GetType().FullName}' ConcurrentMessageLimit must be >= 1.");
         }
     }
 }

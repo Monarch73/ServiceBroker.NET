@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
 
@@ -15,12 +16,14 @@ internal sealed partial class DeliveryExecutionCoordinator
     private readonly DeliveryLeaseHeartbeater _heartbeater;
     private readonly TimeSpan _deliveryLeaseHeartbeatInterval;
     private readonly ILogger _logger;
+    private readonly EndpointResilienceRegistry? _resilienceRegistry;
 
     public DeliveryExecutionCoordinator(
         MessageDispatcher dispatcher,
         DeliveryLeaseHeartbeater heartbeater,
         TimeSpan deliveryLeaseHeartbeatInterval,
-        ILogger logger)
+        ILogger logger,
+        EndpointResilienceRegistry? resilienceRegistry = null)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(heartbeater);
@@ -30,6 +33,7 @@ internal sealed partial class DeliveryExecutionCoordinator
         _heartbeater = heartbeater;
         _deliveryLeaseHeartbeatInterval = deliveryLeaseHeartbeatInterval;
         _logger = logger;
+        _resilienceRegistry = resilienceRegistry;
     }
 
     public async Task ExecuteDeliveryAsync(
@@ -48,7 +52,7 @@ internal sealed partial class DeliveryExecutionCoordinator
         deliveryTracker.RecordLeaseExpiry(delivery.DeliveryId, delivery.BrokerInfo.LeaseExpiresAt);
         try
         {
-            DeliverySettlementRequest settlement;
+            DeliveryDispatchResult dispatchResult;
             using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(streamAbortToken);
             Task? heartbeatTask = _heartbeater.StartIfEnabled(
                 stream,
@@ -59,8 +63,8 @@ internal sealed partial class DeliveryExecutionCoordinator
                 heartbeatCts.Token);
             try
             {
-                settlement = await _dispatcher
-                    .DispatchAsync(endpoint, delivery, streamAbortToken)
+                dispatchResult = await _dispatcher
+                    .DispatchWithOutcomeAsync(endpoint, delivery, streamAbortToken, stopAcceptingToken)
                     .ConfigureAwait(false);
             }
             finally
@@ -79,8 +83,8 @@ internal sealed partial class DeliveryExecutionCoordinator
                 }
             }
 
-            await stream.SendSettlementAsync(settlement, streamAbortToken).ConfigureAwait(false);
-            RecordAckMetrics(settlement);
+            await stream.SendSettlementAsync(dispatchResult.Settlement, streamAbortToken).ConfigureAwait(false);
+            RecordAckMetrics(dispatchResult.Settlement);
 
             // Only replenish flow-control credit if not shutting down, draining, half-closing, or dropped.
             if (!stopAcceptingToken.IsCancellationRequested
@@ -88,8 +92,23 @@ internal sealed partial class DeliveryExecutionCoordinator
                 && !deliveryTracker.IsRequestsClosing
                 && !streamAbortToken.IsCancellationRequested)
             {
-                using var creditGrantCts = CancellationTokenSource.CreateLinkedTokenSource(stopAcceptingToken, streamAbortToken);
-                await stream.GrantCreditsAsync(1, creditGrantCts.Token).ConfigureAwait(false);
+                EndpointResiliencePipeline pipeline = _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName)
+                    ?? EndpointResiliencePipeline.Empty;
+
+                int creditsToGrant = pipeline.KillSwitch is { } killSwitch
+                    ? killSwitch.RecordOutcomeAndGetCreditsToGrant(delivery.DeliveryId, dispatchResult.Outcome)
+                    : 1;
+
+                if (creditsToGrant > 0)
+                {
+                    using var creditGrantCts = CancellationTokenSource.CreateLinkedTokenSource(stopAcceptingToken, streamAbortToken);
+                    if (pipeline.RateLimiter is { } rateLimiter)
+                    {
+                        await rateLimiter.WaitForCapacityAsync(creditGrantCts.Token).ConfigureAwait(false);
+                    }
+
+                    await stream.GrantCreditsAsync(creditsToGrant, creditGrantCts.Token).ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || streamAbortToken.IsCancellationRequested)

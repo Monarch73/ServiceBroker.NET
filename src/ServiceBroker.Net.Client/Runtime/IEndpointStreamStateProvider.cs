@@ -15,4 +15,14 @@ internal interface IEndpointStreamStateProvider
     /// Returns a point-in-time snapshot of recorded endpoint states keyed case-insensitively by endpoint name.
     /// </summary>
     IReadOnlyDictionary<string, EndpointStreamState> GetEndpointStates();
+
+    /// <summary>
+    /// Attempts to retrieve the current kill switch state label (for example <c>"Open"</c> or <c>"HalfOpen"</c>)
+    /// for <paramref name="endpointName"/> while paused.
+    /// </summary>
+    bool TryGetKillSwitchState(string endpointName, out string? state)
+    {
+        state = null;
+        return false;
+    }
 }

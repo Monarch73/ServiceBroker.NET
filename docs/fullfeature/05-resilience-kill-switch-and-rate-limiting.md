@@ -1,7 +1,8 @@
-# 05 — Circuit Breaker, Kill Switch, Rate Limiting & `ConsumerDefinition<T>`
+# 05 — Circuit Breaker, Kill Switch, Rate Limiting & `ConsumerDefinition<T>` [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented across `Abstractions` and `Client` (zero `Service`/`protos`/`Testing` changes and zero new NuGet packages) with `TimeProvider`-native `KillSwitchCoordinator`, `CircuitBreakerGate`, `EndpointRateLimiter`, `ConsumerDefinition<TConsumer>` discovery/precedence, `Paused`/`Degraded` health reporting, and real SQL Server E2E verification (see execution plan [`docs/fullfeature/5/`](./5/README.md)). |
 | **Priority** | **#5** (`v2.1` Adoption Essentials) |
 | **Estimated Adoption Multiplier** | **8.5 / 10** — High everyday reliability and DX win: prevents cascading outages when downstream APIs/DBs go down (without flooding DLQs) and eliminates repetitive per-endpoint boilerplate via `ConsumerDefinition<T>`. |
 | **Relative Effort** | `M` |

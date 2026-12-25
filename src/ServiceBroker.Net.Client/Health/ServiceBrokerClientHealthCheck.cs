@@ -15,6 +15,7 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
     private const string ApplicationNameKey = "applicationName";
     private const string EndpointCountKey = "endpointCount";
     private const string EndpointKeyPrefix = "endpoint:";
+    private const string KillSwitchKeySuffix = ":killSwitch";
 
     private readonly ClientConfigurationSnapshot _config;
     private readonly IEndpointStreamStateProvider _stateProvider;
@@ -52,6 +53,7 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
 
         IReadOnlyDictionary<string, EndpointStreamState> states = _stateProvider.GetEndpointStates();
         int connected = 0;
+        int paused = 0;
         int reconnecting = 0;
         int stopped = 0;
 
@@ -66,6 +68,15 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
             {
                 case EndpointStreamState.Connected:
                     connected++;
+                    break;
+                case EndpointStreamState.Paused:
+                    paused++;
+                    if (_stateProvider.TryGetKillSwitchState(endpoint.EndpointName, out string? killSwitchState)
+                        && !string.IsNullOrWhiteSpace(killSwitchState))
+                    {
+                        data[$"{EndpointKeyPrefix}{endpoint.EndpointName}{KillSwitchKeySuffix}"] = killSwitchState;
+                    }
+
                     break;
                 case EndpointStreamState.Reconnecting:
                     reconnecting++;
@@ -84,10 +95,10 @@ internal sealed class ServiceBrokerClientHealthCheck : IHealthCheck
                 data));
         }
 
-        if (connected > 0)
+        if (connected > 0 || paused > 0)
         {
             return Task.FromResult(HealthCheckResult.Degraded(
-                $"ServiceBroker.Net.Client consume streams degraded for {sanitizedAddress} ({connected}/{total} connected, {reconnecting} reconnecting, {stopped} stopped).",
+                $"ServiceBroker.Net.Client consume streams degraded for {sanitizedAddress} ({connected}/{total} connected, {paused} paused, {reconnecting} reconnecting, {stopped} stopped).",
                 data: data));
         }
 

@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Extensibility;
+using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Exceptions;
@@ -83,7 +84,13 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             services.TryAddScoped(consumerType);
         }
 
-        foreach (Type filterType in configurator.GetAllFilterTypes())
+        IEnumerable<Type> allFilterTypes = snapshot.GlobalConsumeFilterTypes
+            .Concat(snapshot.GlobalSendFilterTypes)
+            .Concat(snapshot.GlobalPublishFilterTypes)
+            .Concat(snapshot.Endpoints.SelectMany(static e => e.EndpointConsumeFilterTypes))
+            .Distinct();
+
+        foreach (Type filterType in allFilterTypes)
         {
             services.TryAddScoped(filterType);
         }
@@ -123,6 +130,10 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();
         services.AddScoped<IMessageScheduler, ScopedMessageScheduler>();
         services.AddScoped(typeof(IRequestClient<>), typeof(ScopedRequestClient<>));
+        services.TryAddSingleton(static sp => new EndpointResilienceRegistry(
+            sp.GetRequiredService<ClientConfigurationSnapshot>(),
+            sp.GetService<TimeProvider>() ?? TimeProvider.System,
+            sp.GetRequiredService<ILoggerFactory>()));
         services.AddSingleton(static sp => new MessageDispatcher(
             sp.GetRequiredService<IServiceScopeFactory>(),
             sp.GetRequiredService<ClientConfigurationSnapshot>(),
@@ -131,13 +142,15 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetRequiredService<MessageUpcasterPipeline>(),
             sp.GetRequiredService<ILogger<MessageDispatcher>>(),
             sp.GetService<TimeProvider>(),
-            sp.GetRequiredService<OutgoingMessagePipeline>()));
+            sp.GetRequiredService<OutgoingMessagePipeline>(),
+            sp.GetRequiredService<EndpointResilienceRegistry>()));
         services.TryAddSingleton(static sp => new DeliveryLeaseHeartbeater(sp.GetService<TimeProvider>() ?? TimeProvider.System));
         services.TryAddSingleton(static sp => new DeliveryExecutionCoordinator(
             sp.GetRequiredService<MessageDispatcher>(),
             sp.GetRequiredService<DeliveryLeaseHeartbeater>(),
             sp.GetRequiredService<ClientConfigurationSnapshot>().Options.DeliveryLeaseHeartbeatInterval,
-            sp.GetRequiredService<ILogger<DeliveryExecutionCoordinator>>()));
+            sp.GetRequiredService<ILogger<DeliveryExecutionCoordinator>>(),
+            sp.GetRequiredService<EndpointResilienceRegistry>()));
         services.TryAddSingleton<EndpointStreamStateTracker>();
         services.TryAddSingleton<IEndpointStreamStateProvider>(static sp => sp.GetRequiredService<EndpointStreamStateTracker>());
         services.AddHostedService<ServiceBrokerClientHostedService>();

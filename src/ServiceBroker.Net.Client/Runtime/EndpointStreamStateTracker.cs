@@ -42,6 +42,36 @@ internal sealed class EndpointStreamStateTracker : IEndpointStreamStateProvider
     }
 
     /// <summary>
+    /// Atomically transitions <paramref name="endpointName"/> from an active stream state
+    /// (<see cref="EndpointStreamState.Connected"/> or <see cref="EndpointStreamState.Paused"/>)
+    /// to <paramref name="next"/> and updates its kill switch state label under a single lock.
+    /// Returns <see langword="false"/> without modifying the label if the endpoint is absent, cleared,
+    /// or not currently in an active state.
+    /// </summary>
+    public bool TryTransitionActiveStateWithKillSwitch(
+        string endpointName,
+        EndpointStreamState next,
+        string? killSwitchState)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        return _states.TryGetValue(endpointName, out StateCell? cell)
+            && cell.TryTransitionActiveWithKillSwitch(next, killSwitchState);
+    }
+
+    /// <summary>
+    /// Updates the optional kill switch state label (for example <c>"Open"</c> or <c>"HalfOpen"</c>) for
+    /// <paramref name="endpointName"/> without creating a zombie entry if the endpoint is absent or cleared.
+    /// </summary>
+    public void SetKillSwitchState(string endpointName, string? state)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        if (_states.TryGetValue(endpointName, out StateCell? cell))
+        {
+            cell.SetKillSwitchState(state);
+        }
+    }
+
+    /// <summary>
     /// Removes all tracked endpoint states on shutdown or startup-failure cleanup.
     /// </summary>
     public void Clear() => _states.Clear();
@@ -67,16 +97,100 @@ internal sealed class EndpointStreamStateTracker : IEndpointStreamStateProvider
         return snapshot;
     }
 
+    /// <inheritdoc />
+    public bool TryGetKillSwitchState(string endpointName, out string? state)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        if (_states.TryGetValue(endpointName, out StateCell? cell))
+        {
+            return cell.TryGetKillSwitchState(out state);
+        }
+
+        state = null;
+        return false;
+    }
+
     private sealed class StateCell(EndpointStreamState initialState)
     {
-        private int _state = (int)initialState;
+        private readonly Lock _gate = new();
+        private EndpointStreamState _state = initialState;
+        private string? _killSwitchState;
 
-        public EndpointStreamState State => (EndpointStreamState)Volatile.Read(ref _state);
+        public EndpointStreamState State
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _state;
+                }
+            }
+        }
 
-        public EndpointStreamState Exchange(EndpointStreamState next) =>
-            (EndpointStreamState)Interlocked.Exchange(ref _state, (int)next);
+        public EndpointStreamState Exchange(EndpointStreamState next)
+        {
+            lock (_gate)
+            {
+                EndpointStreamState previous = _state;
+                _state = next;
+                if (next != EndpointStreamState.Paused)
+                {
+                    _killSwitchState = null;
+                }
 
-        public bool CompareExchange(EndpointStreamState expected, EndpointStreamState next) =>
-            Interlocked.CompareExchange(ref _state, (int)next, (int)expected) == (int)expected;
+                return previous;
+            }
+        }
+
+        public bool CompareExchange(EndpointStreamState expected, EndpointStreamState next)
+        {
+            lock (_gate)
+            {
+                if (_state != expected)
+                {
+                    return false;
+                }
+
+                _state = next;
+                if (next != EndpointStreamState.Paused)
+                {
+                    _killSwitchState = null;
+                }
+
+                return true;
+            }
+        }
+
+        public bool TryTransitionActiveWithKillSwitch(EndpointStreamState next, string? killSwitchState)
+        {
+            lock (_gate)
+            {
+                if (_state is not (EndpointStreamState.Connected or EndpointStreamState.Paused))
+                {
+                    return false;
+                }
+
+                _state = next;
+                _killSwitchState = next == EndpointStreamState.Paused ? killSwitchState : null;
+                return true;
+            }
+        }
+
+        public void SetKillSwitchState(string? state)
+        {
+            lock (_gate)
+            {
+                _killSwitchState = state;
+            }
+        }
+
+        public bool TryGetKillSwitchState(out string? state)
+        {
+            lock (_gate)
+            {
+                state = _killSwitchState;
+                return state is not null;
+            }
+        }
     }
 }

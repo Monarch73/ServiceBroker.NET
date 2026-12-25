@@ -7,19 +7,87 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     private readonly Action<Type> _registerConsumer = registerConsumer;
     private readonly List<Type> _consumerTypes = [];
     private readonly List<Type> _consumeFilterTypes = [];
+    private ExplicitPropertyFlags _explicitProperties;
 
     public string EndpointName { get; } = endpointName;
-    public int ConcurrencyLimit { get; set; } = ServiceBrokerClientDefaults.DefaultConcurrencyLimit;
-    public int ReceiveBatchSize { get; set; } = ServiceBrokerClientDefaults.DefaultReceiveBatchSize;
-    public TimeSpan ReceiveWaitTimeout { get; set; } = ServiceBrokerClientDefaults.DefaultReceiveWaitTimeout;
-    public bool EnableNativePoisonMessageHandling { get; set; } = true;
-    public int PoisonRollbackThreshold { get; set; } = ServiceBrokerClientDefaults.DefaultPoisonRollbackThreshold;
-    public UnhandledMessagePolicy UnhandledMessagePolicy { get; set; } = UnhandledMessagePolicy.MoveToDeadLetter;
-    public ExpiredMessagePolicy ExpiredMessagePolicy { get; set; } = ExpiredMessagePolicy.Discard;
+
+    public int ConcurrencyLimit
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.ConcurrencyLimit;
+        }
+    } = ServiceBrokerClientDefaults.DefaultConcurrencyLimit;
+
+    public int ReceiveBatchSize
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.ReceiveBatchSize;
+        }
+    } = ServiceBrokerClientDefaults.DefaultReceiveBatchSize;
+
+    public TimeSpan ReceiveWaitTimeout
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.ReceiveWaitTimeout;
+        }
+    } = ServiceBrokerClientDefaults.DefaultReceiveWaitTimeout;
+
+    public bool EnableNativePoisonMessageHandling
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.EnableNativePoisonMessageHandling;
+        }
+    } = true;
+
+    public int PoisonRollbackThreshold
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.PoisonRollbackThreshold;
+        }
+    } = ServiceBrokerClientDefaults.DefaultPoisonRollbackThreshold;
+
+    public UnhandledMessagePolicy UnhandledMessagePolicy
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.UnhandledMessagePolicy;
+        }
+    } = UnhandledMessagePolicy.MoveToDeadLetter;
+
+    public ExpiredMessagePolicy ExpiredMessagePolicy
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.ExpiredMessagePolicy;
+        }
+    } = ExpiredMessagePolicy.Discard;
+
     public IReadOnlyList<Type> ConsumerTypes => _consumerTypes;
     public IReadOnlyList<Type> ConsumeFilterTypes => _consumeFilterTypes;
     public RetryPolicyDefinition? ImmediateRetryPolicy { get; private set; }
     public RetryPolicyDefinition? DelayedRedeliveryPolicy { get; private set; }
+    public KillSwitchPolicyDefinition? KillSwitchPolicy { get; private set; }
+    public CircuitBreakerPolicyDefinition? CircuitBreakerPolicy { get; private set; }
+    public RateLimitPolicyDefinition? RateLimitPolicy { get; private set; }
 
     public IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class
     {
@@ -43,6 +111,36 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         var impl = new DelayedRedeliveryConfigurator();
         configure(impl);
         DelayedRedeliveryPolicy = impl.Build();
+        return this;
+    }
+
+    public IReceiveEndpointConfigurator UseKillSwitch(Action<IKillSwitchConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new KillSwitchConfigurator();
+        configure(impl);
+        KillSwitchPolicy = impl.Build();
+        return this;
+    }
+
+    public IReceiveEndpointConfigurator UseCircuitBreaker(Action<ICircuitBreakerConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new CircuitBreakerConfigurator();
+        configure(impl);
+        CircuitBreakerPolicy = impl.Build();
+        return this;
+    }
+
+    public IReceiveEndpointConfigurator UseRateLimit(int rateLimit, TimeSpan interval) =>
+        UseRateLimit(cfg => cfg.SlidingWindow(rateLimit, interval));
+
+    public IReceiveEndpointConfigurator UseRateLimit(Action<IRateLimitConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new RateLimitConfigurator();
+        configure(impl);
+        RateLimitPolicy = impl.Build();
         return this;
     }
 
@@ -74,9 +172,104 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
             ExpiredMessagePolicy = ExpiredMessagePolicy,
             ImmediateRetryPolicy = ImmediateRetryPolicy,
             DelayedRedeliveryPolicy = DelayedRedeliveryPolicy,
+            KillSwitchPolicy = KillSwitchPolicy,
+            CircuitBreakerPolicy = CircuitBreakerPolicy,
+            RateLimitPolicy = RateLimitPolicy,
+            _explicitProperties = _explicitProperties,
         };
         clone._consumerTypes.AddRange(_consumerTypes);
         clone._consumeFilterTypes.AddRange(_consumeFilterTypes);
         return clone;
+    }
+
+    public void ApplyExplicitOverridesTo(ReceiveEndpointConfigurator target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+
+        if ((_explicitProperties & ExplicitPropertyFlags.ConcurrencyLimit) != 0)
+        {
+            target.ConcurrencyLimit = ConcurrencyLimit;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.ReceiveBatchSize) != 0)
+        {
+            target.ReceiveBatchSize = ReceiveBatchSize;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.ReceiveWaitTimeout) != 0)
+        {
+            target.ReceiveWaitTimeout = ReceiveWaitTimeout;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.EnableNativePoisonMessageHandling) != 0)
+        {
+            target.EnableNativePoisonMessageHandling = EnableNativePoisonMessageHandling;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.PoisonRollbackThreshold) != 0)
+        {
+            target.PoisonRollbackThreshold = PoisonRollbackThreshold;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.UnhandledMessagePolicy) != 0)
+        {
+            target.UnhandledMessagePolicy = UnhandledMessagePolicy;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.ExpiredMessagePolicy) != 0)
+        {
+            target.ExpiredMessagePolicy = ExpiredMessagePolicy;
+        }
+
+        if (ImmediateRetryPolicy is not null)
+        {
+            target.ImmediateRetryPolicy = ImmediateRetryPolicy;
+        }
+
+        if (DelayedRedeliveryPolicy is not null)
+        {
+            target.DelayedRedeliveryPolicy = DelayedRedeliveryPolicy;
+        }
+
+        if (KillSwitchPolicy is not null)
+        {
+            target.KillSwitchPolicy = KillSwitchPolicy;
+        }
+
+        if (CircuitBreakerPolicy is not null)
+        {
+            target.CircuitBreakerPolicy = CircuitBreakerPolicy;
+        }
+
+        if (RateLimitPolicy is not null)
+        {
+            target.RateLimitPolicy = RateLimitPolicy;
+        }
+
+        foreach (Type consumerType in _consumerTypes)
+        {
+            target.AddConsumerType(consumerType);
+        }
+
+        foreach (Type filterType in _consumeFilterTypes)
+        {
+            if (!target._consumeFilterTypes.Contains(filterType))
+            {
+                target._consumeFilterTypes.Add(filterType);
+            }
+        }
+    }
+
+    [Flags]
+    private enum ExplicitPropertyFlags
+    {
+        None = 0,
+        ConcurrencyLimit = 1 << 0,
+        ReceiveBatchSize = 1 << 1,
+        ReceiveWaitTimeout = 1 << 2,
+        EnableNativePoisonMessageHandling = 1 << 3,
+        PoisonRollbackThreshold = 1 << 4,
+        UnhandledMessagePolicy = 1 << 5,
+        ExpiredMessagePolicy = 1 << 6,
     }
 }

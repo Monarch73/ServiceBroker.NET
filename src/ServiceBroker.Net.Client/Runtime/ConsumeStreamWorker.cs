@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -24,7 +25,9 @@ internal sealed partial class ConsumeStreamWorker
     private readonly TimeSpan _reconnectMaxDelay;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger _logger;
+    private readonly EndpointResiliencePipeline _resiliencePipeline;
     private readonly ConcurrentDictionary<string, Task> _inFlightTasks = new(StringComparer.Ordinal);
+    private readonly Lock _killSwitchApplyGate = new();
 
     private IBrokerConsumeStream? _currentStream;
     private StreamDeliveryTracker? _activeTracker;
@@ -38,7 +41,8 @@ internal sealed partial class ConsumeStreamWorker
         TimeSpan reconnectMinDelay,
         TimeSpan reconnectMaxDelay,
         TimeProvider timeProvider,
-        ILogger logger)
+        ILogger logger,
+        EndpointResiliencePipeline? resiliencePipeline = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(transport);
@@ -55,6 +59,7 @@ internal sealed partial class ConsumeStreamWorker
         _reconnectMaxDelay = reconnectMaxDelay;
         _timeProvider = timeProvider;
         _logger = logger;
+        _resiliencePipeline = resiliencePipeline ?? EndpointResiliencePipeline.Empty;
     }
 
     public Task? PumpTask { get; private set; }
@@ -177,7 +182,14 @@ internal sealed partial class ConsumeStreamWorker
 
         try
         {
-            await Task.Delay(delay, _timeProvider, stopAcceptingToken).ConfigureAwait(false);
+            if (_resiliencePipeline.KillSwitch is { } killSwitch && killSwitch.State == KillSwitchState.Open)
+            {
+                await killSwitch.WaitUntilReconnectAllowedAsync(stopAcceptingToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await Task.Delay(delay, _timeProvider, stopAcceptingToken).ConfigureAwait(false);
+            }
 
             // Replay RegisterEndpoint idempotently and reopen ConsumeStream with fresh credits (SPEC-08 §7.2)
             await _transport.RegisterEndpointAsync(_endpoint, stopAcceptingToken).ConfigureAwait(false);
@@ -251,9 +263,19 @@ internal sealed partial class ConsumeStreamWorker
         var deliveryTracker = new StreamDeliveryTracker();
         Interlocked.Exchange(ref _activeTracker, deliveryTracker);
         using var streamAbortCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
+        KillSwitchCoordinator? killSwitch = _resiliencePipeline.KillSwitch;
 
         try
         {
+            if (killSwitch is not null)
+            {
+                killSwitch.AttachStreamProbeCallback(
+                    (credits, ct) => activeStream.GrantCreditsAsync(credits, ct),
+                    _ => ApplyKillSwitchState(),
+                    dispatchProbeCredit: false);
+                ApplyKillSwitchState();
+            }
+
             await ReadStreamEventsAsync(activeStream, deliveryTracker, stopAcceptingToken, abortExecutionToken, streamAbortCts.Token)
                 .ConfigureAwait(false);
 
@@ -316,6 +338,8 @@ internal sealed partial class ConsumeStreamWorker
         }
         finally
         {
+            killSwitch?.DetachStream();
+
             if (cancelStreamAbort)
             {
                 await streamAbortCts.CancelAsync().ConfigureAwait(false);
@@ -368,6 +392,7 @@ internal sealed partial class ConsumeStreamWorker
                         continue;
                     }
 
+                    _ = _resiliencePipeline.KillSwitch?.TryClaimProbeDelivery(delivery.DeliveryId);
                     DispatchTrackedDelivery(activeStream, deliveryTracker, delivery, stopAcceptingToken, streamAbortToken);
                     break;
             }
@@ -415,10 +440,38 @@ internal sealed partial class ConsumeStreamWorker
         }
     }
 
+    private static bool IsStreamActiveState(EndpointStreamState state) =>
+        state is EndpointStreamState.Connected or EndpointStreamState.Paused;
+
+    private void ApplyKillSwitchState()
+    {
+        KillSwitchCoordinator? killSwitch = _resiliencePipeline.KillSwitch;
+        if (killSwitch is null)
+        {
+            return;
+        }
+
+        lock (_killSwitchApplyGate)
+        {
+            KillSwitchState latestState = killSwitch.State;
+            (EndpointStreamState nextState, string? killSwitchLabel) = latestState switch
+            {
+                KillSwitchState.Open => (EndpointStreamState.Paused, "Open"),
+                KillSwitchState.HalfOpen => (EndpointStreamState.Paused, "HalfOpen"),
+                _ => (EndpointStreamState.Connected, null),
+            };
+
+            _ = _stateTracker.TryTransitionActiveStateWithKillSwitch(
+                _endpoint.EndpointName,
+                nextState,
+                killSwitchLabel);
+        }
+    }
+
     private void TransitionState(EndpointStreamState next)
     {
         EndpointStreamState previous = _stateTracker.TransitionState(_endpoint.EndpointName, next);
-        if (previous == EndpointStreamState.Connected && next != EndpointStreamState.Connected)
+        if (IsStreamActiveState(previous) && !IsStreamActiveState(next))
         {
             ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, -1);
         }

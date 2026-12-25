@@ -55,5 +55,5 @@ internal sealed class DelayedRedeliveryConfigurator : IDelayedRedeliveryConfigur
         return this;
     }
 
-    public RetryPolicyDefinition Build() => _inner.Build();
+    public RetryPolicyDefinition Build() => _inner.Build(excludeCircuitBreakerOpenByDefault: false);
 }

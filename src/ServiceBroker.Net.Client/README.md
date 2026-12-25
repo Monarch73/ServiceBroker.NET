@@ -12,6 +12,7 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 - **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
 - **Atomic Consume-and-Forward:** `context.SendAsync` / `context.PublishAsync` called inside a consumer commit atomically in the exact same SQL `RECEIVE` transaction on `ACK`—and discard cleanly on retry or failure.
 - **Four-Tier Reliability:** Fast in-process immediate retries (`UseImmediateRetry`), durable SQL `DialogTimer` delayed redelivery (`UseDelayedRedelivery`), automatic poison-message quarantine, and native Dead-Letter Queues (DLQs).
+- **Client Resilience & `ConsumerDefinition<T>`:** Per-endpoint `Kill Switch` (credit-flow pause/single-probe recovery), `Circuit Breaker` (`CircuitBreakerOpenException` fast-fail), zero-dependency `TimeProvider`-native `Rate Limiting` (`FixedWindow`, `SlidingWindow`, `TokenBucket`), and convention-based `ConsumerDefinition<TConsumer>` discovery with deterministic precedence.
 - **Observability & Health Built In:** W3C OpenTelemetry trace propagation (`ServiceBroker.Net`), `System.Diagnostics.Metrics` counters/histograms, and ASP.NET Core `AddServiceBrokerClientHealthCheck()`.
 
 ## Installation
@@ -32,12 +33,12 @@ dotnet add package ServiceBroker.Net.Client
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions, client runtime & `IServiceBrokerHostedService` marker |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity and Kill Switch `Paused`/`Degraded` reporting |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext.ScheduledEnqueueTime`, `ServiceBrokerHeaders`, `[MessageType]` |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `ServiceBrokerException` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTOs |
 
@@ -198,6 +199,165 @@ builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
 var host = builder.Build();
 await host.RunAsync();
 ```
+
+## Resilience (Kill Switch, Circuit Breaker & Rate Limiting)
+
+`ServiceBroker.Net.Client` provides three composable, `TimeProvider`-native resilience primitives configurable globally on `IServiceBrokerClientConfigurator` (each receive endpoint maintains independent runtime state) or overridden per endpoint on `IReceiveEndpointConfigurator` (each supports `.None()` to opt out):
+
+### Recommended Pipeline Ordering
+
+```text
+KillSwitch (outermost via gRPC credit flow)
+  └─> ImmediateRetry (Tier 1 in-process)
+        └─> RateLimit (outside AsyncServiceScope; lease heartbeater active)
+              └─> ConsumeFilters (global FIFO -> endpoint FIFO)
+                    └─> CircuitBreaker (fast-fails via CircuitBreakerOpenException)
+                          └─> Consumer (IConsumer<TMessage>.ConsumeAsync)
+```
+
+- **Kill Switch (`UseKillSwitch`):** Tracks final per-delivery outcomes in a sliding window. When tripped (`Closed -> Open`), it withholds gRPC `GrantCredits` frames so unpulled messages stay safely in SQL Server with zero DLQ storms. After `RestartTimeout`, it transitions `Open -> HalfOpen` and grants **1 probe credit**; a probe `ACK` restores full concurrency (`Closed`), while a tracked failure re-opens the timer (`Open`). Straggler deliveries settling during `HalfOpen` do not prematurely resolve the probe.
+- **Rate Limiter (`UseRateLimit`):** Zero-dependency `TimeProvider`-native limiter supporting `FixedWindow`, `SlidingWindow`, and `TokenBucket`. Permit acquisition occurs **before** creating `AsyncServiceScope` (so app DB transactions are never held while waiting) and **skips** acquisition when the circuit breaker is already `Open`. After settlement, credit replenishment awaits `WaitForCapacityAsync` so excess backlog stays queued in SQL Server while `DeliveryLeaseHeartbeater` prevents silent lease expiry.
+- **Circuit Breaker (`UseCircuitBreaker`):** Runs **inside** `IConsumeFilter`s so observers and EF Core Inbox roll back cleanly. While `Open`, deliveries throw `CircuitBreakerOpenException(endpointName, retryAfter)` immediately without invoking the consumer. After `ResetInterval`, strictly one concurrent probe executes in `HalfOpen`.
+- **Exception Filtering & Retries:** `Ignore<T>` always precedes `Handle<T>`. `OutOfMemoryException` and `MessageSerializationException` are never matched/tracked. By default, Tier 1 `UseImmediateRetry` skips `CircuitBreakerOpenException` (unless explicitly configured with `.Handle<CircuitBreakerOpenException>()`), while Tier 2 `UseDelayedRedelivery` accepts it so messages defer via SQL `DialogTimer`.
+- **Startup Guardrail (`EventId 5009`):** If a rate limit combined with `ConcurrencyLimit > 1` produces an estimated worst-case initial burst wait `((ConcurrencyLimit - 1) / permitsPerSecond) > 30s`, `ServiceBrokerClientHostedService` logs a `Warning` (`EventId 5009`).
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using ServiceBroker.Net.Client;
+
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("http://localhost:5001"));
+
+    // Global defaults (each endpoint gets its own independent runtime state)
+    cfg.UseKillSwitch(ks => ks
+        .SetActivationThreshold(10)
+        .SetTripThreshold(0.15)
+        .SetRestartTimeout(TimeSpan.FromMinutes(1))
+        .SetTrackingPeriod(TimeSpan.FromMinutes(1))
+        .Ignore<ValidationException>());
+
+    cfg.UseCircuitBreaker(cb =>
+    {
+        cb.ActiveThreshold = 5;
+        cb.TripThreshold = 0.15;
+        cb.ResetInterval = TimeSpan.FromMinutes(1);
+        cb.TrackingPeriod = TimeSpan.FromMinutes(1);
+    });
+
+    // Shorthand configures SlidingWindow with 4 segments
+    cfg.UseRateLimit(rateLimit: 100, interval: TimeSpan.FromSeconds(1));
+
+    cfg.ReceiveEndpoint("payments", ep =>
+    {
+        ep.ConcurrencyLimit = 8;
+        ep.ConfigureConsumer<PaymentConsumer>();
+
+        // Per-endpoint algorithm override
+        ep.UseRateLimit(rl => rl.TokenBucket(
+            tokenLimit: 20,
+            tokensPerPeriod: 5,
+            replenishmentPeriod: TimeSpan.FromSeconds(1)));
+    });
+
+    cfg.ReceiveEndpoint("health-pings", ep =>
+    {
+        ep.ConfigureConsumer<PingConsumer>();
+
+        // Opt out of global policies on this endpoint
+        ep.UseKillSwitch(ks => ks.None());
+        ep.UseCircuitBreaker(cb => cb.None());
+        ep.UseRateLimit(rl => rl.None());
+    });
+});
+```
+
+### Option Defaults (`ServiceBrokerClientDefaults`)
+
+| Policy | Option | Default |
+| :--- | :--- | :--- |
+| **Kill Switch** | `ActivationThreshold` | `10` |
+| **Kill Switch** | `TripThreshold` | `0.15` (`15%`) |
+| **Kill Switch** | `RestartTimeout` | `TimeSpan.FromMinutes(1)` |
+| **Kill Switch** | `TrackingPeriod` | `TimeSpan.FromMinutes(1)` |
+| **Circuit Breaker** | `ActiveThreshold` | `5` |
+| **Circuit Breaker** | `TripThreshold` | `0.15` (`15%`) |
+| **Circuit Breaker** | `ResetInterval` | `TimeSpan.FromMinutes(1)` |
+| **Circuit Breaker** | `TrackingPeriod` | `TimeSpan.FromMinutes(1)` |
+| **Rate Limit** | Algorithm (`UseRateLimit(rateLimit, interval)`) | `RateLimitAlgorithm.SlidingWindow` |
+| **Rate Limit** | `segmentsPerWindow` | `4` |
+
+### Health Check & Stream State Behavior
+
+When a receive endpoint's Kill Switch trips or probes, its stream transitions to `EndpointStreamState.Paused` **without** decrementing `servicebroker.grpc.streams.active`. `ServiceBrokerClientHealthCheck` reports:
+
+- **`Healthy`:** All receive endpoints are `Connected` (or there are zero receive endpoints).
+- **`Degraded`:** At least one endpoint is `Paused` or partially `Connected`, with `endpoint:{name} = "Paused"` and `endpoint:{name}:killSwitch = "Open"` or `"HalfOpen"` in the health-check `Data` dictionary.
+- **`Unhealthy`:** Zero endpoints are `Connected` and zero are `Paused`.
+
+### Structured Log Event IDs (`5001`–`5009`)
+
+| EventId | Name | Level | Meaning |
+| :---: | :--- | :--- | :--- |
+| `5001` | `KillSwitchTripped` | `Warning` | Kill Switch transitioned `Closed -> Open` |
+| `5002` | `KillSwitchProbing` | `Information` | Kill Switch transitioned `Open -> HalfOpen` (1 probe credit) |
+| `5003` | `KillSwitchClosed` | `Information` | Probe succeeded; Kill Switch restored `Closed` |
+| `5004` | `KillSwitchProbeFailed` | `Warning` | Probe failed; Kill Switch re-opened |
+| `5005` | `CircuitBreakerOpened` | `Warning` | Circuit Breaker transitioned `Closed`/`HalfOpen -> Open` |
+| `5006` | `CircuitBreakerHalfOpen` | `Information` | Circuit Breaker transitioned `Open -> HalfOpen` |
+| `5007` | `CircuitBreakerClosed` | `Information` | Circuit Breaker probe succeeded; restored `Closed` |
+| `5008` | `RateLimitWaitThrottled` | `Debug` | Delivery waited for a rate-limit permit |
+| `5009` | `RateLimitConcurrencyWarning` | `Warning` | High `ConcurrencyLimit` + strict rate limit (`> 30s` estimated burst wait) |
+
+## Convention-Based Consumer Configuration (`ConsumerDefinition<T>`)
+
+Subclass `ConsumerDefinition<TConsumer>` to co-locate endpoint naming, concurrency, resilience policies, and endpoint-scoped consume filters alongside your consumer:
+
+```csharp
+using ServiceBroker.Net.Client.Configuration;
+
+public sealed class OrderCommandConsumerDefinition : ConsumerDefinition<OrderCommandConsumer>
+{
+    public OrderCommandConsumerDefinition()
+    {
+        EndpointName = "orders";
+        ConcurrentMessageLimit = 8;
+    }
+
+    protected override void ConfigureConsumer(IReceiveEndpointConfigurator endpointConfigurator)
+    {
+        endpointConfigurator.UseImmediateRetry(r => r.Interval(3, TimeSpan.FromMilliseconds(200)));
+        endpointConfigurator.UseKillSwitch(ks => ks
+            .SetActivationThreshold(10)
+            .SetTripThreshold(0.25)
+            .SetRestartTimeout(TimeSpan.FromSeconds(30)));
+        endpointConfigurator.UseCircuitBreaker(cb => cb.ActiveThreshold = 5);
+        endpointConfigurator.UseRateLimit(50, TimeSpan.FromSeconds(1));
+        endpointConfigurator.AddConsumeFilter<OrderAuditFilter>();
+    }
+}
+```
+
+Register definitions explicitly or via assembly scanning before calling `ConfigureEndpoints()`:
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("http://localhost:5001"));
+
+    // Explicit registration (overrides any scanned definition for OrderCommandConsumer):
+    cfg.AddConsumer<OrderCommandConsumer, OrderCommandConsumerDefinition>();
+
+    // Or automatic assembly scanning (discovers both IConsumer<T> and ConsumerDefinition<T>):
+    // cfg.AddConsumers(typeof(OrderCommandConsumer).Assembly);
+
+    cfg.ConfigureEndpoints();
+});
+```
+
+- **Precedence:** `Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint(...)` (matching explicit `ReceiveEndpoint` callbacks execute after the definition with zero duplicate filters).
+- **DI Filter Registration:** Endpoint consume filters added inside `ConsumerDefinition<T>` or `ConfigureEndpoints()` are automatically registered as `Scoped` via `TryAddScoped`.
+- **Fail-Fast Validation:** Definitions require a public parameterless constructor (they run before `IServiceProvider` is built). Duplicate distinct scanned definitions for the same consumer, invalid `EndpointName`, or `ConcurrentMessageLimit < 1` throw `ServiceBrokerConfigurationException`.
 
 ## Message Scheduling & Cancellation (`IMessageScheduler`)
 

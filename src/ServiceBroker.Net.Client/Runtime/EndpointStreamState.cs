@@ -8,4 +8,5 @@ internal enum EndpointStreamState
     Stopped = 0,
     Connected = 1,
     Reconnecting = 2,
+    Paused = 3,
 }

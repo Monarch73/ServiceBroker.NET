@@ -23,10 +23,15 @@ Types are organized into focused, folder-aligned domain namespaces:
 - **`ServiceBroker.Net.Diagnostics`:** OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `System.Diagnostics.Metrics` instrument definitions, and secret redaction:
   - Scheduling operations (`Operations.Schedule`, `Operations.CancelSchedule`), `Tags.ServiceBrokerScheduleTokenId`, and metrics (`servicebroker.messages.scheduled`, `servicebroker.messages.schedule_dispatched`, `servicebroker.messages.schedule_cancelled`).
   - Authentication/authorization bounded-cardinality tags (`Tags.ServiceBrokerAuthScheme`, `Tags.ServiceBrokerAuthOutcome`, `Tags.ServiceBrokerAclOperation`) and counters (`servicebroker.auth.attempts`, `servicebroker.authz.denied`).
+  - Resilience state tag (`Tags.ServiceBrokerResilienceState = "servicebroker.resilience.state"`), bounded state constants (`ResilienceStates.Closed = "closed"`, `ResilienceStates.Open = "open"`, `ResilienceStates.HalfOpen = "half_open"`), and `ServiceBrokerMetrics` instruments:
+    - `servicebroker.kill_switch.transitions` (`RecordKillSwitchStateTransition`, unit `{transition}`)
+    - `servicebroker.circuit_breaker.transitions` (`RecordCircuitBreakerStateTransition`, unit `{transition}`)
+    - `servicebroker.circuit_breaker.rejected` (`RecordCircuitBreakerRejected`, unit `{message}`)
+    - `servicebroker.rate_limit.wait.duration` (`RecordRateLimitWait`, unit `ms`)
   - `SensitiveDataRedactor.IsSensitiveHeaderName(string?)` and enhanced `ScrubSecrets(string?)` scrubbing for `x-sb-api-key`, `x-api-key`, `authorization`, colon/equals/JSON header secrets, and `Bearer`/`Basic` tokens (including dotted JWTs).
 - **`ServiceBroker.Net.Management`:** Typed Management REST API & diagnostics DTOs for `ServiceBroker.Net.Service`, including `ManagementAuthMeDto`, `ManagementCapabilitiesDto` (`GET /api/v1/auth/me` auth state, resolved roles, effective RBAC/operational capability flags including `CanCancelScheduled` and `CanInspectPayloads`, and optional OIDC navigation URLs), `ScheduledMessageDto`, `ScheduledMessagesResponse`, `CancelScheduledMessageResponse`, `ScheduledMessageOperationKind`, `ScheduledMessageStatus`, `ConnectedClientStreamDto` (with optional trailing `PrincipalId` and `AuthenticationScheme`), and `PipelineOverviewDto` (with positional `SchedulerQueueDepth` and `PendingScheduledMessageCount` right after `BusQueueDepth`).
 - **`ServiceBroker.Net.Security`:** Transport-agnostic client credential primitives (`IClientCredentialsProvider`) and canonical lowercase HTTP/2 metadata header constants (`BrokerSecurityHeaders`: `ApiKeyHeaderName = "x-sb-api-key"`, `ManagementApiKeyHeaderName = "x-api-key"`, `AuthorizationHeaderName = "authorization"`, `BearerSchemePrefix = "Bearer "`).
-- **`ServiceBroker.Net.Exceptions`:** Domain exceptions (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException`).
+- **`ServiceBroker.Net.Exceptions`:** Domain exceptions (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException` with `EndpointName` and `RetryAfter`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException`).
 
 ## Defining Message Contracts
 
