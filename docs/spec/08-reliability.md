@@ -1,7 +1,7 @@
 # 08 - Error Handling and Reliability
 
-**Document ID:** `SPEC-08`  
-**Status:** Draft (Specification v2.0 — Client–Server Architecture)  
+**Document ID:** `SPEC-08`
+**Status:** Draft (Specification v2.0 — Client–Server Architecture)
 **Scope:** Four-tier reliability architecture spanning `ServiceBroker.Net.Client` and `ServiceBroker.Net.Service`, immediate retries, native `DialogTimer` delayed redelivery, poison message defense, native DLQ routing & replay, Service Broker conversation error handling, SQL & gRPC outage recovery, and diagnostic event IDs.
 
 ---
@@ -109,10 +109,17 @@ SQL Server Service Broker ships with built-in poison message detection (`CREATE 
 - Every receive endpoint `{endpoint}` has a paired native Service Broker queue `[sb].[q_{endpoint}_dlq]` and service `//servicebroker.net/services/{endpoint}/dlq`.
 - `DeadLetterReason` values: `RetryExhausted`, `NonRetryableException`, `DeserializationFailed`, `UnhandledMessageType`, `MessageExpired`, `PoisonMessageQuarantined`.
 - **DLQ Dialog Pool:** Maintained per endpoint inside `ServiceBroker.Net.Service` (lazily initialized on an autonomous connection so it never conflicts with the active receive transaction).
-- **DLQ Inspection, Replay & Purge (`ADR-012`):**
+- **Custom Error Routing (`DeadLetterEndpoint`):**
+  - Endpoints can declare an optional `DeadLetterEndpoint` on `EndpointTopologyDefinition` (`SqlServerTransportOptions.Endpoints`) or `EndpointRoutingOptions` (`SqlServerTransportOptions.EndpointRoutes`, including dynamically registered client endpoints).
+  - `DeadLetterRouter.SendToDeadLetterAsync` redirects terminal dead-letters to the target endpoint's **paired native DLQ service** (`//prefix/services/{deadLetterEndpoint}/dlq`, `DlqContractUri`, `DlqMessageTypeUri`), preserving `DeadLetterEnvelope.OriginalEndpoint` and `OriginalService`, attributing metrics to the originating endpoint, and emitting `EventId 3003` (`MessageDeadLetteredToCustomEndpoint`). `RequeueRawDeadLetterAsync` always targets the currently scanned DLQ queue and never follows `DeadLetterEndpoint`.
+  - Shared `DeadLetterRoutingValidator` (`ServiceBroker.Net.Service.Configuration`) runs at both startup (`SqlServerTransportOptionsValidator`) and `TopologyModel.Build`, rejecting invalid endpoint slugs, conflicts between `Endpoints` and `EndpointRoutes`, targets missing from configured `Endpoints`, self-loops (`A -> A`), and multi-hop cycles (`A -> B -> A`, `A -> B -> C -> B`) via 3-color DFS while permitting valid non-cyclic chains (`A -> B -> C`).
+- **Selective DLQ Inspection, Replay & Purge (`ADR-012`):**
   - DLQ queues are **not** consumed automatically by default.
-  - Operators inspect metadata (or opt-in payloads), replay messages back to their original endpoint, or purge DLQs via **`ServiceBroker.Net.Service`'s Monitoring WebUI** or **Management REST API** (`GET /api/v1/endpoints/{name}/dlq`, `POST .../dlq/replay`, `DELETE .../dlq`)—or via `TestBench` MCP/REST in test environments.
-  - On replay, `Service` strips fault headers (preserving `sb-original-message-id`), resets `sb-redelivery-count = 0`, adds `sb-replayed-at`, and executes `RECEIVE` from `[sb].[q_{endpoint}_dlq]` + `SEND` to the original endpoint service inside **one single SQL transaction**.
+  - Operators inspect metadata (or opt-in payloads), replay messages, or purge DLQs via **`ServiceBroker.Net.Service`'s Monitoring WebUI** or **Management REST API** (`GET /api/v1/endpoints/{name}/dlq`, `POST .../dlq/replay`, `DELETE .../dlq`)—or via `TestBench` MCP/REST in test environments.
+  - **Filtering & Corrupt Entries:** `DeadLetterEntryFilter` applies logical `AND` across optional `MessageType` (case-insensitive primary or polymorphic `MessageTypes` URN), `Reason`, `OlderThanUtc` (`<=`), `NewerThanUtc` (`>=`), `OriginalEndpoint` (case-insensitive), and explicit selections (`MessageIds`, plus `QueueEntryKeys` unioned via `OR` on Purge so corrupt/unparseable rows without a `MessageId` can be targeted alongside valid rows). Raw non-JSON corrupt entries also match `Reason = DeserializationFailed`.
+  - **Bounded Scans:** `ManagementOptions.MaxDeadLetterScanCount` (default `5000`) and `ManagementOptions.MaxDeadLetterScanBytes` (default `67108864`, `64 MiB`) bound memory and I/O for Peek, Replay, and Purge; `SqlDeadLetterQueueStore.PeekAsync` streams and discards non-matching rows before buffering matched entries and reports `ScannedCount` and `HasMore`.
+  - **Zero-Match Pre-Flight Short-Circuit (`POISON_MESSAGE_HANDLING` Safety):** Because every native DLQ queue runs with `POISON_MESSAGE_HANDLING (STATUS = ON)`, Replay and filtered Purge perform a non-destructive read-only pre-flight `PeekAsync(maxMatches: 1)` before opening a `RECEIVE` transaction. When zero entries match (including Replay on an all-corrupt DLQ), the operation returns immediately without executing `RECEIVE`—eliminating sequence-number churn and preventing 5 consecutive zero-match rollbacks from disabling `[sb].[q_{endpoint}_dlq]`. Concurrent zero-match races inside the write transaction explicitly roll back.
+  - **Atomic Replay Semantics & `sb-dlq-replay-count`:** On replay, `Service` resolves the destination via `request.TargetEndpoint` > `DeadLetterEnvelope.OriginalEndpoint` > the DLQ's own endpoint (validating any explicit `TargetEndpoint` against topology or SQL `sys.services` via `ServiceExistsAsync` before sending), strips fault headers (preserving `sb-original-message-id` and `sb-original-endpoint`), resets `sb-redelivery-count = "0"`, sets `sb-replayed-at`, increments `sb-dlq-replay-count` (`ServiceBrokerHeaders.DeadLetterReplayCount`: `"1"`, `"2"`, ...), and executes `RECEIVE`, target `SEND`, and verbatim FIFO re-enqueue of non-matching/corrupt entries inside **one single SQL transaction** (batch size `64`, terminating only when `batch.Count == 0` or budgets/limits are reached).
 
 ---
 
@@ -165,6 +172,7 @@ Every lifecycle and error condition emits a deterministic `EventId` using compil
 | `2003` | Warning | Service | `DeliveryLeaseExpired` | Client failed to settle or heartbeat before lease expiry; SQL tx rolled back. |
 | `3001` | Error | Service | `MessageDeadLettered` | Message moved to native DLQ with `DeadLetterReason`. |
 | `3002` | Error | Service | `ServiceBrokerDialogError` | Received SQL `Error` system message with code & description. |
+| `3003` | Error | Service | `MessageDeadLetteredToCustomEndpoint` | Message redirected to a custom `DeadLetterEndpoint`'s native DLQ service with `OriginalEndpoint` preserved. |
 | `4001` | Warning | Service / Client | `TransientOutageDetected` | Lost SQL connection (`Service`) or gRPC stream (`Client`); entering backoff. |
 | `4002` | Information | Service / Client | `ConnectivityRecovered` | Reconnected cleanly after outage. |
 | `5001` | Critical | Service | `QueueDisabledDetected` | SQL Server disabled queue (`is_receive_enabled = 0` / error `9617`). |

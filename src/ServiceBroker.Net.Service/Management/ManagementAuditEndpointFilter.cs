@@ -90,7 +90,7 @@ internal sealed partial class ManagementAuditEndpointFilter(
         RouteValueDictionary routeValues = context.HttpContext.Request.RouteValues;
         if (routeValues.TryGetValue("name", out object? nameVal) && nameVal is string endpointName && !string.IsNullOrWhiteSpace(endpointName))
         {
-            return SanitizeTarget($"endpoint:{endpointName}");
+            return SanitizeTarget(BuildEndpointTarget(endpointName, context.Arguments));
         }
 
         if (routeValues.TryGetValue("tokenId", out object? tokenVal) && tokenVal is string tokenId && !string.IsNullOrWhiteSpace(tokenId))
@@ -108,6 +108,47 @@ internal sealed partial class ManagementAuditEndpointFilter(
 
         return "management";
     }
+
+    private static string BuildEndpointTarget(string endpointName, IList<object?> arguments)
+    {
+        string target = $"endpoint:{endpointName}";
+
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            switch (arguments[i])
+            {
+                case DeadLetterReplayRequest replayRequest:
+                    if (!string.IsNullOrWhiteSpace(replayRequest.TargetEndpoint))
+                    {
+                        target = $"{target}->target:{replayRequest.TargetEndpoint.Trim()}";
+                    }
+
+                    return HasReplayFilters(replayRequest) ? $"{target}[filtered]" : target;
+
+                case DeadLetterPurgeRequest purgeRequest:
+                    return HasPurgeFilters(purgeRequest) ? $"{target}[filtered]" : target;
+            }
+        }
+
+        return target;
+    }
+
+    private static bool HasReplayFilters(DeadLetterReplayRequest request) =>
+        request.MessageIds is { Count: > 0 }
+        || !string.IsNullOrWhiteSpace(request.MessageType)
+        || request.Reason.HasValue
+        || request.OlderThanUtc.HasValue
+        || request.NewerThanUtc.HasValue
+        || !string.IsNullOrWhiteSpace(request.OriginalEndpoint);
+
+    private static bool HasPurgeFilters(DeadLetterPurgeRequest request) =>
+        request.MessageIds is { Count: > 0 }
+        || request.QueueEntryKeys is { Count: > 0 }
+        || !string.IsNullOrWhiteSpace(request.MessageType)
+        || request.Reason.HasValue
+        || request.OlderThanUtc.HasValue
+        || request.NewerThanUtc.HasValue
+        || !string.IsNullOrWhiteSpace(request.OriginalEndpoint);
 
     private static string SanitizeTarget(string rawTarget)
     {

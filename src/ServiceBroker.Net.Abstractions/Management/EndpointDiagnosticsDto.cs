@@ -13,4 +13,5 @@ public sealed record EndpointDiagnosticsDto(
     bool IsFlaggedDisabled,
     long QueueDepth,
     long DeadLetterDepth,
-    long ReceiveBatchCount);
+    long ReceiveBatchCount,
+    string? DeadLetterEndpoint = null);

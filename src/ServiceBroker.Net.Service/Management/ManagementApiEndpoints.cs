@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Security;
 
@@ -205,6 +206,11 @@ public static class ManagementApiEndpoints
     private static async Task<IResult> PeekEndpointDlqAsync(
         string name,
         [FromQuery] int? maxCount,
+        [FromQuery] string? messageType,
+        [FromQuery] DeadLetterReason? reason,
+        [FromQuery] DateTimeOffset? olderThanUtc,
+        [FromQuery] DateTimeOffset? newerThanUtc,
+        [FromQuery] string? originalEndpoint,
         HttpContext httpContext,
         [FromServices] DeadLetterManagementService deadLetters,
         [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
@@ -217,8 +223,9 @@ public static class ManagementApiEndpoints
             securityOptions,
             principalResolver,
             roleEvaluator);
+        var query = new DeadLetterPeekQuery(messageType, reason, olderThanUtc, newerThanUtc, originalEndpoint);
         DeadLetterPeekResponse result = await deadLetters
-            .PeekDeadLettersAsync(name, maxCount, payloadInspectionAuthorized, ct)
+            .PeekDeadLettersAsync(name, maxCount, payloadInspectionAuthorized, query, ct)
             .ConfigureAwait(false);
         return Results.Ok(result);
     }

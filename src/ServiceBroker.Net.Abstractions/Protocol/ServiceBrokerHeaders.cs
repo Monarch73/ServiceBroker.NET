@@ -32,6 +32,9 @@ public static class ServiceBrokerHeaders
     /// <summary>ISO-8601 UTC timestamp recorded when a DLQ message is replayed.</summary>
     public const string ReplayedAt = "sb-replayed-at";
 
+    /// <summary>Integer count of times a message has been replayed from a dead-letter queue.</summary>
+    public const string DeadLetterReplayCount = "sb-dlq-replay-count";
+
     /// <summary>Exception type name recorded on terminal fault or DLQ.</summary>
     public const string FaultExceptionType = "sb-fault-exception-type";
 

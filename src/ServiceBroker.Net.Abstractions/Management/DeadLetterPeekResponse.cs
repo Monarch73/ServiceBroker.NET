@@ -7,4 +7,6 @@ public sealed record DeadLetterPeekResponse(
     string EndpointName,
     bool PayloadInspectionEnabled,
     int Count,
-    IReadOnlyList<DeadLetterSummaryDto> Messages);
+    IReadOnlyList<DeadLetterSummaryDto> Messages,
+    int ScannedCount = 0,
+    bool HasMore = false);

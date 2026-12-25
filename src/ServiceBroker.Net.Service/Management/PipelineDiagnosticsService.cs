@@ -25,6 +25,7 @@ public sealed class PipelineDiagnosticsService
     private readonly IReceiveEndpointDiagnostics _receiveDiagnostics;
     private readonly ManagementOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly EndpointRoutingResolver? _routingResolver;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PipelineDiagnosticsService"/> class.
@@ -36,7 +37,8 @@ public sealed class PipelineDiagnosticsService
         ISubscriptionRegistry subscriptions,
         IReceiveEndpointDiagnostics receiveDiagnostics,
         IOptions<ManagementOptions>? options = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        EndpointRoutingResolver? routingResolver = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
@@ -51,6 +53,7 @@ public sealed class PipelineDiagnosticsService
         _receiveDiagnostics = receiveDiagnostics;
         _options = options?.Value ?? new ManagementOptions();
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _routingResolver = routingResolver;
     }
 
     /// <summary>
@@ -158,7 +161,8 @@ public sealed class PipelineDiagnosticsService
             IsFlaggedDisabled: hasPrimary ? !primaryStat.IsReceiveEnabled : flaggedDisabled,
             QueueDepth: hasPrimary ? primaryStat.RowCount : 0,
             DeadLetterDepth: GetQueueRowCount(queueStats, ep.DeadLetterQueueName),
-            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(ep.EndpointName));
+            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(ep.EndpointName),
+            DeadLetterEndpoint: ep.DeadLetterEndpoint ?? _routingResolver?.Resolve(ep.ServiceUri)?.DeadLetterEndpoint);
     }
 
     private static bool IsDiscoveredUserEndpointQueue(
@@ -186,17 +190,20 @@ public sealed class PipelineDiagnosticsService
             model.ServicePrefix);
         string dlqQueueName = $"{queueName}{TopologyModel.DeadLetterQueueSuffix}";
 
+        string serviceUri = discoveredServiceUri ?? TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, inferredSlug);
+
         return new EndpointDiagnosticsDto(
             EndpointName: inferredSlug,
             QueueName: queueName,
-            ServiceUri: discoveredServiceUri ?? TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, inferredSlug),
+            ServiceUri: serviceUri,
             DeadLetterQueueName: dlqQueueName,
             DeadLetterServiceUri: TopologyModel.FormatEndpointDeadLetterServiceUri(model.ServicePrefix, inferredSlug),
             IsReceiveEnabled: stat.IsReceiveEnabled,
             IsFlaggedDisabled: !stat.IsReceiveEnabled,
             QueueDepth: stat.RowCount,
             DeadLetterDepth: GetQueueRowCount(snapshot.QueueStats, dlqQueueName),
-            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(inferredSlug));
+            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(inferredSlug),
+            DeadLetterEndpoint: _routingResolver?.Resolve(serviceUri)?.DeadLetterEndpoint);
     }
 
     private static string DetermineHealthStatus(

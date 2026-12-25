@@ -70,6 +70,18 @@ public sealed class ManagementOptions
     public int MaxDeadLetterPurgeCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterPurgeCount;
 
     /// <summary>
+    /// Gets or sets the maximum number of dead-letter queue entries scanned per selective Peek, Replay, or Purge operation
+    /// (default <c>5,000</c>).
+    /// </summary>
+    public int MaxDeadLetterScanCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterScanCount;
+
+    /// <summary>
+    /// Gets or sets the maximum cumulative payload bytes scanned or buffered per selective Peek, Replay, or Purge operation
+    /// (default <c>64 MiB</c>).
+    /// </summary>
+    public long MaxDeadLetterScanBytes { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxDeadLetterScanBytes;
+
+    /// <summary>
     /// Gets or sets the upper bound for <c>MaxDialogs</c> accepted by administrative dialog cleanup operations (default <c>500</c>).
     /// </summary>
     public int MaxDialogCleanupCount { get; set; } = ServiceBrokerServiceDefaults.MaxDialogCleanupCount;

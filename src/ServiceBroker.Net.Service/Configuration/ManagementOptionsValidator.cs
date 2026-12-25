@@ -63,6 +63,16 @@ internal sealed partial class ManagementOptionsValidator(
             return ValidateOptionsResult.Fail("ManagementOptions.MaxDeadLetterPurgeCount must be at least 1.");
         }
 
+        if (options.MaxDeadLetterScanCount < MinPositiveCount)
+        {
+            return ValidateOptionsResult.Fail("ManagementOptions.MaxDeadLetterScanCount must be at least 1.");
+        }
+
+        if (options.MaxDeadLetterScanBytes < MinPositiveCount)
+        {
+            return ValidateOptionsResult.Fail("ManagementOptions.MaxDeadLetterScanBytes must be at least 1.");
+        }
+
         if (options.MaxDialogCleanupCount < MinPositiveCount)
         {
             return ValidateOptionsResult.Fail("ManagementOptions.MaxDialogCleanupCount must be at least 1.");

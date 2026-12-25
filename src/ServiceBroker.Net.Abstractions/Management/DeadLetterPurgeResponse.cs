@@ -5,4 +5,6 @@ namespace ServiceBroker.Net.Management;
 /// </summary>
 public sealed record DeadLetterPurgeResponse(
     string EndpointName,
-    int PurgedCount);
+    int PurgedCount,
+    int ScannedCount = 0,
+    int SkippedCount = 0);

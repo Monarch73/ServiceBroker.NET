@@ -122,12 +122,27 @@ public sealed class SqlServerTransportOptions
             SkipBrokerReadinessCheck = SkipBrokerReadinessCheck,
         };
 
+        var routeDeadLetterBySlug = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, EndpointRoutingOptions> route in EndpointRoutes)
+        {
+            if (route.Value is null || string.IsNullOrWhiteSpace(route.Value.DeadLetterEndpoint))
+            {
+                continue;
+            }
+
+            string slug = DeadLetterRoutingValidator.ExtractRouteEndpointSlug(route.Key);
+            if (!string.IsNullOrWhiteSpace(slug))
+            {
+                routeDeadLetterBySlug.TryAdd(slug, route.Value.DeadLetterEndpoint);
+            }
+        }
+
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (EndpointTopologyDefinition endpoint in Endpoints)
         {
             if (seen.Add(endpoint.EndpointName))
             {
-                topology.Endpoints.Add(endpoint);
+                topology.Endpoints.Add(MergeDeadLetterEndpoint(endpoint, routeDeadLetterBySlug));
             }
         }
 
@@ -137,11 +152,24 @@ public sealed class SqlServerTransportOptions
             {
                 if (seen.Add(endpoint.EndpointName))
                 {
-                    topology.Endpoints.Add(endpoint);
+                    topology.Endpoints.Add(MergeDeadLetterEndpoint(endpoint, routeDeadLetterBySlug));
                 }
             }
         }
 
         return topology;
+    }
+
+    private static EndpointTopologyDefinition MergeDeadLetterEndpoint(
+        EndpointTopologyDefinition endpoint,
+        Dictionary<string, string> routeDeadLetterBySlug)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint.DeadLetterEndpoint)
+            && routeDeadLetterBySlug.TryGetValue(endpoint.EndpointName, out string? routeDeadLetterEndpoint))
+        {
+            return endpoint with { DeadLetterEndpoint = routeDeadLetterEndpoint };
+        }
+
+        return endpoint;
     }
 }

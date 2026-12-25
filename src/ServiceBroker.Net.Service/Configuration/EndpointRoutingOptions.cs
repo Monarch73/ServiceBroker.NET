@@ -26,4 +26,10 @@ public sealed class EndpointRoutingOptions
     /// Gets or sets an optional <c>RELATED_CONVERSATION_GROUP</c> GUID passed to <c>BEGIN DIALOG CONVERSATION</c>.
     /// </summary>
     public Guid? RelatedConversationGroupId { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional target endpoint slug whose paired native DLQ receives terminal dead-letters
+    /// for messages originating from this endpoint.
+    /// </summary>
+    public string? DeadLetterEndpoint { get; set; }
 }

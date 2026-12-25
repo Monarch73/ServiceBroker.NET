@@ -7,6 +7,10 @@ namespace ServiceBroker.Net.Service.Configuration;
 /// <param name="EnableNativePoisonMessageHandling">
 /// Whether SQL Server native <c>POISON_MESSAGE_HANDLING (STATUS = ON)</c> is enabled on the endpoint queue (default <see langword="true"/>).
 /// </param>
+/// <param name="DeadLetterEndpoint">
+/// Optional target endpoint slug whose paired native DLQ receives terminal dead-letters for this endpoint.
+/// </param>
 public sealed record EndpointTopologyDefinition(
     string EndpointName,
-    bool EnableNativePoisonMessageHandling = true);
+    bool EnableNativePoisonMessageHandling = true,
+    string? DeadLetterEndpoint = null);

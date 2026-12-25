@@ -7,4 +7,7 @@ public sealed record DeadLetterReplayResponse(
     string EndpointName,
     int ReplayedCount,
     int SkippedUnparseableCount,
-    IReadOnlyList<Guid> ReplayedMessageIds);
+    IReadOnlyList<Guid> ReplayedMessageIds,
+    int ScannedCount = 0,
+    int SkippedCount = 0,
+    string? TargetEndpoint = null);

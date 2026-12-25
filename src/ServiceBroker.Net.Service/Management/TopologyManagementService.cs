@@ -64,7 +64,10 @@ public sealed class TopologyManagementService
         ITopologyModel model = _topologyStateProvider.CurrentModel;
         string target = _connectionFactory.DescribeTarget();
         TopologyOptions validateOptions = _transportOptions.ToTopologyOptions(
-            model.Endpoints.Select(static e => new EndpointTopologyDefinition(e.EndpointName, e.EnableNativePoisonMessageHandling)));
+            model.Endpoints.Select(static e => new EndpointTopologyDefinition(
+                e.EndpointName,
+                e.EnableNativePoisonMessageHandling,
+                e.DeadLetterEndpoint)));
         validateOptions.ProvisioningMode = ProvisioningMode.ValidateOnly;
 
         try

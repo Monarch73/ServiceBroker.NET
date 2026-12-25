@@ -1,7 +1,8 @@
-# 08 — Selective DLQ Replay/Purge & Custom Error Routing
+# 08 — Selective DLQ Replay/Purge & Custom Error Routing [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented and verified (`docs/fullfeature/8/README.md`). |
 | **Priority** | **#8** (`v2.2` Security & Core Parity) |
 | **Estimated Adoption Multiplier** | **8 / 10** — Huge operational pain reliever in real production incidents: operators almost never want to blindly replay or purge an entire DLQ; they need to replay only `OrderSubmitted` messages or a specific `MessageId` / `DeadLetterReason`. |
 | **Relative Effort** | `S–M` |

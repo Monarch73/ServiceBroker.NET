@@ -675,16 +675,57 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
 
         public void Seed(DeadLetterQueueEntry entry) => _entries.Add(entry);
 
-        public Task<IReadOnlyList<DeadLetterQueueEntry>> PeekAsync(
+        public Task<DeadLetterPeekBatch> PeekAsync(
             string schemaName,
             string deadLetterQueueName,
             string deadLetterMessageTypeUri,
-            int maxCount,
+            int maxMatches,
+            int maxScanCount,
+            long maxScanBytes,
+            Func<DeadLetterQueueEntry, bool>? predicate = null,
+            CancellationToken cancellationToken = default)
+        {
+            var matched = new List<DeadLetterQueueEntry>();
+            int scanned = 0;
+            long scannedBytes = 0;
+            bool hasMore = false;
+
+            foreach (DeadLetterQueueEntry entry in _entries)
+            {
+                if (!string.Equals(entry.MessageTypeName, deadLetterMessageTypeUri, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (matched.Count >= maxMatches || scanned >= maxScanCount)
+                {
+                    hasMore = true;
+                    break;
+                }
+
+                long bodyBytes = entry.MessageBody.LongLength;
+                if (scanned > 0 && (bodyBytes > maxScanBytes || scannedBytes > maxScanBytes - bodyBytes))
+                {
+                    hasMore = true;
+                    break;
+                }
+
+                scanned++;
+                scannedBytes += bodyBytes;
+                if (predicate is null || predicate(entry))
+                {
+                    matched.Add(entry);
+                }
+            }
+
+            return Task.FromResult(new DeadLetterPeekBatch(matched, scanned, hasMore));
+        }
+
+        public Task<bool> ServiceExistsAsync(
+            IBrokerTransactionContext transaction,
+            string serviceUri,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<DeadLetterQueueEntry>>(
-                _entries.Where(e => string.Equals(e.MessageTypeName, deadLetterMessageTypeUri, StringComparison.Ordinal))
-                    .Take(maxCount)
-                    .ToList());
+            Task.FromResult(true);
     }
 
     private sealed class InMemoryQueueTransport : IServiceBrokerTransport

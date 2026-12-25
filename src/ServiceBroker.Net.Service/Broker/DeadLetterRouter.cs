@@ -34,6 +34,7 @@ public sealed partial class DeadLetterRouter
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeadLetterRouter>? _logger;
     private readonly IDialogPool _dialogPool;
+    private readonly EndpointRoutingResolver? _routingResolver;
     private long _deadLetteredCount;
 
     /// <summary>
@@ -42,16 +43,19 @@ public sealed partial class DeadLetterRouter
     /// <param name="dialogPool">The dialog pool used to send messages onto native DLQ dialogs.</param>
     /// <param name="logger">Optional logger for structured dead-letter diagnostics.</param>
     /// <param name="timeProvider">Optional time provider for deterministic UTC timestamps.</param>
+    /// <param name="routingResolver">Optional routing resolver used to inspect per-endpoint custom <c>DeadLetterEndpoint</c> overrides.</param>
     public DeadLetterRouter(
         IDialogPool dialogPool,
         ILogger<DeadLetterRouter>? logger = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        EndpointRoutingResolver? routingResolver = null)
     {
         ArgumentNullException.ThrowIfNull(dialogPool);
 
         _dialogPool = dialogPool;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _routingResolver = routingResolver;
     }
 
     /// <summary>Gets the cumulative count of messages routed to native Dead-Letter Queues.</summary>
@@ -59,7 +63,8 @@ public sealed partial class DeadLetterRouter
 
     /// <summary>
     /// Routes a failed, unhandled, corrupt, expired, or poison-quarantined message to <paramref name="endpoint"/>'s
-    /// native Dead-Letter Service on the caller's active <paramref name="transaction"/>.
+    /// native Dead-Letter Service (or its configured custom <c>DeadLetterEndpoint</c>'s paired DLQ service)
+    /// on the caller's active <paramref name="transaction"/>.
     /// </summary>
     public async Task SendToDeadLetterAsync(
         ITopologyModel model,
@@ -76,6 +81,27 @@ public sealed partial class DeadLetterRouter
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(receivedMessage);
         ArgumentNullException.ThrowIfNull(fault);
+
+        string? customDeadLetterEndpoint = endpoint.DeadLetterEndpoint
+            ?? _routingResolver?.Resolve(endpoint.EndpointName)?.DeadLetterEndpoint;
+        string targetDlqServiceUri;
+        if (!string.IsNullOrWhiteSpace(customDeadLetterEndpoint))
+        {
+            string normalizedTarget = customDeadLetterEndpoint.Trim();
+            if (string.Equals(normalizedTarget, endpoint.EndpointName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Endpoint '{endpoint.EndpointName}' cannot route dead-letters to itself ('{normalizedTarget}').");
+            }
+
+            targetDlqServiceUri = TopologyModel.FormatEndpointDeadLetterServiceUri(model.ServicePrefix, normalizedTarget);
+            customDeadLetterEndpoint = normalizedTarget;
+        }
+        else
+        {
+            targetDlqServiceUri = endpoint.DeadLetterServiceUri;
+            customDeadLetterEndpoint = null;
+        }
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
         FaultMetadata sanitizedFault = SanitizeFaultMetadata(fault);
@@ -101,21 +127,35 @@ public sealed partial class DeadLetterRouter
 
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnvelope, DlqJsonOptions);
 
-        await SendRawToDlqDialogAsync(model, endpoint, transaction, dlqBytes, cancellationToken)
+        await SendRawToDlqDialogAsync(model, targetDlqServiceUri, transaction, dlqBytes, cancellationToken)
             .ConfigureAwait(false);
 
         Interlocked.Increment(ref _deadLetteredCount);
         ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.EndpointName, reason);
         if (_logger is not null)
         {
-            LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, parsedEnvelope?.MessageId ?? Guid.Empty, fault.ExceptionType);
+            Guid messageId = parsedEnvelope?.MessageId ?? Guid.Empty;
+            if (customDeadLetterEndpoint is not null)
+            {
+                LogMessageDeadLetteredToCustomEndpoint(
+                    _logger,
+                    messageId,
+                    endpoint.EndpointName,
+                    customDeadLetterEndpoint,
+                    reason,
+                    fault.ExceptionType);
+            }
+            else
+            {
+                LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, messageId, fault.ExceptionType);
+            }
         }
     }
 
     /// <summary>
     /// Requeues a previously dead-lettered raw payload verbatim back onto <paramref name="endpoint"/>'s native
-    /// Dead-Letter Service on the caller's active <paramref name="transaction"/> without re-wrapping or incrementing
-    /// DLQ fault counters.
+    /// Dead-Letter Service on the caller's active <paramref name="transaction"/> without re-wrapping, redirecting
+    /// through <c>DeadLetterEndpoint</c>, or incrementing DLQ fault counters.
     /// </summary>
     public async Task RequeueRawDeadLetterAsync(
         ITopologyModel model,
@@ -128,20 +168,20 @@ public sealed partial class DeadLetterRouter
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(transaction);
 
-        await SendRawToDlqDialogAsync(model, endpoint, transaction, rawDlqBody, cancellationToken)
+        await SendRawToDlqDialogAsync(model, endpoint.DeadLetterServiceUri, transaction, rawDlqBody, cancellationToken)
             .ConfigureAwait(false);
     }
 
     private Task SendRawToDlqDialogAsync(
         ITopologyModel model,
-        EndpointTopologyModel endpoint,
+        string deadLetterServiceUri,
         IBrokerTransactionContext transaction,
         ReadOnlyMemory<byte> dlqBytes,
         CancellationToken cancellationToken) =>
         _dialogPool.SendWithRecoveryAsync(
             model,
             transaction,
-            endpoint.DeadLetterServiceUri,
+            deadLetterServiceUri,
             DlqDialogSlotIndex,
             model.DlqMessageTypeUri,
             dlqBytes,
@@ -203,4 +243,17 @@ public sealed partial class DeadLetterRouter
         Level = LogLevel.Error,
         Message = "Message {MessageId} on endpoint '{EndpointName}' routed to native DLQ (Reason={Reason}, Exception={ExceptionType}).")]
     private static partial void LogMessageDeadLettered(ILogger logger, string endpointName, DeadLetterReason reason, Guid messageId, string exceptionType);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.MessageDeadLetteredToCustomEndpoint,
+        EventName = "MessageDeadLetteredToCustomEndpoint",
+        Level = LogLevel.Error,
+        Message = "Message {MessageId} on endpoint '{EndpointName}' routed to custom DLQ endpoint '{DeadLetterEndpoint}' (Reason={Reason}, Exception={ExceptionType}).")]
+    private static partial void LogMessageDeadLetteredToCustomEndpoint(
+        ILogger logger,
+        Guid messageId,
+        string endpointName,
+        string deadLetterEndpoint,
+        DeadLetterReason reason,
+        string exceptionType);
 }

@@ -81,15 +81,79 @@ SQL Server's native `POISON_MESSAGE_HANDLING (STATUS = ON)` disables a queue if 
    ```
    `/health/ready` and SQL receive workers automatically recover within seconds.
 
-### 5.2 Dead-Letter Queue Replay & Purge
-1. Peek metadata safely: `GET /api/v1/endpoints/{name}/dlq?maxCount=50` (or via WebUI **Dead-Letter Queues** tab).
-2. Fix the downstream bug / consumer configuration.
-3. Replay valid messages atomically back to the primary endpoint:
+### 5.2 Dead-Letter Queue Replay, Purge & Custom Error Routing
+
+Dead-letter scans are bounded by `ServiceBroker__Management__MaxDeadLetterScanCount` (default `5000`) and `ServiceBroker__Management__MaxDeadLetterScanBytes` (default `67108864`, `64 MiB`). Zero-match selective Replay and Purge calls short-circuit via a non-destructive pre-flight peek so they never execute `RECEIVE` or risk tripping SQL Server's `POISON_MESSAGE_HANDLING` threshold on `[sb].[q_{endpoint}_dlq]`.
+
+1. **Filtered Peek (metadata redacted by default):**
+   Use the WebUI **Dead-Letter Queues** tab filter bar or query `GET /api/v1/endpoints/{name}/dlq` with any combination of `maxCount`, `messageType`, `reason`, `originalEndpoint`, `newerThanUtc`, and `olderThanUtc` (combined with logical `AND`). Check `scannedCount` and `hasMore` to confirm whether the scan bound was reached:
    ```bash
-   curl -X POST http://servicebroker-service:5000/api/v1/endpoints/orders/dlq/replay \
-     -H "Content-Type: application/json" -d '{"maxCount": 50}'
+   curl -G "http://servicebroker-service:5000/api/v1/endpoints/orders/dlq" \
+     --data-urlencode "maxCount=50" \
+     --data-urlencode "messageType=urn:message:orders:submit-order:v1" \
+     --data-urlencode "reason=RetryExhausted" \
+     --data-urlencode "originalEndpoint=orders" \
+     --data-urlencode "newerThanUtc=2026-01-01T00:00:00Z" \
+     --data-urlencode "olderThanUtc=2026-12-31T23:59:59Z"
    ```
-   Corrupt non-JSON messages are preserved in the DLQ (`skippedUnparseableCount`) until explicitly purged (`DELETE /api/v1/endpoints/{name}/dlq` with `{"confirm": true, "maxCount": 100}`).
+2. **Fix the downstream bug / consumer configuration.**
+3. **Selective Replay & `targetEndpoint` Override:**
+   Replays run atomically inside a single SQL transaction, preserve non-matching and corrupt rows in original FIFO order, strip fault headers, reset `sb-redelivery-count = "0"`, and increment `sb-dlq-replay-count` (`1`, `2`, ...):
+   - When replaying from a shared `DeadLetterEndpoint` queue with `targetEndpoint` omitted, each message automatically returns to its own `OriginalEndpoint` (falling back to the DLQ's own endpoint).
+   - Provide `targetEndpoint` to override the destination for all matched messages (validated against topology and SQL `sys.services`; returns `400 Bad Request` for nonexistent targets):
+   ```bash
+   # Selective replay back to OriginalEndpoint (or omit filters to replay oldest batch)
+   curl -X POST "http://servicebroker-service:5000/api/v1/endpoints/shared-errors/dlq/replay" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "maxCount": 50,
+       "messageType": "urn:message:orders:submit-order:v1",
+       "reason": "RetryExhausted",
+       "originalEndpoint": "orders"
+     }'
+
+   # Replay selected entries to an alternate target endpoint
+   curl -X POST "http://servicebroker-service:5000/api/v1/endpoints/shared-errors/dlq/replay" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "maxCount": 50,
+       "messageIds": ["11111111-1111-1111-1111-111111111111"],
+       "targetEndpoint": "orders-retry"
+     }'
+   ```
+   Corrupt non-JSON messages are preserved in the DLQ (`skippedUnparseableCount`) and are not replayed.
+4. **Selective & Corrupt-Entry Purge:**
+   Require `"confirm": true`. Use filters such as `"reason": "DeserializationFailed"`, explicit `"messageIds"`, or `"queueEntryKeys"` (`conversationHandle` + `messageSequenceNumber` from peek output) to remove corrupt/unparseable entries while preserving unrelated rows in FIFO order:
+   ```bash
+   # Purge all deserialization failures up to maxCount
+   curl -X DELETE "http://servicebroker-service:5000/api/v1/endpoints/shared-errors/dlq" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "confirm": true,
+       "maxCount": 100,
+       "reason": "DeserializationFailed"
+     }'
+
+   # Purge specific corrupt entries using queueEntryKeys
+   curl -X DELETE "http://servicebroker-service:5000/api/v1/endpoints/shared-errors/dlq" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "confirm": true,
+       "maxCount": 100,
+       "queueEntryKeys": [
+         {
+           "conversationHandle": "00000000-0000-0000-0000-000000000001",
+           "messageSequenceNumber": 0
+         }
+       ]
+     }'
+   ```
+   In the WebUI **Dead-Letter Queues** tab, select rows with the checkboxes (or **Select All**) and use **Replay Selected** (with optional **Target endpoint** input) or **Purge Selected** (which automatically sends `queueEntryKeys` for corrupt rows).
+5. **Custom `DeadLetterEndpoint` Configuration & Troubleshooting:**
+   - Configure `DeadLetterEndpoint` under `ServiceBroker:Transport:Endpoints` or `ServiceBroker:Transport:EndpointRoutes` (for dynamically registered client endpoints). Redirected messages land in the target endpoint's paired native DLQ (`[sb].[q_{target}_dlq]`), emit `EventId 3003` (`MessageDeadLetteredToCustomEndpoint`), preserve `OriginalEndpoint`, and display a badge on the Endpoints table and topology SVG.
+   - **Startup validation failures:** Check that the target slug is valid, declared in `Endpoints`, does not conflict between `Endpoints` and `EndpointRoutes`, and forms no self-loop (`A -> A`) or multi-hop cycle (`A -> B -> A`, `A -> B -> C -> B`).
+   - **Audit logging:** Mutating DLQ calls emit `EventId 6106` with sanitized targets (`endpoint:{name}`, `endpoint:{name}[filtered]`, `endpoint:{name}->target:{targetEndpoint}`, or `endpoint:{name}->target:{targetEndpoint}[filtered]`) and never log payloads or secrets.
+   - **Scan limit reached (`hasMore: true`):** If matching messages sit behind more than `MaxDeadLetterScanCount` entries or `MaxDeadLetterScanBytes`, tighten filters, purge/replay older head entries in batches, or temporarily raise the scan limits.
 
 ### 5.3 Database Restore with `NEW_BROKER`
 When restoring a production database into staging using `ALTER DATABASE [<Db>] SET NEW_BROKER WITH ROLLBACK IMMEDIATE`, `ServiceBroker.Net.Service` automatically detects the changed `service_broker_guid`, purges stale rows from `[sb].[DialogPool]`, and opens fresh pooled dialogs without manual intervention.

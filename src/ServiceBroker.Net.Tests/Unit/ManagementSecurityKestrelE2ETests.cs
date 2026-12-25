@@ -2040,11 +2040,14 @@ public sealed partial class ManagementSecurityKestrelE2ETests
 
     private sealed class FakeDeadLetterQueueStore : IDeadLetterQueueStore
     {
-        public Task<IReadOnlyList<DeadLetterQueueEntry>> PeekAsync(
+        public Task<DeadLetterPeekBatch> PeekAsync(
             string schemaName,
             string deadLetterQueueName,
             string deadLetterMessageTypeUri,
-            int maxCount,
+            int maxMatches,
+            int maxScanCount,
+            long maxScanBytes,
+            Func<DeadLetterQueueEntry, bool>? predicate = null,
             CancellationToken cancellationToken = default)
         {
             MessageEnvelope original = new()
@@ -2075,12 +2078,20 @@ public sealed partial class ManagementSecurityKestrelE2ETests
                 RawBodyBase64: null);
 
             byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlq, DlqJsonOptions);
+            var entry = new DeadLetterQueueEntry(Guid.CreateVersion7(), 1, deadLetterMessageTypeUri, dlqBytes);
+            bool matched = predicate is null || predicate(entry);
 
-            return Task.FromResult<IReadOnlyList<DeadLetterQueueEntry>>(
-            [
-                new DeadLetterQueueEntry(Guid.CreateVersion7(), 1, deadLetterMessageTypeUri, dlqBytes),
-            ]);
+            return Task.FromResult(new DeadLetterPeekBatch(
+                Entries: matched ? [entry] : [],
+                ScannedCount: 1,
+                HasMore: false));
         }
+
+        public Task<bool> ServiceExistsAsync(
+            IBrokerTransactionContext transaction,
+            string serviceUri,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(true);
     }
 
     private sealed class FakeScheduledMessageStore : IScheduledMessageStore

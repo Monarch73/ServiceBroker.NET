@@ -238,6 +238,8 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `ServiceBroker__Management__MaxScheduledPeekCount` | `500` | Upper bound for `maxCount` accepted by scheduled message listing operations. |
 | `ServiceBroker__Management__MaxDeadLetterReplayCount` | `500` | Upper bound for `MaxCount` accepted by dead-letter replay operations. |
 | `ServiceBroker__Management__MaxDeadLetterPurgeCount` | `5000` | Upper bound for `MaxCount` accepted by dead-letter purge operations. |
+| `ServiceBroker__Management__MaxDeadLetterScanCount` | `5000` | Maximum dead-letter queue entries scanned per selective peek, replay, or purge operation. |
+| `ServiceBroker__Management__MaxDeadLetterScanBytes` | `67108864` | Maximum cumulative payload bytes scanned or buffered per selective peek, replay, or purge operation (`64 MiB`). |
 | `ServiceBroker__Management__MaxDialogCleanupCount` | `500` | Upper bound for `MaxDialogs` accepted by administrative dialog cleanup operations. |
 | `ServiceBroker__Management__MaxTransmissionQueueErrorsCount` | `50` | Maximum number of `sys.transmission_queue` error rows returned in management overview diagnostics. |
 
@@ -250,14 +252,83 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `GET /api/v1/diagnostics/overview` | Live pipeline snapshot (`PipelineOverviewDto`, including `SchedulerQueueDepth` and `PendingScheduledMessageCount`). |
 | `GET /api/v1/scheduled?maxCount=50` | Lists pending scheduled messages ordered by `ScheduledEnqueueTimeUtc ASC` (payloads/headers redacted unless `EnablePayloadInspection=true`). |
 | `DELETE /api/v1/scheduled/{tokenId}` | Cancels a pending scheduled message (`403` in `ReadOnlyMode`, `400` on invalid GUID, `404` if not pending/unknown). |
-| `GET /api/v1/endpoints/{name}/dlq` | Peeks dead-letter queue entries for an endpoint (metadata-only by default). |
-| `POST /api/v1/endpoints/{name}/dlq/replay` | Replays dead-lettered messages back to the primary queue. |
-| `DELETE /api/v1/endpoints/{name}/dlq` | Purges dead-lettered messages from the endpoint DLQ. |
+| `GET /api/v1/endpoints/{name}/dlq` | Peeks dead-letter queue entries for an endpoint (metadata-only by default). Supports optional query filters `messageType`, `reason`, `olderThanUtc`, `newerThanUtc`, and `originalEndpoint`, returning `scannedCount` and `hasMore`. |
+| `POST /api/v1/endpoints/{name}/dlq/replay` | Replays matching dead-lettered messages atomically back to their resolved target (optional filters, `messageIds`, and `targetEndpoint` override; increments `sb-dlq-replay-count`). |
+| `DELETE /api/v1/endpoints/{name}/dlq` | Purges matching dead-lettered messages atomically from the endpoint DLQ (requires `confirm: true`; supports filters, `messageIds`, and `queueEntryKeys` including corrupt/unparseable rows). |
 | `GET /api/v1/subscriptions` / `DELETE /api/v1/subscriptions` | Lists or removes durable Pub/Sub subscriptions. |
 | `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v2 T-SQL + least-privilege grants, or validates database topology. |
 | `GET /api/v1/auth/me` | Returns `ManagementAuthMeDto` (`Cache-Control: no-store`) with resolved roles, effective `ManagementCapabilitiesDto`, and optional OIDC `LoginUrl`/`LogoutUrl`. |
 | `GET /api/v1/auth/login` / `POST /api/v1/auth/logout` | Initiates OIDC Authorization Code + PKCE sign-in (open-redirect guarded) or signs out the cookie session (`OpenIdConnect` mode only; logout is CSRF-protected). |
 | `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `Admin` role and `AllowAdministrativeDialogCleanup=true`). |
+
+### Selective DLQ Operations & Custom Error Routing (`DeadLetterEndpoint`)
+
+Route terminal dead-letters from one or more endpoints to a shared native DLQ service (`//prefix/services/{deadLetterEndpoint}/dlq`) while preserving `OriginalEndpoint`, with startup and topology validation rejecting missing targets, `Endpoints`/`EndpointRoutes` conflicts, self-loops, and multi-hop cycles:
+
+```json
+{
+  "ServiceBroker": {
+    "Transport": {
+      "Endpoints": [
+        {
+          "EndpointName": "orders",
+          "EnableNativePoisonMessageHandling": true,
+          "DeadLetterEndpoint": "shared-errors"
+        },
+        {
+          "EndpointName": "shared-errors",
+          "EnableNativePoisonMessageHandling": true
+        }
+      ],
+      "EndpointRoutes": {
+        "dynamic-orders": {
+          "DeadLetterEndpoint": "shared-errors"
+        }
+      }
+    },
+    "Management": {
+      "MaxDeadLetterScanCount": 5000,
+      "MaxDeadLetterScanBytes": 67108864
+    }
+  }
+}
+```
+
+```bash
+# Filtered peek (AND semantics across specified query parameters)
+curl -G "http://localhost:5000/api/v1/endpoints/shared-errors/dlq" \
+  --data-urlencode "maxCount=50" \
+  --data-urlencode "messageType=urn:message:orders:submit-order:v1" \
+  --data-urlencode "reason=RetryExhausted" \
+  --data-urlencode "originalEndpoint=orders" \
+  --data-urlencode "newerThanUtc=2026-01-01T00:00:00Z" \
+  --data-urlencode "olderThanUtc=2026-12-31T23:59:59Z"
+
+# Selective replay with optional targetEndpoint override (omit targetEndpoint to return to OriginalEndpoint)
+curl -X POST "http://localhost:5000/api/v1/endpoints/shared-errors/dlq/replay" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "maxCount": 50,
+    "messageType": "urn:message:orders:submit-order:v1",
+    "reason": "RetryExhausted",
+    "originalEndpoint": "orders",
+    "targetEndpoint": "orders-retry"
+  }'
+
+# Selective purge targeting corrupt/unparseable entries via queueEntryKeys (and/or valid messageIds)
+curl -X DELETE "http://localhost:5000/api/v1/endpoints/shared-errors/dlq" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "confirm": true,
+    "maxCount": 100,
+    "queueEntryKeys": [
+      {
+        "conversationHandle": "00000000-0000-0000-0000-000000000001",
+        "messageSequenceNumber": 0
+      }
+    ]
+  }'
+```
 
 ### Management API Auth, WebUI & RBAC
 

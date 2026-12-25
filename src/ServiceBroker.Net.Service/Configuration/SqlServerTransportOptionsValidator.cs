@@ -97,6 +97,12 @@ internal sealed class SqlServerTransportOptionsValidator(
                 $"MaxMulticastBatchSize must be between {ServiceBrokerServiceDefaults.MinMulticastBatchSize} and {ServiceBrokerServiceDefaults.MaxMulticastBatchSize} (configured: {options.MaxMulticastBatchSize}).");
         }
 
+        ValidateOptionsResult deadLetterRoutingResult = DeadLetterRoutingValidator.ValidateTransportOptions(options);
+        if (deadLetterRoutingResult.Failed)
+        {
+            return deadLetterRoutingResult;
+        }
+
         ILogger? warningLogger = logger is not null && Volatile.Read(ref _poolWarningLogged) == 0
             ? new PoolWarningOnceLogger(this, logger)
             : null;

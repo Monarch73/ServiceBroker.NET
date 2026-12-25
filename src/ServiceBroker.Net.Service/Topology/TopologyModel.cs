@@ -372,15 +372,19 @@ public sealed class TopologyModel : ITopologyModel
             StringComparer.OrdinalIgnoreCase);
 
         var endpoints = new List<EndpointTopologyModel>(options.Endpoints.Count);
+        var orderedDefinitions = options.Endpoints
+            .OrderBy(static e => e.EndpointName, StringComparer.Ordinal)
+            .ToArray();
 
-        foreach (EndpointTopologyDefinition endpoint in options.Endpoints.OrderBy(static e => e.EndpointName, StringComparer.Ordinal))
+        foreach (EndpointTopologyDefinition endpoint in orderedDefinitions)
         {
             ArgumentNullException.ThrowIfNull(endpoint);
 
             EndpointTopologyModel endpointModel = BuildEndpointModel(
                 servicePrefix,
                 endpoint.EndpointName,
-                endpoint.EnableNativePoisonMessageHandling);
+                endpoint.EnableNativePoisonMessageHandling,
+                endpoint.DeadLetterEndpoint);
 
             if (!seenEndpoints.Add(endpointModel.EndpointName))
             {
@@ -402,6 +406,8 @@ public sealed class TopologyModel : ITopologyModel
             queues.Add(new ServiceBrokerQueueDefinition(schemaName, endpointModel.DeadLetterQueueName, EnableNativePoisonMessageHandling: true));
             services.Add(new ServiceBrokerServiceDefinition(endpointModel.DeadLetterServiceUri, schemaName, endpointModel.DeadLetterQueueName, [dlqContractUri]));
         }
+
+        DeadLetterRoutingValidator.ValidateTopologyEndpoints(orderedDefinitions);
 
         return new TopologyModel(
             schemaName,
@@ -512,16 +518,21 @@ public sealed class TopologyModel : ITopologyModel
     public static EndpointTopologyModel BuildEndpointModel(
         string servicePrefix,
         string endpointName,
-        bool enableNativePoisonMessageHandling = true)
+        bool enableNativePoisonMessageHandling = true,
+        string? deadLetterEndpoint = null)
     {
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
+        string? validDeadLetterEndpoint = string.IsNullOrWhiteSpace(deadLetterEndpoint)
+            ? null
+            : SqlIdentifierValidator.ValidateEndpointName(deadLetterEndpoint);
         return new EndpointTopologyModel(
             validEndpoint,
             FormatEndpointQueueName(validEndpoint),
             FormatEndpointServiceUri(servicePrefix, validEndpoint),
             FormatEndpointDeadLetterQueueName(validEndpoint),
             FormatEndpointDeadLetterServiceUri(servicePrefix, validEndpoint),
-            enableNativePoisonMessageHandling);
+            enableNativePoisonMessageHandling,
+            validDeadLetterEndpoint);
     }
 
     /// <summary>

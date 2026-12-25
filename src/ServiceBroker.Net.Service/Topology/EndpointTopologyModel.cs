@@ -9,10 +9,12 @@ namespace ServiceBroker.Net.Service.Topology;
 /// <param name="DeadLetterQueueName">Paired native DLQ queue name.</param>
 /// <param name="DeadLetterServiceUri">Paired native DLQ service URI.</param>
 /// <param name="EnableNativePoisonMessageHandling">Whether native poison handling is enabled on the primary queue.</param>
+/// <param name="DeadLetterEndpoint">Optional custom target endpoint slug whose paired native DLQ receives terminal dead-letters.</param>
 public sealed record EndpointTopologyModel(
     string EndpointName,
     string QueueName,
     string ServiceUri,
     string DeadLetterQueueName,
     string DeadLetterServiceUri,
-    bool EnableNativePoisonMessageHandling);
+    bool EnableNativePoisonMessageHandling,
+    string? DeadLetterEndpoint = null);

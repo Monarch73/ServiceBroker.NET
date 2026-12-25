@@ -27,6 +27,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     private readonly SemaphoreSlim _topologyGate = new(1, 1);
     private readonly ConcurrentDictionary<string, EndpointTopologyDefinition> _registeredEndpoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly ILogger<BrokerEngine>? _logger;
+    private readonly EndpointRoutingResolver? _routingResolver;
     private TopologyModel _currentModel;
     private volatile bool _initialized;
 
@@ -40,7 +41,8 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         IDialogPool dialogPool,
         MulticastPublishEndpoint multicastPublish,
         IOptions<SqlServerTransportOptions> options,
-        ILogger<BrokerEngine>? logger = null)
+        ILogger<BrokerEngine>? logger = null,
+        EndpointRoutingResolver? routingResolver = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(transactionFactory);
@@ -56,6 +58,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         _multicastPublish = multicastPublish;
         _options = options.Value;
         _logger = logger;
+        _routingResolver = routingResolver;
 
         foreach (EndpointTopologyDefinition ep in _options.Endpoints)
         {
@@ -150,7 +153,8 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
                 return existing;
             }
 
-            var candidateDef = new EndpointTopologyDefinition(validEndpoint, enableNativePoisonHandling);
+            string? deadLetterEndpoint = _routingResolver?.Resolve(validEndpoint)?.DeadLetterEndpoint;
+            var candidateDef = new EndpointTopologyDefinition(validEndpoint, enableNativePoisonHandling, deadLetterEndpoint);
             var candidateEndpoints = new List<EndpointTopologyDefinition>(_registeredEndpoints.Count + 1);
             foreach (EndpointTopologyDefinition def in _registeredEndpoints.Values)
             {

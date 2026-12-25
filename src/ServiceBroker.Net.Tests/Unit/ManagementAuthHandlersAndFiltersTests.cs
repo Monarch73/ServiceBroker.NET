@@ -897,13 +897,28 @@ public sealed class ManagementAuthHandlersAndFiltersTests
 
     private sealed class StubDeadLetterQueueStore(DeadLetterQueueEntry entry) : IDeadLetterQueueStore
     {
-        public Task<IReadOnlyList<DeadLetterQueueEntry>> PeekAsync(
+        public Task<DeadLetterPeekBatch> PeekAsync(
             string schemaName,
             string deadLetterQueueName,
             string deadLetterMessageTypeUri,
-            int maxCount,
+            int maxMatches,
+            int maxScanCount,
+            long maxScanBytes,
+            Func<DeadLetterQueueEntry, bool>? predicate = null,
+            CancellationToken cancellationToken = default)
+        {
+            bool matched = predicate is null || predicate(entry);
+            return Task.FromResult(new DeadLetterPeekBatch(
+                Entries: matched ? [entry] : [],
+                ScannedCount: 1,
+                HasMore: false));
+        }
+
+        public Task<bool> ServiceExistsAsync(
+            IBrokerTransactionContext transaction,
+            string serviceUri,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<DeadLetterQueueEntry>>([entry]);
+            Task.FromResult(true);
     }
 
     private sealed class StubTransactionFactory : IBrokerTransactionFactory

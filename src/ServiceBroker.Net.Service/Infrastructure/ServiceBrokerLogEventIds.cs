@@ -26,6 +26,7 @@ internal static class ServiceBrokerLogEventIds
 
     public const int MessageDeadLettered = 3001;
     public const int ServiceBrokerDialogError = 3002;
+    public const int MessageDeadLetteredToCustomEndpoint = 3003;
 
     public const int ReceiveWorkerTransientOutage = 4001;
     public const int ReceiveWorkerConnectivityRecovered = 4002;

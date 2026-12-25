@@ -56,6 +56,9 @@
     #pipelineSvg { width: 100%; height: auto; display: block; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; }
     .muted { color: var(--muted); font-size: 0.83rem; }
     .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; }
+    .filter-bar input, .filter-bar select { min-width: 150px; }
+    .filter-bar .filter-wide { min-width: 240px; flex: 1 1 240px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem; }
     .auth-overlay { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(2, 6, 23, 0.86); backdrop-filter: blur(4px); }
     .auth-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5); }
@@ -160,16 +163,36 @@
           <h2>Dead-Letter Queue Inspector &amp; Operations</h2>
           <div class="row-actions">
             <select id="dlqEndpointSelect" aria-label="Dead-letter endpoint"></select>
+            <input id="dlqTargetEndpoint" type="text" aria-label="Optional replay target endpoint" placeholder="Target endpoint (optional)" style="width:190px" />
             <button id="btnPeekDlq" type="button" class="primary">Peek DLQ</button>
+            <button id="btnReplaySelected" type="button" disabled>Replay Selected (0)</button>
             <button id="btnReplayAll" type="button">Replay Up To 50</button>
+            <button id="btnPurgeSelected" type="button" class="danger" disabled>Purge Selected (0)</button>
             <button id="btnPurgeDlq" type="button" class="danger">Purge DLQ</button>
           </div>
+        </div>
+        <div id="dlqFilterBar" class="filter-bar" role="search" aria-label="Dead-letter queue filters">
+          <input id="dlqFilterMessageType" class="filter-wide" type="text" aria-label="Filter by message type URN" placeholder="Message type URN" />
+          <select id="dlqFilterReason" aria-label="Filter by dead-letter reason">
+            <option value="">All reasons</option>
+            <option value="RetryExhausted">RetryExhausted</option>
+            <option value="NonRetryableException">NonRetryableException</option>
+            <option value="DeserializationFailed">DeserializationFailed</option>
+            <option value="UnhandledMessageType">UnhandledMessageType</option>
+            <option value="MessageExpired">MessageExpired</option>
+            <option value="PoisonMessageQuarantined">PoisonMessageQuarantined</option>
+          </select>
+          <input id="dlqFilterOriginalEndpoint" type="text" aria-label="Filter by original endpoint" placeholder="Original endpoint" />
+          <input id="dlqFilterNewerThan" type="text" aria-label="Newer than UTC timestamp" placeholder="Newer than (UTC ISO-8601)" style="width:205px" />
+          <input id="dlqFilterOlderThan" type="text" aria-label="Older than UTC timestamp" placeholder="Older than (UTC ISO-8601)" style="width:205px" />
+          <button id="btnApplyDlqFilters" type="button" class="primary">Apply Filters</button>
+          <button id="btnClearDlqFilters" type="button">Clear</button>
         </div>
         <div id="dlqActionNotice" class="banner banner-info" role="status" aria-live="polite" style="display:none;margin-bottom:10px;"></div>
         <div id="dlqStatus" class="muted" style="margin-bottom:8px;"></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Message ID</th><th>Type</th><th>Reason</th><th>Exception</th><th>Retries</th><th>Dead-Lettered (UTC)</th><th>Payload</th></tr></thead>
+            <thead><tr><th class="nowrap"><input id="dlqSelectAll" type="checkbox" aria-label="Select all visible dead-letter rows" /></th><th>Message ID</th><th>Type</th><th>Reason</th><th>Exception</th><th>Origin</th><th>Retries</th><th>Dead-Lettered (UTC)</th><th>Payload</th></tr></thead>
             <tbody id="dlqBody"></tbody>
           </table>
         </div>
@@ -270,6 +293,8 @@
     const AUTH_ME_PATH = '/api/v1/auth/me';
     const DEFAULT_LOGIN_PATH = '/api/v1/auth/login';
     const DEFAULT_LOGOUT_PATH = '/api/v1/auth/logout';
+    const DEFAULT_DLQ_PEEK_COUNT = 50;
+    const DEFAULT_DLQ_PURGE_COUNT = 500;
 
     let lastOverview = null;
     let authState = null;
@@ -368,8 +393,14 @@
       const canOperateTier = Boolean(caps.canValidateTopology);
 
       setButtonVisibility('btnValidateTopology', canOperateTier, false);
+      const targetInput = document.getElementById('dlqTargetEndpoint');
+      if (targetInput) {
+        targetInput.style.display = canOperateTier ? '' : 'none';
+        targetInput.disabled = readOnly || !caps.canReplayDlq;
+      }
       setButtonVisibility('btnReplayAll', canOperateTier, readOnly || !caps.canReplayDlq);
       setButtonVisibility('btnPurgeDlq', canOperateTier, readOnly || !caps.canPurgeDlq);
+      updateDlqSelectionUi();
 
       const showCleanup = isAnonymousMode() ? true : Boolean(caps.canCleanupDialogs);
       const disableCleanup = readOnly || !allowCleanup || !caps.canCleanupDialogs;
@@ -756,7 +787,7 @@
             <td class="nowrap"><span class="badge ${e.isReceiveEnabled && !e.isFlaggedDisabled ? 'badge-ok' : 'badge-err'}">${e.isReceiveEnabled && !e.isFlaggedDisabled ? 'Enabled' : 'DISABLED'}</span></td>
             <td class="mono nowrap">${esc(e.queueName)}</td>
             <td class="nowrap">${e.queueDepth}</td>
-            <td class="mono nowrap">${esc(e.deadLetterQueueName)}</td>
+            <td class="mono nowrap">${esc(e.deadLetterQueueName)}${e.deadLetterEndpoint ? ` <span class="badge badge-info" title="Custom dead-letter endpoint">→ ${esc(e.deadLetterEndpoint)}</span>` : ''}</td>
             <td class="nowrap">${e.deadLetterDepth > 0 ? '<span class="badge badge-warn">' + e.deadLetterDepth + '</span>' : '0'}</td>
             <td class="nowrap">${e.receiveBatchCount}</td>
             <td class="nowrap"><button type="button" data-action="inspect-dlq" data-endpoint="${esc(e.endpointName)}">Inspect DLQ</button></td>
@@ -842,64 +873,210 @@
         out += `<text x="866" y="${midY - 6}" fill="#94a3b8" font-size="9" text-anchor="middle">fault</text>`;
         out += `<rect x="904" y="${y}" width="192" height="50" rx="8" fill="#1e293b" stroke="${dlqColor}" stroke-width="1.2"/>
                 <text x="1000" y="${y + 21}" fill="#e2e8f0" font-size="11" font-weight="600" text-anchor="middle">DLQ (${ep.deadLetterDepth})</text>
-                <text x="1000" y="${y + 39}" fill="#94a3b8" font-size="10" text-anchor="middle">${esc(ep.deadLetterQueueName)}</text>`;
+                <text x="1000" y="${y + 39}" fill="#94a3b8" font-size="10" text-anchor="middle">${esc(ep.deadLetterEndpoint ? ('→ ' + ep.deadLetterEndpoint) : ep.deadLetterQueueName)}</text>`;
       });
       svg.innerHTML = out;
     }
 
+    function getActiveDlqFilters() {
+      const filters = {};
+      const messageType = document.getElementById('dlqFilterMessageType').value.trim();
+      const reason = document.getElementById('dlqFilterReason').value.trim();
+      const originalEndpoint = document.getElementById('dlqFilterOriginalEndpoint').value.trim();
+      const newerThanUtc = document.getElementById('dlqFilterNewerThan').value.trim();
+      const olderThanUtc = document.getElementById('dlqFilterOlderThan').value.trim();
+      if (messageType) filters.messageType = messageType;
+      if (reason) filters.reason = reason;
+      if (originalEndpoint) filters.originalEndpoint = originalEndpoint;
+      if (newerThanUtc) filters.newerThanUtc = newerThanUtc;
+      if (olderThanUtc) filters.olderThanUtc = olderThanUtc;
+      return filters;
+    }
+    function clearDlqFilters() {
+      document.getElementById('dlqFilterMessageType').value = '';
+      document.getElementById('dlqFilterReason').value = '';
+      document.getElementById('dlqFilterOriginalEndpoint').value = '';
+      document.getElementById('dlqFilterNewerThan').value = '';
+      document.getElementById('dlqFilterOlderThan').value = '';
+      loadDlq(false);
+    }
+    function getSelectedDlqEntries() {
+      const checkboxes = Array.from(document.querySelectorAll('#dlqBody .dlq-row-select'));
+      const checked = checkboxes.filter(cb => cb.checked);
+      const validMessageIds = [];
+      const corruptKeys = [];
+      checked.forEach(cb => {
+        const msgId = (cb.dataset.messageId || '').trim();
+        if (msgId) {
+          validMessageIds.push(msgId);
+        } else {
+          const convHandle = (cb.dataset.convHandle || '').trim();
+          const seqRaw = cb.dataset.seq;
+          const seq = seqRaw !== undefined && seqRaw !== '' ? Number(seqRaw) : NaN;
+          if (convHandle && Number.isSafeInteger(seq) && seq >= 0) {
+            corruptKeys.push({ conversationHandle: convHandle, messageSequenceNumber: seq });
+          }
+        }
+      });
+      return { totalCount: checkboxes.length, checkedCount: checked.length, validMessageIds, corruptKeys };
+    }
+    function updateDlqSelectionUi() {
+      const caps = getCaps();
+      const readOnly = Boolean(lastOverview && lastOverview.readOnlyMode);
+      const canOperateTier = Boolean(caps.canValidateTopology);
+      const { totalCount, checkedCount, validMessageIds, corruptKeys } = getSelectedDlqEntries();
+
+      const selectAll = document.getElementById('dlqSelectAll');
+      if (selectAll) {
+        selectAll.checked = totalCount > 0 && checkedCount === totalCount;
+        selectAll.indeterminate = checkedCount > 0 && checkedCount < totalCount;
+      }
+
+      const replaySelectedBtn = document.getElementById('btnReplaySelected');
+      if (replaySelectedBtn) {
+        replaySelectedBtn.textContent = `Replay Selected (${validMessageIds.length})`;
+        replaySelectedBtn.style.display = canOperateTier ? '' : 'none';
+        replaySelectedBtn.disabled = readOnly || !caps.canReplayDlq || validMessageIds.length === 0;
+      }
+
+      const purgeSelectedBtn = document.getElementById('btnPurgeSelected');
+      if (purgeSelectedBtn) {
+        const purgeCount = validMessageIds.length + corruptKeys.length;
+        purgeSelectedBtn.textContent = `Purge Selected (${purgeCount})`;
+        purgeSelectedBtn.style.display = canOperateTier ? '' : 'none';
+        purgeSelectedBtn.disabled = readOnly || !caps.canPurgeDlq || purgeCount === 0;
+      }
+    }
+    function handleDlqSelectAllChange(ev) {
+      const checked = Boolean(ev.target.checked);
+      document.querySelectorAll('#dlqBody .dlq-row-select').forEach(cb => {
+        cb.checked = checked;
+      });
+      updateDlqSelectionUi();
+    }
+    function handleDlqRowSelectionChange(ev) {
+      if (ev.target && ev.target.classList && ev.target.classList.contains('dlq-row-select')) {
+        updateDlqSelectionUi();
+      }
+    }
+    function handleDlqFilterKeydown(ev) {
+      if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') {
+        ev.preventDefault();
+        loadDlq(false);
+      }
+    }
+    function formatReplayNotice(d) {
+      const targetPart = d.targetEndpoint ? `, target: ${d.targetEndpoint}` : '';
+      return `Replayed ${d.replayedCount} message(s), skipped ${d.skippedCount ?? 0} (${d.skippedUnparseableCount} unparseable), scanned ${d.scannedCount ?? 0}${targetPart}.`;
+    }
+    function formatPurgeNotice(d) {
+      return `Purged ${d.purgedCount} DLQ entry(ies), skipped ${d.skippedCount ?? 0}, scanned ${d.scannedCount ?? 0}.`;
+    }
     function openDlq(ep) { document.getElementById('dlqEndpointSelect').value = ep; switchTab('dlq'); }
     async function loadDlq(preserveActionNotice = false) {
       if (!preserveActionNotice) setDlqNotice('', false);
       const ep = document.getElementById('dlqEndpointSelect').value;
-      if (!ep) { document.getElementById('dlqBody').innerHTML = '<tr><td colspan="7" class="muted">Select an endpoint.</td></tr>'; return; }
+      if (!ep) {
+        document.getElementById('dlqBody').innerHTML = '<tr><td colspan="9" class="muted">Select an endpoint.</td></tr>';
+        updateDlqSelectionUi();
+        return;
+      }
+      const filters = getActiveDlqFilters();
+      const params = new URLSearchParams({ maxCount: String(DEFAULT_DLQ_PEEK_COUNT), ...filters });
       try {
-        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq?maxCount=50`);
+        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq?${params.toString()}`);
         const d = await readJsonSafe(res);
         if (!res.ok) {
           setDlqNotice('Peek error: ' + formatApiError(d, res.status), true);
           return;
         }
-        document.getElementById('dlqStatus').textContent = `Showing ${d.count} dead-letter entry(ies) for '${d.endpointName}' (payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
+        const scanned = d.scannedCount ?? d.count;
+        const moreLabel = d.hasMore ? ' (hasMore: true)' : '';
+        document.getElementById('dlqStatus').textContent = `Showing ${d.count} dead-letter entry(ies) for '${d.endpointName}' — scanned ${scanned}${moreLabel} (payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
+        if (!preserveActionNotice && (Object.keys(filters).length > 0 || d.hasMore || scanned > d.count)) {
+          setDlqNotice(`Scan summary: matched ${d.count}, scanned ${scanned}${d.hasMore ? ' — more entries exist; narrow filters or raise scan limit.' : '.'}`, false);
+        }
         document.getElementById('dlqBody').innerHTML = (d.messages || []).length === 0
-          ? '<tr><td colspan="7" class="muted">Dead-letter queue is empty.</td></tr>'
-          : d.messages.map(m => `<tr>
-              <td class="mono nowrap">${esc(m.messageId || '(corrupt)')}</td>
-              <td class="mono wrap-anywhere">${esc(m.messageType || '-')}</td>
-              <td class="nowrap"><span class="badge badge-warn">${esc(formatReason(m.reason))}</span></td>
-              <td class="wrap-anywhere"><div class="mono">${esc(m.exceptionType)}</div><div class="muted">${esc(m.faultMessage)}</div></td>
-              <td class="nowrap">${m.retryAttempts}/${m.redeliveryAttempts}</td>
-              <td class="mono nowrap">${esc(m.deadLetteredAtUtc)}</td>
-              <td class="mono wrap-anywhere">${m.payloadRedacted ? '<span class="muted">[REDACTED]</span>' : esc(m.payload ? JSON.stringify(m.payload) : m.rawBodyBase64 || '')}</td>
-            </tr>`).join('');
+          ? '<tr><td colspan="9" class="muted">No dead-letter entries matched.</td></tr>'
+          : d.messages.map(m => {
+              const isCorrupt = !m.messageId;
+              const originHtml = m.originalEndpoint && m.originalEndpoint !== d.endpointName
+                ? `<span class="badge badge-info" title="Redirected from originating endpoint">${esc(m.originalEndpoint)}</span>`
+                : `<span class="muted mono">${esc(m.originalEndpoint || d.endpointName)}</span>`;
+              return `<tr>
+                <td class="nowrap"><input type="checkbox" class="dlq-row-select" aria-label="Select dead-letter row ${esc(m.messageId || 'corrupt')}" data-message-id="${esc(m.messageId || '')}" data-conv-handle="${esc(m.queueConversationHandle || '')}" data-seq="${esc(m.queueMessageSequenceNumber)}" /></td>
+                <td class="mono nowrap">${isCorrupt ? '<span class="muted">(corrupt)</span>' : esc(m.messageId)}</td>
+                <td class="mono wrap-anywhere">${esc(m.messageType || '-')}</td>
+                <td class="nowrap"><span class="badge badge-warn">${esc(formatReason(m.reason))}</span></td>
+                <td class="wrap-anywhere"><div class="mono">${esc(m.exceptionType)}</div><div class="muted">${esc(m.faultMessage)}</div></td>
+                <td class="nowrap">${originHtml}</td>
+                <td class="nowrap">${m.retryAttempts}/${m.redeliveryAttempts}</td>
+                <td class="mono nowrap">${esc(m.deadLetteredAtUtc)}</td>
+                <td class="mono wrap-anywhere">${m.payloadRedacted ? '<span class="muted">[REDACTED]</span>' : esc(m.payload ? JSON.stringify(m.payload) : m.rawBodyBase64 || '')}</td>
+              </tr>`;
+            }).join('');
+        updateDlqSelectionUi();
       } catch (e) {
         setDlqNotice('Peek failed: ' + e.message, true);
       }
     }
-    async function replayDlq() {
+    async function submitDlqReplay(body, errorLabel) {
       const ep = document.getElementById('dlqEndpointSelect').value;
       if (!ep) return;
+      const targetEndpoint = document.getElementById('dlqTargetEndpoint').value.trim();
+      const payload = targetEndpoint ? { ...body, targetEndpoint } : body;
       try {
-        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq/replay`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ maxCount: 50 }) });
+        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq/replay`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
         const d = await readJsonSafe(res);
-        setDlqNotice(res.ok ? `Replayed ${d.replayedCount} message(s), skipped ${d.skippedUnparseableCount} unparseable.` : ('Replay error: ' + formatApiError(d, res.status)), !res.ok);
+        setDlqNotice(res.ok ? formatReplayNotice(d) : (`${errorLabel} error: ` + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
         await loadDlq(true);
       } catch (e) {
-        setDlqNotice('Replay failed: ' + e.message, true);
+        setDlqNotice(`${errorLabel} failed: ` + e.message, true);
+      }
+    }
+    async function replayDlq() {
+      await submitDlqReplay({ maxCount: DEFAULT_DLQ_PEEK_COUNT, ...getActiveDlqFilters() }, 'Replay');
+    }
+    async function replaySelectedDlq() {
+      const { validMessageIds } = getSelectedDlqEntries();
+      if (validMessageIds.length === 0) return;
+      await submitDlqReplay({ maxCount: Math.max(DEFAULT_DLQ_PEEK_COUNT, validMessageIds.length), messageIds: validMessageIds }, 'Replay selected');
+    }
+    async function submitDlqPurge(body, confirmMessage, errorLabel) {
+      const ep = document.getElementById('dlqEndpointSelect').value;
+      if (!ep) return;
+      if (!confirm(confirmMessage)) return;
+      try {
+        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq`, { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+        const d = await readJsonSafe(res);
+        setDlqNotice(res.ok ? formatPurgeNotice(d) : (`${errorLabel} error: ` + formatApiError(d, res.status)), !res.ok);
+        await refreshAll();
+        await loadDlq(true);
+      } catch (e) {
+        setDlqNotice(`${errorLabel} failed: ` + e.message, true);
       }
     }
     async function purgeDlq() {
       const ep = document.getElementById('dlqEndpointSelect').value;
-      if (!ep || !confirm(`Permanently purge DLQ for '${ep}'?`)) return;
-      try {
-        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq`, { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirm: true, maxCount: 500 }) });
-        const d = await readJsonSafe(res);
-        setDlqNotice(res.ok ? `Purged ${d.purgedCount} DLQ message(s).` : ('Purge error: ' + formatApiError(d, res.status)), !res.ok);
-        await refreshAll();
-        await loadDlq(true);
-      } catch (e) {
-        setDlqNotice('Purge failed: ' + e.message, true);
-      }
+      if (!ep) return;
+      const filters = getActiveDlqFilters();
+      const hasFilters = Object.keys(filters).length > 0;
+      const promptMsg = hasFilters
+        ? `Permanently purge matching filtered DLQ entries for '${ep}'?`
+        : `Permanently purge DLQ for '${ep}'?`;
+      await submitDlqPurge({ confirm: true, maxCount: DEFAULT_DLQ_PURGE_COUNT, ...filters }, promptMsg, 'Purge');
+    }
+    async function purgeSelectedDlq() {
+      const ep = document.getElementById('dlqEndpointSelect').value;
+      if (!ep) return;
+      const { validMessageIds, corruptKeys } = getSelectedDlqEntries();
+      const totalSelected = validMessageIds.length + corruptKeys.length;
+      if (totalSelected === 0) return;
+      const body = { confirm: true, maxCount: Math.max(DEFAULT_DLQ_PURGE_COUNT, totalSelected) };
+      if (validMessageIds.length > 0) body.messageIds = validMessageIds;
+      if (corruptKeys.length > 0) body.queueEntryKeys = corruptKeys;
+      await submitDlqPurge(body, `Permanently purge ${totalSelected} selected DLQ entry(ies) for '${ep}'?`, 'Purge selected');
     }
     async function loadScheduled(preserveActionNotice = false) {
       if (!preserveActionNotice) setScheduledNotice('', false);
@@ -997,7 +1174,14 @@
     document.getElementById('btnSignOut').addEventListener('click', signOut);
     document.getElementById('dlqEndpointSelect').addEventListener('change', () => loadDlq(false));
     document.getElementById('btnPeekDlq').addEventListener('click', () => loadDlq(false));
+    document.getElementById('btnApplyDlqFilters').addEventListener('click', () => loadDlq(false));
+    document.getElementById('btnClearDlqFilters').addEventListener('click', clearDlqFilters);
+    document.getElementById('dlqFilterBar').addEventListener('keydown', handleDlqFilterKeydown);
+    document.getElementById('dlqSelectAll').addEventListener('change', handleDlqSelectAllChange);
+    document.getElementById('dlqBody').addEventListener('change', handleDlqRowSelectionChange);
+    document.getElementById('btnReplaySelected').addEventListener('click', replaySelectedDlq);
     document.getElementById('btnReplayAll').addEventListener('click', replayDlq);
+    document.getElementById('btnPurgeSelected').addEventListener('click', purgeSelectedDlq);
     document.getElementById('btnPurgeDlq').addEventListener('click', purgeDlq);
     document.getElementById('btnRefreshScheduled').addEventListener('click', () => loadScheduled(false));
     document.getElementById('btnExportScript').addEventListener('click', loadTopologyScript);
