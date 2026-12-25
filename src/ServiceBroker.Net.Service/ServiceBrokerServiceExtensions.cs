@@ -62,6 +62,7 @@ public static class ServiceBrokerServiceExtensions
         securityOptionsBuilder.ValidateOnStart();
         services.AddSingleton<IValidateOptions<BrokerSecurityOptions>, BrokerSecurityOptionsValidator>();
         services.AddServiceBrokerGrpcSecurity(previewSecurity.Grpc.Mode);
+        services.AddServiceBrokerManagementSecurity(previewSecurity.Management.Mode);
         services.AddSingleton<BrokerAuthorizationInterceptor>();
 
         services.AddGrpc();

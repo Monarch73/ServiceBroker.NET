@@ -184,7 +184,11 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
             subscriptions,
             mutableOptions));
 
+        builder.Services.AddOptions<BrokerSecurityOptions>();
+        builder.Services.AddServiceBrokerManagementSecurity(ManagementAuthMode.Anonymous);
+
         await using WebApplication app = builder.Build();
+        app.UseServiceBrokerManagementSecurity();
         app.MapServiceBrokerManagementApi();
         await app.StartAsync(ct);
 
@@ -260,7 +264,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         Assert.DoesNotContain("d.error ||", htmlWithoutHelper, StringComparison.Ordinal);
 
         int callCount = html.Split("formatApiError(d, res.status)", StringSplitOptions.None).Length - 1;
-        Assert.AreEqual(10, callCount, "All 10 management API error sites must call formatApiError(d, res.status).");
+        Assert.AreEqual(12, callCount, "All 12 management API error sites must call formatApiError(d, res.status).");
 
         await app.StopAsync(ct);
     }

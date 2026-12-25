@@ -1,7 +1,8 @@
-# 06 — Authenticated Management REST API, WebUI Auth & RBAC
+# 06 — Authenticated Management REST API, WebUI Auth & RBAC [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented across `Abstractions`, `Service` (`Configuration`, `Security`, `Management`, `Health`, `WebUi`, `Program.cs`) with 5 opt-in auth modes (`Anonymous`, `ApiKey`, `JwtBearer`, `OpenIdConnect`, `ForwardedHeaders`), hierarchical RBAC (`Viewer`, `Operator`, `Admin`, `PayloadReader`), CSRF & audit filters, strict SHA-256 script-hash CSP SPA, Kestrel E2E matrix, and Live Browser E2E via Chrome DevTools MCP (see execution plan [`docs/fullfeature/6/`](./6/README.md)). |
 | **Priority** | **#6** (`v2.2` Security & Core Parity) |
 | **Estimated Adoption Multiplier** | **8.5 / 10** — Complements Feature `04` to make production deployments acceptable to security/compliance teams without requiring bespoke sidecar auth proxies around port `:5000`. |
 | **Relative Effort** | `M` |

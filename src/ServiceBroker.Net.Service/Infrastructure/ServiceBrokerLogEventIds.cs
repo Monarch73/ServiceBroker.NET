@@ -48,4 +48,13 @@ internal static class ServiceBrokerLogEventIds
     public const int GrpcAuthenticationFailed = 6004;
     public const int GrpcAuthorizationDenied = 6005;
     public const int GrpcConsumeStreamTerminatedForAuthz = 6006;
+
+    public const int AnonymousManagementAuthWarning = 6101;
+    public const int InsecureManagementAuthWarning = 6102;
+    public const int ManagementAuthenticationSucceeded = 6103;
+    public const int ManagementAuthenticationFailed = 6104;
+    public const int ManagementAuthorizationDenied = 6105;
+    public const int ManagementAuditOperationExecuted = 6106;
+    public const int ManagementCsrfRejected = 6107;
+    public const int ManagementSessionSignedOut = 6108;
 }

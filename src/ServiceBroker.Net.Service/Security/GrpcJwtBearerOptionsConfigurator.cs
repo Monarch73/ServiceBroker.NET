@@ -1,6 +1,5 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Options;
-using Microsoft.IdentityModel.Tokens;
 using ServiceBroker.Net.Service.Configuration;
 
 namespace ServiceBroker.Net.Service.Security;
@@ -32,30 +31,6 @@ internal sealed class GrpcJwtBearerOptionsConfigurator(IOptions<BrokerSecurityOp
             return;
         }
 
-        options.Authority = string.IsNullOrWhiteSpace(jwt.Authority) ? null : jwt.Authority;
-        if (!string.IsNullOrWhiteSpace(jwt.MetadataAddress))
-        {
-            options.MetadataAddress = jwt.MetadataAddress;
-        }
-
-        options.Audience = jwt.Audience;
-        options.RequireHttpsMetadata = jwt.RequireHttpsMetadata;
-        options.MapInboundClaims = false;
-
-        options.TokenValidationParameters = new TokenValidationParameters
-        {
-            ValidateIssuer = true,
-            ValidIssuers = jwt.ValidIssuers.Count > 0 ? jwt.ValidIssuers : null,
-            ValidateAudience = true,
-            ValidAudience = jwt.Audience,
-            ValidateLifetime = true,
-            ValidateIssuerSigningKey = true,
-            RoleClaimType = !string.IsNullOrWhiteSpace(jwt.RoleClaimType)
-                ? jwt.RoleClaimType
-                : ServiceBrokerServiceDefaults.DefaultJwtRoleClaimType,
-            NameClaimType = jwt.PrincipalClaimTypes.Count > 0
-                ? jwt.PrincipalClaimTypes[0]
-                : ServiceBrokerServiceDefaults.DefaultJwtPrincipalClaimTypes[0],
-        };
+        JwtBearerOptionsHelper.Apply(options, jwt, BrokerSecuritySchemes.GrpcJwtBearer);
     }
 }

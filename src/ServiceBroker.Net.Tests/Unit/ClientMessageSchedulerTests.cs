@@ -495,6 +495,9 @@ public sealed class ClientMessageSchedulerTests
         Assert.IsTrue(await harness.Consumed.AnyAsync<TransparentScheduleTrigger>(
             predicate: null,
             TestContext.CancellationToken));
+        Assert.IsNotNull(await harness.Scheduled.FirstOrDefaultAsync(
+            static r => r.Message is ScheduledOrderCommand { OrderId: "scoped-in-consumer" },
+            TestContext.CancellationToken));
         Assert.AreEqual(3, harness.GetPendingScheduledMessageCount());
         Assert.AreEqual(0, harness.Sent.Snapshot().Count(static r => r.EndpointName == FollowUpEndpoint));
         Assert.AreEqual(0, harness.Published.Count);

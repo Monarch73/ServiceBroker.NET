@@ -88,6 +88,11 @@ else
     builder.Services.AddOptions<ManagementOptions>()
         .Bind(builder.Configuration.GetSection(ServiceBrokerServiceDefaults.ManagementSectionKey))
         .ValidateOnStart();
+    builder.Services.AddSingleton<IValidateOptions<BrokerSecurityOptions>, BrokerSecurityOptionsValidator>();
+    builder.Services.AddOptions<BrokerSecurityOptions>()
+        .Bind(builder.Configuration.GetSection(ServiceBrokerServiceDefaults.SecuritySectionKey))
+        .ValidateOnStart();
+    builder.Services.AddServiceBrokerManagementSecurity(securityOptions.Management.Mode);
     healthChecks.AddCheck(
         "servicebroker-configuration",
         static () => HealthCheckResult.Unhealthy("ConnectionStrings:ServiceBroker is not configured."),
@@ -101,10 +106,12 @@ if (isolatedHttpPort.HasValue && isolatedGrpcPort.HasValue && isolatedHttpPort.V
     app.UseServiceBrokerPortIsolation(isolatedHttpPort.Value, isolatedGrpcPort.Value);
 }
 
+app.UseServiceBrokerManagementSecurity();
+
 ManagementOptions managementOptions = app.Services.GetService<IOptions<ManagementOptions>>()?.Value ?? new ManagementOptions();
 if (managementOptions.EnableOpenApi || app.Environment.IsDevelopment())
 {
-    app.MapOpenApi();
+    app.MapOpenApi().RequireAuthorization(ManagementAuthorizationPolicies.Viewer);
 }
 
 app.MapServiceBrokerHealthChecks();

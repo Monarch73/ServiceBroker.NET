@@ -28,7 +28,7 @@ flowchart LR
     end
 
     Svc -->|"Sole SqlClient Owner<br/>Native QUEUE / WAITFOR RECEIVE /<br/>Multicast SEND / DialogTimer"| SQL[("Microsoft SQL Server<br/>2019 / 2022 / 2025 / Azure SQL MI")]
-    Ops["DevOps / Engineers"] -->|"Internal Network HTTP :5000"| Web
+    Ops["DevOps / Engineers"] -->|"HTTP :5000 (Anonymous / Auth + RBAC)"| Web
 ```
 
 ### Core Technical Capabilities
@@ -43,7 +43,7 @@ flowchart LR
   2. **Tier 2 (Service):** Durable delayed redelivery via native `BEGIN CONVERSATION TIMER` (survives Client & Service restarts and immediately releases conversation-group locks).
   3. **Tier 3 (Service):** `PoisonMessageGuard` quarantines crash/lease/doomed-tx loops at attempt `3` (strictly below SQL Server's 5-rollback queue shutdown threshold) and raises Critical `EventId 5001` + `/health/ready = 503` if SQL disables a queue (`9617`).
   4. **Tier 4 (Service):** Per-endpoint native SQL DLQ (`[sb].[q_{endpoint}_dlq]`) with fault headers, metadata-only inspection, and transactional replay/purge.
-- **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded unauthenticated SPA at `/` (metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`).
+- **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded SPA at `/` with strict SHA-256 script-hash CSP (default `Anonymous` internal-network mode or opt-in `ApiKey`/`JwtBearer`/`OpenIdConnect`/`ForwardedHeaders` auth with `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC; metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, always-anonymous `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`).
 - **gRPC Client Authentication & Per-Endpoint ACLs:** Pluggable data-plane authentication (`None`, `ApiKey`, `JwtBearer`, `MutualTls`) with TLS/mTLS isolated strictly to `:5001`, deny-by-default linear-time glob ACLs (`*` / `?`, zero Regex/ReDoS), Feature #03 scheduling/cancellation ACLs (`AllowScheduleSend`, `AllowSchedulePublish`, `AllowCancelSchedule`), and atomic in-stream `DeliveryAck` downstream ACL enforcement (clean SQL rollback with zero message poisoning).
 - **Wire-Safe Contracts:** Canonical UTF-8 JSON envelopes using logical URN message types (`urn:message:namespace:type:v1`)—never CLR `AssemblyQualifiedName`.
 
@@ -217,7 +217,7 @@ Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**
 
 | Port | Protocol | Purpose | Network Exposure |
 | :---: | :--- | :--- | :--- |
-| **`5000`** | HTTP/1.1 & HTTP/2 | Monitoring WebUI (`/`), Management REST API (`/api/v1/...`), OpenAPI (`/openapi/v1.json`), `/health/live`, `/health/ready` | **Internal trusted network only** (no built-in auth; place behind VPN/ingress auth if exposed) |
+| **`5000`** | HTTP/1.1 & HTTP/2 | Monitoring WebUI (`/`), Management REST API (`/api/v1/...`), OpenAPI (`/openapi/v1.json`), `/health/live`, `/health/ready` | Default `Anonymous` (internal trusted network only; `EventId 6101` warning outside `Development`) or opt-in `ServiceBroker:Security:Management` auth & RBAC |
 | **`5001`** | HTTP/2 (gRPC) | Client data plane (`servicebroker.v1.BrokerService`) | Application services / cluster network |
 
 Key environment variables for `ServiceBroker.Net.Service`:
@@ -254,7 +254,41 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `DELETE /api/v1/endpoints/{name}/dlq` | Purges dead-lettered messages from the endpoint DLQ. |
 | `GET /api/v1/subscriptions` / `DELETE /api/v1/subscriptions` | Lists or removes durable Pub/Sub subscriptions. |
 | `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v2 T-SQL + least-privilege grants, or validates database topology. |
-| `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `AllowAdministrativeDialogCleanup=true`). |
+| `GET /api/v1/auth/me` | Returns `ManagementAuthMeDto` (`Cache-Control: no-store`) with resolved roles, effective `ManagementCapabilitiesDto`, and optional OIDC `LoginUrl`/`LogoutUrl`. |
+| `GET /api/v1/auth/login` / `POST /api/v1/auth/logout` | Initiates OIDC Authorization Code + PKCE sign-in (open-redirect guarded) or signs out the cookie session (`OpenIdConnect` mode only; logout is CSRF-protected). |
+| `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `Admin` role and `AllowAdministrativeDialogCleanup=true`). |
+
+### Management API Auth, WebUI & RBAC
+
+Control-plane authentication on port `:5000` is configured under **`ServiceBroker:Security:Management`** and uses non-colliding named schemes with **zero** global `DefaultScheme` or `FallbackPolicy` (keeping `:5000`/`:5001` dual-port isolation intact). **`Mode = Anonymous` remains the default** for trusted internal networks and emits a startup `Warning` (`EventId 6101`) outside `Development`.
+
+| Mode | Named Scheme(s) | Behavior |
+| :--- | :--- | :--- |
+| **`Anonymous`** *(default)* | *(none)* | Open internal-network access; `EnablePayloadInspection` applies to all callers. Emits `EventId 6101` outside `Development`. |
+| **`ApiKey`** | `ServiceBrokerManagementApiKey` | Constant-time SHA-256 verification of the `X-Api-Key` header against `Management.ApiKeys`. |
+| **`JwtBearer`** | `ServiceBrokerManagementJwtBearer` | Validates OAuth 2.0 / OIDC JWT signature, issuer, audience, and lifetime from `Authorization: Bearer <token>`. |
+| **`OpenIdConnect`** | `ServiceBrokerManagementOidc` + `ServiceBrokerManagementCookie` | Authorization Code + PKCE browser flow with `HttpOnly`, `SameSite=Strict`, `SaveTokens=false` cookie sessions, JSON `401`/`403` `ProblemDetails`, and CSRF protection (`Sec-Fetch-Site`, `Origin`, `X-Requested-With: ServiceBrokerWebUi`) on mutating cookie requests. |
+| **`ForwardedHeaders`** | `ServiceBrokerManagementForwardedHeaders` | Fail-closed trusted reverse-proxy identity headers (`X-Forwarded-User` / `X-Forwarded-Roles`) verified against the raw TCP peer IP captured before `UseForwardedHeaders` using `TrustedProxies`/`TrustedNetworks` (catch-all `0.0.0.0/0` and `::/0` rejected at startup). |
+
+Starting outside `Development` with `RequireHttpsMetadata = false` (`JwtBearer`/`OpenIdConnect`) or `RequireHttpsForwardedProto = false` (`ForwardedHeaders`) emits `Warning` `EventId 6102`. Auth and RBAC events are audited via `EventId 6103`–`6108` and bounded-cardinality metrics (`servicebroker.auth.attempts`, `servicebroker.authz.denied`).
+
+**Hierarchical RBAC Matrix** (custom IdP role names map via `ServiceBroker:Security:Management:Roles`):
+
+| Tier / Policy | Default Roles | Allowed Endpoints |
+| :--- | :--- | :--- |
+| **Always Anonymous** | *(any)* | `GET /health/live`, `GET /health/ready`, `GET /` (static data-free SPA shell), `GET /api/v1/auth/me`, `GET /api/v1/auth/login`, `POST /api/v1/auth/logout` |
+| **`Viewer`** (`ServiceBrokerManagementViewer`) | `viewer`, `operator`, `admin` | `GET /api/v1/diagnostics/overview`, `GET /api/v1/subscriptions`, `GET /api/v1/topology/script`, `GET /api/v1/endpoints/{name}/dlq`, `GET /api/v1/scheduled`, `GET /openapi/v1.json` |
+| **`Operator`** (`ServiceBrokerManagementOperator`) | `operator`, `admin` | All `Viewer` routes + `POST /api/v1/topology/validate`, `POST /api/v1/endpoints/{name}/dlq/replay`, `DELETE /api/v1/endpoints/{name}/dlq`, `DELETE /api/v1/scheduled/{tokenId}`, `DELETE /api/v1/subscriptions` |
+| **`Admin`** (`ServiceBrokerManagementAdmin`) | `admin` | All `Operator` routes + `POST /api/v1/admin/cleanup-dialogs` |
+| **`PayloadReader`** *(overlay)* | `payload-reader`, `payloadreader`, `admin` | Unredacted payloads and sensitive headers on `GET /api/v1/endpoints/{name}/dlq` and `GET /api/v1/scheduled` (and `PayloadInspectionEnabled` on overview) **only** when `EnablePayloadInspection = true` |
+
+**Capability Discovery & Defense-in-Depth Precedence:**
+- `GET /api/v1/auth/me` always returns `200 OK` `ManagementAuthMeDto` with `Cache-Control: no-store` and effective `ManagementCapabilitiesDto` flags (`CanView`, `CanExportTopologyScript`, `CanValidateTopology`, `CanReplayDlq`, `CanPurgeDlq`, `CanCancelScheduled`, `CanDeleteSubscriptions`, `CanCleanupDialogs`, `CanInspectPayloads`) plus optional OIDC `LoginUrl`/`LogoutUrl`.
+- Operational flags **always override** granted RBAC roles: `ReadOnlyMode = true` returns `403 Forbidden` for both `Operator` and `Admin` on all mutating routes (while keeping `POST /api/v1/topology/validate` permitted), `AllowAdministrativeDialogCleanup = false` blocks `POST /api/v1/admin/cleanup-dialogs` even for `Admin`, and `EnablePayloadInspection = false` redacts payloads for all roles including `Admin` and `PayloadReader`.
+
+**Embedded WebUI Security:**
+- `GET /` serves `monitoring.html` with `Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a strict startup-computed SHA-256 script-hash `Content-Security-Policy` (`script-src 'self' 'sha256-...'` — zero `'unsafe-inline'` in `script-src`, zero external scripts, and zero inline `onclick`/`onchange` handlers).
+- In `ApiKey` and `JwtBearer` modes, the SPA stores entered credentials strictly in **`sessionStorage`** (never URL query strings, `localStorage`, or `document.cookie`), bootstraps capabilities from `/api/v1/auth/me`, and hides/disables unauthorized or read-only actions.
 
 ### Securing the gRPC Data Plane
 

@@ -47,10 +47,22 @@ public sealed class ScheduledMessageManagementService
     /// Lists up to <paramref name="maxCount"/> pending scheduled messages ordered by scheduled enqueue time ascending,
     /// redacting payloads and sensitive headers unless <see cref="ManagementOptions.EnablePayloadInspection"/> is enabled.
     /// </summary>
-    public async Task<ScheduledMessagesResponse> ListScheduledMessagesAsync(
+    public Task<ScheduledMessagesResponse> ListScheduledMessagesAsync(
         int? maxCount = null,
+        CancellationToken cancellationToken = default) =>
+        ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized: true, cancellationToken);
+
+    /// <summary>
+    /// Lists up to <paramref name="maxCount"/> pending scheduled messages ordered by scheduled enqueue time ascending,
+    /// redacting payloads and sensitive headers unless both <see cref="ManagementOptions.EnablePayloadInspection"/>
+    /// and <paramref name="payloadInspectionAuthorized"/> are <see langword="true"/>.
+    /// </summary>
+    public async Task<ScheduledMessagesResponse> ListScheduledMessagesAsync(
+        int? maxCount,
+        bool payloadInspectionAuthorized,
         CancellationToken cancellationToken = default)
     {
+        bool effectiveInspection = _options.EnablePayloadInspection && payloadInspectionAuthorized;
         int requestedCount = maxCount ?? _options.DefaultScheduledPeekCount;
         int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxScheduledPeekCount);
         string schemaName = _topologyStateProvider.CurrentModel.SchemaName;
@@ -84,13 +96,13 @@ public sealed class ScheduledMessageManagementService
                 Status: record.Status,
                 CreatedAtUtc: record.CreatedAtUtc,
                 DispatchedAtUtc: record.DispatchedAtUtc,
-                Headers: ManagementHeaderSanitizer.SanitizeHeadersForDto(envelope?.Headers, _options.EnablePayloadInspection),
-                Payload: _options.EnablePayloadInspection ? envelope?.Payload : null,
-                PayloadRedacted: !_options.EnablePayloadInspection));
+                Headers: ManagementHeaderSanitizer.SanitizeHeadersForDto(envelope?.Headers, effectiveInspection),
+                Payload: effectiveInspection ? envelope?.Payload : null,
+                PayloadRedacted: !effectiveInspection));
         }
 
         return new ScheduledMessagesResponse(
-            PayloadInspectionEnabled: _options.EnablePayloadInspection,
+            PayloadInspectionEnabled: effectiveInspection,
             Count: items.Count,
             TotalPendingCount: totalPending,
             Messages: items);

@@ -77,13 +77,13 @@ public static class ServiceBrokerHealthCheckExtensions
         {
             Predicate = static _ => false,
             ResponseWriter = WriteHealthJsonResponseAsync,
-        });
+        }).AllowAnonymous();
 
         endpoints.MapHealthChecks(ReadinessPath, new HealthCheckOptions
         {
             Predicate = static registration => registration.Tags.Contains(ReadyTag, StringComparer.OrdinalIgnoreCase),
             ResponseWriter = WriteHealthJsonResponseAsync,
-        });
+        }).AllowAnonymous();
 
         return endpoints;
     }

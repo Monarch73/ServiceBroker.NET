@@ -86,11 +86,25 @@ public sealed class DeadLetterManagementService
     /// (<c>[sb].[q_{endpoint}_dlq]</c>), strictly redacting raw payloads unless <see cref="ManagementOptions.EnablePayloadInspection"/> is enabled
     /// (<c>FR-049</c>, <c>NFR-011</c>, <c>ADR-012</c>).
     /// </summary>
-    public async Task<DeadLetterPeekResponse> PeekDeadLettersAsync(
+    public Task<DeadLetterPeekResponse> PeekDeadLettersAsync(
         string endpointName,
         int? maxCount = null,
+        CancellationToken cancellationToken = default) =>
+        PeekDeadLettersAsync(endpointName, maxCount, payloadInspectionAuthorized: true, cancellationToken);
+
+    /// <summary>
+    /// Non-destructively peeks up to <paramref name="maxCount"/> messages from the endpoint's native DLQ queue
+    /// (<c>[sb].[q_{endpoint}_dlq]</c>), strictly redacting raw payloads unless both
+    /// <see cref="ManagementOptions.EnablePayloadInspection"/> and <paramref name="payloadInspectionAuthorized"/> are <see langword="true"/>
+    /// (<c>FR-049</c>, <c>NFR-011</c>, <c>ADR-012</c>).
+    /// </summary>
+    public async Task<DeadLetterPeekResponse> PeekDeadLettersAsync(
+        string endpointName,
+        int? maxCount,
+        bool payloadInspectionAuthorized,
         CancellationToken cancellationToken = default)
     {
+        bool effectiveInspection = _options.EnablePayloadInspection && payloadInspectionAuthorized;
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
         int requestedCount = maxCount ?? _options.DefaultDeadLetterPeekCount;
         int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxDeadLetterPeekCount);
@@ -113,14 +127,14 @@ public sealed class DeadLetterManagementService
                 entry.ConversationHandle,
                 entry.MessageSequenceNumber,
                 entry.MessageBody,
-                _options.EnablePayloadInspection,
+                effectiveInspection,
                 validEndpoint,
                 _timeProvider));
         }
 
         return new DeadLetterPeekResponse(
             EndpointName: validEndpoint,
-            PayloadInspectionEnabled: _options.EnablePayloadInspection,
+            PayloadInspectionEnabled: effectiveInspection,
             Count: items.Count,
             Messages: items);
     }

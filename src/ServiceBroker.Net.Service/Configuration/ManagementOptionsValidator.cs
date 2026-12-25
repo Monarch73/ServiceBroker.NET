@@ -89,6 +89,6 @@ internal sealed partial class ManagementOptionsValidator(
         EventId = ServiceBrokerLogEventIds.PayloadInspectionEnabledWarning,
         EventName = "PayloadInspectionEnabledWarning",
         Level = LogLevel.Warning,
-        Message = "ManagementOptions.EnablePayloadInspection is enabled in environment '{EnvironmentName}'; raw message payloads will be exposed on the unauthenticated Management API and WebUI (NFR-011).")]
+        Message = "ManagementOptions.EnablePayloadInspection is enabled in environment '{EnvironmentName}'; raw message payloads may be exposed on the Management API and WebUI to authorized principals (or anonymously when Management authentication is disabled) (NFR-011).")]
     private static partial void LogPayloadInspectionEnabledWarning(ILogger logger, string environmentName);
 }

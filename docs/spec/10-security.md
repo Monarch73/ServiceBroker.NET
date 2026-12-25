@@ -1,8 +1,8 @@
 # 10 - Security
 
-**Document ID:** `SPEC-10`  
-**Status:** Draft (Specification v2.0 — Client–Server Architecture)  
-**Scope:** Client zero-SQL-credential boundary, least-privilege SQL Server permissions for `ServiceBroker.Net.Service`, Client↔Service gRPC transport security, unauthenticated Monitoring WebUI & Management API threat model, SQL injection/XXE prevention, sensitive data redaction, credential management, and TestBench isolation.
+**Document ID:** `SPEC-10`
+**Status:** Draft (Specification v2.0 — Client–Server Architecture)
+**Scope:** Client zero-SQL-credential boundary, least-privilege SQL Server permissions for `ServiceBroker.Net.Service`, Client↔Service gRPC transport security, Monitoring WebUI & Management API authentication/RBAC/CSRF/CSP security boundary, SQL injection/XXE prevention, sensitive data redaction, credential management, and TestBench isolation.
 
 ---
 
@@ -12,10 +12,10 @@ ServiceBroker.NET v2.0 enforces clean security boundaries across four zones—**
 
 1. **Over-Privileged Microservices / Credential Sprawl:** Eliminated for clients by `ADR-011`—`ServiceBroker.Net.Client` apps hold **zero SQL Server credentials** and need zero SQL network connectivity. Only `ServiceBroker.Net.Service` authenticates to SQL Server.
 2. **Over-Privileged Broker Runtime Login:** Running `ServiceBroker.Net.Service` in production as `db_owner` or `db_ddladmin` solely to auto-create queues (mitigated by `ProvisioningMode.ValidateOnly` / `None` + Management API offline script export, `NFR-009`).
-3. **Unauthenticated WebUI / Management API Exposure (`ADR-012`):** Because the Monitoring WebUI & Management REST API intentionally require **no authentication**, exposing port `5000` to an untrusted/public network would leak pipeline topology metadata or allow unauthorized DLQ replay/purge (mitigated by strict internal-network deployment boundary, independent HTTP vs. gRPC port binding, optional `ReadOnlyMode`, metadata-only default, and gated `AllowAdministrativeDialogCleanup`).
+3. **Monitoring WebUI / Management API Exposure (`ADR-012`):** In its default `Anonymous` mode, exposing port `5000` to an untrusted/public network would leak pipeline topology metadata or allow unauthorized DLQ replay/purge (mitigated by strict internal-network deployment boundary, startup `Warning` `EventId 6101` outside `Development`, opt-in authentication & RBAC under `ServiceBroker:Security:Management`, independent HTTP vs. gRPC port binding, optional `ReadOnlyMode`, metadata-only default, gated `AllowAdministrativeDialogCleanup`, and strict script-hash CSP).
 4. **SQL Injection via Dynamic Topology Names:** Malicious or malformed schema, endpoint, or service names injected via client `RegisterEndpoint` or configuration into DDL or `SEND`/`RECEIVE` T-SQL (`NFR-010`).
 5. **XML External Entity (XXE) Injection:** Malicious or unexpected XML payloads in Service Broker `Error` system messages.
-6. **Credential & PII Leakage:** SQL passwords, bearer tokens, or sensitive message payloads (PII, payment data) leaking into logs, traces, health checks, cross-service fault responses, or the unauthenticated Monitoring WebUI (`NFR-011`).
+6. **Credential & PII Leakage:** SQL passwords, bearer tokens, or sensitive message payloads (PII, payment data) leaking into logs, traces, health checks, cross-service fault responses, or the Monitoring WebUI (`NFR-011`).
 7. **Unencrypted Network Traffic:** Plaintext Client↔Service gRPC traffic, Service↔SQL traffic, or cross-instance Service Broker TCP `4022` traffic.
 8. **Accidental TestBench Misuse:** Deploying `ServiceBroker.Net.TestBench` (which holds elevated SQL access for fault injection and MCP tools) into production or targeting a production database (`NFR-022`).
 
@@ -65,20 +65,66 @@ GRANT VIEW DEFINITION ON SCHEMA::[sb] TO [sb_service_runtime];
 
 ---
 
-## 3. Unauthenticated Monitoring WebUI & Management API Security Boundary (`ADR-012`)
+## 3. Monitoring WebUI & Management API Security Boundary (`ADR-012`, Feature #06)
 
-`ServiceBroker.Net.Service` intentionally serves its Pipeline Monitoring WebUI (`/`) and Management REST API (`/api/v1/...`) **without built-in authentication**:
+`ServiceBroker.Net.Service` protects its HTTP control plane (port `5000`: Management REST API `/api/v1/*`, OpenAPI `/openapi/v1.json`, and embedded Monitoring WebUI `/`) with **opt-in authentication and hierarchical RBAC** under **`ServiceBroker:Security:Management`**, while preserving `Anonymous` as the default for trusted internal networks. All Management authentication schemes use non-colliding prefixed names with **zero** global `DefaultScheme`, `DefaultChallengeScheme`, or `FallbackPolicy`, preserving independent `:5000`/`:5001` dual-port isolation (`NFR-021`).
 
-1. **Mandatory Internal Network Isolation:**
-   - The HTTP control-plane listener (default port `5000`) MUST be restricted to trusted internal networks (private Kubernetes cluster network, internal VPC/VPN, or localhost).
-   - If exposed outside a trusted network, operators MUST place an authenticating reverse proxy / ingress controller (OAuth2 Proxy, Entra ID, mTLS ingress) in front of it.
-   - `ServiceBroker.Net.Service` supports binding the HTTP WebUI/Management listener and the gRPC Client listener on **separate ports** (`5000` HTTP, `5001` gRPC) so Kubernetes NetworkPolicies / firewalls can govern them independently (`NFR-021`).
-2. **Metadata-Only Default (`NFR-011`):**
-   - Both the WebUI and Management API return **metadata only by default** (queue depths, endpoint names, URN message types, correlation IDs, fault types/sanitized messages).
-   - Raw payload bodies (`payload`, `rawBodyBase64`) are redacted unless `ManagementOptions.EnablePayloadInspection = true` is explicitly configured (emitting a startup `Warning` outside `Development`).
-3. **Optional Read-Only & Gated Destructive Controls:**
-   - Setting `ManagementOptions.ReadOnlyMode = true` disables all mutating Management API / WebUI actions (DLQ replay/purge, subscription deletion) while keeping full live pipeline monitoring active.
-   - Administrative `END CONVERSATION WITH CLEANUP` (`POST /api/v1/admin/cleanup-dialogs`) is disabled by default (`ManagementOptions.AllowAdministrativeDialogCleanup = false`) and requires explicit double-confirmation (`confirmForce = true`, `olderThanMinutes > 0`).
+### 3.1 Management Authentication Modes (`ServiceBroker:Security:Management:Mode`)
+
+| Mode | Named Scheme(s) | Verification & Security Controls |
+| :--- | :--- | :--- |
+| **`Anonymous`** *(default)* | *(none)* | Open internal-network access for backward compatibility. Emits startup `Warning` **`EventId 6101`** (`AnonymousManagementAuthWarning`) outside `Development`. Deploy strictly inside a trusted private network/VPC/cluster. |
+| **`ApiKey`** | `ServiceBrokerManagementApiKey` | Constant-time SHA-256 verification of the `X-Api-Key` header (`BrokerSecurityHeaders.ManagementApiKeyHeaderName`) against configured `Management.ApiKeys`. Missing, empty, duplicate, disabled, or invalid keys return `401 Unauthorized` RFC 7807 `ProblemDetails` without leaking secrets. |
+| **`JwtBearer`** | `ServiceBrokerManagementJwtBearer` | Validates OAuth 2.0 / OIDC JWT signature, issuer, audience, and lifetime from `Authorization: Bearer <token>`. Emits startup `Warning` **`EventId 6102`** (`InsecureManagementAuthWarning`) outside `Development` if `RequireHttpsMetadata = false`. |
+| **`OpenIdConnect`** | `ServiceBrokerManagementOidc` + `ServiceBrokerManagementCookie` | Authorization Code + PKCE (`ResponseType = code`, `UsePkce = true`, `MapInboundClaims = false`, `SaveTokens = false`) with hardened session cookie (see §3.3). Emits **`EventId 6102`** outside `Development` if `RequireHttpsMetadata = false`. |
+| **`ForwardedHeaders`** | `ServiceBrokerManagementForwardedHeaders` | Fail-closed trusted reverse-proxy identity headers (`UserHeaderName`, default `X-Forwarded-User`; `RolesHeaderName`, default `X-Forwarded-Roles`; see §3.4). Emits **`EventId 6102`** outside `Development` if `RequireHttpsForwardedProto = false`. |
+
+### 3.2 Hierarchical RBAC Policies, Payload-Inspection RBAC & Operational Overrides
+
+Authorization policies attach explicitly to the active Management scheme (`ManagementAuthorizationPolicies`). Custom IdP role/scope names map via `ServiceBroker:Security:Management:Roles` (`ViewerRoles`, `OperatorRoles`, `AdminRoles`, `PayloadReaderRoles`).
+
+| Policy / Tier | Constant | Default Roles | Permitted Endpoints |
+| :--- | :--- | :--- | :--- |
+| **Always Anonymous** | *(none)* | *(any)* | `GET /health/live`, `GET /health/ready`, `GET /` (static data-free SPA shell), `GET /api/v1/auth/me`, `GET /api/v1/auth/login`, `POST /api/v1/auth/logout` |
+| **`Viewer`** | `ServiceBrokerManagementViewer` | `viewer`, `operator`, `admin` | `GET /api/v1/diagnostics/overview`, `GET /api/v1/subscriptions`, `GET /api/v1/topology/script`, `GET /api/v1/endpoints/{name}/dlq`, `GET /api/v1/scheduled`, `GET /openapi/v1.json` (including when SQL is unconfigured) |
+| **`Operator`** | `ServiceBrokerManagementOperator` | `operator`, `admin` | All `Viewer` routes + `POST /api/v1/topology/validate`, `POST /api/v1/endpoints/{name}/dlq/replay`, `DELETE /api/v1/endpoints/{name}/dlq`, `DELETE /api/v1/scheduled/{tokenId}`, `DELETE /api/v1/subscriptions` |
+| **`Admin`** | `ServiceBrokerManagementAdmin` | `admin` | All `Operator` routes + `POST /api/v1/admin/cleanup-dialogs` |
+| **`PayloadReader`** *(overlay)* | *(checked per-route)* | `payload-reader`, `payloadreader`, `admin` | Unredacted payloads and sensitive headers on `GET /api/v1/endpoints/{name}/dlq` and `GET /api/v1/scheduled` (and `PayloadInspectionEnabled = true` on overview) **only** when `ManagementOptions.EnablePayloadInspection = true` |
+
+**Defense-in-Depth Precedence (`NFR-011`):**
+- **Metadata-Only Default:** When `ManagementOptions.EnablePayloadInspection = false`, raw payload bodies (`payload`, `rawBodyBase64`) and sensitive headers are redacted for **all** roles including `Admin` and `PayloadReader`. When `EnablePayloadInspection = true` in authenticated modes, regular `Viewer`/`Operator` callers still receive redacted responses unless granted `Admin` or `PayloadReader` (in `Anonymous` mode, `EnablePayloadInspection = true` applies to all callers).
+- **Read-Only Mode Override:** `ManagementOptions.ReadOnlyMode = true` rejects all mutating Management API actions (DLQ replay, DLQ purge, scheduled cancellation, subscription deletion, dialog cleanup) with `403 Forbidden` even for `Operator` and `Admin`, while keeping `POST /api/v1/topology/validate` permitted.
+- **Gated Dialog Cleanup:** `POST /api/v1/admin/cleanup-dialogs` requires `Admin` role **and** `ManagementOptions.AllowAdministrativeDialogCleanup = true` plus explicit double-confirmation (`confirmForce = true`, `olderThanMinutes > 0`).
+- **Capability Discovery:** `GET /api/v1/auth/me` always returns `200 OK` `ManagementAuthMeDto` with `Cache-Control: no-store` and effective `ManagementCapabilitiesDto` flags after combining authentication, RBAC roles, and operational overrides—never exposing API keys, hashes, JWTs, cookies, or configuration secrets.
+
+### 3.3 OpenID Connect (Authorization Code + PKCE), Cookie Hardening & CSRF Protection
+
+1. **Interactive Login & Logout:**
+   - `GET /api/v1/auth/login?returnUrl=...` challenges `ServiceBrokerManagementOidc` using Authorization Code + PKCE (`UsePkce = true`, `SaveTokens = false`). `SanitizeReturnUrl` rejects open redirects (must begin with `/`, second character must not be `/` or `\`, no control characters).
+   - `POST /api/v1/auth/logout` clears `ServiceBrokerManagementCookie` and logs `EventId 6108` (`ManagementSessionSignedOut`).
+2. **Hardened Session Cookie (`ServiceBrokerManagementCookie`):**
+   - `Cookie.Name` defaults to `.ServiceBroker.Management`, `HttpOnly = true`, `SameSite = SameSiteMode.Strict`, `Path = "/"`, `IsEssential = true`, `SecurePolicy = Always` when `RequireHttpsMetadata = true` (`SameAsRequest` otherwise), `ExpireTimeSpan = 08:00:00`, `SlidingExpiration = true`.
+   - `OnRedirectToLogin` and `OnRedirectToAccessDenied` return RFC 7807 JSON **`401`/`403` `ProblemDetails`** instead of `302` HTML redirects.
+   - Remote OIDC failures redirect to `/?authError=oidc_failed` and emit `EventId 6104` without logging secrets or failure details.
+3. **CSRF Protection (`ManagementCsrfProtectionFilter`):**
+   - Activates on all cookie-authenticated mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`), including `POST /api/v1/auth/logout` when the OIDC session cookie is present.
+   - Rejects requests with `403 Forbidden` `ProblemDetails`, audit `EventId 6107` (`ManagementCsrfRejected`), and `servicebroker.authz.denied` metric if:
+     - `Sec-Fetch-Site` is present and duplicate or not `same-origin`/`none`;
+     - `Origin` is present and duplicate or does not match the request scheme, host, and effective port;
+     - `X-Requested-With` is missing, duplicate, or not exactly `ServiceBrokerWebUi`.
+
+### 3.4 Fail-Closed `ForwardedHeaders` Trusted Proxy Mode
+
+- **Startup Validation (`BrokerSecurityOptionsValidator`):** Fails startup if both `TrustedProxies` and `TrustedNetworks` are empty, if any entry is an invalid IP/CIDR, or if any CIDR uses a catch-all prefix (`0.0.0.0/0` or `::/0`). `TrustForwardLimit` is bounded to `[1, 10]` (default `1`).
+- **Raw TCP Peer Verification:** `UseServiceBrokerManagementSecurity()` captures the raw TCP peer `HttpContext.Connection.RemoteIpAddress` into `HttpContext.Items` **before** ASP.NET Core `UseForwardedHeaders` runs (configured with `KnownProxies.Clear()`, `.NET 10` `KnownIPNetworks.Clear()`, and only configured trusted entries).
+- **Anti-Spoofing & Header Hygiene:** `ManagementForwardedHeadersAuthenticationHandler` checks the captured raw peer IP via `TrustedProxyMatcher` (normalizing IPv4-mapped IPv6 addresses) before reading identity headers. Untrusted peers, missing HTTPS `X-Forwarded-Proto` (when `RequireHttpsForwardedProto = true`), missing/empty/duplicate `UserHeaderName`, or control characters (`\r`, `\n`, `\0`) in user or role headers fail authentication with `401 Unauthorized`.
+
+### 3.5 Strict Script-Hash CSP, SPA Token Hygiene & Audit Telemetry
+
+- **Security Headers (`MonitoringWebUiEndpoints`):** `GET /` serves the embedded data-free `monitoring.html` shell with `Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a startup-computed UTF-8 SHA-256 script-hash CSP:
+  `default-src 'self'; script-src 'self' 'sha256-<base64>'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`
+- **No Inline Script Handlers & Token Storage:** `script-src` excludes `'unsafe-inline'`, there are zero external scripts or inline `onclick`/`onchange` attributes, and the SPA stores entered API keys / JWT bearer tokens strictly in **`sessionStorage`** (never URL query strings, `localStorage`, or `document.cookie`).
+- **Structured Audit Logging & Bounded Metrics:** `ServiceBrokerLogEventIds` `6101` (`AnonymousManagementAuthWarning`), `6102` (`InsecureManagementAuthWarning`), `6103` (`ManagementAuthenticationSucceeded`), `6104` (`ManagementAuthenticationFailed`), `6105` (`ManagementAuthorizationDenied`), `6106` (`ManagementAuditOperationExecuted` — principal, scheme, action, sanitized target, status code; zero payloads/headers/secrets), `6107` (`ManagementCsrfRejected`), and `6108` (`ManagementSessionSignedOut`), paired with bounded-cardinality OTel counters `servicebroker.auth.attempts` and `servicebroker.authz.denied`.
 
 ---
 

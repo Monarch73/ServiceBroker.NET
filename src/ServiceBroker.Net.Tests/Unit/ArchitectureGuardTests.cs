@@ -492,7 +492,7 @@ public sealed partial class ArchitectureGuardTests
             [$"{nsPrefix}.Broker"] = [$"{nsPrefix}.Infrastructure", $"{nsPrefix}.Configuration", $"{nsPrefix}.Security", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport", $"{nsPrefix}.Persistence"],
             [$"{nsPrefix}.Grpc"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Security"],
             [$"{nsPrefix}.Health"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Topology"],
-            [$"{nsPrefix}.Management"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport"],
+            [$"{nsPrefix}.Management"] = [$"{nsPrefix}.Broker", $"{nsPrefix}.Configuration", $"{nsPrefix}.Infrastructure", $"{nsPrefix}.Persistence", $"{nsPrefix}.Security", $"{nsPrefix}.Topology", $"{nsPrefix}.Transport"],
             [$"{nsPrefix}.WebUi"] = [$"{nsPrefix}.Configuration"],
             [nsPrefix] =
             [
@@ -573,6 +573,39 @@ public sealed partial class ArchitectureGuardTests
             0,
             violations.Count,
             $"ServiceBroker.Net.Service.Broker must remain free of ASP.NET Core and gRPC imports:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [TestMethod]
+    public void ServiceWebUiNamespaceHasZeroBrokerPersistenceGrpcSecurityAndSqlClientImports()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string webUiDir = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "WebUi");
+        var violations = new List<string>();
+
+        foreach (string filePath in Directory.EnumerateFiles(webUiDir, "*.cs", SearchOption.AllDirectories))
+        {
+            if (filePath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string source = File.ReadAllText(filePath);
+            string cleaned = StripCommentsAndStrings(source);
+            string relativePath = Path.GetRelativePath(repoRoot, filePath);
+
+            if (ProhibitedWebUiUsingRegex().IsMatch(cleaned))
+            {
+                violations.Add($"{relativePath}: contains prohibited Broker, Persistence, Grpc, Security, or Microsoft.Data.SqlClient import.");
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"ServiceBroker.Net.Service.WebUi must remain free of Broker, Persistence, Grpc, Security, and Microsoft.Data.SqlClient imports:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
     private static Dictionary<string, HashSet<string>> BuildServiceNamespaceDependencyGraph() =>
@@ -722,6 +755,9 @@ public sealed partial class ArchitectureGuardTests
 
     [GeneratedRegex(@"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:Microsoft\.AspNetCore|Grpc)(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*;")]
     private static partial Regex ProhibitedBrokerUsingRegex();
+
+    [GeneratedRegex(@"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:ServiceBroker\.Net\.Service\.(?:Broker|Persistence|Grpc|Security)|Grpc|Microsoft\.Data\.SqlClient)(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*;")]
+    private static partial Regex ProhibitedWebUiUsingRegex();
 
     [GeneratedRegex(@"(?m)^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:\r?\n\s*)?\{")]
     private static partial Regex BlockScopedNamespaceRegex();

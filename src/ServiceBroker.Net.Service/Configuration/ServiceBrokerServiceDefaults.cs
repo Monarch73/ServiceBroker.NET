@@ -16,12 +16,23 @@ internal static class ServiceBrokerServiceDefaults
     public const string HealthCheckSectionKey = "ServiceBroker:HealthCheck";
     public const string SecuritySectionKey = "ServiceBroker:Security";
     public const string GrpcSecuritySectionKey = "ServiceBroker:Security:Grpc";
+    public const string ManagementSecuritySectionKey = "ServiceBroker:Security:Management";
     public const string AspNetCoreUrlsConfigKey = "ASPNETCORE_URLS";
     public const string UrlsConfigKey = "URLS";
 
     public const int Sha256HexLength = 64;
     public const string DefaultJwtRoleClaimType = "role";
     public const string DefaultJwtScopeClaimType = "scope";
+
+    public const string DefaultManagementCookieName = ".ServiceBroker.Management";
+    public const string DefaultOidcCallbackPath = "/api/v1/auth/signin-oidc";
+    public const string DefaultOidcSignedOutCallbackPath = "/api/v1/auth/signout-callback-oidc";
+    public const string DefaultForwardedUserHeaderName = "X-Forwarded-User";
+    public const string DefaultForwardedRolesHeaderName = "X-Forwarded-Roles";
+    public const int DefaultTrustForwardLimit = 1;
+    public const int MaxTrustForwardLimit = 10;
+    public const string ManagementCsrfHeaderName = "X-Requested-With";
+    public const string ManagementCsrfHeaderValue = "ServiceBrokerWebUi";
 
     public const string DefaultSchemaName = "sb";
     public const string DefaultServicePrefix = "//servicebroker.net";
@@ -71,5 +82,13 @@ internal static class ServiceBrokerServiceDefaults
     public static readonly TimeSpan DefaultSqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultSubscriptionCacheTtl = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultManagementCookieExpiration = TimeSpan.FromHours(8);
     public static readonly IReadOnlyList<string> DefaultJwtPrincipalClaimTypes = ["client_id", "azp", "sub"];
+    public static readonly IReadOnlyList<string> DefaultOidcScopes = ["openid", "profile"];
+    public static readonly IReadOnlyList<string> DefaultOidcPrincipalClaimTypes = ["preferred_username", "email", "name", "sub"];
+    public static readonly IReadOnlyList<string> DefaultForwardedRoleDelimiters = [",", ";", " "];
+    public static readonly IReadOnlyList<string> DefaultViewerRoles = ["viewer"];
+    public static readonly IReadOnlyList<string> DefaultOperatorRoles = ["operator"];
+    public static readonly IReadOnlyList<string> DefaultAdminRoles = ["admin"];
+    public static readonly IReadOnlyList<string> DefaultPayloadReaderRoles = ["payload-reader", "payloadreader"];
 }

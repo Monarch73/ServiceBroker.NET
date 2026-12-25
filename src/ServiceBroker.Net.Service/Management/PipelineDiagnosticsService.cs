@@ -10,7 +10,7 @@ namespace ServiceBroker.Net.Service.Management;
 
 /// <summary>
 /// Read-only pipeline diagnostics service backing <c>GET /api/v1/diagnostics/overview</c>
-/// and the embedded unauthenticated Monitoring WebUI (<c>/</c>, <c>FR-048</c>, <c>FR-049</c>).
+/// and the embedded Monitoring WebUI (<c>/</c>, <c>FR-048</c>, <c>FR-049</c>) with opt-in authentication and RBAC.
 /// </summary>
 public sealed class PipelineDiagnosticsService
 {
@@ -58,8 +58,20 @@ public sealed class PipelineDiagnosticsService
     /// <c>sys.conversation_endpoints</c> histogram, <c>sys.transmission_queue</c> errors, subscriptions, and connected gRPC clients
     /// (<c>FR-048</c>, <c>FR-049</c>).
     /// </summary>
-    public async Task<PipelineOverviewDto> GetOverviewAsync(CancellationToken cancellationToken = default)
+    public Task<PipelineOverviewDto> GetOverviewAsync(CancellationToken cancellationToken = default) =>
+        GetOverviewAsync(payloadInspectionAuthorized: true, cancellationToken);
+
+    /// <summary>
+    /// Captures a live pipeline diagnostics snapshot covering endpoints, queue/DLQ depths, <c>is_receive_enabled</c>,
+    /// <c>sys.conversation_endpoints</c> histogram, <c>sys.transmission_queue</c> errors, subscriptions, and connected gRPC clients
+    /// (<c>FR-048</c>, <c>FR-049</c>), computing <see cref="PipelineOverviewDto.PayloadInspectionEnabled"/> from both
+    /// <see cref="ManagementOptions.EnablePayloadInspection"/> and <paramref name="payloadInspectionAuthorized"/>.
+    /// </summary>
+    public async Task<PipelineOverviewDto> GetOverviewAsync(
+        bool payloadInspectionAuthorized,
+        CancellationToken cancellationToken = default)
     {
+        bool effectiveInspection = _options.EnablePayloadInspection && payloadInspectionAuthorized;
         ITopologyModel model = _topologyStateProvider.CurrentModel;
         string target = _catalogStore.TargetDescription;
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -87,7 +99,7 @@ public sealed class PipelineDiagnosticsService
             GeneratedAtUtc: now,
             HealthStatus: healthStatus,
             ReadOnlyMode: _options.ReadOnlyMode,
-            PayloadInspectionEnabled: _options.EnablePayloadInspection,
+            PayloadInspectionEnabled: effectiveInspection,
             AllowAdministrativeDialogCleanup: _options.AllowAdministrativeDialogCleanup,
             ActiveGrpcStreams: _receiveDiagnostics.ActiveStreamCount,
             ActiveSqlWorkers: _receiveDiagnostics.ActiveSqlWorkerCount,

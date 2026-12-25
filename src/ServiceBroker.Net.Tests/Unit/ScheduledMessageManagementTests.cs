@@ -15,6 +15,7 @@ using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
 
@@ -338,7 +339,11 @@ public sealed class ScheduledMessageManagementTests
                 optionsWrapper,
                 new FixedTimeProvider(FixedNow)));
 
+            builder.Services.AddOptions<BrokerSecurityOptions>();
+            builder.Services.AddServiceBrokerManagementSecurity(ManagementAuthMode.Anonymous);
+
             WebApplication app = builder.Build();
+            app.UseServiceBrokerManagementSecurity();
             app.MapServiceBrokerManagementApi();
             await app.StartAsync(ct);
 

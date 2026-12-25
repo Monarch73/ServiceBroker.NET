@@ -1,11 +1,15 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Security;
 
 namespace ServiceBroker.Net.Service.Management;
 
 /// <summary>
 /// ASP.NET Core Minimal API endpoint registration for <c>ServiceBroker.Net.Service</c>'s
-/// unauthenticated Management &amp; Diagnostics OpenAPI REST API (<c>/api/v1/...</c>, <c>FR-049</c>, <c>ADR-012</c>).
+/// Management &amp; Diagnostics OpenAPI REST API (<c>/api/v1/...</c>, <c>FR-049</c>, <c>ADR-012</c>)
+/// protected by opt-in authentication and hierarchical RBAC policies.
 /// </summary>
 public static class ManagementApiEndpoints
 {
@@ -21,8 +25,11 @@ public static class ManagementApiEndpoints
 
         RouteGroupBuilder group = endpoints.MapGroup(ApiRoutePrefix)
             .WithTags(ApiTag)
-            .AddEndpointFilter(new ManagementApiExceptionFilter());
+            .AddEndpointFilter<ManagementAuditEndpointFilter>()
+            .AddEndpointFilter(new ManagementApiExceptionFilter())
+            .AddEndpointFilter<ManagementCsrfProtectionFilter>();
 
+        group.MapManagementAuthEndpoints();
         MapDiagnosticsAndTopologyEndpoints(group);
         MapDeadLetterEndpoints(group);
         MapScheduledMessageEndpoints(group);
@@ -36,20 +43,29 @@ public static class ManagementApiEndpoints
     {
         group.MapGet("/diagnostics/overview", GetOverviewAsync)
             .WithName("GetPipelineOverview")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Viewer)
             .WithMetadata(new ManagementEndpointErrorMetadata("Diagnostics query failed", CatchAllNonFatalAsServiceUnavailable: true))
             .Produces<PipelineOverviewDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapGet("/topology/script", GetTopologyScript)
             .WithName("GetTopologyScript")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Viewer)
             .WithMetadata(new ManagementEndpointErrorMetadata("Topology script generation failed"))
             .Produces<TopologyScriptResponse>(StatusCodes.Status200OK)
-            .ProducesProblem(StatusCodes.Status400BadRequest);
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden);
 
         group.MapPost("/topology/validate", ValidateTopologyAsync)
             .WithName("ValidateTopology")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
             .WithMetadata(new ManagementEndpointErrorMetadata("Topology validation failed"))
             .Produces<TopologyValidationReport>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
     }
 
@@ -57,26 +73,33 @@ public static class ManagementApiEndpoints
     {
         group.MapGet("/endpoints/{name}/dlq", PeekEndpointDlqAsync)
             .WithName("PeekEndpointDlq")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Viewer)
             .WithMetadata(new ManagementEndpointErrorMetadata("DLQ peek failed"))
             .Produces<DeadLetterPeekResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapPost("/endpoints/{name}/dlq/replay", ReplayEndpointDlqAsync)
             .WithName("ReplayEndpointDlq")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
             .WithMetadata(new ManagementEndpointErrorMetadata("DLQ replay failed"))
             .Produces<DeadLetterReplayResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapDelete("/endpoints/{name}/dlq", PurgeEndpointDlqAsync)
             .WithName("PurgeEndpointDlq")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
             .WithMetadata(new ManagementEndpointErrorMetadata("DLQ purge failed"))
             .Produces<DeadLetterPurgeResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
@@ -86,17 +109,22 @@ public static class ManagementApiEndpoints
     {
         group.MapGet("/scheduled", ListScheduledMessagesAsync)
             .WithName("ListScheduledMessages")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Viewer)
             .WithMetadata(new ManagementEndpointErrorMetadata("Scheduled message listing failed"))
             .Produces<ScheduledMessagesResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapDelete("/scheduled/{tokenId}", CancelScheduledMessageAsync)
             .WithName("CancelScheduledMessage")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
             .WithMetadata(new ManagementEndpointErrorMetadata("Scheduled message cancellation failed"))
             .Produces<CancelScheduledMessageResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
@@ -106,18 +134,23 @@ public static class ManagementApiEndpoints
     {
         group.MapGet("/subscriptions", ListSubscriptionsAsync)
             .WithName("ListSubscriptions")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Viewer)
             .WithMetadata(new ManagementEndpointErrorMetadata("Subscription listing failed"))
             .Produces<IReadOnlyList<SubscriptionDto>>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapDelete("/subscriptions", DeleteSubscriptionAsync)
             .WithName("DeleteSubscription")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
             .WithMetadata(new ManagementEndpointErrorMetadata("Subscription deletion failed"))
             .Produces(StatusCodes.Status200OK)
-            .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
     }
 
@@ -125,18 +158,31 @@ public static class ManagementApiEndpoints
     {
         group.MapPost("/admin/cleanup-dialogs", CleanupOrphanedDialogsAsync)
             .WithName("CleanupOrphanedDialogs")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Admin)
             .WithMetadata(new ManagementEndpointErrorMetadata("Administrative dialog cleanup failed"))
             .Produces<CleanupDialogsResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
     }
 
     private static async Task<IResult> GetOverviewAsync(
+        HttpContext httpContext,
         [FromServices] PipelineDiagnosticsService diagnostics,
+        [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
+        [FromServices] BrokerPrincipalResolver principalResolver,
+        [FromServices] ManagementRoleEvaluator roleEvaluator,
         CancellationToken ct)
     {
-        PipelineOverviewDto overview = await diagnostics.GetOverviewAsync(ct).ConfigureAwait(false);
+        bool payloadInspectionAuthorized = IsPayloadInspectionAuthorized(
+            httpContext,
+            securityOptions,
+            principalResolver,
+            roleEvaluator);
+        PipelineOverviewDto overview = await diagnostics
+            .GetOverviewAsync(payloadInspectionAuthorized, ct)
+            .ConfigureAwait(false);
         return Results.Ok(overview);
     }
 
@@ -159,11 +205,20 @@ public static class ManagementApiEndpoints
     private static async Task<IResult> PeekEndpointDlqAsync(
         string name,
         [FromQuery] int? maxCount,
+        HttpContext httpContext,
         [FromServices] DeadLetterManagementService deadLetters,
+        [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
+        [FromServices] BrokerPrincipalResolver principalResolver,
+        [FromServices] ManagementRoleEvaluator roleEvaluator,
         CancellationToken ct)
     {
+        bool payloadInspectionAuthorized = IsPayloadInspectionAuthorized(
+            httpContext,
+            securityOptions,
+            principalResolver,
+            roleEvaluator);
         DeadLetterPeekResponse result = await deadLetters
-            .PeekDeadLettersAsync(name, maxCount, ct)
+            .PeekDeadLettersAsync(name, maxCount, payloadInspectionAuthorized, ct)
             .ConfigureAwait(false);
         return Results.Ok(result);
     }
@@ -194,11 +249,20 @@ public static class ManagementApiEndpoints
 
     private static async Task<IResult> ListScheduledMessagesAsync(
         [FromQuery] int? maxCount,
+        HttpContext httpContext,
         [FromServices] ScheduledMessageManagementService scheduledMessages,
+        [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
+        [FromServices] BrokerPrincipalResolver principalResolver,
+        [FromServices] ManagementRoleEvaluator roleEvaluator,
         CancellationToken ct)
     {
+        bool payloadInspectionAuthorized = IsPayloadInspectionAuthorized(
+            httpContext,
+            securityOptions,
+            principalResolver,
+            roleEvaluator);
         ScheduledMessagesResponse result = await scheduledMessages
-            .ListScheduledMessagesAsync(maxCount, ct)
+            .ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized, ct)
             .ConfigureAwait(false);
         return Results.Ok(result);
     }
@@ -256,5 +320,23 @@ public static class ManagementApiEndpoints
             .CleanupOrphanedDialogsAsync(request, ct)
             .ConfigureAwait(false);
         return Results.Ok(result);
+    }
+
+    private static bool IsPayloadInspectionAuthorized(
+        HttpContext httpContext,
+        IOptions<BrokerSecurityOptions> securityOptions,
+        BrokerPrincipalResolver principalResolver,
+        ManagementRoleEvaluator roleEvaluator)
+    {
+        ManagementAuthMode mode = securityOptions.Value.Management.Mode;
+        if (mode == ManagementAuthMode.Anonymous)
+        {
+            return true;
+        }
+
+        BrokerPrincipal principal = principalResolver.ResolveForManagement(
+            httpContext.User,
+            BrokerSecuritySchemes.ResolveManagementScheme(mode));
+        return roleEvaluator.HasPayloadReader(principal);
     }
 }

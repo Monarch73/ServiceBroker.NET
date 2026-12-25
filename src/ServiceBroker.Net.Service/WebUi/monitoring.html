@@ -14,7 +14,7 @@
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }
     header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
-    header h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: 0.01em; display: flex; align-items: center; gap: 10px; }
+    header h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: 0.01em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
     .badge-ok { background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
     .badge-warn { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
@@ -25,6 +25,7 @@
     button { cursor: pointer; font-weight: 600; }
     button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
     button.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
     main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; }
@@ -56,25 +57,34 @@
     .muted { color: var(--muted); font-size: 0.83rem; }
     .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem; }
+    .auth-overlay { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(2, 6, 23, 0.86); backdrop-filter: blur(4px); }
+    .auth-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5); }
+    .auth-card h2 { margin: 0 0 8px; font-size: 1.15rem; font-weight: 700; }
+    .auth-card p { margin: 0 0 14px; }
+    .auth-card label { display: block; margin-bottom: 6px; font-weight: 600; }
+    .auth-card input[type="password"] { width: 100%; padding: 9px 12px; }
   </style>
 </head>
 <body>
-  <header>
+  <header id="appHeader">
     <h1>
       <span>ServiceBroker.NET</span>
       <span id="healthBadge" class="badge badge-info">Loading...</span>
       <span id="modeBadge" class="badge badge-info" style="display:none"></span>
+      <span id="authBadge" class="badge badge-info" style="display:none"></span>
     </h1>
     <div class="controls">
       <span id="sqlTargetLabel" class="muted mono"></span>
       <label class="muted"><input type="checkbox" id="autoRefresh" checked /> Auto-refresh (5s)</label>
-      <button onclick="refreshAll()" class="primary">Refresh Now</button>
-      <a href="/openapi/v1.json" target="_blank" style="color:var(--accent);font-size:0.84rem;text-decoration:none;">OpenAPI</a>
+      <button id="btnRefresh" type="button" class="primary">Refresh Now</button>
+      <a id="openApiLink" href="/openapi/v1.json" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:0.84rem;text-decoration:none;">OpenAPI</a>
+      <button id="btnSignOut" type="button" style="display:none">Sign Out</button>
     </div>
   </header>
 
-  <main>
+  <main id="appMain">
     <div id="disabledAlert" class="banner banner-err" style="display:none"></div>
+    <div id="globalNotice" class="banner banner-err" role="alert" aria-live="polite" style="display:none"></div>
     <div class="banner banner-info">
       <span id="redactionNotice">Metadata-only mode active (NFR-011): raw message payloads are redacted by default. Internal network access only (ADR-012).</span>
       <span id="lastUpdated" class="muted"></span>
@@ -91,12 +101,12 @@
     </div>
 
     <div class="tabs" role="tablist" aria-label="Pipeline Monitoring Sections">
-      <button id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview" onclick="switchTab('overview')">Pipeline Overview</button>
-      <button id="tab-btn-dlq" class="tab" role="tab" aria-selected="false" aria-controls="tab-dlq" data-tab="dlq" onclick="switchTab('dlq')">Dead-Letter Queues</button>
-      <button id="tab-btn-scheduled" class="tab" role="tab" aria-selected="false" aria-controls="tab-scheduled" data-tab="scheduled" onclick="switchTab('scheduled')">Scheduled Messages</button>
-      <button id="tab-btn-subscriptions" class="tab" role="tab" aria-selected="false" aria-controls="tab-subscriptions" data-tab="subscriptions" onclick="switchTab('subscriptions')">Subscriptions</button>
-      <button id="tab-btn-topology" class="tab" role="tab" aria-selected="false" aria-controls="tab-topology" data-tab="topology" onclick="switchTab('topology')">Topology &amp; T-SQL Export</button>
-      <button id="tab-btn-admin" class="tab" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin" onclick="switchTab('admin')">Admin Operations</button>
+      <button id="tab-btn-overview" type="button" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Pipeline Overview</button>
+      <button id="tab-btn-dlq" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-dlq" data-tab="dlq">Dead-Letter Queues</button>
+      <button id="tab-btn-scheduled" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-scheduled" data-tab="scheduled">Scheduled Messages</button>
+      <button id="tab-btn-subscriptions" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-subscriptions" data-tab="subscriptions">Subscriptions</button>
+      <button id="tab-btn-topology" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-topology" data-tab="topology">Topology &amp; T-SQL Export</button>
+      <button id="tab-btn-admin" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin">Admin Operations</button>
     </div>
 
     <section id="tab-overview" class="panel active" role="tabpanel" aria-labelledby="tab-btn-overview">
@@ -149,10 +159,10 @@
         <div class="card-header">
           <h2>Dead-Letter Queue Inspector &amp; Operations</h2>
           <div class="row-actions">
-            <select id="dlqEndpointSelect" aria-label="Dead-letter endpoint" onchange="loadDlq(false)"></select>
-            <button onclick="loadDlq(false)" class="primary">Peek DLQ</button>
-            <button id="btnReplayAll" onclick="replayDlq()">Replay Up To 50</button>
-            <button id="btnPurgeDlq" onclick="purgeDlq()" class="danger">Purge DLQ</button>
+            <select id="dlqEndpointSelect" aria-label="Dead-letter endpoint"></select>
+            <button id="btnPeekDlq" type="button" class="primary">Peek DLQ</button>
+            <button id="btnReplayAll" type="button">Replay Up To 50</button>
+            <button id="btnPurgeDlq" type="button" class="danger">Purge DLQ</button>
           </div>
         </div>
         <div id="dlqActionNotice" class="banner banner-info" role="status" aria-live="polite" style="display:none;margin-bottom:10px;"></div>
@@ -171,7 +181,7 @@
         <div class="card-header">
           <h2>Pending Scheduled Messages ([sb].[ScheduledMessages])</h2>
           <div class="row-actions">
-            <button onclick="loadScheduled(false)" class="primary">Refresh Scheduled</button>
+            <button id="btnRefreshScheduled" type="button" class="primary">Refresh Scheduled</button>
           </div>
         </div>
         <div id="scheduledActionNotice" class="banner banner-info" role="status" aria-live="polite" style="display:none;margin-bottom:10px;"></div>
@@ -203,8 +213,8 @@
           <h2>Idempotent T-SQL Deployment Script &amp; Live Validation</h2>
           <div class="row-actions">
             <input id="grantRoleInput" aria-label="Optional SQL database role" placeholder="Optional role (e.g. sb_service_runtime)" style="width:260px" />
-            <button onclick="loadTopologyScript()" class="primary">Export T-SQL Script</button>
-            <button onclick="validateTopology()">Run ValidateOnly Audit</button>
+            <button id="btnExportScript" type="button" class="primary">Export T-SQL Script</button>
+            <button id="btnValidateTopology" type="button">Run ValidateOnly Audit</button>
           </div>
         </div>
         <div id="validateOutput" class="muted" role="status" aria-live="polite"></div>
@@ -215,19 +225,56 @@
     <section id="tab-admin" class="panel" role="tabpanel" aria-labelledby="tab-btn-admin">
       <div class="card">
         <h2>Gated Administrative Orphaned Dialog Cleanup (ADR-003 / ADR-012)</h2>
-        <p class="muted">Requires <code>ManagementOptions.AllowAdministrativeDialogCleanup = true</code>, <code>confirmForce = true</code>, and <code>olderThanMinutes &gt; 0</code>. Automated messaging runtime never invokes <code>WITH CLEANUP</code>.</p>
+        <p class="muted">Requires <code>Admin</code> role, <code>ManagementOptions.ReadOnlyMode = false</code>, <code>ManagementOptions.AllowAdministrativeDialogCleanup = true</code>, <code>confirmForce = true</code>, and <code>olderThanMinutes &gt; 0</code>. Automated messaging runtime never invokes <code>WITH CLEANUP</code>.</p>
         <div class="row-actions">
           <label class="muted">Older than (minutes): <input id="cleanupMinutes" type="number" min="1" value="60" style="width:90px" /></label>
           <label class="muted"><input id="cleanupConfirm" type="checkbox" /> I confirm forced cleanup</label>
-          <button id="btnCleanup" onclick="runDialogCleanup()" class="danger">Execute Cleanup</button>
+          <button id="btnCleanup" type="button" class="danger">Execute Cleanup</button>
         </div>
+        <div id="adminCapabilityNote" class="muted" style="margin-top:8px;display:none"></div>
         <div id="cleanupOutput" class="muted" role="status" aria-live="polite" style="margin-top:10px"></div>
       </div>
     </section>
   </main>
 
+  <div id="authOverlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="authOverlayTitle" aria-describedby="authOverlayDesc" style="display:none">
+    <div class="auth-card">
+      <h2 id="authOverlayTitle">Authentication Required</h2>
+      <p id="authOverlayDesc" class="muted"></p>
+      <div id="authOverlayBanner" class="banner banner-err" role="alert" style="display:none"></div>
+      <form id="authCredentialForm" autocomplete="off" style="display:none">
+        <label id="authCredentialLabel" for="authCredentialInput" class="muted"></label>
+        <input id="authCredentialInput" type="password" autocomplete="off" spellcheck="false" />
+        <div class="row-actions" style="margin-top:12px">
+          <button id="btnAuthSubmit" type="submit" class="primary">Authenticate</button>
+        </div>
+      </form>
+      <div id="authOidcActions" class="row-actions" style="display:none;margin-top:12px">
+        <button id="btnOidcSignIn" type="button" class="primary">Sign In</button>
+      </div>
+      <div id="authProxyActions" class="row-actions" style="display:none;margin-top:12px">
+        <button id="btnAuthRetry" type="button" class="primary">Retry</button>
+      </div>
+      <div id="authForbiddenActions" class="row-actions" style="display:none;margin-top:12px">
+        <button id="btnOverlaySignOut" type="button" class="danger">Sign Out</button>
+        <button id="btnForbiddenRetry" type="button">Retry</button>
+      </div>
+    </div>
+  </div>
+
   <script>
+    const API_KEY_STORAGE_KEY = 'sb_mgmt_api_key';
+    const BEARER_TOKEN_STORAGE_KEY = 'sb_mgmt_bearer_token';
+    const CSRF_HEADER_NAME = 'X-Requested-With';
+    const CSRF_HEADER_VALUE = 'ServiceBrokerWebUi';
+    const AUTH_ME_PATH = '/api/v1/auth/me';
+    const DEFAULT_LOGIN_PATH = '/api/v1/auth/login';
+    const DEFAULT_LOGOUT_PATH = '/api/v1/auth/logout';
+
     let lastOverview = null;
+    let authState = null;
+    let authRecoveryPromise = null;
+
     function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
     function formatReason(r) {
       return r ? String(r) : 'Unknown';
@@ -240,22 +287,50 @@
     function formatApiError(d, status) {
       return (d && (d.detail || d.error || d.title)) || ('HTTP ' + status);
     }
+    function getSessionValue(key) {
+      try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
+    }
+    function setSessionValue(key, value) {
+      sessionStorage.setItem(key, value);
+    }
+    function clearStoredCredentials() {
+      try {
+        sessionStorage.removeItem(API_KEY_STORAGE_KEY);
+        sessionStorage.removeItem(BEARER_TOKEN_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+    }
+    function isSafeRelativeUrl(url) {
+      if (!url || typeof url !== 'string' || url[0] !== '/') return false;
+      if (url.length > 1 && (url[1] === '/' || url[1] === '\\')) return false;
+      return !/[\u0000-\u001f\u007f]/.test(url);
+    }
+    function isAuthOverlayVisible() {
+      return document.getElementById('authOverlay').style.display !== 'none';
+    }
+    function canPoll() {
+      return Boolean(authState && authState.capabilities && authState.capabilities.canView && !isAuthOverlayVisible());
+    }
+    function setGlobalNotice(message, isError = true) {
+      const el = document.getElementById('globalNotice');
+      if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
+      el.className = 'banner ' + (isError ? 'banner-err' : 'banner-info');
+      el.textContent = message;
+      el.style.display = 'flex';
+    }
+    function setAuthOverlayBanner(message) {
+      const el = document.getElementById('authOverlayBanner');
+      if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
+      el.textContent = message;
+      el.style.display = 'flex';
+    }
     function setDlqNotice(message, isError) {
       const el = document.getElementById('dlqActionNotice');
       if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
       el.className = 'banner ' + (isError ? 'banner-err' : 'banner-info');
       el.textContent = message;
       el.style.display = 'flex';
-    }
-    function switchTab(name) {
-      document.querySelectorAll('.tab').forEach(b => {
-        const active = b.dataset.tab === name;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
-      document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-      if (name === 'dlq') loadDlq(false);
-      else if (name === 'scheduled') loadScheduled(false);
     }
     function setScheduledNotice(message, isError) {
       const el = document.getElementById('scheduledActionNotice');
@@ -264,9 +339,375 @@
       el.textContent = message;
       el.style.display = 'flex';
     }
-    async function refreshAll() {
+    function getCaps() {
+      return (authState && authState.capabilities) || {
+        canView: false,
+        canExportTopologyScript: false,
+        canValidateTopology: false,
+        canReplayDlq: false,
+        canPurgeDlq: false,
+        canCancelScheduled: false,
+        canDeleteSubscriptions: false,
+        canCleanupDialogs: false,
+        canInspectPayloads: false
+      };
+    }
+    function isAnonymousMode() {
+      return Boolean(authState && authState.authMode === 'Anonymous');
+    }
+    function setButtonVisibility(id, visible, disabled) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.style.display = visible ? '' : 'none';
+      el.disabled = Boolean(disabled);
+    }
+    function applyCapabilities() {
+      const caps = getCaps();
+      const readOnly = Boolean(lastOverview && lastOverview.readOnlyMode);
+      const allowCleanup = Boolean(lastOverview && lastOverview.allowAdministrativeDialogCleanup);
+      const canOperateTier = Boolean(caps.canValidateTopology);
+
+      setButtonVisibility('btnValidateTopology', canOperateTier, false);
+      setButtonVisibility('btnReplayAll', canOperateTier, readOnly || !caps.canReplayDlq);
+      setButtonVisibility('btnPurgeDlq', canOperateTier, readOnly || !caps.canPurgeDlq);
+
+      const showCleanup = isAnonymousMode() ? true : Boolean(caps.canCleanupDialogs);
+      const disableCleanup = readOnly || !allowCleanup || !caps.canCleanupDialogs;
+      setButtonVisibility('btnCleanup', showCleanup, disableCleanup);
+
+      const adminNote = document.getElementById('adminCapabilityNote');
+      if (!showCleanup) {
+        adminNote.style.display = 'block';
+        adminNote.textContent = 'Cleanup action is hidden because your session does not currently have Admin cleanup capability.';
+      } else if (disableCleanup) {
+        adminNote.style.display = 'block';
+        adminNote.textContent = readOnly
+          ? 'Cleanup action is disabled while ReadOnlyMode is enabled.'
+          : 'Cleanup action is disabled while AllowAdministrativeDialogCleanup is false.';
+      } else {
+        adminNote.style.display = 'none';
+        adminNote.textContent = '';
+      }
+
+      document.querySelectorAll('button[data-action="retire-sub"]').forEach(btn => {
+        btn.style.display = canOperateTier ? '' : 'none';
+        btn.disabled = readOnly || !caps.canDeleteSubscriptions;
+      });
+      document.querySelectorAll('button[data-action="cancel-scheduled"]').forEach(btn => {
+        btn.style.display = canOperateTier ? '' : 'none';
+        btn.disabled = readOnly || !caps.canCancelScheduled;
+      });
+    }
+    function renderAuthHeader() {
+      const authBadge = document.getElementById('authBadge');
+      const signOutBtn = document.getElementById('btnSignOut');
+
+      if (!authState || authState.authMode === 'Anonymous') {
+        authBadge.style.display = 'none';
+        authBadge.textContent = '';
+        signOutBtn.style.display = 'none';
+        return;
+      }
+
+      authBadge.style.display = 'inline-flex';
+      if (authState.isAuthenticated) {
+        authBadge.className = 'badge badge-info';
+        authBadge.textContent = (authState.principal || 'authenticated') + ' (' + authState.authMode + ')';
+      } else {
+        authBadge.className = 'badge badge-warn';
+        authBadge.textContent = 'Sign in required (' + authState.authMode + ')';
+      }
+
+      const canSignOut = authState.isAuthenticated && authState.authMode !== 'ForwardedHeaders';
+      signOutBtn.style.display = canSignOut ? '' : 'none';
+    }
+    function setBackgroundInert(inert) {
+      const header = document.getElementById('appHeader');
+      const main = document.getElementById('appMain');
+      if (inert) {
+        header.setAttribute('aria-hidden', 'true');
+        main.setAttribute('aria-hidden', 'true');
+        header.setAttribute('inert', '');
+        main.setAttribute('inert', '');
+      } else {
+        header.removeAttribute('aria-hidden');
+        main.removeAttribute('aria-hidden');
+        header.removeAttribute('inert');
+        main.removeAttribute('inert');
+      }
+    }
+    function showAuthOverlay(errorMessage) {
+      const overlay = document.getElementById('authOverlay');
+      const title = document.getElementById('authOverlayTitle');
+      const desc = document.getElementById('authOverlayDesc');
+      const form = document.getElementById('authCredentialForm');
+      const label = document.getElementById('authCredentialLabel');
+      const input = document.getElementById('authCredentialInput');
+      const oidcActions = document.getElementById('authOidcActions');
+      const proxyActions = document.getElementById('authProxyActions');
+      const forbiddenActions = document.getElementById('authForbiddenActions');
+      const overlaySignOut = document.getElementById('btnOverlaySignOut');
+
+      form.style.display = 'none';
+      oidcActions.style.display = 'none';
+      proxyActions.style.display = 'none';
+      forbiddenActions.style.display = 'none';
+      setAuthOverlayBanner(errorMessage || '');
+
+      const mode = authState ? authState.authMode : 'Anonymous';
+      const isAuth = Boolean(authState && authState.isAuthenticated);
+      const canView = Boolean(authState && authState.capabilities && authState.capabilities.canView);
+      let focusTarget = null;
+
+      if (isAuth && !canView) {
+        title.textContent = 'Access Denied (403 Forbidden)';
+        desc.textContent = 'You are authenticated as ' + (authState.principal || 'an account') + ', but you do not have a management role granting access to this console.';
+        forbiddenActions.style.display = 'flex';
+        overlaySignOut.style.display = mode === 'ForwardedHeaders' ? 'none' : '';
+        focusTarget = mode === 'ForwardedHeaders' ? document.getElementById('btnForbiddenRetry') : overlaySignOut;
+      } else if (mode === 'ApiKey') {
+        title.textContent = 'API Key Required';
+        desc.textContent = 'Enter your management API key. It is stored strictly in this tab\'s sessionStorage and cleared on sign-out or tab close.';
+        label.textContent = 'Management API Key (X-Api-Key)';
+        input.value = '';
+        input.placeholder = 'Enter API key';
+        form.style.display = 'block';
+        focusTarget = input;
+      } else if (mode === 'JwtBearer') {
+        title.textContent = 'Bearer Token Required';
+        desc.textContent = 'Enter a valid JWT bearer token. It is stored strictly in this tab\'s sessionStorage and cleared on sign-out or tab close.';
+        label.textContent = 'JWT Bearer Token (Authorization: Bearer)';
+        input.value = '';
+        input.placeholder = 'Paste JWT bearer token';
+        form.style.display = 'block';
+        focusTarget = input;
+      } else if (mode === 'OpenIdConnect') {
+        title.textContent = 'Sign In Required';
+        desc.textContent = 'Sign in with your OpenID Connect identity provider to access pipeline monitoring and operations.';
+        oidcActions.style.display = 'flex';
+        if (!errorMessage && new URLSearchParams(window.location.search).get('authError') === 'oidc_failed') {
+          setAuthOverlayBanner('Single sign-on failed. Please try signing in again or contact your administrator.');
+        }
+        focusTarget = document.getElementById('btnOidcSignIn');
+      } else if (mode === 'ForwardedHeaders') {
+        title.textContent = 'Proxy Authentication Required';
+        desc.textContent = 'This console requires authentication headers supplied by a trusted reverse proxy. Ensure you are accessing it through the configured proxy and retry.';
+        proxyActions.style.display = 'flex';
+        focusTarget = document.getElementById('btnAuthRetry');
+      } else {
+        title.textContent = 'Access Denied (403 Forbidden)';
+        desc.textContent = 'Access to the monitoring console is currently unavailable.';
+        proxyActions.style.display = 'flex';
+        focusTarget = document.getElementById('btnAuthRetry');
+      }
+
+      overlay.style.display = 'flex';
+      setBackgroundInert(true);
+      if (focusTarget) focusTarget.focus();
+    }
+    function hideAuthOverlay() {
+      const overlay = document.getElementById('authOverlay');
+      overlay.style.display = 'none';
+      setAuthOverlayBanner('');
+      setBackgroundInert(false);
+    }
+    function updateAuthUi(errorMessage) {
+      renderAuthHeader();
+      applyCapabilities();
+      if (!authState || !authState.capabilities || !authState.capabilities.canView) {
+        showAuthOverlay(errorMessage);
+      } else {
+        hideAuthOverlay();
+      }
+    }
+    async function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      headers.set(CSRF_HEADER_NAME, CSRF_HEADER_VALUE);
+
+      const mode = authState ? authState.authMode : '';
+      if (mode === 'ApiKey') {
+        const key = getSessionValue(API_KEY_STORAGE_KEY);
+        if (key) headers.set('X-Api-Key', key);
+      } else if (mode === 'JwtBearer') {
+        const token = getSessionValue(BEARER_TOKEN_STORAGE_KEY);
+        if (token) headers.set('Authorization', 'Bearer ' + token);
+      }
+
+      const fetchOpts = { ...options, headers };
+      delete fetchOpts.skipAuthRecovery;
+
+      const res = await fetch(url, fetchOpts);
+      if (res.status === 401 && !options.skipAuthRecovery) {
+        clearStoredCredentials();
+        await handleUnauthorized();
+      }
+      return res;
+    }
+    async function loadAuthMe() {
+      const probeRes = await apiFetch(AUTH_ME_PATH, { skipAuthRecovery: true });
+      const probe = await readJsonSafe(probeRes);
+      if (!probeRes.ok) {
+        throw new Error(formatApiError(probe, probeRes.status));
+      }
+      authState = probe;
+
+      const hasCandidate =
+        (authState.authMode === 'ApiKey' && Boolean(getSessionValue(API_KEY_STORAGE_KEY))) ||
+        (authState.authMode === 'JwtBearer' && Boolean(getSessionValue(BEARER_TOKEN_STORAGE_KEY)));
+
+      if (hasCandidate && !authState.isAuthenticated) {
+        const authRes = await apiFetch(AUTH_ME_PATH, { skipAuthRecovery: true });
+        const authed = await readJsonSafe(authRes);
+        if (!authRes.ok) {
+          throw new Error(formatApiError(authed, authRes.status));
+        }
+        authState = authed;
+        if (!authState.isAuthenticated) {
+          clearStoredCredentials();
+        }
+      }
+
+      return authState;
+    }
+    async function handleUnauthorized() {
+      if (authRecoveryPromise) return authRecoveryPromise;
+      authRecoveryPromise = (async () => {
+        try {
+          await loadAuthMe();
+          updateAuthUi('Your session or credential was rejected (401 Unauthorized). Please authenticate again.');
+        } catch (e) {
+          setGlobalNotice('Authentication check failed: ' + e.message, true);
+          showAuthOverlay('Authentication check failed: ' + e.message);
+        } finally {
+          authRecoveryPromise = null;
+        }
+      })();
+      return authRecoveryPromise;
+    }
+    async function bootstrapAuth(errorMessage = '') {
+      setGlobalNotice('', false);
       try {
-        const res = await fetch('/api/v1/diagnostics/overview');
+        await loadAuthMe();
+        updateAuthUi(errorMessage);
+        if (authState && authState.capabilities && authState.capabilities.canView) {
+          await refreshAll();
+        }
+      } catch (e) {
+        document.getElementById('healthBadge').className = 'badge badge-err';
+        document.getElementById('healthBadge').textContent = 'Error: ' + e.message;
+        setGlobalNotice('Unable to determine authentication mode: ' + e.message, true);
+      }
+    }
+    async function submitCredential(ev) {
+      ev.preventDefault();
+      if (!authState) return;
+      const input = document.getElementById('authCredentialInput');
+      let value = input.value.trim();
+      if (authState.authMode === 'JwtBearer') {
+        value = value.replace(/^Bearer\s+/i, '').trim();
+      }
+      if (!value) {
+        setAuthOverlayBanner('Please enter a non-empty credential.');
+        return;
+      }
+
+      const storageKey = authState.authMode === 'JwtBearer' ? BEARER_TOKEN_STORAGE_KEY : API_KEY_STORAGE_KEY;
+      input.value = '';
+      try {
+        setSessionValue(storageKey, value);
+      } catch {
+        setAuthOverlayBanner('Unable to access sessionStorage in this browser context.');
+        return;
+      }
+
+      try {
+        const me = await loadAuthMe();
+        if (!me.isAuthenticated) {
+          clearStoredCredentials();
+          updateAuthUi(authState.authMode === 'JwtBearer'
+            ? 'Invalid or expired bearer token. Please try again.'
+            : 'Invalid or rejected API key. Please try again.');
+          return;
+        }
+        updateAuthUi('');
+        if (me.capabilities && me.capabilities.canView) {
+          await refreshAll();
+        }
+      } catch (e) {
+        clearStoredCredentials();
+        setAuthOverlayBanner('Authentication failed: ' + e.message);
+      }
+    }
+    function startOidcSignIn() {
+      const candidate = (authState && authState.loginUrl) || DEFAULT_LOGIN_PATH;
+      const target = isSafeRelativeUrl(candidate) ? candidate : DEFAULT_LOGIN_PATH;
+      window.location.assign(target);
+    }
+    async function signOut() {
+      setGlobalNotice('', false);
+      if (!authState) return;
+
+      if (authState.authMode === 'OpenIdConnect') {
+        const candidate = authState.logoutUrl || DEFAULT_LOGOUT_PATH;
+        const target = isSafeRelativeUrl(candidate) ? candidate : DEFAULT_LOGOUT_PATH;
+        try {
+          const res = await apiFetch(target, { method: 'POST', skipAuthRecovery: true });
+          const d = await readJsonSafe(res);
+          if (!res.ok) {
+            const msg = 'Sign out failed: ' + formatApiError(d, res.status);
+            setGlobalNotice(msg, true);
+            if (isAuthOverlayVisible()) setAuthOverlayBanner(msg);
+            return;
+          }
+        } catch (e) {
+          const msg = 'Sign out failed: ' + e.message;
+          setGlobalNotice(msg, true);
+          if (isAuthOverlayVisible()) setAuthOverlayBanner(msg);
+          return;
+        }
+      } else {
+        clearStoredCredentials();
+      }
+
+      lastOverview = null;
+      await bootstrapAuth();
+    }
+    async function openOpenApi(ev) {
+      if (!authState || (authState.authMode !== 'ApiKey' && authState.authMode !== 'JwtBearer')) {
+        return;
+      }
+      ev.preventDefault();
+      setGlobalNotice('', false);
+      try {
+        const res = await apiFetch('/openapi/v1.json');
+        const d = await readJsonSafe(res);
+        if (!res.ok) {
+          setGlobalNotice('OpenAPI error: ' + formatApiError(d, res.status), true);
+          return;
+        }
+        const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
+        const objectUrl = URL.createObjectURL(blob);
+        window.open(objectUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+      } catch (e) {
+        setGlobalNotice('OpenAPI failed: ' + e.message, true);
+      }
+    }
+    function switchTab(name) {
+      document.querySelectorAll('.tab').forEach(b => {
+        const active = b.dataset.tab === name;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+      if (!canPoll()) return;
+      if (name === 'dlq') loadDlq(false);
+      else if (name === 'scheduled') loadScheduled(false);
+    }
+    async function refreshAll() {
+      if (!canPoll()) return;
+      try {
+        const res = await apiFetch('/api/v1/diagnostics/overview');
         const d = await readJsonSafe(res);
         if (!res.ok) throw new Error(formatApiError(d, res.status));
         lastOverview = d;
@@ -318,17 +759,13 @@
             <td class="mono nowrap">${esc(e.deadLetterQueueName)}</td>
             <td class="nowrap">${e.deadLetterDepth > 0 ? '<span class="badge badge-warn">' + e.deadLetterDepth + '</span>' : '0'}</td>
             <td class="nowrap">${e.receiveBatchCount}</td>
-            <td class="nowrap"><button data-action="inspect-dlq" data-endpoint="${esc(e.endpointName)}">Inspect DLQ</button></td>
+            <td class="nowrap"><button type="button" data-action="inspect-dlq" data-endpoint="${esc(e.endpointName)}">Inspect DLQ</button></td>
           </tr>`).join('');
 
       const sel = document.getElementById('dlqEndpointSelect');
       const prev = sel.value;
       sel.innerHTML = (d.endpoints || []).map(e => `<option value="${esc(e.endpointName)}">${esc(e.endpointName)} (DLQ: ${e.deadLetterDepth})</option>`).join('');
       if (prev && (d.endpoints || []).some(e => e.endpointName === prev)) sel.value = prev;
-
-      document.getElementById('btnReplayAll').disabled = d.readOnlyMode;
-      document.getElementById('btnPurgeDlq').disabled = d.readOnlyMode;
-      document.getElementById('btnCleanup').disabled = d.readOnlyMode || !d.allowAdministrativeDialogCleanup;
 
       document.getElementById('clientsBody').innerHTML = (d.connectedClients || []).length === 0
         ? '<tr><td colspan="6" class="muted">No active gRPC consumer streams connected.</td></tr>'
@@ -356,9 +793,10 @@
             <td class="mono nowrap">${esc(s.endpointName)}</td>
             <td class="mono nowrap">${esc(s.subscriberService)}</td>
             <td class="mono nowrap">${esc(s.lastSeenAtUtc)}</td>
-            <td class="nowrap"><button ${d.readOnlyMode ? 'disabled' : ''} data-action="retire-sub" data-message-type="${esc(s.messageType)}" data-subscriber-service="${esc(s.subscriberService)}" class="danger">Retire</button></td>
+            <td class="nowrap"><button type="button" data-action="retire-sub" data-message-type="${esc(s.messageType)}" data-subscriber-service="${esc(s.subscriberService)}" class="danger">Retire</button></td>
           </tr>`).join('');
 
+      applyCapabilities();
       renderPipelineSvg(d);
     }
 
@@ -415,7 +853,7 @@
       const ep = document.getElementById('dlqEndpointSelect').value;
       if (!ep) { document.getElementById('dlqBody').innerHTML = '<tr><td colspan="7" class="muted">Select an endpoint.</td></tr>'; return; }
       try {
-        const res = await fetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq?maxCount=50`);
+        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq?maxCount=50`);
         const d = await readJsonSafe(res);
         if (!res.ok) {
           setDlqNotice('Peek error: ' + formatApiError(d, res.status), true);
@@ -441,7 +879,7 @@
       const ep = document.getElementById('dlqEndpointSelect').value;
       if (!ep) return;
       try {
-        const res = await fetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq/replay`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ maxCount: 50 }) });
+        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq/replay`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ maxCount: 50 }) });
         const d = await readJsonSafe(res);
         setDlqNotice(res.ok ? `Replayed ${d.replayedCount} message(s), skipped ${d.skippedUnparseableCount} unparseable.` : ('Replay error: ' + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
@@ -454,7 +892,7 @@
       const ep = document.getElementById('dlqEndpointSelect').value;
       if (!ep || !confirm(`Permanently purge DLQ for '${ep}'?`)) return;
       try {
-        const res = await fetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq`, { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirm: true, maxCount: 500 }) });
+        const res = await apiFetch(`/api/v1/endpoints/${encodeURIComponent(ep)}/dlq`, { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirm: true, maxCount: 500 }) });
         const d = await readJsonSafe(res);
         setDlqNotice(res.ok ? `Purged ${d.purgedCount} DLQ message(s).` : ('Purge error: ' + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
@@ -466,13 +904,12 @@
     async function loadScheduled(preserveActionNotice = false) {
       if (!preserveActionNotice) setScheduledNotice('', false);
       try {
-        const res = await fetch('/api/v1/scheduled?maxCount=50');
+        const res = await apiFetch('/api/v1/scheduled?maxCount=50');
         const d = await readJsonSafe(res);
         if (!res.ok) {
           setScheduledNotice('Scheduled listing error: ' + formatApiError(d, res.status), true);
           return;
         }
-        const readOnly = Boolean(lastOverview && lastOverview.readOnlyMode);
         document.getElementById('scheduledStatus').textContent = `Showing ${d.count} of ${d.totalPendingCount} pending scheduled message(s) (payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
         document.getElementById('scheduledBody').innerHTML = (d.messages || []).length === 0
           ? '<tr><td colspan="7" class="muted">No pending scheduled messages.</td></tr>'
@@ -483,8 +920,9 @@
               <td class="mono nowrap">${esc(m.scheduledEnqueueTimeUtc)}</td>
               <td class="nowrap">${esc(m.status)}</td>
               <td class="mono wrap-anywhere">${m.payloadRedacted ? '<span class="muted">[REDACTED]</span>' : esc(m.payload ? JSON.stringify(m.payload) : '')}</td>
-              <td class="nowrap"><button ${readOnly ? 'disabled' : ''} data-action="cancel-scheduled" data-token-id="${esc(m.tokenId)}" class="danger">Cancel</button></td>
+              <td class="nowrap"><button type="button" data-action="cancel-scheduled" data-token-id="${esc(m.tokenId)}" class="danger">Cancel</button></td>
             </tr>`).join('');
+        applyCapabilities();
       } catch (e) {
         setScheduledNotice('Scheduled listing failed: ' + e.message, true);
       }
@@ -492,7 +930,7 @@
     async function cancelScheduled(tokenId) {
       if (!confirm(`Cancel scheduled message '${tokenId}'?`)) return;
       try {
-        const res = await fetch(`/api/v1/scheduled/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
+        const res = await apiFetch(`/api/v1/scheduled/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
         const d = await readJsonSafe(res);
         setScheduledNotice(res.ok ? `Cancelled scheduled message ${d.tokenId}.` : ('Cancel error: ' + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
@@ -504,22 +942,22 @@
     async function deleteSub(mt, svc) {
       if (!confirm(`Retire subscription ${mt} -> ${svc}?`)) return;
       try {
-        const res = await fetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ messageType: mt, subscriberService: svc }) });
+        const res = await apiFetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ messageType: mt, subscriberService: svc }) });
         if (!res.ok) {
           const d = await readJsonSafe(res);
-          alert('Retire subscription failed: ' + formatApiError(d, res.status));
+          setGlobalNotice('Retire subscription failed: ' + formatApiError(d, res.status), true);
           return;
         }
         await refreshAll();
       } catch (e) {
-        alert('Retire subscription failed: ' + e.message);
+        setGlobalNotice('Retire subscription failed: ' + e.message, true);
       }
     }
     async function loadTopologyScript() {
       const role = document.getElementById('grantRoleInput').value.trim();
       const qs = role ? '?grantRole=' + encodeURIComponent(role) : '';
       try {
-        const res = await fetch('/api/v1/topology/script' + qs);
+        const res = await apiFetch('/api/v1/topology/script' + qs);
         const d = await readJsonSafe(res);
         document.getElementById('scriptOutput').textContent = res.ok ? d.script : ('Error: ' + formatApiError(d, res.status));
       } catch (e) {
@@ -528,7 +966,7 @@
     }
     async function validateTopology() {
       try {
-        const res = await fetch('/api/v1/topology/validate', { method: 'POST' });
+        const res = await apiFetch('/api/v1/topology/validate', { method: 'POST' });
         const d = await readJsonSafe(res);
         if (!res.ok) {
           document.getElementById('validateOutput').textContent = 'Validation error: ' + formatApiError(d, res.status);
@@ -545,7 +983,7 @@
       const mins = parseInt(document.getElementById('cleanupMinutes').value, 10) || 0;
       const confirmForce = document.getElementById('cleanupConfirm').checked;
       try {
-        const res = await fetch('/api/v1/admin/cleanup-dialogs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirmForce, olderThanMinutes: mins, maxDialogs: 100 }) });
+        const res = await apiFetch('/api/v1/admin/cleanup-dialogs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ confirmForce, olderThanMinutes: mins, maxDialogs: 100 }) });
         const d = await readJsonSafe(res);
         document.getElementById('cleanupOutput').textContent = res.ok ? `Cleaned up ${d.cleanedUpCount} orphaned dialog(s).` : ('Blocked: ' + formatApiError(d, res.status));
         await refreshAll();
@@ -553,6 +991,26 @@
         document.getElementById('cleanupOutput').textContent = 'Cleanup failed: ' + e.message;
       }
     }
+
+    document.getElementById('btnRefresh').addEventListener('click', refreshAll);
+    document.getElementById('openApiLink').addEventListener('click', openOpenApi);
+    document.getElementById('btnSignOut').addEventListener('click', signOut);
+    document.getElementById('dlqEndpointSelect').addEventListener('change', () => loadDlq(false));
+    document.getElementById('btnPeekDlq').addEventListener('click', () => loadDlq(false));
+    document.getElementById('btnReplayAll').addEventListener('click', replayDlq);
+    document.getElementById('btnPurgeDlq').addEventListener('click', purgeDlq);
+    document.getElementById('btnRefreshScheduled').addEventListener('click', () => loadScheduled(false));
+    document.getElementById('btnExportScript').addEventListener('click', loadTopologyScript);
+    document.getElementById('btnValidateTopology').addEventListener('click', validateTopology);
+    document.getElementById('btnCleanup').addEventListener('click', runDialogCleanup);
+    document.getElementById('authCredentialForm').addEventListener('submit', submitCredential);
+    document.getElementById('btnOidcSignIn').addEventListener('click', startOidcSignIn);
+    document.getElementById('btnAuthRetry').addEventListener('click', () => bootstrapAuth());
+    document.getElementById('btnOverlaySignOut').addEventListener('click', signOut);
+    document.getElementById('btnForbiddenRetry').addEventListener('click', () => bootstrapAuth());
+    document.querySelectorAll('.tab[data-tab]').forEach(btn => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
     document.addEventListener('click', (ev) => {
       const btn = ev.target.closest('button[data-action]');
       if (!btn) return;
@@ -560,8 +1018,11 @@
       else if (btn.dataset.action === 'retire-sub') deleteSub(btn.dataset.messageType, btn.dataset.subscriberService);
       else if (btn.dataset.action === 'cancel-scheduled') cancelScheduled(btn.dataset.tokenId);
     });
-    refreshAll();
-    setInterval(() => { if (document.getElementById('autoRefresh').checked) refreshAll(); }, 5000);
+
+    bootstrapAuth();
+    setInterval(() => {
+      if (document.getElementById('autoRefresh').checked && canPoll()) refreshAll();
+    }, 5000);
   </script>
 </body>
 </html>
