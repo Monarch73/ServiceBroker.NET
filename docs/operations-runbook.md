@@ -52,6 +52,40 @@ In production, run `ServiceBroker.Net.Service` with `ProvisioningMode = Validate
 3. **Optional Read-Only Monitoring:** Set `ServiceBroker__Management__ReadOnlyMode=true` to block DLQ replay/purge, subscription deletion, and admin cleanup while retaining live pipeline monitoring.
 4. **Keep `ServiceBroker.Net.TestBench` Out of Production (`NFR-022`):** Never deploy `ServiceBroker.Net.TestBench` to production clusters or point it at production databases.
 
+### gRPC ACLs for Automatic `Fault<T>` Publishing (`ImplicitFaultPublishForConsumers`)
+
+When `ServiceBroker:Security:Grpc:Mode != None`, `ServiceBroker:Security:Grpc:ImplicitFaultPublishForConsumers` controls how `ServiceBroker.Net.Service` authorizes `Fault<T>` events attached to `DeliveryNack.fault_publishes = 11`:
+
+- **`ImplicitFaultPublishForConsumers = true` (default):** Any consumer principal holding `AllowConsume` on an endpoint may emit **validated** `Fault<T>` events derived strictly from a dead-lettered delivery on that endpoint. Layer 1 validation still enforces `sb-message-kind = "fault"`, non-fault original envelope, size bounds, and exact derived fault URNs (`urn:fault:{innerUrn}` + `urn:message:servicebroker.net:fault:v1`) before savepoint rollback.
+- **`ImplicitFaultPublishForConsumers = false` (strict explicit ACLs):** Every consumer principal that enables `PublishFaults = true` must be granted explicit `AllowPublish` rules covering **both** the derived fault URN pattern (`urn:fault:*` or scoped `urn:fault:urn:message:orders:*`) **and** the catch-all base URN (`urn:message:servicebroker.net:fault:v1`). Denials terminate the stream with `PermissionDenied` and roll back cleanly with zero poison strike.
+
+```json
+{
+  "ServiceBroker": {
+    "Security": {
+      "Grpc": {
+        "Mode": "JwtBearer",
+        "ImplicitFaultPublishForConsumers": false,
+        "Policies": [
+          {
+            "Principal": "orders-worker",
+            "AllowConsume": ["orders"],
+            "AllowPublish": [
+              "urn:fault:urn:message:orders:*",
+              "urn:message:servicebroker.net:fault:v1"
+            ]
+          },
+          {
+            "Principal": "fault-alerts-worker",
+            "AllowConsume": ["fault-alerts"]
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
 ---
 
 ## 4. Health Probes & OpenTelemetry (`FR-040`, `FR-042`)
@@ -62,7 +96,20 @@ In production, run `ServiceBroker.Net.Service` with `ProvisioningMode = Validate
 
 ### OpenTelemetry Registration
 - **Traces:** Subscribe to `ActivitySource` `"ServiceBroker.Net"` (conforms to OTel Messaging Semantic Conventions, `messaging.system = "mssql.service_broker"`, W3C `traceparent`/`tracestate` across gRPC & SQL).
-- **Metrics:** Subscribe to `Meter` `"ServiceBroker.Net"` (`servicebroker.messages.*`, `servicebroker.message.process.duration`, `servicebroker.grpc.streams.active`, `servicebroker.sql.workers.active`, `servicebroker.queue.disabled`, `servicebroker.dialog.errors`).
+- **Metrics:** Subscribe to `Meter` `"ServiceBroker.Net"` (`servicebroker.messages.*`, `servicebroker.message.process.duration`, `servicebroker.grpc.streams.active`, `servicebroker.sql.workers.active`, `servicebroker.queue.disabled`, `servicebroker.dialog.errors`, `servicebroker.faults.published`, `servicebroker.observers.errors`).
+  - `servicebroker.faults.published` (unit `{fault}`): Counter of published `Fault<T>` events tagged by `messaging.destination.name` and `servicebroker.component` (`client` or `service`).
+  - `servicebroker.observers.errors` (unit `{error}`): Counter of isolated lifecycle observer exceptions tagged by bounded `servicebroker.observer.kind` (`bus`, `receive`, `consume`, `send`, or `publish`).
+
+### Fault Publishing & Lifecycle Observer Log Event IDs
+
+| Component | EventId | Name | Level | Meaning / Action |
+| :--- | :---: | :--- | :--- | :--- |
+| Service | `3004` | `FaultEventPublished` | `Information` | `Fault<T>` event(s) published atomically with dead-letter settlement. |
+| Service | `3005` | `FaultPublishValidationRejected` | `Warning` | `DeliveryNack.fault_publishes` failed pre-savepoint validation (size, non-fault envelope, `sb-message-kind`, or derived URN mismatch); rolled back cleanly with zero DLQ write or poison strike. Investigate misbehaving/compromised client or mismatched contract versions. |
+| Client | `6001` | `FaultEventPublished` | `Information` | `Fault<T>` event(s) attached to a dead-letter `DeliveryNack` settlement. |
+| Client | `6002` | `FaultEventBuildFailed` | `Warning` | Failed to build/serialize `Fault<T>` (e.g., payload exceeds `MaxMessageSizeBytes`); client fell back to DLQ-only settlement. |
+| Client | `6003` | `FaultOfFaultSuppressed` | `Debug` | Suppressed `Fault<Fault<T>>` emission for a faulted fault message. |
+| Client | `6004` | `ObserverCallbackFaulted` | `Warning` | A lifecycle observer threw an isolated, secret-scrubbed exception; check `servicebroker.observers.errors`. |
 
 ---
 

@@ -85,7 +85,8 @@ internal static class DeliverySettlementFactory
         RetryPolicyDefinition delayedPolicy,
         int retryAttempt,
         int currentRedeliveryAttempt,
-        ServiceBrokerClientOptions options)
+        ServiceBrokerClientOptions options,
+        IReadOnlyList<OutgoingTransportMessage>? faultPublishes = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
         ArgumentNullException.ThrowIfNull(exception);
@@ -151,7 +152,8 @@ internal static class DeliverySettlementFactory
             options.IncludeStackTraceInDeadLetters && exception.StackTrace is not null
                 ? SensitiveDataRedactor.ScrubSecrets(exception.StackTrace)
                 : null,
-            retryAttempt);
+            retryAttempt,
+            faultPublishes);
 
         return (deadLetter, ServiceBrokerDiagnostics.Outcomes.DeadLetter);
     }

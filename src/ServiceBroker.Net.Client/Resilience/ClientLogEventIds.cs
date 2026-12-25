@@ -1,7 +1,8 @@
 namespace ServiceBroker.Net.Client.Resilience;
 
 /// <summary>
-/// Structured logging event IDs (<c>5001</c>–<c>5009</c>) emitted by client-side resilience engines.
+/// Structured logging event IDs emitted by client-side resilience (<c>5001</c>–<c>5009</c>)
+/// and fault/observer lifecycle pipelines (<c>6001</c>–<c>6004</c>).
 /// </summary>
 internal static class ClientLogEventIds
 {
@@ -14,4 +15,8 @@ internal static class ClientLogEventIds
     public const int CircuitBreakerClosed = 5007;
     public const int RateLimitWaitThrottled = 5008;
     public const int RateLimitConcurrencyWarning = 5009;
+    public const int FaultEventPublished = 6001;
+    public const int FaultEventBuildFailed = 6002;
+    public const int FaultOfFaultSuppressed = 6003;
+    public const int ObserverCallbackFaulted = 6004;
 }

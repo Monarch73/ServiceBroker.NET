@@ -627,9 +627,11 @@ public sealed class ClientPipelineAndDispatcherRefactorUnitTests
     {
         ConstructorInfo clientBusCtor = typeof(ClientBus).GetConstructors(BindingFlags.Public | BindingFlags.Instance).Single();
         ParameterInfo[] clientBusParams = clientBusCtor.GetParameters();
-        Assert.HasCount(2, clientBusParams);
+        Assert.HasCount(3, clientBusParams);
         Assert.AreEqual(typeof(IScopedClientDispatcher), clientBusParams[0].ParameterType);
         Assert.AreEqual(typeof(RequestClientFactory), clientBusParams[1].ParameterType);
+        Assert.AreEqual(typeof(BrokerObserverRegistry), clientBusParams[2].ParameterType);
+        Assert.IsTrue(clientBusParams[2].IsOptional);
 
         ConstructorInfo scopedReqCtor = typeof(ScopedRequestClient<>).GetConstructors(BindingFlags.Public | BindingFlags.Instance).Single();
         ParameterInfo[] scopedReqParams = scopedReqCtor.GetParameters();

@@ -17,4 +17,5 @@ internal sealed record ClientEndpointRegistration(
     RetryPolicyDefinition DelayedRedeliveryPolicy,
     KillSwitchPolicyDefinition? KillSwitchPolicy = null,
     CircuitBreakerPolicyDefinition? CircuitBreakerPolicy = null,
-    RateLimitPolicyDefinition? RateLimitPolicy = null);
+    RateLimitPolicyDefinition? RateLimitPolicy = null,
+    bool PublishFaults = false);

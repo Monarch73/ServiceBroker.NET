@@ -2,6 +2,7 @@ using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Extensibility;
@@ -110,12 +111,18 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         });
         services.AddScoped<ConsumeContextAccessor>();
         services.AddScoped<IBrokerConsumeOutgoingScope>(static sp => sp.GetRequiredService<ConsumeContextAccessor>());
+        services.TryAddSingleton<BrokerObserverRegistry>();
+        services.TryAddSingleton(static sp => new BrokerObserverHub(
+            sp,
+            sp.GetRequiredService<BrokerObserverRegistry>(),
+            sp.GetService<ILogger<BrokerObserverHub>>() ?? NullLogger<BrokerObserverHub>.Instance));
         services.TryAddSingleton(static sp => new OutgoingMessagePipeline(
             sp.GetRequiredService<IServiceScopeFactory>(),
             sp.GetRequiredService<ClientConfigurationSnapshot>(),
             sp.GetRequiredService<MessageTypeRegistry>(),
             sp.GetRequiredService<IMessageSerializer>(),
-            sp.GetService<TimeProvider>()));
+            sp.GetService<TimeProvider>(),
+            sp.GetService<BrokerObserverHub>()));
         services.TryAddSingleton<IBrokerEnvelopePreparer>(static sp => new BrokerEnvelopePreparer(
             sp.GetRequiredService<OutgoingMessagePipeline>(),
             sp.GetService<TimeProvider>()));
@@ -134,6 +141,13 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetRequiredService<ClientConfigurationSnapshot>(),
             sp.GetService<TimeProvider>() ?? TimeProvider.System,
             sp.GetRequiredService<ILoggerFactory>()));
+        services.TryAddSingleton(static sp => new FaultEventFactory(
+            sp.GetRequiredService<ClientConfigurationSnapshot>(),
+            sp.GetRequiredService<MessageTypeRegistry>(),
+            sp.GetRequiredService<IMessageSerializer>(),
+            sp.GetService<ILogger<FaultEventFactory>>() ?? NullLogger<FaultEventFactory>.Instance,
+            sp.GetService<TimeProvider>(),
+            sp.GetService<BrokerObserverHub>()));
         services.AddSingleton(static sp => new MessageDispatcher(
             sp.GetRequiredService<IServiceScopeFactory>(),
             sp.GetRequiredService<ClientConfigurationSnapshot>(),
@@ -143,7 +157,9 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetRequiredService<ILogger<MessageDispatcher>>(),
             sp.GetService<TimeProvider>(),
             sp.GetRequiredService<OutgoingMessagePipeline>(),
-            sp.GetRequiredService<EndpointResilienceRegistry>()));
+            sp.GetRequiredService<EndpointResilienceRegistry>(),
+            sp.GetService<BrokerObserverHub>(),
+            sp.GetService<FaultEventFactory>()));
         services.TryAddSingleton(static sp => new DeliveryLeaseHeartbeater(sp.GetService<TimeProvider>() ?? TimeProvider.System));
         services.TryAddSingleton(static sp => new DeliveryExecutionCoordinator(
             sp.GetRequiredService<MessageDispatcher>(),
@@ -153,7 +169,16 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetRequiredService<EndpointResilienceRegistry>()));
         services.TryAddSingleton<EndpointStreamStateTracker>();
         services.TryAddSingleton<IEndpointStreamStateProvider>(static sp => sp.GetRequiredService<EndpointStreamStateTracker>());
-        services.AddHostedService<ServiceBrokerClientHostedService>();
+        services.AddHostedService(static sp => new ServiceBrokerClientHostedService(
+            sp.GetRequiredService<ClientConfigurationSnapshot>(),
+            sp.GetRequiredService<IBrokerGrpcTransport>(),
+            sp.GetRequiredService<DeliveryExecutionCoordinator>(),
+            sp.GetRequiredService<EndpointStreamStateTracker>(),
+            sp.GetRequiredService<ILoggerFactory>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<EndpointResilienceRegistry>(),
+            sp.GetService<IBus>(),
+            sp.GetService<BrokerObserverHub>()));
 
         foreach (Action<IServiceCollection> callback in configurator.PostRegistrationCallbacks)
         {

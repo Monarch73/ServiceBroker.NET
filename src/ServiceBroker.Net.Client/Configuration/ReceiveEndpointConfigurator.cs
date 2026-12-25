@@ -81,6 +81,16 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         }
     } = ExpiredMessagePolicy.Discard;
 
+    public bool? PublishFaults
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.PublishFaults;
+        }
+    }
+
     public IReadOnlyList<Type> ConsumerTypes => _consumerTypes;
     public IReadOnlyList<Type> ConsumeFilterTypes => _consumeFilterTypes;
     public RetryPolicyDefinition? ImmediateRetryPolicy { get; private set; }
@@ -170,6 +180,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
             PoisonRollbackThreshold = PoisonRollbackThreshold,
             UnhandledMessagePolicy = UnhandledMessagePolicy,
             ExpiredMessagePolicy = ExpiredMessagePolicy,
+            PublishFaults = PublishFaults,
             ImmediateRetryPolicy = ImmediateRetryPolicy,
             DelayedRedeliveryPolicy = DelayedRedeliveryPolicy,
             KillSwitchPolicy = KillSwitchPolicy,
@@ -219,6 +230,11 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         if ((_explicitProperties & ExplicitPropertyFlags.ExpiredMessagePolicy) != 0)
         {
             target.ExpiredMessagePolicy = ExpiredMessagePolicy;
+        }
+
+        if ((_explicitProperties & ExplicitPropertyFlags.PublishFaults) != 0)
+        {
+            target.PublishFaults = PublishFaults;
         }
 
         if (ImmediateRetryPolicy is not null)
@@ -271,5 +287,6 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         PoisonRollbackThreshold = 1 << 4,
         UnhandledMessagePolicy = 1 << 5,
         ExpiredMessagePolicy = 1 << 6,
+        PublishFaults = 1 << 7,
     }
 }

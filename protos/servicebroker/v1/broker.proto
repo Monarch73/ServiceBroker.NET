@@ -146,6 +146,7 @@ message DeliveryNack {
   int32 retry_attempts = 8;
   string client_host_name = 9;
   string fault_error_code = 10;       // Optional for RequestFaultException
+  repeated OutgoingMessage fault_publishes = 11; // Atomic Fault<T> event(s) committed in same SQL tx as DLQ
 }
 
 message ConsumeServerFrame {

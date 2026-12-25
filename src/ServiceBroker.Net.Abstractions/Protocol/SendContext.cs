@@ -42,6 +42,11 @@ public class SendContext
     public string? PartitionKey { get; set; }
 
     /// <summary>
+    /// Gets or sets the logical destination endpoint name for point-to-point send or request operations.
+    /// </summary>
+    public string? DestinationEndpoint { get; set; }
+
+    /// <summary>
     /// Gets the mutable case-insensitive dictionary of custom message headers.
     /// </summary>
     public IDictionary<string, string> Headers { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

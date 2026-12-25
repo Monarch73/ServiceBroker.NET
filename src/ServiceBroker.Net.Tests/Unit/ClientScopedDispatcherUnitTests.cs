@@ -312,6 +312,36 @@ public sealed class ClientScopedDispatcherUnitTests
             CallCount++;
             return inner.CreateRequestClient<TRequest>(destinationEndpoint, timeout);
         }
+
+        public IDisposable ConnectBusObserver(IBusObserver observer)
+        {
+            CallCount++;
+            return inner.ConnectBusObserver(observer);
+        }
+
+        public IDisposable ConnectReceiveObserver(IReceiveObserver observer)
+        {
+            CallCount++;
+            return inner.ConnectReceiveObserver(observer);
+        }
+
+        public IDisposable ConnectConsumeObserver(IConsumeObserver observer)
+        {
+            CallCount++;
+            return inner.ConnectConsumeObserver(observer);
+        }
+
+        public IDisposable ConnectSendObserver(ISendObserver observer)
+        {
+            CallCount++;
+            return inner.ConnectSendObserver(observer);
+        }
+
+        public IDisposable ConnectPublishObserver(IPublishObserver observer)
+        {
+            CallCount++;
+            return inner.ConnectPublishObserver(observer);
+        }
     }
 
     private sealed class RecordingScopeTransport : IBrokerGrpcTransport

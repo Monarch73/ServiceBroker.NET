@@ -27,13 +27,15 @@ internal sealed class OutgoingMessagePipeline
     private readonly MessageTypeRegistry _registry;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
+    private readonly BrokerObserverHub? _observerHub;
 
     public OutgoingMessagePipeline(
         IServiceScopeFactory scopeFactory,
         ClientConfigurationSnapshot config,
         MessageTypeRegistry registry,
         IMessageSerializer serializer,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        BrokerObserverHub? observerHub = null)
     {
         ArgumentNullException.ThrowIfNull(scopeFactory);
         ArgumentNullException.ThrowIfNull(config);
@@ -45,6 +47,7 @@ internal sealed class OutgoingMessagePipeline
         _registry = registry;
         _serializer = serializer;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _observerHub = observerHub;
     }
 
     internal TimeProvider TimeProvider => _timeProvider;
@@ -185,6 +188,10 @@ internal sealed class OutgoingMessagePipeline
 
         var items = new List<PreparedBatchItem>();
         long totalBytes = 0;
+        bool hasObservers = spec.Kind == OutgoingDispatchKind.Publish
+            ? _observerHub?.HasPublishObservers == true
+            : _observerHub?.HasSendObservers == true;
+        List<(TMessage Message, SendContext Context)>? observedItems = hasObservers ? [] : null;
 
         Activity? batchActivity = null;
         FilterExecutionScope? filterScope = null;
@@ -209,6 +216,13 @@ internal sealed class OutgoingMessagePipeline
                 }
 
                 SendContext sendContext = createContext(message);
+                PopulateDestinationEndpoint(spec, sendContext);
+
+                if (observedItems is not null)
+                {
+                    observedItems.Add((message, sendContext));
+                    await InvokePreObserverAsync(spec.Kind, message, sendContext, cancellationToken).ConfigureAwait(false);
+                }
 
                 await ExecuteFiltersAsync(
                     spec.Kind,
@@ -231,11 +245,27 @@ internal sealed class OutgoingMessagePipeline
                 batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, totalBytes);
                 batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingBatchMessageCount, items.Count);
                 await sendBatchTransportAsync(items, state, cancellationToken).ConfigureAwait(false);
+
+                if (observedItems is not null)
+                {
+                    foreach ((TMessage message, SendContext sendContext) in observedItems)
+                    {
+                        await InvokePostObserverAsync(spec.Kind, message, sendContext, cancellationToken).ConfigureAwait(false);
+                    }
+                }
             }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             ServiceBrokerDiagnostics.RecordException(batchActivity, ex);
+            if (observedItems is not null)
+            {
+                foreach ((TMessage message, SendContext sendContext) in observedItems)
+                {
+                    await InvokeFaultObserverAsync(spec.Kind, message, sendContext, ex, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
             throw;
         }
         finally
@@ -310,54 +340,170 @@ internal sealed class OutgoingMessagePipeline
         CancellationToken cancellationToken)
         where TMessage : class
     {
-        await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(spec.ActiveScopeProvider, _scopeFactory);
-        IReadOnlyList<Type> filterTypes = spec.Kind == OutgoingDispatchKind.Publish
-            ? _config.GlobalPublishFilterTypes
-            : _config.GlobalSendFilterTypes;
+        PopulateDestinationEndpoint(spec, sendContext);
 
-        await ExecuteFiltersAsync(
-            spec.Kind,
-            filterScope.ServiceProvider,
-            filterTypes,
-            sendContext,
-            async (ctx, ct) =>
+        bool hasObservers = spec.Kind == OutgoingDispatchKind.Publish
+            ? _observerHub?.HasPublishObservers == true
+            : _observerHub?.HasSendObservers == true;
+
+        if (hasObservers)
+        {
+            await InvokePreObserverAsync(spec.Kind, message, sendContext, cancellationToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await using FilterExecutionScope filterScope = FilterExecutionScope.Enter(spec.ActiveScopeProvider, _scopeFactory);
+            IReadOnlyList<Type> filterTypes = spec.Kind == OutgoingDispatchKind.Publish
+                ? _config.GlobalPublishFilterTypes
+                : _config.GlobalSendFilterTypes;
+
+            await ExecuteFiltersAsync(
+                spec.Kind,
+                filterScope.ServiceProvider,
+                filterTypes,
+                sendContext,
+                async (ctx, ct) =>
+                {
+                    RegisteredMessageType reg = _registry.Register(message.GetType());
+                    using Activity? activity = spec.StartProduceActivity
+                        ? ServiceBrokerDiagnostics.StartClientProduceActivity(
+                            spec.OperationType,
+                            spec.ExplicitDestination ?? reg.PrimaryUrn,
+                            ctx.MessageId,
+                            reg.PrimaryUrn,
+                            ctx.CorrelationId,
+                            ctx.ConversationId)
+                        : null;
+
+                    try
+                    {
+                        MessageEnvelope envelope = EnvelopeFactory.Create(
+                            message,
+                            _registry,
+                            _serializer,
+                            _config.Options.ApplicationName,
+                            destinationService: spec.DestinationService,
+                            ctx,
+                            _timeProvider,
+                            messageKind: spec.MessageKind,
+                            resolvedMessageType: reg);
+
+                        ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
+                        activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                        var prepared = new PreparedOutgoingMessage(envelope, bytes, reg, ctx);
+                        await dispatchTerminal(prepared, state, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        ServiceBrokerDiagnostics.RecordException(activity, ex);
+                        throw;
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (hasObservers)
             {
-                RegisteredMessageType reg = _registry.Register(message.GetType());
-                using Activity? activity = spec.StartProduceActivity
-                    ? ServiceBrokerDiagnostics.StartClientProduceActivity(
-                        spec.OperationType,
-                        spec.ExplicitDestination ?? reg.PrimaryUrn,
-                        ctx.MessageId,
-                        reg.PrimaryUrn,
-                        ctx.CorrelationId,
-                        ctx.ConversationId)
-                    : null;
+                await InvokePostObserverAsync(spec.Kind, message, sendContext, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (hasObservers)
+            {
+                await InvokeFaultObserverAsync(spec.Kind, message, sendContext, ex, cancellationToken).ConfigureAwait(false);
+            }
 
-                try
-                {
-                    MessageEnvelope envelope = EnvelopeFactory.Create(
-                        message,
-                        _registry,
-                        _serializer,
-                        _config.Options.ApplicationName,
-                        destinationService: spec.DestinationService,
-                        ctx,
-                        _timeProvider,
-                        messageKind: spec.MessageKind,
-                        resolvedMessageType: reg);
+            throw;
+        }
+    }
 
-                    ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
-                    activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
-                    var prepared = new PreparedOutgoingMessage(envelope, bytes, reg, ctx);
-                    await dispatchTerminal(prepared, state, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    ServiceBrokerDiagnostics.RecordException(activity, ex);
-                    throw;
-                }
-            },
-            cancellationToken).ConfigureAwait(false);
+    private static void PopulateDestinationEndpoint(in OutgoingDispatchSpec spec, SendContext sendContext)
+    {
+        if (spec.Kind == OutgoingDispatchKind.Send && spec.ExplicitDestination is not null)
+        {
+            sendContext.DestinationEndpoint = spec.ExplicitDestination;
+        }
+    }
+
+    private Task InvokePreObserverAsync<TMessage>(
+        OutgoingDispatchKind kind,
+        TMessage message,
+        SendContext sendContext,
+        CancellationToken cancellationToken)
+        where TMessage : class =>
+        _observerHub is null
+            ? Task.CompletedTask
+            : kind == OutgoingDispatchKind.Publish
+                ? _observerHub.PrePublishAsync(AsTypedPublishContext(message, sendContext), cancellationToken)
+                : _observerHub.PreSendAsync(AsTypedSendContext(message, sendContext), cancellationToken);
+
+    private Task InvokePostObserverAsync<TMessage>(
+        OutgoingDispatchKind kind,
+        TMessage message,
+        SendContext sendContext,
+        CancellationToken cancellationToken)
+        where TMessage : class =>
+        _observerHub is null
+            ? Task.CompletedTask
+            : kind == OutgoingDispatchKind.Publish
+                ? _observerHub.PostPublishAsync(AsTypedPublishContext(message, sendContext), cancellationToken)
+                : _observerHub.PostSendAsync(AsTypedSendContext(message, sendContext), cancellationToken);
+
+    private Task InvokeFaultObserverAsync<TMessage>(
+        OutgoingDispatchKind kind,
+        TMessage message,
+        SendContext sendContext,
+        Exception exception,
+        CancellationToken cancellationToken)
+        where TMessage : class =>
+        _observerHub is null
+            ? Task.CompletedTask
+            : kind == OutgoingDispatchKind.Publish
+                ? _observerHub.PublishFaultAsync(AsTypedPublishContext(message, sendContext), exception, cancellationToken)
+                : _observerHub.SendFaultAsync(AsTypedSendContext(message, sendContext), exception, cancellationToken);
+
+    private static SendContext<TMessage> AsTypedSendContext<TMessage>(TMessage message, SendContext context)
+        where TMessage : class
+    {
+        if (context is SendContext<TMessage> typed)
+        {
+            return typed;
+        }
+
+        var copy = new SendContext<TMessage>(message);
+        CopyContextMetadata(context, copy);
+        return copy;
+    }
+
+    private static PublishContext<TMessage> AsTypedPublishContext<TMessage>(TMessage message, SendContext context)
+        where TMessage : class
+    {
+        if (context is PublishContext<TMessage> typed)
+        {
+            return typed;
+        }
+
+        var copy = new PublishContext<TMessage>(message);
+        CopyContextMetadata(context, copy);
+        return copy;
+    }
+
+    private static void CopyContextMetadata(SendContext source, SendContext destination)
+    {
+        destination.MessageId = source.MessageId;
+        destination.CorrelationId = source.CorrelationId;
+        destination.CausationId = source.CausationId;
+        destination.ConversationId = source.ConversationId;
+        destination.TimeToLive = source.TimeToLive;
+        destination.ScheduledEnqueueTime = source.ScheduledEnqueueTime;
+        destination.PartitionKey = source.PartitionKey;
+        destination.DestinationEndpoint = source.DestinationEndpoint;
+
+        foreach (KeyValuePair<string, string> header in source.Headers)
+        {
+            destination.Headers[header.Key] = header.Value;
+        }
     }
 
     private static Task ExecuteFiltersAsync(

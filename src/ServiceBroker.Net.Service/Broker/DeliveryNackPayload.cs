@@ -10,4 +10,5 @@ internal sealed record DeliveryNackPayload(
     int RetryAttempts,
     int DeadLetterReason,
     string StackTrace,
-    string ClientHostName);
+    string ClientHostName,
+    IReadOnlyList<DownstreamPublishItem>? FaultPublishes = null);

@@ -121,6 +121,36 @@ SQL Server Service Broker ships with built-in poison message detection (`CREATE 
   - **Zero-Match Pre-Flight Short-Circuit (`POISON_MESSAGE_HANDLING` Safety):** Because every native DLQ queue runs with `POISON_MESSAGE_HANDLING (STATUS = ON)`, Replay and filtered Purge perform a non-destructive read-only pre-flight `PeekAsync(maxMatches: 1)` before opening a `RECEIVE` transaction. When zero entries match (including Replay on an all-corrupt DLQ), the operation returns immediately without executing `RECEIVE`—eliminating sequence-number churn and preventing 5 consecutive zero-match rollbacks from disabling `[sb].[q_{endpoint}_dlq]`. Concurrent zero-match races inside the write transaction explicitly roll back.
   - **Atomic Replay Semantics & `sb-dlq-replay-count`:** On replay, `Service` resolves the destination via `request.TargetEndpoint` > `DeadLetterEnvelope.OriginalEndpoint` > the DLQ's own endpoint (validating any explicit `TargetEndpoint` against topology or SQL `sys.services` via `ServiceExistsAsync` before sending), strips fault headers (preserving `sb-original-message-id` and `sb-original-endpoint`), resets `sb-redelivery-count = "0"`, sets `sb-replayed-at`, increments `sb-dlq-replay-count` (`ServiceBrokerHeaders.DeadLetterReplayCount`: `"1"`, `"2"`, ...), and executes `RECEIVE`, target `SEND`, and verbatim FIFO re-enqueue of non-matching/corrupt entries inside **one single SQL transaction** (batch size `64`, terminating only when `batch.Count == 0` or budgets/limits are reached).
 
+### 5.1 Automatic `Fault<T>` Event Publishing (Atomic DLQ + Multicast Commit)
+
+When `ServiceBrokerClientOptions.PublishFaults` (or the per-endpoint / `ConsumerDefinition<TConsumer>` override, with precedence `Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint`) resolves to `true`, `ServiceBroker.Net.Client` builds a sanitized `Fault<TMessage>` envelope on terminal `DeadLetter` failures and attaches it to the additive Protobuf field `DeliveryNack.fault_publishes = 11` (`repeated OutgoingMessage`).
+
+1. **Atomic Single-Transaction Commit:** Inside `MessageSettlementProcessor.ProcessDeadLetterAsync`, `ServiceBroker.Net.Service` validates `fault_publishes`, authorizes the caller, rolls back savepoint `sb_msg_i`, writes the `DeadLetterEnvelope` to native DLQ via `_deadLetterRouter.SendToDeadLetterAsync(...)`, and multicasts the `Fault<TMessage>` event via `_dispatcher.PublishOnTransactionAsync(...)` on the **exact same SQL `RECEIVE` transaction**. If the transaction rolls back, neither the DLQ write nor the fault event commits.
+2. **Deterministic Fault URNs:** `DefaultMessageTypeNameFormatter.FormatFaultUrn` formats derived fault URNs as `urn:fault:{innerUrn}` (truncating with a deterministic 32-character lowercase SHA-256 hex suffix when exceeding `256` characters) and appends catch-all `Fault.MessageTypeUrn` (`"urn:message:servicebroker.net:fault:v1"`).
+3. **Defense-in-Depth Validation & ACL Security (Pre-Savepoint):**
+   - **Layer 1 (Always Enforced):** Before savepoint rollback or DLQ write, `MessageSettlementProcessor` rejects `DeliveryNack.fault_publishes` (rolling back cleanly without writing DLQ or recording a poison strike, logging `EventId 3005` `FaultPublishValidationRejected`) if:
+     - any item is empty or exceeds `MaxMessageSizeBytes`, or aggregate size exceeds `MaxBatchPayloadBytes`,
+     - `parsedEnvelope` is `null` or is itself a fault envelope,
+     - any item fails envelope deserialization, lacks `sb-message-kind = "fault"`, or carries any URN outside the **exact derived fault URN set of `parsedEnvelope`** (`{ FormatFaultUrn(u) | u in parsedEnvelope.MessageTypes } ∪ { Fault.MessageTypeUrn }`).
+   - **Layer 2 (Feature #04 ACL Integration):** When `GrpcSecurityOptions.Mode != None`, `IBrokerAuthorizer.AuthorizeFaultPublish` evaluates `GrpcSecurityOptions.ImplicitFaultPublishForConsumers`:
+     - **`true` (default):** Permits validated fault publishes for principals holding `AllowConsume` on the endpoint (safe because Layer 1 binds every URN strictly to `parsedEnvelope`).
+     - **`false`:** Enforces explicit `AllowPublish` ACLs on every URN in the emitted fault hierarchy; denial throws `BrokerAuthorizationException` (`PermissionDenied`) and rolls back cleanly with zero poison strike.
+4. **5-Layer `Fault<Fault<T>>` Loop Suppression:**
+   1. `DefaultMessageTypeNameFormatter` / `MessageTypeRegistry` reject `Fault<Fault>`, `Fault<Fault<T>>`, and non-fault types spoofing `urn:fault:` at startup (`ServiceBrokerConfigurationException`).
+   2. `FaultEventFactory` suppresses when the payload CLR type is `Fault` or assignable to `Fault`.
+   3. `FaultEventFactory` suppresses when `envelope.MessageType` or any entry in `envelope.MessageTypes` matches `IsFaultUrn(...)`.
+   4. `FaultEventFactory` suppresses when `sb-message-kind == "fault"`.
+   5. `MessageSettlementProcessor` rejects any `DeliveryNack.fault_publishes` when `parsedEnvelope` is itself a fault envelope.
+5. **Non-Emission Boundaries:** `Fault<TMessage>` is **not** emitted for:
+   - Request/Response RPC faults (`IRequestClient<T>` receives `RequestFaultPayload` directly on the dialog without dead-lettering),
+   - envelope or payload deserialization failures (where `TMessage` cannot be materialized),
+   - expired messages (`ExpiredMessagePolicy`),
+   - unhandled messages (`UnhandledMessagePolicy`),
+   - Tier 3 `PoisonMessageGuard` server-side quarantine (crash-loop where no client `DeliveryNack` was sent), or
+   - host-shutdown cancellations.
+6. **Size & Serialization Fallback:** If building or serializing `Fault<TMessage>` throws `MessageTooLargeException`, `MessageSerializationException`, or `ServiceBrokerConfigurationException`, `FaultEventFactory` logs `Client` `EventId 6002` (`FaultEventBuildFailed`), invokes `IPublishObserver.PublishFaultAsync`, and falls back cleanly to a DLQ-only `DeliveryNack` (never poison-looping the message).
+7. **Redaction:** `FaultExceptionInfo.StackTrace` is `null` unless `ServiceBrokerClientOptions.IncludeStackTraceInDeadLetters == true`. Both `Message` (truncated to `2048` chars) and `StackTrace` are scrubbed via `SensitiveDataRedactor.ScrubSecrets`, and exception chains flatten up to depth `16`.
+
 ---
 
 ## 6. Service Broker Conversation Errors & Dialog Termination (`ServiceBroker.Net.Service`)
@@ -173,7 +203,13 @@ Every lifecycle and error condition emits a deterministic `EventId` using compil
 | `3001` | Error | Service | `MessageDeadLettered` | Message moved to native DLQ with `DeadLetterReason`. |
 | `3002` | Error | Service | `ServiceBrokerDialogError` | Received SQL `Error` system message with code & description. |
 | `3003` | Error | Service | `MessageDeadLetteredToCustomEndpoint` | Message redirected to a custom `DeadLetterEndpoint`'s native DLQ service with `OriginalEndpoint` preserved. |
+| `3004` | Information | Service | `FaultEventPublished` | `Fault<T>` event(s) published atomically in the same SQL transaction as dead-letter settlement. |
+| `3005` | Warning | Service | `FaultPublishValidationRejected` | `DeliveryNack.fault_publishes` failed pre-savepoint validation (rolled back with zero DLQ write or poison strike). |
 | `4001` | Warning | Service / Client | `TransientOutageDetected` | Lost SQL connection (`Service`) or gRPC stream (`Client`); entering backoff. |
 | `4002` | Information | Service / Client | `ConnectivityRecovered` | Reconnected cleanly after outage. |
 | `5001` | Critical | Service | `QueueDisabledDetected` | SQL Server disabled queue (`is_receive_enabled = 0` / error `9617`). |
 | `5002` | Critical | Service | `PoisonMessageQuarantined` | `PoisonMessageGuard` quarantined message after repeated rollbacks/crashes. |
+| `6001` | Information | Client | `FaultEventPublished` | `Fault<T>` event(s) attached to dead-letter `DeliveryNack` settlement. |
+| `6002` | Warning | Client | `FaultEventBuildFailed` | Failed to build/serialize `Fault<T>` (falling back to DLQ-only settlement). |
+| `6003` | Debug | Client | `FaultOfFaultSuppressed` | Suppressed `Fault<Fault<T>>` emission for a faulted fault message. |
+| `6004` | Warning | Client | `ObserverCallbackFaulted` | Lifecycle observer callback threw an isolated, secret-scrubbed exception. |

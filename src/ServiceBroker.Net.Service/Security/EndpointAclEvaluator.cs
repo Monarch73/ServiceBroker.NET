@@ -55,6 +55,47 @@ internal sealed class EndpointAclEvaluator(IOptions<BrokerSecurityOptions> optio
         return new AclEvaluationResult(false, "DeniedByDefault");
     }
 
+    public AclEvaluationResult EvaluateFaultPublish(
+        BrokerPrincipal principal,
+        string endpointName,
+        IReadOnlyList<string> faultMessageTypes)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        ArgumentNullException.ThrowIfNull(faultMessageTypes);
+
+        GrpcSecurityOptions grpcOptions = _options.Value.Grpc;
+        if (grpcOptions.Mode == GrpcAuthMode.None)
+        {
+            return new AclEvaluationResult(true, "AnonymousMode");
+        }
+
+        if (!principal.IsAuthenticated)
+        {
+            return new AclEvaluationResult(false, "Unauthenticated");
+        }
+
+        if (grpcOptions.ImplicitFaultPublishForConsumers)
+        {
+            return Evaluate(principal, BrokerAclOperation.Consume, endpointName);
+        }
+
+        if (faultMessageTypes.Count == 0)
+        {
+            return new AclEvaluationResult(false, "MissingTarget");
+        }
+
+        for (int i = 0; i < faultMessageTypes.Count; i++)
+        {
+            AclEvaluationResult publishResult = Evaluate(principal, BrokerAclOperation.Publish, faultMessageTypes[i]);
+            if (!publishResult.IsAllowed)
+            {
+                return publishResult;
+            }
+        }
+
+        return new AclEvaluationResult(true, "MatchedAllowRule");
+    }
+
     public bool HasAnyAllowRule(BrokerPrincipal principal, BrokerAclOperation operation)
     {
         ArgumentNullException.ThrowIfNull(principal);

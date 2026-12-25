@@ -60,6 +60,33 @@ internal sealed partial class BrokerAuthorizer(
         }
     }
 
+    public void AuthorizeFaultPublish(
+        BrokerPrincipal principal,
+        string endpointName,
+        IReadOnlyList<string> faultMessageTypes)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+        ArgumentNullException.ThrowIfNull(faultMessageTypes);
+
+        AclEvaluationResult result = _aclEvaluator.EvaluateFaultPublish(principal, endpointName, faultMessageTypes);
+        if (result.IsAllowed)
+        {
+            return;
+        }
+
+        string operationName = nameof(BrokerAclOperation.Publish);
+        LogAuthorizationDenied(
+            _logger,
+            principal.PrincipalId,
+            principal.AuthenticationScheme,
+            operationName,
+            endpointName);
+
+        ServiceBrokerMetrics.RecordAuthorizationDenied(operationName, principal.AuthenticationScheme);
+        throw new BrokerAuthorizationException(GenericDeniedMessage);
+    }
+
     public bool HasAnyAllowRule(BrokerPrincipal principal, BrokerAclOperation operation)
     {
         ArgumentNullException.ThrowIfNull(principal);

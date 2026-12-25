@@ -23,6 +23,12 @@ public interface IConsumerDefinition
     int? ConcurrentMessageLimit { get; }
 
     /// <summary>
+    /// Gets the optional override controlling whether <c>Fault&lt;TMessage&gt;</c> events are published
+    /// atomically on terminal dead-letter failures for the receive endpoint hosting this consumer.
+    /// </summary>
+    bool? PublishFaults { get; }
+
+    /// <summary>
     /// Applies this definition's settings and middleware configuration to <paramref name="endpointConfigurator"/>.
     /// </summary>
     /// <param name="endpointConfigurator">The receive endpoint configurator to update.</param>

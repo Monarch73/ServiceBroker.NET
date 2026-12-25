@@ -84,7 +84,7 @@ internal sealed partial class DeliveryExecutionCoordinator
             }
 
             await stream.SendSettlementAsync(dispatchResult.Settlement, streamAbortToken).ConfigureAwait(false);
-            RecordAckMetrics(dispatchResult.Settlement);
+            RecordSettlementMetrics(endpoint.EndpointName, dispatchResult.Settlement);
 
             // Only replenish flow-control credit if not shutting down, draining, half-closing, or dropped.
             if (!stopAcceptingToken.IsCancellationRequested
@@ -125,10 +125,17 @@ internal sealed partial class DeliveryExecutionCoordinator
         }
     }
 
-    private static void RecordAckMetrics(DeliverySettlementRequest settlement)
+    private void RecordSettlementMetrics(string endpointName, DeliverySettlementRequest settlement)
     {
         if (!settlement.IsAck)
         {
+            if (settlement.NackAction == ClientNackAction.DeadLetter
+                && settlement.FaultPublishes is { Count: > 0 } faultPublishes)
+            {
+                ServiceBrokerMetrics.RecordFaultPublished(endpointName, ServiceBrokerDiagnostics.Components.Client, faultPublishes.Count);
+                LogFaultEventPublished(_logger, endpointName, settlement.DeliveryId, faultPublishes.Count);
+            }
+
             return;
         }
 
@@ -151,6 +158,13 @@ internal sealed partial class DeliveryExecutionCoordinator
             }
         }
     }
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.FaultEventPublished,
+        EventName = "FaultEventPublished",
+        Level = LogLevel.Information,
+        Message = "Attached {FaultCount} Fault<T> event(s) to dead-letter settlement for delivery '{DeliveryId}' on endpoint '{EndpointName}'.")]
+    private static partial void LogFaultEventPublished(ILogger logger, string endpointName, string deliveryId, int faultCount);
 
     [LoggerMessage(
         EventId = 3003,

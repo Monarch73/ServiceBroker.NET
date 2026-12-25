@@ -1,7 +1,8 @@
-# 09 — Automatic `Fault<T>` Event Publishing & Lifecycle Observers
+# 09 — Automatic `Fault<T>` Event Publishing & Lifecycle Observers [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented and verified (`docs/fullfeature/9/README.md`). |
 | **Priority** | **#9** (`v2.2` Security & Core Parity) |
 | **Estimated Adoption Multiplier** | **7.5 / 10** — Standard MassTransit observability & error-handling pattern (`IConsumer<Fault<SubmitOrder>>`, alerting hooks, custom telemetry/audit observers). |
 | **Relative Effort** | `S–M` |

@@ -4,6 +4,7 @@ using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Client.Runtime;
 
@@ -25,6 +26,8 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
     private readonly TimeProvider _timeProvider;
     private readonly DeliveryExecutionCoordinator _deliveryCoordinator;
     private readonly EndpointResilienceRegistry? _resilienceRegistry;
+    private readonly IBus? _bus;
+    private readonly BrokerObserverHub? _observerHub;
 
     private readonly ConcurrentDictionary<string, ConsumeStreamWorker> _workers = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _stopAcceptingCts;
@@ -37,7 +40,9 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         EndpointStreamStateTracker stateTracker,
         ILoggerFactory loggerFactory,
         TimeProvider? timeProvider = null,
-        EndpointResilienceRegistry? resilienceRegistry = null)
+        EndpointResilienceRegistry? resilienceRegistry = null,
+        IBus? bus = null,
+        BrokerObserverHub? observerHub = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(transport);
@@ -53,132 +58,183 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         _workerLogger = loggerFactory.CreateLogger<ConsumeStreamWorker>();
         _timeProvider = timeProvider ?? TimeProvider.System;
         _resilienceRegistry = resilienceRegistry;
+        _bus = bus;
+        _observerHub = observerHub;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        if (_config.Options.LogMessagePayloads)
+        if (_observerHub is not null && _bus is not null)
         {
-            LogPayloadLoggingEnabledWarning(_logger, _config.Options.ApplicationName);
+            await _observerHub.PreStartAsync(_bus, cancellationToken).ConfigureAwait(false);
         }
-
-        if (_config.Options.AllowInsecureCredentials
-            && _config.Options.ServiceAddress.IsAbsoluteUri
-            && string.Equals(_config.Options.ServiceAddress.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
-        {
-            LogInsecureCredentialsWarning(
-                _logger,
-                _config.Options.ApplicationName,
-                SensitiveDataRedactor.SanitizeUri(_config.Options.ServiceAddress));
-        }
-
-        if (_config.Endpoints.Count == 0)
-        {
-            LogClientStarted(_logger, _config.Options.ApplicationName, 0);
-            return;
-        }
-
-        _stopAcceptingCts = new CancellationTokenSource();
-        _abortExecutionCts = new CancellationTokenSource();
 
         try
         {
-            foreach (ClientEndpointRegistration endpoint in _config.Endpoints)
+            if (_config.Options.LogMessagePayloads)
             {
-                TimeSpan maxImmediateDelay = endpoint.ImmediateRetryPolicy.ComputeMaxTotalDelay();
-                if (maxImmediateDelay > ImmediateRetryWarningThreshold)
+                LogPayloadLoggingEnabledWarning(_logger, _config.Options.ApplicationName);
+            }
+
+            if (_config.Options.AllowInsecureCredentials
+                && _config.Options.ServiceAddress.IsAbsoluteUri
+                && string.Equals(_config.Options.ServiceAddress.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            {
+                LogInsecureCredentialsWarning(
+                    _logger,
+                    _config.Options.ApplicationName,
+                    SensitiveDataRedactor.SanitizeUri(_config.Options.ServiceAddress));
+            }
+
+            if (_config.Endpoints.Count == 0)
+            {
+                LogClientStarted(_logger, _config.Options.ApplicationName, 0);
+                if (_observerHub is not null && _bus is not null)
                 {
-                    LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (long)maxImmediateDelay.TotalSeconds);
+                    await _observerHub.PostStartAsync(_bus, cancellationToken).ConfigureAwait(false);
                 }
 
-                if (endpoint.RateLimitPolicy is { IsEnabled: true } rateLimitPolicy && endpoint.ConcurrencyLimit > 1)
+                return;
+            }
+
+            _stopAcceptingCts = new CancellationTokenSource();
+            _abortExecutionCts = new CancellationTokenSource();
+
+            try
+            {
+                foreach (ClientEndpointRegistration endpoint in _config.Endpoints)
                 {
-                    double permitsPerSecond = rateLimitPolicy.GetPermitsPerSecond();
-                    if (permitsPerSecond > 0)
+                    TimeSpan maxImmediateDelay = endpoint.ImmediateRetryPolicy.ComputeMaxTotalDelay();
+                    if (maxImmediateDelay > ImmediateRetryWarningThreshold)
                     {
-                        double estimatedBurstWaitSeconds = (endpoint.ConcurrencyLimit - 1) / permitsPerSecond;
-                        if (estimatedBurstWaitSeconds > RateLimitConcurrencyWarningThreshold.TotalSeconds)
+                        LogLongImmediateRetryDelayWarning(_logger, endpoint.EndpointName, (long)maxImmediateDelay.TotalSeconds);
+                    }
+
+                    if (endpoint.RateLimitPolicy is { IsEnabled: true } rateLimitPolicy && endpoint.ConcurrencyLimit > 1)
+                    {
+                        double permitsPerSecond = rateLimitPolicy.GetPermitsPerSecond();
+                        if (permitsPerSecond > 0)
                         {
-                            LogRateLimitConcurrencyWarning(
-                                _logger,
-                                endpoint.EndpointName,
-                                endpoint.ConcurrencyLimit,
-                                permitsPerSecond,
-                                estimatedBurstWaitSeconds);
+                            double estimatedBurstWaitSeconds = (endpoint.ConcurrencyLimit - 1) / permitsPerSecond;
+                            if (estimatedBurstWaitSeconds > RateLimitConcurrencyWarningThreshold.TotalSeconds)
+                            {
+                                LogRateLimitConcurrencyWarning(
+                                    _logger,
+                                    endpoint.EndpointName,
+                                    endpoint.ConcurrencyLimit,
+                                    permitsPerSecond,
+                                    estimatedBurstWaitSeconds);
+                            }
                         }
                     }
+
+                    var worker = new ConsumeStreamWorker(
+                        endpoint,
+                        _transport,
+                        _deliveryCoordinator,
+                        _stateTracker,
+                        _config.Options.ReconnectMinDelay,
+                        _config.Options.ReconnectMaxDelay,
+                        _timeProvider,
+                        _workerLogger,
+                        _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName));
+
+                    await worker.ConnectInitialAsync(_abortExecutionCts.Token, cancellationToken).ConfigureAwait(false);
+                    _workers[endpoint.EndpointName] = worker;
+                    worker.StartSupervisor(_stopAcceptingCts.Token, _abortExecutionCts.Token);
                 }
+            }
+            catch
+            {
+                await CleanupStartupFailureAsync().ConfigureAwait(false);
+                throw;
+            }
 
-                var worker = new ConsumeStreamWorker(
-                    endpoint,
-                    _transport,
-                    _deliveryCoordinator,
-                    _stateTracker,
-                    _config.Options.ReconnectMinDelay,
-                    _config.Options.ReconnectMaxDelay,
-                    _timeProvider,
-                    _workerLogger,
-                    _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName));
-
-                await worker.ConnectInitialAsync(_abortExecutionCts.Token, cancellationToken).ConfigureAwait(false);
-                _workers[endpoint.EndpointName] = worker;
-                worker.StartSupervisor(_stopAcceptingCts.Token, _abortExecutionCts.Token);
+            LogClientStarted(_logger, _config.Options.ApplicationName, _config.Endpoints.Count);
+            if (_observerHub is not null && _bus is not null)
+            {
+                await _observerHub.PostStartAsync(_bus, cancellationToken).ConfigureAwait(false);
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            await CleanupStartupFailureAsync().ConfigureAwait(false);
+            if (_observerHub is not null && _bus is not null)
+            {
+                await _observerHub.StartFaultedAsync(_bus, ex, cancellationToken).ConfigureAwait(false);
+            }
+
             throw;
         }
-
-        LogClientStarted(_logger, _config.Options.ApplicationName, _config.Endpoints.Count);
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        ConsumeStreamWorker[] workers = [.. _workers.Values];
-        if (workers.Length == 0)
+        if (_observerHub is not null && _bus is not null)
         {
-            Dispose();
-            return;
+            await _observerHub.PreStopAsync(_bus, cancellationToken).ConfigureAwait(false);
         }
 
-        // 1. Stop accepting new deliveries & cancel any reconnect wait loops immediately (<= 2s idle SLA, NFR-019)
-        if (_stopAcceptingCts is not null)
+        try
         {
-            await _stopAcceptingCts.CancelAsync().ConfigureAwait(false);
-        }
-
-        await Task.WhenAll(workers.Select(static w => w.SendDrainAsync())).ConfigureAwait(false);
-
-        // 2. Allow in-flight consumer executions (including late deliveries before Drain takes effect)
-        //    to finish and transmit their ACK up to ShutdownTimeout (FR-018)
-        using var drainTimerCts = new CancellationTokenSource(_config.Options.ShutdownTimeout, _timeProvider);
-        using var drainTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, drainTimerCts.Token);
-        await DrainInFlightTasksAsync(workers, drainTimeoutCts.Token).ConfigureAwait(false);
-
-        // 3. Half-close client request streams cleanly so Service processes all queued ACKs & commits SQL txs before closing
-        await Task.WhenAll(workers.Select(static w => w.CompleteRequestsAsync())).ConfigureAwait(false);
-
-        Task[] pumpTasks = [.. workers.Where(static w => w.PumpTask is not null).Select(static w => w.AwaitPumpExitAsync())];
-        if (pumpTasks.Length > 0)
-        {
-            using var closeTimerCts = new CancellationTokenSource(ConsumeStreamWorker.StreamCloseGraceTimeout, _timeProvider);
-            using var closeGraceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeTimerCts.Token);
-            try
+            ConsumeStreamWorker[] workers = [.. _workers.Values];
+            if (workers.Length == 0)
             {
-                await Task.WhenAll(pumpTasks).WaitAsync(closeGraceCts.Token).ConfigureAwait(false);
+                Dispose();
             }
-            catch (OperationCanceledException)
+            else
             {
-                if (_abortExecutionCts is not null)
+                // 1. Stop accepting new deliveries & cancel any reconnect wait loops immediately (<= 2s idle SLA, NFR-019)
+                if (_stopAcceptingCts is not null)
                 {
-                    await _abortExecutionCts.CancelAsync().ConfigureAwait(false);
+                    await _stopAcceptingCts.CancelAsync().ConfigureAwait(false);
                 }
+
+                await Task.WhenAll(workers.Select(static w => w.SendDrainAsync())).ConfigureAwait(false);
+
+                // 2. Allow in-flight consumer executions (including late deliveries before Drain takes effect)
+                //    to finish and transmit their ACK up to ShutdownTimeout (FR-018)
+                using var drainTimerCts = new CancellationTokenSource(_config.Options.ShutdownTimeout, _timeProvider);
+                using var drainTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, drainTimerCts.Token);
+                await DrainInFlightTasksAsync(workers, drainTimeoutCts.Token).ConfigureAwait(false);
+
+                // 3. Half-close client request streams cleanly so Service processes all queued ACKs & commits SQL txs before closing
+                await Task.WhenAll(workers.Select(static w => w.CompleteRequestsAsync())).ConfigureAwait(false);
+
+                Task[] pumpTasks = [.. workers.Where(static w => w.PumpTask is not null).Select(static w => w.AwaitPumpExitAsync())];
+                if (pumpTasks.Length > 0)
+                {
+                    using var closeTimerCts = new CancellationTokenSource(ConsumeStreamWorker.StreamCloseGraceTimeout, _timeProvider);
+                    using var closeGraceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeTimerCts.Token);
+                    try
+                    {
+                        await Task.WhenAll(pumpTasks).WaitAsync(closeGraceCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (_abortExecutionCts is not null)
+                        {
+                            await _abortExecutionCts.CancelAsync().ConfigureAwait(false);
+                        }
+                    }
+                }
+
+                await FinalizeWorkersAsync(workers, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (_observerHub is not null && _bus is not null)
+            {
+                await _observerHub.PostStopAsync(_bus, cancellationToken).ConfigureAwait(false);
             }
         }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (_observerHub is not null && _bus is not null)
+            {
+                await _observerHub.StopFaultedAsync(_bus, ex, cancellationToken).ConfigureAwait(false);
+            }
 
-        await FinalizeWorkersAsync(workers, cancellationToken).ConfigureAwait(false);
+            throw;
+        }
     }
 
     public void Dispose()

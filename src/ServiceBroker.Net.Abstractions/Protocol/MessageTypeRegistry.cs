@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Protocol;
 
@@ -46,8 +47,20 @@ public sealed class MessageTypeRegistry
             return existing;
         }
 
+        if (DefaultMessageTypeNameFormatter.IsClosedGenericFaultType(messageType))
+        {
+            return RegisterFaultOfT(messageType);
+        }
+
         string primaryUrn = _formatter.FormatMessageType(messageType);
         DefaultMessageTypeNameFormatter.ValidateUrn(primaryUrn, requireCanonicalMessageFormat: false);
+
+        if (DefaultMessageTypeNameFormatter.IsFaultUrn(primaryUrn)
+            && !DefaultMessageTypeNameFormatter.IsFaultMessageType(messageType))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Message type '{messageType.FullName}' resolved to reserved fault URN '{primaryUrn}'. Only Fault and Fault<TMessage> may use fault URNs.");
+        }
 
         Type boundType = _byUrn.GetOrAdd(primaryUrn, messageType);
         if (boundType != messageType)
@@ -97,6 +110,55 @@ public sealed class MessageTypeRegistry
         catch
         {
             _byUrn.TryRemove(new KeyValuePair<string, Type>(primaryUrn, messageType));
+            throw;
+        }
+    }
+
+    private RegisteredMessageType RegisterFaultOfT(Type faultType)
+    {
+        Type innerType = faultType.GetGenericArguments()[0];
+        if (DefaultMessageTypeNameFormatter.IsFaultMessageType(innerType))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Nested fault message type '{faultType.FullName}' is prohibited. Fault<Fault> and Fault<Fault<T>> are not supported.");
+        }
+
+        RegisteredMessageType innerRegistration = Register(innerType);
+        string primaryUrn = DefaultMessageTypeNameFormatter.FormatFaultUrn(innerRegistration.PrimaryUrn);
+        DefaultMessageTypeNameFormatter.ValidateUrn(primaryUrn, requireCanonicalMessageFormat: false);
+
+        Type boundType = _byUrn.GetOrAdd(primaryUrn, faultType);
+        if (boundType != faultType)
+        {
+            throw new DuplicateMessageTypeException(primaryUrn, boundType, faultType);
+        }
+
+        try
+        {
+            int schemaVersion = DefaultMessageTypeNameFormatter.TryParseVersionFromUrn(primaryUrn, out int parsed) ? parsed : 1;
+            List<string> hierarchy = [primaryUrn];
+
+            foreach (string innerUrn in innerRegistration.MessageTypes)
+            {
+                string faultUrn = DefaultMessageTypeNameFormatter.FormatFaultUrn(innerUrn);
+                if (!hierarchy.Contains(faultUrn, StringComparer.Ordinal))
+                {
+                    hierarchy.Add(faultUrn);
+                }
+            }
+
+            if (!hierarchy.Contains(Fault.MessageTypeUrn, StringComparer.Ordinal))
+            {
+                hierarchy.Add(Fault.MessageTypeUrn);
+            }
+
+            var registration = new RegisteredMessageType(faultType, primaryUrn, hierarchy, schemaVersion);
+            _byType[faultType] = registration;
+            return registration;
+        }
+        catch
+        {
+            _byUrn.TryRemove(new KeyValuePair<string, Type>(primaryUrn, faultType));
             throw;
         }
     }

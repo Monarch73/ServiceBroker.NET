@@ -18,6 +18,9 @@ public abstract class ConsumerDefinition<TConsumer> : IConsumerDefinition
     public int? ConcurrentMessageLimit { get; protected set; }
 
     /// <inheritdoc />
+    public bool? PublishFaults { get; protected set; }
+
+    /// <inheritdoc />
     void IConsumerDefinition.Configure(IReceiveEndpointConfigurator endpointConfigurator)
     {
         ArgumentNullException.ThrowIfNull(endpointConfigurator);
@@ -25,6 +28,11 @@ public abstract class ConsumerDefinition<TConsumer> : IConsumerDefinition
         if (ConcurrentMessageLimit is { } limit)
         {
             endpointConfigurator.ConcurrencyLimit = limit;
+        }
+
+        if (PublishFaults is { } publishFaults)
+        {
+            endpointConfigurator.PublishFaults = publishFaults;
         }
 
         ConfigureConsumer(endpointConfigurator);

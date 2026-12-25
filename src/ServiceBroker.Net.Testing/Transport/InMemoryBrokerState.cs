@@ -3,6 +3,7 @@ using System.Globalization;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Testing.Transport;
@@ -430,6 +431,12 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
                 return;
 
             default:
+                IReadOnlyList<OutgoingTransportMessage>? faultPublishes = settlement.FaultPublishes;
+                if (faultPublishes is { Count: > 0 })
+                {
+                    ValidateFaultPublishes(parsedEnvelope, faultPublishes);
+                }
+
                 DeadLetterReason reason = settlement.DeadLetterReason
                     ?? (parsedEnvelope is not null ? DeadLetterReason.RetryExhausted : DeadLetterReason.DeserializationFailed);
                 FaultMetadata fault = InMemoryEnvelopeCodec.CreateFaultMetadata(
@@ -441,6 +448,15 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
                     delivery.RedeliveryAttempt);
 
                 RecordDeadLetter(queue, delivery, parsedEnvelope, reason, fault);
+
+                if (faultPublishes is { Count: > 0 })
+                {
+                    for (int i = 0; i < faultPublishes.Count; i++)
+                    {
+                        EnqueuePublishedMessage(faultPublishes[i], fromConsumerAck: false);
+                    }
+                }
+
                 CompletePendingRequestAsFaultIfPresent(
                     queue,
                     delivery,
@@ -524,6 +540,67 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
             queue.Enqueue(redelivery);
         });
+    }
+
+    private void ValidateFaultPublishes(
+        MessageEnvelope? parsedEnvelope,
+        IReadOnlyList<OutgoingTransportMessage> faultPublishes)
+    {
+        _sizeValidator.ValidateBatchSizes(faultPublishes);
+
+        if (parsedEnvelope is null)
+        {
+            throw new InvalidOperationException("Cannot publish Fault<T> events when the original delivery envelope cannot be parsed.");
+        }
+
+        if (DefaultMessageTypeNameFormatter.IsFaultEnvelope(parsedEnvelope))
+        {
+            throw new InvalidOperationException("Fault-of-fault emission is prohibited.");
+        }
+
+        if (!DefaultMessageTypeNameFormatter.TryDeriveAllowedFaultUrns(parsedEnvelope, out HashSet<string> allowedFaultUrns))
+        {
+            throw new InvalidOperationException("Original envelope contains invalid message type URNs for fault derivation.");
+        }
+
+        for (int i = 0; i < faultPublishes.Count; i++)
+        {
+            OutgoingTransportMessage item = faultPublishes[i];
+            MessageEnvelope faultEnvelope = _codec.TryDeserialize(item.EnvelopeJsonUtf8)
+                ?? throw new InvalidOperationException("Fault publish item failed MessageEnvelope deserialization.");
+
+            if (!faultEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
+                || !string.Equals(kind, ServiceBrokerHeaders.MessageKinds.Fault, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Fault publish envelope is missing sb-message-kind='fault' header.");
+            }
+
+            if (!DefaultMessageTypeNameFormatter.IsFaultUrn(faultEnvelope.MessageType))
+            {
+                throw new InvalidOperationException($"Fault publish MessageType '{faultEnvelope.MessageType}' is not a fault URN.");
+            }
+
+            if (!allowedFaultUrns.Contains(faultEnvelope.MessageType))
+            {
+                throw new InvalidOperationException($"Fault publish MessageType '{faultEnvelope.MessageType}' is not derived from the original delivery.");
+            }
+
+            foreach (string urn in item.MessageTypes)
+            {
+                if (!allowedFaultUrns.Contains(urn))
+                {
+                    throw new InvalidOperationException($"Fault publish URN '{urn}' is not derived from the original delivery.");
+                }
+            }
+
+            foreach (string urn in faultEnvelope.MessageTypes)
+            {
+                if (!allowedFaultUrns.Contains(urn))
+                {
+                    throw new InvalidOperationException($"Fault publish URN '{urn}' is not derived from the original delivery.");
+                }
+            }
+        }
     }
 
     private void RecordDeadLetter(

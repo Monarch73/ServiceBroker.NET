@@ -2,7 +2,9 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -152,6 +154,7 @@ internal sealed partial class MessageSettlementProcessor
                     savepointName,
                     expectsResponse,
                     settlement.Nack,
+                    effectivePrincipal,
                     endedHandles,
                     cancellationToken),
             _ => Task.FromResult(ProcessExpiredOrAbandoned(endpoint, message, deliveryId, settlement.Kind, creditWindow, suppressPoisonRecording)),
@@ -249,6 +252,7 @@ internal sealed partial class MessageSettlementProcessor
         string savepointName,
         bool expectsResponse,
         DeliveryNackPayload nack,
+        BrokerPrincipal principal,
         ISet<Guid> endedHandles,
         CancellationToken cancellationToken) => nack.Action switch
         {
@@ -259,7 +263,7 @@ internal sealed partial class MessageSettlementProcessor
             DeliveryNackAction.DelayedRedelivery when parsedEnvelope is not null =>
                 ProcessDelayedRedeliveryAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, cancellationToken),
             _ =>
-                ProcessDeadLetterAsync(endpoint, transaction, message, parsedEnvelope, redeliveryAttempt, savepointName, nack, cancellationToken),
+                ProcessDeadLetterAsync(endpoint, transaction, message, parsedEnvelope, redeliveryAttempt, savepointName, nack, principal, cancellationToken),
         };
 
     private async Task<SettlementOutcome> ProcessRequestFaultAsync(
@@ -342,8 +346,32 @@ internal sealed partial class MessageSettlementProcessor
         int redeliveryAttempt,
         string savepointName,
         DeliveryNackPayload nack,
+        BrokerPrincipal principal,
         CancellationToken cancellationToken)
     {
+        IReadOnlyList<DownstreamPublishItem>? faultPublishes = nack.FaultPublishes;
+        IReadOnlyList<string>[]? resolvedFaultTypes = null;
+
+        if (faultPublishes is { Count: > 0 })
+        {
+            // Layer 1: Strict pre-savepoint validation (no DLQ write, no publish, no poison strike on rejection).
+            if (!TryValidateFaultPublishes(
+                    endpoint.EndpointName,
+                    nack.DeliveryId,
+                    parsedEnvelope,
+                    faultPublishes,
+                    out resolvedFaultTypes))
+            {
+                return new SettlementOutcome(CommitMessage: false, RollbackOuterTransaction: true);
+            }
+
+            // Layer 2: Feature #04 ACL authorization BEFORE savepoint rollback / DLQ write.
+            for (int i = 0; i < resolvedFaultTypes.Length; i++)
+            {
+                _authorizer.AuthorizeFaultPublish(principal, endpoint.EndpointName, resolvedFaultTypes[i]);
+            }
+        }
+
         // Tier 4: Roll back savepoint -> route structured DeadLetterEnvelope to native DLQ -> commit outer tx (0 SQL rollbacks; FR-038)
         if (!await TryRollbackToSavepointOrRecordFailureAsync(
                 transaction,
@@ -380,7 +408,176 @@ internal sealed partial class MessageSettlementProcessor
             fault,
             cancellationToken).ConfigureAwait(false);
 
+        if (faultPublishes is { Count: > 0 } && resolvedFaultTypes is not null)
+        {
+            for (int i = 0; i < faultPublishes.Count; i++)
+            {
+                DownstreamPublishItem faultPublish = faultPublishes[i];
+                string? partitionKey = string.IsNullOrEmpty(faultPublish.PartitionKey)
+                    ? null
+                    : faultPublish.PartitionKey;
+                await _dispatcher.PublishOnTransactionAsync(
+                    transaction,
+                    resolvedFaultTypes[i],
+                    faultPublish.EnvelopeJsonUtf8,
+                    partitionKey,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            ServiceBrokerMetrics.RecordFaultPublished(
+                endpoint.EndpointName,
+                ServiceBrokerDiagnostics.Components.Service,
+                faultPublishes.Count);
+            LogFaultEventPublished(_logger, endpoint.EndpointName, nack.DeliveryId, faultPublishes.Count);
+        }
+
         return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
+    }
+
+    private bool TryValidateFaultPublishes(
+        string endpointName,
+        string deliveryId,
+        MessageEnvelope? parsedEnvelope,
+        IReadOnlyList<DownstreamPublishItem> faultPublishes,
+        out IReadOnlyList<string>[] resolvedFaultTypes)
+    {
+        resolvedFaultTypes = [];
+
+        if (parsedEnvelope is null)
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Original delivery envelope could not be parsed.");
+            return false;
+        }
+
+        if (DefaultMessageTypeNameFormatter.IsFaultEnvelope(parsedEnvelope))
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Fault-of-fault emission is prohibited.");
+            return false;
+        }
+
+        if (!DefaultMessageTypeNameFormatter.TryDeriveAllowedFaultUrns(parsedEnvelope, out HashSet<string> allowedFaultUrns))
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Original envelope contains invalid message type URNs for fault derivation.");
+            return false;
+        }
+
+        long aggregateBytes = 0;
+        var resolved = new IReadOnlyList<string>[faultPublishes.Count];
+
+        for (int i = 0; i < faultPublishes.Count; i++)
+        {
+            if (!TryValidateFaultPublishItem(
+                    endpointName,
+                    deliveryId,
+                    faultPublishes[i],
+                    allowedFaultUrns,
+                    ref aggregateBytes,
+                    out IReadOnlyList<string>? effectiveTypes))
+            {
+                return false;
+            }
+
+            resolved[i] = effectiveTypes!;
+        }
+
+        resolvedFaultTypes = resolved;
+        return true;
+    }
+
+    private bool TryValidateFaultPublishItem(
+        string endpointName,
+        string deliveryId,
+        DownstreamPublishItem item,
+        HashSet<string> allowedFaultUrns,
+        ref long aggregateBytes,
+        out IReadOnlyList<string>? effectiveTypes)
+    {
+        effectiveTypes = null;
+        int itemLength = item.EnvelopeJsonUtf8.Length;
+        if (itemLength == 0 || itemLength > _options.MaxMessageSizeBytes)
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, $"Fault publish item size ({itemLength} bytes) exceeds allowed limit ({_options.MaxMessageSizeBytes} bytes).");
+            return false;
+        }
+
+        aggregateBytes += itemLength;
+        if (aggregateBytes > _options.MaxBatchPayloadBytes)
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, $"Aggregate fault publish size ({aggregateBytes} bytes) exceeds MaxBatchPayloadBytes ({_options.MaxBatchPayloadBytes} bytes).");
+            return false;
+        }
+
+        MessageEnvelope faultEnvelope;
+        try
+        {
+            faultEnvelope = _serializer.DeserializeEnvelope(item.EnvelopeJsonUtf8);
+        }
+        catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Fault publish item failed MessageEnvelope deserialization.");
+            return false;
+        }
+
+        if (!faultEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
+            || !string.Equals(kind, ServiceBrokerHeaders.MessageKinds.Fault, StringComparison.OrdinalIgnoreCase))
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Fault publish envelope is missing sb-message-kind='fault' header.");
+            return false;
+        }
+
+        if (!DefaultMessageTypeNameFormatter.IsFaultUrn(faultEnvelope.MessageType))
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, $"Fault publish primary MessageType '{faultEnvelope.MessageType}' is not a fault URN.");
+            return false;
+        }
+
+        List<string> mergedTypes = MergeDistinctMessageTypes(item.MessageTypes, faultEnvelope);
+        if (mergedTypes.Count == 0)
+        {
+            LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Fault publish item contains no effective message type URNs.");
+            return false;
+        }
+
+        for (int j = 0; j < mergedTypes.Count; j++)
+        {
+            if (!allowedFaultUrns.Contains(mergedTypes[j]))
+            {
+                LogFaultPublishValidationRejected(
+                    _logger,
+                    endpointName,
+                    deliveryId,
+                    $"Fault publish URN '{mergedTypes[j]}' is not derived from the original delivery's message types.");
+                return false;
+            }
+        }
+
+        effectiveTypes = mergedTypes;
+        return true;
+    }
+
+    private static List<string> MergeDistinctMessageTypes(IReadOnlyList<string> protoMessageTypes, MessageEnvelope faultEnvelope)
+    {
+        var merged = new List<string>(protoMessageTypes.Count + faultEnvelope.MessageTypes.Count + 1);
+        for (int i = 0; i < protoMessageTypes.Count; i++)
+        {
+            AddDistinctUrn(merged, protoMessageTypes[i]);
+        }
+
+        for (int i = 0; i < faultEnvelope.MessageTypes.Count; i++)
+        {
+            AddDistinctUrn(merged, faultEnvelope.MessageTypes[i]);
+        }
+
+        AddDistinctUrn(merged, faultEnvelope.MessageType);
+        return merged;
+    }
+
+    private static void AddDistinctUrn(List<string> target, string? urn)
+    {
+        if (!string.IsNullOrWhiteSpace(urn) && !target.Contains(urn, StringComparer.Ordinal))
+        {
+            target.Add(urn);
+        }
     }
 
     private IReadOnlyList<string>[] AuthorizeDownstreamAckOperations(BrokerPrincipal principal, DeliveryAckPayload ack)
@@ -535,4 +732,18 @@ internal sealed partial class MessageSettlementProcessor
         Level = LogLevel.Critical,
         Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' to native DLQ after {RollbackCount} consecutive rollbacks.")]
     private static partial void LogPoisonMessageQuarantined(ILogger logger, string endpointName, Guid conversationHandle, long messageSequenceNumber, int rollbackCount);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.FaultEventPublished,
+        EventName = "FaultEventPublished",
+        Level = LogLevel.Information,
+        Message = "Published {FaultCount} Fault<T> event(s) atomically with dead-letter settlement for delivery '{DeliveryId}' on endpoint '{EndpointName}'.")]
+    private static partial void LogFaultEventPublished(ILogger logger, string endpointName, string deliveryId, int faultCount);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.FaultPublishValidationRejected,
+        EventName = "FaultPublishValidationRejected",
+        Level = LogLevel.Warning,
+        Message = "Rejected DeliveryNack.fault_publishes for delivery '{DeliveryId}' on endpoint '{EndpointName}': {Reason}")]
+    private static partial void LogFaultPublishValidationRejected(ILogger logger, string endpointName, string deliveryId, string reason);
 }

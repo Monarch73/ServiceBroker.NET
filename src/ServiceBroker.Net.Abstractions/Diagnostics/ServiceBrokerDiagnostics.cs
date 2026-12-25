@@ -85,6 +85,28 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Current resilience state for a kill switch or circuit breaker (bounded cardinality).</summary>
         public const string ServiceBrokerResilienceState = "servicebroker.resilience.state";
+
+        /// <summary>Lifecycle observer kind identifier (bounded cardinality).</summary>
+        public const string ServiceBrokerObserverKind = "servicebroker.observer.kind";
+    }
+
+    /// <summary>Bounded lifecycle observer kind values for <see cref="Tags.ServiceBrokerObserverKind"/>.</summary>
+    public static class ObserverKinds
+    {
+        /// <summary>Bus lifecycle observer (<c>IBusObserver</c>).</summary>
+        public const string Bus = "bus";
+
+        /// <summary>Receive pipeline observer (<c>IReceiveObserver</c>).</summary>
+        public const string Receive = "receive";
+
+        /// <summary>Consumer execution observer (<c>IConsumeObserver</c>).</summary>
+        public const string Consume = "consume";
+
+        /// <summary>Outgoing send observer (<c>ISendObserver</c>).</summary>
+        public const string Send = "send";
+
+        /// <summary>Outgoing publish observer (<c>IPublishObserver</c>).</summary>
+        public const string Publish = "publish";
     }
 
     /// <summary>Bounded resilience state values for <see cref="Tags.ServiceBrokerResilienceState"/>.</summary>

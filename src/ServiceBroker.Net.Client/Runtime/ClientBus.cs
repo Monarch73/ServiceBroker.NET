@@ -11,16 +11,19 @@ internal sealed class ClientBus : IBus
 {
     private readonly IScopedClientDispatcher _dispatcher;
     private readonly RequestClientFactory _requestClientFactory;
+    private readonly BrokerObserverRegistry _observerRegistry;
 
     public ClientBus(
         IScopedClientDispatcher dispatcher,
-        RequestClientFactory requestClientFactory)
+        RequestClientFactory requestClientFactory,
+        BrokerObserverRegistry? observerRegistry = null)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
         ArgumentNullException.ThrowIfNull(requestClientFactory);
 
         _dispatcher = dispatcher;
         _requestClientFactory = requestClientFactory;
+        _observerRegistry = observerRegistry ?? new BrokerObserverRegistry();
     }
 
     public ValueTask<ISendEndpoint> GetSendEndpointAsync(string endpointName, CancellationToken cancellationToken = default) =>
@@ -76,4 +79,19 @@ internal sealed class ClientBus : IBus
 
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(string? destinationEndpoint = null, TimeSpan? timeout = null) where TRequest : class =>
         _requestClientFactory.Create<TRequest>(destinationEndpoint, timeout);
+
+    public IDisposable ConnectBusObserver(IBusObserver observer) =>
+        _observerRegistry.ConnectBusObserver(observer);
+
+    public IDisposable ConnectReceiveObserver(IReceiveObserver observer) =>
+        _observerRegistry.ConnectReceiveObserver(observer);
+
+    public IDisposable ConnectConsumeObserver(IConsumeObserver observer) =>
+        _observerRegistry.ConnectConsumeObserver(observer);
+
+    public IDisposable ConnectSendObserver(ISendObserver observer) =>
+        _observerRegistry.ConnectSendObserver(observer);
+
+    public IDisposable ConnectPublishObserver(IPublishObserver observer) =>
+        _observerRegistry.ConnectPublishObserver(observer);
 }

@@ -12,4 +12,39 @@ public interface IBus : IPublishEndpoint, ISendEndpointProvider, IMessageSchedul
         string? destinationEndpoint = null,
         TimeSpan? timeout = null)
         where TRequest : class;
+
+    /// <summary>
+    /// Dynamically connects a bus lifecycle observer until the returned handle is disposed.
+    /// </summary>
+    /// <param name="observer">The observer instance to connect.</param>
+    /// <returns>An idempotent, thread-safe <see cref="IDisposable"/> handle that disconnects the observer.</returns>
+    IDisposable ConnectBusObserver(IBusObserver observer);
+
+    /// <summary>
+    /// Dynamically connects a receive pipeline observer until the returned handle is disposed.
+    /// </summary>
+    /// <param name="observer">The observer instance to connect.</param>
+    /// <returns>An idempotent, thread-safe <see cref="IDisposable"/> handle that disconnects the observer.</returns>
+    IDisposable ConnectReceiveObserver(IReceiveObserver observer);
+
+    /// <summary>
+    /// Dynamically connects a consumer execution observer until the returned handle is disposed.
+    /// </summary>
+    /// <param name="observer">The observer instance to connect.</param>
+    /// <returns>An idempotent, thread-safe <see cref="IDisposable"/> handle that disconnects the observer.</returns>
+    IDisposable ConnectConsumeObserver(IConsumeObserver observer);
+
+    /// <summary>
+    /// Dynamically connects an outgoing send observer until the returned handle is disposed.
+    /// </summary>
+    /// <param name="observer">The observer instance to connect.</param>
+    /// <returns>An idempotent, thread-safe <see cref="IDisposable"/> handle that disconnects the observer.</returns>
+    IDisposable ConnectSendObserver(ISendObserver observer);
+
+    /// <summary>
+    /// Dynamically connects an outgoing publish observer until the returned handle is disposed.
+    /// </summary>
+    /// <param name="observer">The observer instance to connect.</param>
+    /// <returns>An idempotent, thread-safe <see cref="IDisposable"/> handle that disconnects the observer.</returns>
+    IDisposable ConnectPublishObserver(IPublishObserver observer);
 }

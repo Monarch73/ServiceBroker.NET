@@ -19,7 +19,8 @@ internal sealed record DeliverySettlementRequest(
     string? StackTrace = null,
     int RetryAttempts = 0,
     string? FaultErrorCode = null,
-    int DelaySeconds = 0)
+    int DelaySeconds = 0,
+    IReadOnlyList<OutgoingTransportMessage>? FaultPublishes = null)
 {
     public static DeliverySettlementRequest Ack(
         string deliveryId,
@@ -74,7 +75,8 @@ internal sealed record DeliverySettlementRequest(
         string? exceptionType = null,
         string? faultMessage = null,
         string? stackTrace = null,
-        int retryAttempts = 0)
+        int retryAttempts = 0,
+        IReadOnlyList<OutgoingTransportMessage>? faultPublishes = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
 
@@ -86,7 +88,8 @@ internal sealed record DeliverySettlementRequest(
             ExceptionType: exceptionType,
             FaultMessage: faultMessage,
             StackTrace: stackTrace,
-            RetryAttempts: retryAttempts);
+            RetryAttempts: retryAttempts,
+            FaultPublishes: faultPublishes);
     }
 
     public static DeliverySettlementRequest RequestFault(

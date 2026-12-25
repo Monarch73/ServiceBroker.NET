@@ -136,6 +136,16 @@ public static class ServiceBrokerMetrics
         unit: "ms",
         description: "Duration spent waiting for a rate-limit permit in milliseconds.");
 
+    private static readonly Counter<long> FaultsPublishedCounter = Meter.CreateCounter<long>(
+        "servicebroker.faults.published",
+        unit: "{fault}",
+        description: "Total Fault<T> events published after terminal consumer failures.");
+
+    private static readonly Counter<long> ObserverErrorsCounter = Meter.CreateCounter<long>(
+        "servicebroker.observers.errors",
+        unit: "{error}",
+        description: "Total isolated exceptions thrown by lifecycle observers.");
+
     /// <summary>Records one or more point-to-point sent messages.</summary>
     public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
         MessagesSentCounter.Add(
@@ -316,4 +326,25 @@ public static class ServiceBrokerMetrics
         RateLimitWaitDurationMsHistogram.Record(
             waitDurationMs,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName));
+
+    /// <summary>
+    /// Records one or more published <c>Fault&lt;T&gt;</c> events.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name where the terminal failure occurred.</param>
+    /// <param name="component">The emitting component (see <see cref="ServiceBrokerDiagnostics.Components"/>).</param>
+    /// <param name="count">Number of fault events published (default 1).</param>
+    public static void RecordFaultPublished(string endpointName, string component, long count = 1) =>
+        FaultsPublishedCounter.Add(
+            count,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, endpointName),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>
+    /// Records an isolated exception thrown by a lifecycle observer using a bounded-cardinality observer kind tag.
+    /// </summary>
+    /// <param name="observerKind">The observer kind (see <see cref="ServiceBrokerDiagnostics.ObserverKinds"/>).</param>
+    public static void RecordObserverError(string observerKind) =>
+        ObserverErrorsCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerObserverKind, observerKind));
 }

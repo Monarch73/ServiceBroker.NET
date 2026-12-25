@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
@@ -123,6 +124,36 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     public IServiceBrokerClientConfigurator AddPublishFilter<TFilter>() where TFilter : class, IPublishFilter
     {
         _globalPublishFilters.Add(typeof(TFilter));
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddBusObserver<TObserver>() where TObserver : class, IBusObserver
+    {
+        Services.TryAddEnumerable(ServiceDescriptor.Singleton<IBusObserver, TObserver>());
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddReceiveObserver<TObserver>() where TObserver : class, IReceiveObserver
+    {
+        Services.TryAddEnumerable(ServiceDescriptor.Singleton<IReceiveObserver, TObserver>());
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddConsumeObserver<TObserver>() where TObserver : class, IConsumeObserver
+    {
+        Services.TryAddEnumerable(ServiceDescriptor.Singleton<IConsumeObserver, TObserver>());
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddSendObserver<TObserver>() where TObserver : class, ISendObserver
+    {
+        Services.TryAddEnumerable(ServiceDescriptor.Singleton<ISendObserver, TObserver>());
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddPublishObserver<TObserver>() where TObserver : class, IPublishObserver
+    {
+        Services.TryAddEnumerable(ServiceDescriptor.Singleton<IPublishObserver, TObserver>());
         return this;
     }
 
@@ -281,7 +312,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         var builtEndpoints = new List<ClientEndpointRegistration>(effectiveEndpoints.Count);
         foreach (ReceiveEndpointConfigurator ep in effectiveEndpoints.Values.OrderBy(static e => e.EndpointName, StringComparer.Ordinal))
         {
-            builtEndpoints.Add(CompileEndpointRegistration(ep, registry));
+            builtEndpoints.Add(CompileEndpointRegistration(ep, registry, options));
         }
 
         return new ClientConfigurationSnapshot(
@@ -409,7 +440,10 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         return effectiveEndpoints;
     }
 
-    private ClientEndpointRegistration CompileEndpointRegistration(ReceiveEndpointConfigurator ep, MessageTypeRegistry registry)
+    private ClientEndpointRegistration CompileEndpointRegistration(
+        ReceiveEndpointConfigurator ep,
+        MessageTypeRegistry registry,
+        ServiceBrokerClientOptions options)
     {
         ClientConfigurationValidator.ValidateEndpoint(ep);
 
@@ -442,7 +476,8 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             ep.DelayedRedeliveryPolicy ?? _globalDelayedRedelivery,
             killSwitch.IsEnabled ? killSwitch : null,
             circuitBreaker.IsEnabled ? circuitBreaker : null,
-            rateLimit.IsEnabled ? rateLimit : null);
+            rateLimit.IsEnabled ? rateLimit : null,
+            ep.PublishFaults ?? options.PublishFaults);
     }
 
     private void RegisterConsumerType(Type consumerType)

@@ -50,6 +50,41 @@ public interface IServiceBrokerClientConfigurator
     /// <summary>Adds a global publish middleware filter executed in FIFO registration order (<c>FR-019</c>).</summary>
     IServiceBrokerClientConfigurator AddPublishFilter<TFilter>() where TFilter : class, IPublishFilter;
 
+    /// <summary>
+    /// Registers a singleton <see cref="IBusObserver"/> deduplicated via <c>TryAddEnumerable</c>.
+    /// </summary>
+    /// <typeparam name="TObserver">The bus observer implementation type.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddBusObserver<TObserver>() where TObserver : class, IBusObserver;
+
+    /// <summary>
+    /// Registers a singleton <see cref="IReceiveObserver"/> deduplicated via <c>TryAddEnumerable</c>.
+    /// </summary>
+    /// <typeparam name="TObserver">The receive observer implementation type.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddReceiveObserver<TObserver>() where TObserver : class, IReceiveObserver;
+
+    /// <summary>
+    /// Registers a singleton <see cref="IConsumeObserver"/> deduplicated via <c>TryAddEnumerable</c>.
+    /// </summary>
+    /// <typeparam name="TObserver">The consume observer implementation type.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddConsumeObserver<TObserver>() where TObserver : class, IConsumeObserver;
+
+    /// <summary>
+    /// Registers a singleton <see cref="ISendObserver"/> deduplicated via <c>TryAddEnumerable</c>.
+    /// </summary>
+    /// <typeparam name="TObserver">The send observer implementation type.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddSendObserver<TObserver>() where TObserver : class, ISendObserver;
+
+    /// <summary>
+    /// Registers a singleton <see cref="IPublishObserver"/> deduplicated via <c>TryAddEnumerable</c>.
+    /// </summary>
+    /// <typeparam name="TObserver">The publish observer implementation type.</typeparam>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddPublishObserver<TObserver>() where TObserver : class, IPublishObserver;
+
     /// <summary>Explicitly registers a consumer class implementing one or more <see cref="IConsumer{TMessage}"/> interfaces (<c>FR-017</c>).</summary>
     IServiceBrokerClientConfigurator AddConsumer<TConsumer>() where TConsumer : class;
 

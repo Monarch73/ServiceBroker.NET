@@ -189,6 +189,49 @@ manualTime.Advance(TimeSpan.FromSeconds(30)); // Allows Circuit Breaker HalfOpen
 - **Circuit Breaker:** Fast-failed deliveries throw `CircuitBreakerOpenException` inside `IConsumeFilter`s, so `harness.Faulted` captures them directly.
 - **Kill Switch:** When tripped, the in-memory `ConsumeStream` receives zero `GrantCredits` frames and stops dispatching until `manualTime.Advance(...)` fires `RestartTimeout` for the single probe credit.
 
+## Testing `Fault<T>` Events & Lifecycle Observers
+
+`InMemoryBrokerState.ProcessNack` processes `DeliverySettlementRequest.FaultPublishes` directly on the dead-letter branch, so `IConsumer<Fault<TMessage>>`, catch-all `IConsumer<Fault>`, polymorphic `IConsumer<Fault<TBase>>`, and all five lifecycle observers (`IBusObserver`, `IReceiveObserver`, `IConsumeObserver`, `ISendObserver`, `IPublishObserver`) run end-to-end without Docker or SQL Server:
+
+```csharp
+var services = new ServiceCollection();
+services.AddServiceBrokerTestHarness(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.PublishFaults = true);
+
+    cfg.AddConsumeObserver<RecordingConsumeObserver>();
+
+    cfg.ReceiveEndpoint("orders", ep =>
+    {
+        ep.ConfigureConsumer<FailingOrderConsumer>();
+    });
+
+    cfg.ReceiveEndpoint("fault-alerts", ep =>
+    {
+        ep.ConfigureConsumer<SubmitOrderFaultConsumer>(); // IConsumer<Fault<SubmitOrder>>
+        ep.ConfigureConsumer<CatchAllFaultConsumer>();    // IConsumer<Fault>
+    });
+});
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+// Or connect observers dynamically on the harness bus
+var dynamicObserver = new DiagnosticConsumeObserver();
+using IDisposable sub = harness.Bus.ConnectConsumeObserver(dynamicObserver);
+
+ISendEndpoint orders = await harness.Bus.GetSendEndpointAsync("orders");
+await orders.SendAsync(new SubmitOrder("ord-fail", "cust-1", 49.95m));
+
+// Assert typed Fault<T>, catch-all Fault, and DLQ delivery
+Assert.IsTrue(await harness.DeadLettered.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-fail"));
+Assert.IsTrue(await harness.Published.AnyAsync<Fault<SubmitOrder>>(f => f.Message.OrderId == "ord-fail"));
+Assert.IsTrue(await harness.Published.AnyAsync<Fault>(f => f.FaultedMessageTypes.Contains("urn:message:orders:submit-order:v1")));
+Assert.IsTrue(await harness.Consumed.AnyAsync<Fault<SubmitOrder>>());
+Assert.IsTrue(await harness.Consumed.AnyAsync<Fault>());
+```
+
 ## Options (`TestHarnessOptions`)
 
 | Property | Default | Purpose |

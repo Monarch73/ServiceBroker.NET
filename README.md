@@ -44,7 +44,8 @@ flowchart LR
   3. **Tier 3 (Service):** `PoisonMessageGuard` quarantines crash/lease/doomed-tx loops at attempt `3` (strictly below SQL Server's 5-rollback queue shutdown threshold) and raises Critical `EventId 5001` + `/health/ready = 503` if SQL disables a queue (`9617`).
   4. **Tier 4 (Service):** Per-endpoint native SQL DLQ (`[sb].[q_{endpoint}_dlq]`) with fault headers, metadata-only inspection, and transactional replay/purge.
 - **Client Resilience & Convention-Based Configuration:** Per-endpoint `Kill Switch` (credit-flow pause & single-probe recovery leaving backlog intact in SQL Server with zero DLQ storms and `Degraded`/`Paused` health reporting), `Circuit Breaker` (`Closed -> Open -> HalfOpen` fast-fail via `CircuitBreakerOpenException`), zero-dependency `TimeProvider`-native `Rate Limiting` (`FixedWindow`, `SlidingWindow`, `TokenBucket`), and `ConsumerDefinition<TConsumer>` discovery with deterministic precedence (`Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint(...)`).
-- **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded SPA at `/` with strict SHA-256 script-hash CSP (default `Anonymous` internal-network mode or opt-in `ApiKey`/`JwtBearer`/`OpenIdConnect`/`ForwardedHeaders` auth with `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC; metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, always-anonymous `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`).
+- **Automatic `Fault<T>` Event Publishing & Lifecycle Observers:** Opt-in `Fault<TMessage>` and catch-all `Fault` events committed **atomically in the same SQL Server transaction** as terminal DLQ routing (with `urn:fault:{innerUrn}` URNs, secret scrubbing, and 5-layer fault-of-fault loop suppression), plus five exception-isolated async lifecycle observers (`IBusObserver`, `IReceiveObserver`, `IConsumeObserver`, `ISendObserver`, `IPublishObserver`) registered via DI or dynamically connected via `IBus.Connect*Observer(...)`.
+- **Built-In Monitoring WebUI, OpenAPI Management API & Observability:** Embedded SPA at `/` with strict SHA-256 script-hash CSP (default `Anonymous` internal-network mode or opt-in `ApiKey`/`JwtBearer`/`OpenIdConnect`/`ForwardedHeaders` auth with `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC; metadata-only by default—raw payloads redacted), OpenAPI REST API at `/api/v1/...`, always-anonymous `/health/live` & `/health/ready`, W3C `traceparent` OpenTelemetry tracing (`ActivitySource("ServiceBroker.Net")`), and metrics (`Meter("ServiceBroker.Net")`, including `servicebroker.faults.published` and `servicebroker.observers.errors`).
 - **gRPC Client Authentication & Per-Endpoint ACLs:** Pluggable data-plane authentication (`None`, `ApiKey`, `JwtBearer`, `MutualTls`) with TLS/mTLS isolated strictly to `:5001`, deny-by-default linear-time glob ACLs (`*` / `?`, zero Regex/ReDoS), Feature #03 scheduling/cancellation ACLs (`AllowScheduleSend`, `AllowSchedulePublish`, `AllowCancelSchedule`), and atomic in-stream `DeliveryAck` downstream ACL enforcement (clean SQL rollback with zero message poisoning).
 - **Wire-Safe Contracts:** Canonical UTF-8 JSON envelopes using logical URN message types (`urn:message:namespace:type:v1`)—never CLR `AssemblyQualifiedName`.
 
@@ -436,7 +437,7 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, rejections & rate-limit waits), & secret redaction |
@@ -687,6 +688,39 @@ public async Task ConsumeAsync(ConsumeContext<SubmitOrder> context, Cancellation
         cancellationToken: ct);
 }
 ```
+
+### Automatic `Fault<T>` Event Publishing & Lifecycle Observers
+
+Enable opt-in `Fault<TMessage>` publishing globally or per endpoint/`ConsumerDefinition<T>` to react asynchronously when non-RPC consumers fail terminally and route to the DLQ—committed in the **same SQL Server transaction** as the dead-letter write—and attach lightweight singleton lifecycle observers:
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri("http://localhost:5001");
+        opt.PublishFaults = true; // Opt-in default: false
+    });
+
+    // Singleton DI-registered lifecycle observers (deduplicated via TryAddEnumerable)
+    cfg.AddBusObserver<TelemetryBusObserver>();
+    cfg.AddReceiveObserver<TelemetryReceiveObserver>();
+    cfg.AddConsumeObserver<TelemetryConsumeObserver>();
+    cfg.AddSendObserver<TelemetrySendObserver>();
+    cfg.AddPublishObserver<TelemetryPublishObserver>();
+
+    cfg.ReceiveEndpoint("fault-alerts", ep =>
+    {
+        ep.ConfigureConsumer<SubmitOrderFaultConsumer>(); // IConsumer<Fault<SubmitOrder>>
+        ep.ConfigureConsumer<CatchAllFaultConsumer>();    // IConsumer<Fault>
+    });
+});
+
+// Dynamic runtime observer subscription (thread-safe, idempotent IDisposable)
+using IDisposable subscription = bus.ConnectConsumeObserver(new DiagnosticConsumeObserver());
+```
+
+See [`src/ServiceBroker.Net.Client/README.md`](src/ServiceBroker.Net.Client/README.md) for `PublishFaults` precedence, stack-trace redaction (`IncludeStackTraceInDeadLetters`), polymorphic `IConsumer<Fault<TBase>>`, and observer exception isolation.
 
 ### Step 4: Fast In-Memory Unit Testing (`ServiceBroker.Net.Testing`)
 

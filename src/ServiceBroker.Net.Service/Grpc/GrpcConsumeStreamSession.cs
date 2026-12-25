@@ -235,8 +235,16 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             DateTimeOffset.FromUnixTimeMilliseconds(unixMs));
     }
 
-    private static DeliveryNackPayload MapNack(DeliveryNack nack) =>
-        new(
+    private static DeliveryNackPayload MapNack(DeliveryNack nack)
+    {
+        DownstreamPublishItem[]? faultPublishes = nack.FaultPublishes.Count == 0
+            ? null
+            : [.. nack.FaultPublishes.Select(static p => new DownstreamPublishItem(
+                p.MessageTypes,
+                string.IsNullOrEmpty(p.PartitionKey) ? null : p.PartitionKey,
+                p.EnvelopeJsonUtf8.Memory))];
+
+        return new DeliveryNackPayload(
             DeliveryId: nack.DeliveryId,
             Action: MapNackAction(nack.Action),
             ExceptionType: nack.ExceptionType,
@@ -246,7 +254,9 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             RetryAttempts: nack.RetryAttempts,
             DeadLetterReason: nack.DeadLetterReason,
             StackTrace: nack.StackTrace,
-            ClientHostName: nack.ClientHostName);
+            ClientHostName: nack.ClientHostName,
+            FaultPublishes: faultPublishes);
+    }
 
     private static DeliveryNackAction MapNackAction(NackAction action) => action switch
     {

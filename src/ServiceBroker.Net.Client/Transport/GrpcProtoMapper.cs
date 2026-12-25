@@ -159,22 +159,29 @@ internal static class GrpcProtoMapper
             return new ConsumeClientFrame { Ack = ack };
         }
 
-        return new ConsumeClientFrame
+        var nack = new DeliveryNack
         {
-            Nack = new DeliveryNack
-            {
-                DeliveryId = settlement.DeliveryId,
-                Action = MapNackAction(settlement.NackAction),
-                DeadLetterReason = (int)(settlement.DeadLetterReason ?? 0),
-                ExceptionType = settlement.ExceptionType ?? string.Empty,
-                FaultMessage = settlement.FaultMessage ?? string.Empty,
-                StackTrace = settlement.StackTrace ?? string.Empty,
-                RetryAttempts = settlement.RetryAttempts,
-                ClientHostName = clientHostName ?? string.Empty,
-                FaultErrorCode = settlement.FaultErrorCode ?? string.Empty,
-                DelaySeconds = settlement.DelaySeconds,
-            },
+            DeliveryId = settlement.DeliveryId,
+            Action = MapNackAction(settlement.NackAction),
+            DeadLetterReason = (int)(settlement.DeadLetterReason ?? 0),
+            ExceptionType = settlement.ExceptionType ?? string.Empty,
+            FaultMessage = settlement.FaultMessage ?? string.Empty,
+            StackTrace = settlement.StackTrace ?? string.Empty,
+            RetryAttempts = settlement.RetryAttempts,
+            ClientHostName = clientHostName ?? string.Empty,
+            FaultErrorCode = settlement.FaultErrorCode ?? string.Empty,
+            DelaySeconds = settlement.DelaySeconds,
         };
+
+        if (settlement.FaultPublishes is not null)
+        {
+            foreach (OutgoingTransportMessage faultPublish in settlement.FaultPublishes)
+            {
+                nack.FaultPublishes.Add(ToProtoOutgoing(faultPublish));
+            }
+        }
+
+        return new ConsumeClientFrame { Nack = nack };
     }
 
     internal static ConsumeClientFrame ToGrantCreditsFrame(int additionalCredits) =>

@@ -13,6 +13,7 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 - **Atomic Consume-and-Forward:** `context.SendAsync` / `context.PublishAsync` called inside a consumer commit atomically in the exact same SQL `RECEIVE` transaction on `ACK`—and discard cleanly on retry or failure.
 - **Four-Tier Reliability:** Fast in-process immediate retries (`UseImmediateRetry`), durable SQL `DialogTimer` delayed redelivery (`UseDelayedRedelivery`), automatic poison-message quarantine, and native Dead-Letter Queues (DLQs).
 - **Client Resilience & `ConsumerDefinition<T>`:** Per-endpoint `Kill Switch` (credit-flow pause/single-probe recovery), `Circuit Breaker` (`CircuitBreakerOpenException` fast-fail), zero-dependency `TimeProvider`-native `Rate Limiting` (`FixedWindow`, `SlidingWindow`, `TokenBucket`), and convention-based `ConsumerDefinition<TConsumer>` discovery with deterministic precedence.
+- **Automatic `Fault<T>` Event Publishing & Lifecycle Observers:** Opt-in `Fault<TMessage>` and catch-all `Fault` events committed atomically with terminal DLQ routing (with `urn:fault:{innerUrn}` URNs, secret scrubbing, and fault-of-fault suppression), plus five exception-isolated singleton lifecycle observers (`IBusObserver`, `IReceiveObserver`, `IConsumeObserver`, `ISendObserver`, `IPublishObserver`).
 - **Observability & Health Built In:** W3C OpenTelemetry trace propagation (`ServiceBroker.Net`), `System.Diagnostics.Metrics` counters/histograms, and ASP.NET Core `AddServiceBrokerClientHealthCheck()`.
 
 ## Installation
@@ -36,8 +37,8 @@ dotnet add package ServiceBroker.Net.Client
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity and Kill Switch `Paused`/`Degraded` reporting |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>` |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext.ScheduledEnqueueTime`, `ServiceBrokerHeaders`, `[MessageType]` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext` (`ScheduledEnqueueTime`, `DestinationEndpoint`), `ServiceBrokerHeaders`, `[MessageType]` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTOs |
@@ -358,6 +359,98 @@ builder.Services.AddServiceBrokerClient(cfg =>
 - **Precedence:** `Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint(...)` (matching explicit `ReceiveEndpoint` callbacks execute after the definition with zero duplicate filters).
 - **DI Filter Registration:** Endpoint consume filters added inside `ConsumerDefinition<T>` or `ConfigureEndpoints()` are automatically registered as `Scoped` via `TryAddScoped`.
 - **Fail-Fast Validation:** Definitions require a public parameterless constructor (they run before `IServiceProvider` is built). Duplicate distinct scanned definitions for the same consumer, invalid `EndpointName`, or `ConcurrentMessageLimit < 1` throw `ServiceBrokerConfigurationException`.
+
+## Automatic `Fault<T>` Event Publishing
+
+When enabled, non-RPC consumer failures that terminate at the Dead-Letter Queue (exhausting Tier 1 immediate retries and Tier 2 delayed redeliveries, or throwing a non-retryable exception) automatically attach a sanitized `Fault<TMessage>` event to `DeliveryNack.fault_publishes` so `ServiceBroker.Net.Service` commits the DLQ entry and multicast `Fault<TMessage>` event inside **one SQL Server transaction**.
+
+### Opt-In & Precedence
+
+`PublishFaults` defaults to `false` (zero fault events built or sent). Effective policy resolves with deterministic precedence:
+
+```text
+Global Defaults (ServiceBrokerClientOptions.PublishFaults)
+  < ConsumerDefinition<TConsumer>.PublishFaults
+    < Explicit ReceiveEndpoint (IReceiveEndpointConfigurator.PublishFaults)
+```
+
+Both per-endpoint opt-in (`true`) and opt-out (`false`) are supported:
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri("http://localhost:5001");
+        opt.PublishFaults = false;                   // Global default (false)
+        opt.IncludeStackTraceInDeadLetters = false;  // Keep false in production
+    });
+
+    cfg.ReceiveEndpoint("orders", ep =>
+    {
+        ep.PublishFaults = true;                     // Per-endpoint opt-in
+        ep.ConfigureConsumer<OrderCommandConsumer>();
+    });
+
+    cfg.ReceiveEndpoint("fault-alerts", ep =>
+    {
+        ep.ConfigureConsumer<SubmitOrderFaultConsumer>(); // IConsumer<Fault<SubmitOrder>>
+        ep.ConfigureConsumer<OrderEventFaultConsumer>();  // IConsumer<Fault<IOrderEvent>> (polymorphic)
+        ep.ConfigureConsumer<CatchAllFaultConsumer>();    // IConsumer<Fault> (catch-all)
+    });
+});
+```
+
+- **Subscribing to faults:**
+  - `IConsumer<Fault<SubmitOrder>>` receives the strongly typed `Fault<SubmitOrder>` with `Message`, `FaultId`, `FaultedMessageId`, `Timestamp`, `FaultedMessageTypes`, `Exceptions`, and `Host`.
+  - `IConsumer<Fault<TBase>>` receives polymorphic fault projections when the concrete faulted message type is registered in `MessageTypeRegistry`.
+  - `IConsumer<Fault>` acts as a catch-all alerting consumer matching `Fault.MessageTypeUrn` (`"urn:message:servicebroker.net:fault:v1"`).
+- **Redaction & secret scrubbing:** `FaultExceptionInfo.StackTrace` is `null` by default and populated **only** when `ServiceBrokerClientOptions.IncludeStackTraceInDeadLetters` is `true` (scrubbed via `SensitiveDataRedactor.ScrubSecrets`). Exception messages are always scrubbed and truncated to `2048` characters; exception chains (`InnerException` and `AggregateException.InnerExceptions`) flatten up to depth `16`. (`IncludeExceptionDetailsInFaults` remains scoped to Request/Response RPC replies.)
+- **Trace & header propagation:** Published fault envelopes propagate `CorrelationId`, `CausationId`, `ConversationId`, `PartitionKey`, W3C `traceparent`/`tracestate`, `sb-original-message-id`, `sb-original-endpoint`, and `sb-message-kind = "fault"`.
+- **Graceful size/serialization fallback:** If building or serializing `Fault<TMessage>` exceeds `MaxMessageSizeBytes` or fails serialization, the client logs `EventId 6002` (`FaultEventBuildFailed`), invokes `IPublishObserver.PublishFaultAsync`, and still dead-letters cleanly without `fault_publishes`.
+- **Fault-of-fault suppression:** Terminal failures inside `IConsumer<Fault<T>>` or `IConsumer<Fault>` never emit secondary fault events (`EventId 6003`, `FaultOfFaultSuppressed`); they dead-letter directly.
+
+## Lifecycle Observers
+
+Five async lifecycle observer interfaces provide lightweight, zero-overhead hooks across the client pipeline (all callbacks have default no-op implementations so you only override what you need):
+
+- **`IBusObserver`:** `PreStartAsync`, `PostStartAsync`, `StartFaultedAsync`, `PreStopAsync`, `PostStopAsync`, `StopFaultedAsync` (including 0-endpoint send-only clients).
+- **`IReceiveObserver`:** `PreReceiveAsync`, `PostReceiveAsync`, `ReceiveFaultAsync` (once per broker delivery with `ReceiveContext.Elapsed`).
+- **`IConsumeObserver`:** `PreConsumeAsync<TMessage>`, `PostConsumeAsync<TMessage>`, `ConsumeFaultAsync<TMessage>` (once per consumer execution attempt, including Tier 1 retries).
+- **`ISendObserver`:** `PreSendAsync<TMessage>`, `PostSendAsync<TMessage>`, `SendFaultAsync<TMessage>` (with `SendContext.DestinationEndpoint` populated for sends/requests, plus responses and scheduled sends).
+- **`IPublishObserver`:** `PrePublishAsync<TMessage>`, `PostPublishAsync<TMessage>`, `PublishFaultAsync<TMessage>` (including batch, scheduled, and `Fault<TMessage>` publishes).
+
+### Registration, Lifetime & Zero Circular DI
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("http://localhost:5001"));
+
+    // Deduplicated Singleton registration via TryAddEnumerable
+    cfg.AddBusObserver<TelemetryBusObserver>();
+    cfg.AddReceiveObserver<TelemetryReceiveObserver>();
+    cfg.AddConsumeObserver<TelemetryConsumeObserver>();
+    cfg.AddSendObserver<TelemetrySendObserver>();
+    cfg.AddPublishObserver<TelemetryPublishObserver>();
+});
+
+// Or connect/disconnect dynamically at runtime (thread-safe, idempotent IDisposable)
+using IDisposable sub = bus.ConnectConsumeObserver(new DiagnosticConsumeObserver());
+```
+
+- **Strictly `Singleton` lifetime:** Scoped per-message middleware remains `IConsumeFilter` / `ISendFilter` / `IPublishFilter`. Direct `services.AddSingleton<I*Observer, ...>()` registrations are also discovered automatically.
+- **Zero circular DI:** Dynamic connections are stored in `BrokerObserverRegistry` (zero DI observer dependencies), while `BrokerObserverHub` resolves DI-registered observers lazily once—so observers may safely inject `IBus` in their constructors.
+- **Lock-free hot path & exception isolation:** Dispatch reads immutable snapshots via `Volatile.Read` (zero allocations when no observers are registered). Exceptions thrown by any observer (other than `OutOfMemoryException`) are caught per observer, secret-scrubbed, logged at `Warning` (`EventId 6004`, `ObserverCallbackFaulted`), and counted in `servicebroker.observers.errors` (`servicebroker.observer.kind`) without interrupting messaging or skipping subsequent observers.
+
+### Structured Log Event IDs (`6001`–`6004`)
+
+| EventId | Name | Level | Meaning |
+| :---: | :--- | :--- | :--- |
+| `6001` | `FaultEventPublished` | `Information` | `Fault<T>` event(s) attached to a dead-letter `DeliveryNack` settlement |
+| `6002` | `FaultEventBuildFailed` | `Warning` | Failed to build/serialize `Fault<T>` (e.g., exceeds `MaxMessageSizeBytes`); continuing with DLQ-only settlement |
+| `6003` | `FaultOfFaultSuppressed` | `Debug` | Suppressed `Fault<Fault<T>>` emission for a faulted fault message |
+| `6004` | `ObserverCallbackFaulted` | `Warning` | Lifecycle observer callback threw an isolated exception |
 
 ## Message Scheduling & Cancellation (`IMessageScheduler`)
 

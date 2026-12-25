@@ -61,6 +61,13 @@ public sealed class ServiceBrokerClientOptions
     /// <summary>Gets or sets whether stack traces are attached to dead-letter fault metadata (default <see langword="false"/>).</summary>
     public bool IncludeStackTraceInDeadLetters { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether <c>Fault&lt;TMessage&gt;</c> events are published atomically when non-RPC consumers
+    /// fail terminally and route to the dead-letter queue (default <see langword="false"/>).
+    /// Can be overridden per consumer definition or receive endpoint.
+    /// </summary>
+    public bool PublishFaults { get; set; }
+
     /// <summary>Gets or sets whether exception details are included in Request/Response fault replies (default <see langword="false"/>).</summary>
     public bool IncludeExceptionDetailsInFaults { get; set; }
 

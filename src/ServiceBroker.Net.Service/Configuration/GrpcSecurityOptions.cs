@@ -23,6 +23,14 @@ public sealed class GrpcSecurityOptions
     public bool ImplicitRegisterEndpointForConsumers { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets whether a matching <see cref="EndpointAclRule.AllowConsume"/> rule implicitly permits
+    /// publishing validated <c>Fault&lt;T&gt;</c> events derived from a dead-lettered delivery on that endpoint
+    /// (default <see langword="true"/>). When <see langword="false"/>, explicit <see cref="EndpointAclRule.AllowPublish"/>
+    /// rules are required for every emitted fault message type URN.
+    /// </summary>
+    public bool ImplicitFaultPublishForConsumers { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the server TLS certificate configuration applied strictly to the gRPC listener.
     /// </summary>
     public GrpcTlsOptions? Tls { get; set; }

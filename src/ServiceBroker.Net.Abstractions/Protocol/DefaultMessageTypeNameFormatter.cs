@@ -1,8 +1,10 @@
 using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Protocol;
 
@@ -17,6 +19,13 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
     /// </summary>
     public const int MaxUrnLength = 256;
 
+    /// <summary>
+    /// Reserved URN prefix for derived <see cref="Fault{TMessage}"/> event contracts.
+    /// </summary>
+    public const string FaultUrnPrefix = "urn:fault:";
+
+    private const int TruncatedHashByteLength = 16;
+
     [GeneratedRegex("^urn:[a-z0-9][a-z0-9._\\-]{0,31}:[a-z0-9._\\-:]+$", RegexOptions.CultureInvariant)]
     private static partial Regex ValidUrnRegex();
 
@@ -25,6 +34,167 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
 
     [GeneratedRegex(":v([1-9][0-9]*)$", RegexOptions.CultureInvariant)]
     private static partial Regex UrnVersionSuffixRegex();
+
+    /// <summary>
+    /// Formats the deterministic fault event URN for <paramref name="innerMessageUrn"/>.
+    /// If the prefixed URN exceeds <see cref="MaxUrnLength"/>, truncates the prefix and appends a
+    /// deterministic 32-character lowercase SHA-256 hex suffix.
+    /// </summary>
+    /// <param name="innerMessageUrn">The logical URN of the faulted inner message contract.</param>
+    /// <returns>The derived fault event URN (at most <see cref="MaxUrnLength"/> characters).</returns>
+    /// <exception cref="ServiceBrokerConfigurationException">
+    /// Thrown when <paramref name="innerMessageUrn"/> is invalid or is already a fault URN.
+    /// </exception>
+    public static string FormatFaultUrn(string innerMessageUrn)
+    {
+        ValidateUrn(innerMessageUrn, requireCanonicalMessageFormat: false);
+
+        if (IsFaultUrn(innerMessageUrn))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Nested fault URN '{innerMessageUrn}' is prohibited. Fault<Fault> and Fault<Fault<T>> are not supported.");
+        }
+
+        string candidate = $"{FaultUrnPrefix}{innerMessageUrn}";
+        if (candidate.Length <= MaxUrnLength)
+        {
+            return candidate;
+        }
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(innerMessageUrn));
+        string hashSuffix = Convert.ToHexStringLower(hash.AsSpan(0, TruncatedHashByteLength));
+        int maxPrefixLength = MaxUrnLength - 1 - hashSuffix.Length;
+        string truncated = $"{candidate[..maxPrefixLength]}:{hashSuffix}";
+        ValidateUrn(truncated, requireCanonicalMessageFormat: false);
+        return truncated;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="urn"/> represents a <see cref="Fault"/> or <see cref="Fault{TMessage}"/> contract.
+    /// </summary>
+    /// <param name="urn">The logical URN to inspect.</param>
+    /// <returns><see langword="true"/> if <paramref name="urn"/> is a fault URN; otherwise <see langword="false"/>.</returns>
+    public static bool IsFaultUrn(string? urn) =>
+        !string.IsNullOrEmpty(urn)
+        && (urn.StartsWith(FaultUrnPrefix, StringComparison.Ordinal)
+            || string.Equals(urn, Fault.MessageTypeUrn, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Determines whether <paramref name="messageType"/> is a closed generic <see cref="Fault{TMessage}"/> contract.
+    /// </summary>
+    /// <param name="messageType">The CLR message contract type.</param>
+    /// <returns><see langword="true"/> if <paramref name="messageType"/> is a closed <see cref="Fault{TMessage}"/>; otherwise <see langword="false"/>.</returns>
+    public static bool IsClosedGenericFaultType(Type messageType)
+    {
+        ArgumentNullException.ThrowIfNull(messageType);
+        return messageType.IsGenericType
+            && !messageType.IsGenericTypeDefinition
+            && messageType.GetGenericTypeDefinition() == typeof(Fault<>);
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="envelope"/> represents a fault event based on its primary URN,
+    /// polymorphic URN hierarchy, or <c>sb-message-kind</c> header.
+    /// </summary>
+    /// <param name="envelope">The message envelope to inspect.</param>
+    /// <returns><see langword="true"/> if <paramref name="envelope"/> is a fault envelope; otherwise <see langword="false"/>.</returns>
+    public static bool IsFaultEnvelope(MessageEnvelope envelope)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+
+        if (IsFaultUrn(envelope.MessageType))
+        {
+            return true;
+        }
+
+        if (envelope.MessageTypes is { Count: > 0 } types)
+        {
+            for (int i = 0; i < types.Count; i++)
+            {
+                if (IsFaultUrn(types[i]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return envelope.Headers.TryGetValue(ServiceBrokerHeaders.MessageKind, out string? kind)
+            && string.Equals(kind, ServiceBrokerHeaders.MessageKinds.Fault, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Derives the ordered, distinct fault event URN hierarchy for <paramref name="sourceTypes"/>,
+    /// ending with the catch-all <see cref="Fault.MessageTypeUrn"/>.
+    /// </summary>
+    /// <param name="sourceTypes">The logical URNs of the faulted message contract hierarchy.</param>
+    /// <returns>The derived fault event URNs.</returns>
+    public static IReadOnlyList<string> DeriveFaultMessageTypes(IReadOnlyList<string> sourceTypes)
+    {
+        ArgumentNullException.ThrowIfNull(sourceTypes);
+
+        var faultMessageTypes = new List<string>(sourceTypes.Count + 1);
+        for (int i = 0; i < sourceTypes.Count; i++)
+        {
+            string faultUrn = FormatFaultUrn(sourceTypes[i]);
+            if (!faultMessageTypes.Contains(faultUrn, StringComparer.Ordinal))
+            {
+                faultMessageTypes.Add(faultUrn);
+            }
+        }
+
+        if (!faultMessageTypes.Contains(Fault.MessageTypeUrn, StringComparer.Ordinal))
+        {
+            faultMessageTypes.Add(Fault.MessageTypeUrn);
+        }
+
+        return faultMessageTypes;
+    }
+
+    /// <summary>
+    /// Attempts to derive the set of allowed fault URNs for <paramref name="envelope"/> without throwing
+    /// if the envelope contains invalid or already-faulted URNs.
+    /// </summary>
+    /// <param name="envelope">The original faulted message envelope.</param>
+    /// <param name="allowedFaultUrns">Receives the set of allowed fault URNs, always including <see cref="Fault.MessageTypeUrn"/>.</param>
+    /// <returns><see langword="true"/> if all source URNs were valid for fault derivation; otherwise <see langword="false"/>.</returns>
+    public static bool TryDeriveAllowedFaultUrns(MessageEnvelope envelope, out HashSet<string> allowedFaultUrns)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+
+        allowedFaultUrns = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Fault.MessageTypeUrn,
+        };
+
+        IReadOnlyList<string> sourceTypes = envelope.MessageTypes is { Count: > 0 }
+            ? envelope.MessageTypes
+            : [envelope.MessageType];
+
+        for (int i = 0; i < sourceTypes.Count; i++)
+        {
+            try
+            {
+                allowedFaultUrns.Add(FormatFaultUrn(sourceTypes[i]));
+            }
+            catch (ServiceBrokerConfigurationException)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="messageType"/> is <see cref="Fault"/> or derives from <see cref="Fault"/>.
+    /// </summary>
+    /// <param name="messageType">The CLR message contract type.</param>
+    /// <returns><see langword="true"/> if <paramref name="messageType"/> is a fault contract; otherwise <see langword="false"/>.</returns>
+    public static bool IsFaultMessageType(Type messageType)
+    {
+        ArgumentNullException.ThrowIfNull(messageType);
+        return typeof(Fault).IsAssignableFrom(messageType);
+    }
 
     /// <summary>
     /// Attempts to parse a trailing positive integer schema version (<c>:vN</c>) from <paramref name="urn"/>.
@@ -51,10 +221,29 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
     {
         ArgumentNullException.ThrowIfNull(messageType);
 
+        if (IsClosedGenericFaultType(messageType))
+        {
+            Type innerType = messageType.GetGenericArguments()[0];
+            if (IsFaultMessageType(innerType))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Nested fault message type '{messageType.FullName}' is prohibited. Fault<Fault> and Fault<Fault<T>> are not supported.");
+            }
+
+            string innerUrn = FormatMessageType(innerType);
+            return FormatFaultUrn(innerUrn);
+        }
+
         MessageTypeAttribute? attr = messageType.GetCustomAttribute<MessageTypeAttribute>(inherit: false);
         if (attr is not null)
         {
             ValidateUrn(attr.Urn, requireCanonicalMessageFormat: false);
+            if (IsFaultUrn(attr.Urn) && !IsFaultMessageType(messageType))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Message type '{messageType.FullName}' uses reserved fault URN '{attr.Urn}'. Only Fault and Fault<TMessage> may use fault URNs.");
+            }
+
             return attr.Urn;
         }
 

@@ -28,6 +28,12 @@ public interface IReceiveEndpointConfigurator
     /// <summary>Gets or sets the policy for expired messages (default <see cref="ExpiredMessagePolicy.Discard"/>).</summary>
     ExpiredMessagePolicy ExpiredMessagePolicy { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether <c>Fault&lt;TMessage&gt;</c> events are published atomically on terminal dead-letter failures
+    /// for this endpoint. Leave <see langword="null"/> to inherit from consumer definitions or <see cref="ServiceBrokerClientOptions.PublishFaults"/>.
+    /// </summary>
+    bool? PublishFaults { get; set; }
+
     /// <summary>Binds a registered (or newly registered) consumer class to this receive endpoint.</summary>
     IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class;
 
