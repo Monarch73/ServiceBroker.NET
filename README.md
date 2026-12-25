@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#supported-sql-server-platforms)
 
-**ServiceBroker.NET** is a `.NET 10` **Client–Server Messaging Broker** built natively on top of **Microsoft SQL Server Service Broker**—bringing MassTransit-inspired developer ergonomics (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `IRequestClient<T>`) without introducing a separate messaging infrastructure stack like RabbitMQ or Kafka, and without polluting microservices with SQL credentials or polling tables.
+**ServiceBroker.NET** is a `.NET 10`, **MIT-licensed Client–Server Messaging Broker** built natively on top of **Microsoft SQL Server Service Broker**—bringing modern, strongly typed `.NET` message-bus ergonomics (`IBus`, `IPublishEndpoint`, `ISendEndpoint`, `IConsumer<T>`, `IRequestClient<T>`) without introducing a separate messaging broker cluster, and without polluting microservices with SQL credentials or polling tables.
 
 ---
 

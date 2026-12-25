@@ -1,16 +1,16 @@
-# ServiceBroker.NET Full-Feature Parity Plan (RabbitMQ / MassTransit Replacement)
+# ServiceBroker.NET Enterprise Feature Parity Roadmap
 
-This directory defines a prioritized, modular engineering roadmap to close every remaining gap between **ServiceBroker.NET** and a full **RabbitMQ + MassTransit** production setup. Each missing capability lives in its own specification/execution file, ordered strictly from highest to lowest **Estimated Developer Adoption Multiplier**.
+This directory defines a prioritized, modular engineering roadmap to close every remaining gap between **ServiceBroker.NET** and dedicated AMQP message brokers and enterprise `.NET` messaging stacks. Each missing capability lives in its own specification/execution file, ordered strictly from highest to lowest **Estimated Developer Adoption Multiplier**.
 
 ---
 
 ## Prioritization Rubric — Estimated Developer Adoption Multiplier
 
-Each feature is scored on a `1–10` scale reflecting its real-world leverage for `.NET` teams adopting ServiceBroker.NET or migrating off RabbitMQ + MassTransit:
+Each feature is scored on a `1–10` scale reflecting its real-world leverage for `.NET` teams adopting ServiceBroker.NET or migrating off dedicated AMQP message brokers and enterprise `.NET` messaging stacks:
 
 | Dimension | Weight | Question Answered |
 | :--- | :---: | :--- |
-| **Migration Blocker Frequency** | 35% | How many existing RabbitMQ/MassTransit apps cannot move without this feature? |
+| **Migration Blocker Frequency** | 35% | How many existing `.NET` messaging apps cannot move without this feature? |
 | **Everyday DX Impact** | 25% | Does it accelerate daily development, testing, debugging, or resilience across most services? |
 | **Enterprise Production Gate** | 25% | Do security, compliance, or SRE teams block production rollouts until it exists? |
 | **Native Engine Leverage** | 15% | How cleanly does it build on existing SQL Service Broker / gRPC primitives? |
@@ -39,6 +39,7 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 | **16** | [Multi-Tenancy & Virtual Hosts](./16-multi-tenancy-and-virtual-hosts.md) | Planned | **5.5 / 10** | `L–XL` | `v3.0` Scale, Isolation & Polyglot | `Client`, `Service`, `WebUi` | `04`, `06` |
 | **17** | [Distributed Routing Slips / Courier](./17-routing-slips-courier.md) | Planned | **5 / 10** | `L` | `v3.0` Scale, Isolation & Polyglot | New `ServiceBroker.Net.Courier` | `01`, `09` |
 | **18** | [Polyglot Client SDKs (TypeScript/Node.js, Python, Go)](./18-polyglot-client-sdks.md) | Planned | **5 / 10** | `XL` | `v3.0` Scale, Isolation & Polyglot | `protos`, conformance tests, external/sub-repo SDKs | `04` (auth headers), `03`/`11`/`14` wire freeze |
+| **19** | [GitHub Discoverability, DevOps Adoption & Legal-Safe Positioning](./19-github-and-devops-adoption.md) | Planned | **8.5 / 10** | `S–M` | `v2.2+` Adoption & DevOps | `README.md`, `deploy/`, `.github/workflows/`, `docs/` | None (recommended after `06`, `08`, `09`) |
 
 ---
 
@@ -64,6 +65,7 @@ flowchart LR
     F16["16 Multi-Tenancy / vhosts"]
     F17["17 Routing Slips / Courier"]
     F18["18 Polyglot Client SDKs"]
+    F19["19 GitHub and DevOps Adoption"]
 
     F01 --> F02
     F01 --> F07
@@ -80,6 +82,9 @@ flowchart LR
     F03 -. "wire contract" .-> F18
     F11 -. "wire contract" .-> F18
     F14 -. "wire contract" .-> F18
+    F06 -. "WebUI screenshots" .-> F19
+    F08 -. "WebUI screenshots" .-> F19
+    F09 -. "observability artifacts" .-> F19
 ```
 
 ---
