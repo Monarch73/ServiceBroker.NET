@@ -7,7 +7,7 @@
     Replaces pinned release version strings in lockstep with a single SemVer 2.0 -Version across:
       - deploy/helm/servicebroker/Chart.yaml (version and appVersion)
       - deploy/helm/servicebroker/values.yaml (default appVersion comment)
-      - samples/ServiceBroker.Net.Aspire/AppHost/Program.cs
+      - src/ServiceBroker.Net.Aspire.Hosting/ApplicationModel/ServiceBrokerContainerImageTags.cs
       - samples/ServiceBroker.Net.Aspire/Contracts/ServiceBroker.Aspire.Contracts.csproj
       - samples/ServiceBroker.Net.Aspire/OrderWorker/ServiceBroker.Aspire.OrderWorker.csproj
       - samples/ServiceBroker.Net.Aspire/PublisherApi/ServiceBroker.Aspire.PublisherApi.csproj
@@ -91,11 +91,11 @@ $fileRules = @(
         )
     }
     [pscustomobject]@{
-        RelativePath = 'samples/ServiceBroker.Net.Aspire/AppHost/Program.cs'
+        RelativePath = 'src/ServiceBroker.Net.Aspire.Hosting/ApplicationModel/ServiceBrokerContainerImageTags.cs'
         Rules        = @(
             [pscustomobject]@{
-                Description = 'Aspire broker container tag'
-                Pattern     = '(\.AddContainer\("servicebroker",\s*"ghcr\.io/monarch73/servicebroker\.net",\s*")[^"]+("\))'
+                Description = 'Aspire Hosting default broker container image tag'
+                Pattern     = '(?m)^(\s*public\s+const\s+string\s+DefaultTag\s*=\s*")[^"]+(";)$'
                 Evaluator   = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $Version + $m.Groups[2].Value }
             }
         )

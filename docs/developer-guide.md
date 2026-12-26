@@ -1,6 +1,6 @@
 # Developer Guide
 
-Complete application developer guide for **ServiceBroker.NET** across all 6 NuGet packages—message contracts, publishers/senders, consumers, batching, temporary fan-out endpoints, scheduling, faults & observers, testing, transactional outbox/inbox, sagas, TestBench MCP tooling, and building from source.
+Complete application developer guide for **ServiceBroker.NET** across all 7 NuGet packages—message contracts, publishers/senders, consumers, batching, temporary fan-out endpoints, scheduling, faults & observers, testing, transactional outbox/inbox, sagas, `.NET Aspire` hosting, TestBench MCP tooling, and building from source.
 
 - Back to [ServiceBroker.NET README](../README.md)
 - Related: [Configuration & Security Reference](./configuration-and-security-reference.md) · [DBA & Operations Runbook](./operations-runbook.md) · [Benchmarks](./benchmarks.md)
@@ -27,6 +27,8 @@ Complete application developer guide for **ServiceBroker.NET** across all 6 NuGe
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Entities` | `OutboxMessage` and `InboxState` EF Core persistence entities |
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Locking` | `IOutboxLockStrategy`, `ISagaLockStrategy`, SQL Server, PostgreSQL, Generic, and AutoDetect lock strategies |
 | `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, `ISagaStateMachineTestHarness<TStateMachine, TState>`, and awaitable probe lists (`Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `Created`, `Sagas`) |
+| `ServiceBroker.Net.Aspire.Hosting` | `Aspire.Hosting` | `ServiceBrokerResourceBuilderExtensions`: `AddServiceBroker(...)`, `WithProvisioningMode(...)`, `WithApiKeyAuth(...)`, `WithApiKeyHash(...)`, `WithManagementReadOnly(...)`, and `WithPayloadInspection(...)` |
+| `ServiceBroker.Net.Aspire.Hosting` | `Aspire.Hosting.ApplicationModel` | `ServiceBrokerResource`, `ServiceBrokerProvisioningMode`, and `ServiceBrokerContainerImageTags` |
 
 Install packages from **NuGet.org** (`ServiceBroker.Net.Abstractions` is automatically installed as a transitive dependency of `ServiceBroker.Net.Client`):
 
@@ -48,6 +50,9 @@ dotnet add package ServiceBroker.Net.Outbox.Abstractions
 
 # For EF Core Transactional Outbox, Consumer Inbox & Saga persistence:
 dotnet add package ServiceBroker.Net.EntityFrameworkCore
+
+# For .NET Aspire AppHost orchestration (SQL Server + Broker container + OTLP):
+dotnet add package ServiceBroker.Net.Aspire.Hosting
 ```
 
 ---
@@ -457,6 +462,31 @@ builder.Services.AddServiceBrokerClient(cfg =>
 ```
 
 See [`src/ServiceBroker.Net.Sagas/README.md`](../src/ServiceBroker.Net.Sagas/README.md) for the complete `OrderStateMachine` quickstart, DSL reference, scheduling/stale-token protection, `PartitionKey = CorrelationId` ordering guidance, observability (`9001`–`9010`), and `ITestHarness` testing.
+
+---
+
+## Optional: `.NET Aspire` Hosting Integration (`ServiceBroker.Net.Aspire.Hosting`)
+
+Orchestrate SQL Server (with idempotent `ENABLE_BROKER`), the `ServiceBroker.Net.Service` container, readiness probes (`/health/ready`), and OpenTelemetry OTLP export from a workload-free `.NET Aspire` AppHost while keeping `ServiceBroker.Net.Client` completely zero-SQL and zero-Aspire:
+
+```csharp
+// AppHost/Program.cs
+IResourceBuilder<SqlServerDatabaseResource> sqlDb = builder
+    .AddSqlServer("sql")
+    .AddDatabase("servicebroker-db", databaseName: "ServiceBroker");
+
+IResourceBuilder<ServiceBrokerResource> broker = builder
+    .AddServiceBroker("servicebroker", sqlDb)
+    .WithManagementReadOnly(false);
+
+builder.AddDotnetProject("publisher-api", "../PublisherApi/PublisherApi.csproj")
+    .WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS")
+    .WithExternalHttpEndpoints()
+    .WithReference(broker)
+    .WaitFor(broker);
+```
+
+In client services (`PublisherApi` / `OrderWorker`), bind the injected `ConnectionStrings:servicebroker` gRPC endpoint via `options.UseServiceAddressFromConfiguration(builder.Configuration)`. See [`src/ServiceBroker.Net.Aspire.Hosting/README.md`](../src/ServiceBroker.Net.Aspire.Hosting/README.md) for the full fluent API reference (`WithProvisioningMode`, `WithApiKeyAuth` / `WithApiKeyHash`, `WithPayloadInspection`, `configureEnableBrokerScript`) and [`samples/ServiceBroker.Net.Aspire/README.md`](../samples/ServiceBroker.Net.Aspire/README.md) for the runnable end-to-end sample.
 
 ---
 

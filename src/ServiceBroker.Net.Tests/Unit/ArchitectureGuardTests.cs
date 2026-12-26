@@ -846,6 +846,130 @@ public sealed partial class ArchitectureGuardTests
             $"ServiceBroker.Net.Service.WebUi must remain free of Broker, Persistence, Grpc, Security, and Microsoft.Data.SqlClient imports:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
+    [TestMethod]
+    public void CoreAssembliesHaveZeroAspireDependencies()
+    {
+        Assembly[] coreAssemblies =
+        [
+            typeof(ServiceBrokerException).Assembly,
+            typeof(ServiceBrokerClientDefaults).Assembly,
+            typeof(ServiceBrokerServiceExtensions).Assembly,
+            typeof(ISagaState).Assembly,
+            typeof(IOutboxStore).Assembly,
+            typeof(OutboxMessage).Assembly,
+            typeof(ITestHarness).Assembly,
+            typeof(TestBenchAssemblyMarker).Assembly,
+        ];
+
+        foreach (Assembly assembly in coreAssemblies)
+        {
+            string[] referencedNames = assembly
+                .GetReferencedAssemblies()
+                .Select(static a => a.Name ?? string.Empty)
+                .ToArray();
+
+            Assert.IsFalse(
+                referencedNames.Any(static name =>
+                    name.Contains("Aspire.", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("ServiceBroker.Net.Aspire", StringComparison.OrdinalIgnoreCase)),
+                $"{assembly.GetName().Name} MUST NEVER reference Aspire assemblies.");
+        }
+
+        string repoRoot = FindRepositoryRoot();
+        string[] coreProjects =
+        [
+            "ServiceBroker.Net.Abstractions",
+            "ServiceBroker.Net.Client",
+            "ServiceBroker.Net.Service",
+            "ServiceBroker.Net.Sagas",
+            "ServiceBroker.Net.Outbox.Abstractions",
+            "ServiceBroker.Net.EntityFrameworkCore",
+            "ServiceBroker.Net.Testing",
+            "ServiceBroker.Net.TestBench",
+        ];
+
+        foreach (string projectName in coreProjects)
+        {
+            string csprojPath = Path.Combine(repoRoot, "src", projectName, $"{projectName}.csproj");
+            XDocument csproj = XDocument.Load(csprojPath);
+            string[] references = csproj
+                .Descendants()
+                .Where(static el => el.Name.LocalName is "PackageReference" or "ProjectReference")
+                .Select(static el => el.Attribute("Include")?.Value ?? string.Empty)
+                .ToArray();
+
+            Assert.IsFalse(
+                references.Any(static r =>
+                    r.Contains("Aspire.", StringComparison.OrdinalIgnoreCase)
+                    || r.Contains("ServiceBroker.Net.Aspire", StringComparison.OrdinalIgnoreCase)),
+                $"{projectName}.csproj MUST NEVER reference Aspire packages or projects.");
+        }
+
+        string testsCsprojPath = Path.Combine(repoRoot, "src", "ServiceBroker.Net.Tests", "ServiceBroker.Net.Tests.csproj");
+        XDocument testsCsproj = XDocument.Load(testsCsprojPath);
+        string[] testReferences = testsCsproj
+            .Descendants()
+            .Where(static el => el.Name.LocalName is "PackageReference" or "ProjectReference")
+            .Select(static el => el.Attribute("Include")?.Value ?? string.Empty)
+            .ToArray();
+
+        Assert.IsFalse(
+            testReferences.Any(static r => r.Contains("Aspire.", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Tests.csproj MUST NEVER reference Aspire packages or projects.");
+    }
+
+    [TestMethod]
+    public void AspireHostingProjectHasZeroCoreProjectAndAppHostDependencies()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string csprojPath = Path.Combine(
+            repoRoot,
+            "src",
+            "ServiceBroker.Net.Aspire.Hosting",
+            "ServiceBroker.Net.Aspire.Hosting.csproj");
+        XDocument csproj = XDocument.Load(csprojPath);
+
+        string[] projectReferences = csproj
+            .Descendants()
+            .Where(static el => el.Name.LocalName == "ProjectReference")
+            .Select(static el => el.Attribute("Include")?.Value ?? string.Empty)
+            .ToArray();
+
+        Assert.AreEqual(
+            0,
+            projectReferences.Length,
+            "ServiceBroker.Net.Aspire.Hosting.csproj MUST have zero ProjectReference items.");
+
+        string[] packageReferences = csproj
+            .Descendants()
+            .Where(static el => el.Name.LocalName == "PackageReference")
+            .Select(static el => el.Attribute("Include")?.Value ?? string.Empty)
+            .ToArray();
+
+        string[] prohibitedPackages =
+        [
+            "Aspire.Hosting.AppHost",
+            "Microsoft.Data.SqlClient",
+            "Grpc.",
+            "EntityFrameworkCore",
+            "ServiceBroker.Net.",
+        ];
+
+        foreach (string prohibited in prohibitedPackages)
+        {
+            Assert.IsFalse(
+                packageReferences.Any(r => r.Contains(prohibited, StringComparison.OrdinalIgnoreCase)),
+                $"ServiceBroker.Net.Aspire.Hosting.csproj MUST NOT reference '{prohibited}'.");
+        }
+
+        Assert.IsTrue(
+            packageReferences.Any(static r => string.Equals(r, "Aspire.Hosting", StringComparison.Ordinal)),
+            "ServiceBroker.Net.Aspire.Hosting.csproj must reference Aspire.Hosting.");
+        Assert.IsTrue(
+            packageReferences.Any(static r => string.Equals(r, "Aspire.Hosting.SqlServer", StringComparison.Ordinal)),
+            "ServiceBroker.Net.Aspire.Hosting.csproj must reference Aspire.Hosting.SqlServer.");
+    }
+
     private static Dictionary<string, HashSet<string>> BuildServiceNamespaceDependencyGraph() =>
         BuildProjectNamespaceDependencyGraph(
             Path.Combine("src", "ServiceBroker.Net.Service"),

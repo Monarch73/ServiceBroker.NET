@@ -1,5 +1,7 @@
 <Solution>
   <Project Path="src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj" />
+  <Project Path="src/ServiceBroker.Net.Aspire.Hosting.Tests/ServiceBroker.Net.Aspire.Hosting.Tests.csproj" />
+  <Project Path="src/ServiceBroker.Net.Aspire.Hosting/ServiceBroker.Net.Aspire.Hosting.csproj" />
   <Project Path="src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj" />
   <Project Path="src/ServiceBroker.Net.EntityFrameworkCore/ServiceBroker.Net.EntityFrameworkCore.csproj" />
   <Project Path="src/ServiceBroker.Net.Outbox.Abstractions/ServiceBroker.Net.Outbox.Abstractions.csproj" />

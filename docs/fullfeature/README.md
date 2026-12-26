@@ -40,6 +40,9 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 | **17** | [Distributed Routing Slips / Courier](./17-routing-slips-courier.md) | Planned | **5 / 10** | `L` | `v3.0` Scale, Isolation & Polyglot | New `ServiceBroker.Net.Courier` | `01`, `09` |
 | **18** | [Polyglot Client SDKs (TypeScript/Node.js, Python, Go)](./18-polyglot-client-sdks.md) | Planned | **5 / 10** | `XL` | `v3.0` Scale, Isolation & Polyglot | `protos`, conformance tests, external/sub-repo SDKs | `04` (auth headers), `03`/`11`/`14` wire freeze |
 | **19** | [GitHub Discoverability, DevOps Adoption & Legal-Safe Positioning](./19-github-and-devops-adoption.md) | **Done** | **8.5 / 10** | `S–M` | `v2.2+` Adoption & DevOps | `README.md`, `deploy/`, `.github/workflows/`, `docs/` | None (recommended after `06`, `08`, `09`) |
+| **20** | [Recurring CRON Scheduling & WebUI Management](./20-recurring-cron-scheduling.md) | Planned | **8 / 10** | `S–M` | `v6.x` Adoption & Ecosystem | `Abstractions`, `Client`, `Service`, `Testing`, `protos` | `03`, `04`, `06` |
+| **21** | [Official .NET Aspire Hosting Integration (`ServiceBroker.Net.Aspire.Hosting`)](./21-aspire-hosting-integration.md) | **Done** | **8.5 / 10** | `S` | `v6.x` Adoption & Ecosystem | New `ServiceBroker.Net.Aspire.Hosting`, `samples/`, `.github/workflows/` | `19` |
+| **22** | [T-SQL Native Publish & Send Bridge (`[sb].[sp_Send]` / `[sb].[sp_Publish]`)](./22-tsql-native-enqueue-procedures.md) | Planned | **8 / 10** | `S` | `v6.x` Adoption & Ecosystem | `Service` (`Topology`, `Persistence`, `Management`), `docs/` | None |
 
 ---
 
@@ -66,11 +69,18 @@ flowchart LR
     F17["17 Routing Slips / Courier"]
     F18["18 Polyglot Client SDKs"]
     F19["19 GitHub and DevOps Adoption"]
+    F20["20 Recurring CRON Scheduling"]
+    F21["21 Aspire Hosting Integration"]
+    F22["22 T-SQL Send and Publish Bridge"]
 
     F01 --> F02
     F01 --> F07
     F02 --> F07
     F03 --> F07
+    F03 --> F20
+    F04 --> F20
+    F06 --> F20
+    F20 -. "complements recurring jobs" .-> F13
     F03 -. "optional timeout scheduling" .-> F13
     F04 -. "shared auth config" .-> F06
     F04 --> F16
@@ -85,6 +95,8 @@ flowchart LR
     F06 -. "WebUI screenshots" .-> F19
     F08 -. "WebUI screenshots" .-> F19
     F09 -. "observability artifacts" .-> F19
+    F19 --> F21
+    F11 -. "optional routing key" .-> F22
 ```
 
 ---

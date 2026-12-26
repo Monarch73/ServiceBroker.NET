@@ -29,6 +29,7 @@
     <MinVerVersionOverride Condition="'$(OutboxMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Outbox.Abstractions'">$(OutboxMinVerVersionOverride)</MinVerVersionOverride>
     <MinVerVersionOverride Condition="'$(EfCoreMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.EntityFrameworkCore'">$(EfCoreMinVerVersionOverride)</MinVerVersionOverride>
     <MinVerVersionOverride Condition="'$(SagasMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Sagas'">$(SagasMinVerVersionOverride)</MinVerVersionOverride>
+    <MinVerVersionOverride Condition="'$(AspireMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Aspire.Hosting'">$(AspireMinVerVersionOverride)</MinVerVersionOverride>
   </PropertyGroup>
 
   <ItemGroup>

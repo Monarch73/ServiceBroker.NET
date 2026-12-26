@@ -1,38 +1,24 @@
-const string EnableBrokerScript = """
-    IF DB_ID(N'ServiceBroker') IS NULL
-    BEGIN
-        CREATE DATABASE [ServiceBroker];
-    END;
-    IF (SELECT is_broker_enabled FROM sys.databases WHERE name = N'ServiceBroker') = 0
-    BEGIN
-        ALTER DATABASE [ServiceBroker] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;
-    END;
-    """;
+using Aspire.Hosting.ApplicationModel;
 
 IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(args);
 
-IResourceBuilder<SqlServerServerResource> sql = builder.AddSqlServer("sql");
-IResourceBuilder<SqlServerDatabaseResource> sqlDb = sql
-    .AddDatabase("ServiceBroker")
-    .WithCreationScript(EnableBrokerScript);
+IResourceBuilder<SqlServerDatabaseResource> sqlDb = builder
+    .AddSqlServer("sql")
+    .AddDatabase("servicebroker-db", databaseName: "ServiceBroker");
 
-IResourceBuilder<ContainerResource> broker = builder
-    .AddContainer("servicebroker", "ghcr.io/monarch73/servicebroker.net", "6.0.5")
-    .WithHttpEndpoint(port: 5000, targetPort: 5000, name: "http")
-    .WithHttpEndpoint(port: 5001, targetPort: 5001, name: "grpc")
-    .WithHttpHealthCheck("/health/ready", endpointName: "http")
-    .WithEnvironment("ConnectionStrings__ServiceBroker", sqlDb)
-    .WithEnvironment("ServiceBroker__ProvisioningMode", "AutoCreate")
-    .WithEnvironment("OTEL_SERVICE_NAME", "servicebroker-service")
-    .WithOtlpExporter()
-    .WaitFor(sqlDb);
+IResourceBuilder<ServiceBrokerResource> broker = builder
+    .AddServiceBroker("servicebroker", sqlDb)
+    .WithManagementReadOnly(false);
 
 builder.AddDotnetProject("publisher-api", "../PublisherApi/ServiceBroker.Aspire.PublisherApi.csproj")
-    .WithEnvironment("ServiceBroker__GrpcAddress", broker.GetEndpoint("grpc"))
+    .WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS")
+    .WithExternalHttpEndpoints()
+    .WithReference(broker)
     .WaitFor(broker);
 
 builder.AddDotnetProject("order-worker", "../OrderWorker/ServiceBroker.Aspire.OrderWorker.csproj")
-    .WithEnvironment("ServiceBroker__GrpcAddress", broker.GetEndpoint("grpc"))
+    .WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS")
+    .WithReference(broker)
     .WaitFor(broker);
 
 await builder.Build().RunAsync();

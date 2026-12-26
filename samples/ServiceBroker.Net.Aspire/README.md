@@ -6,7 +6,8 @@ This folder is completely isolated from the root `ServiceBroker.Net.slnx` and do
 
 ## Architecture
 
-- **`AppHost`** (`Microsoft.NET.Sdk` + `Aspire.Hosting.AppHost` / `Aspire.Hosting.Dotnet`): Orchestrates SQL Server (with `ENABLE_BROKER` creation script), the `servicebroker` container (`ghcr.io/monarch73/servicebroker.net:6.0.5`), `PublisherApi`, and `OrderWorker`.
+- **`AppHost`** (`Microsoft.NET.Sdk` + `Aspire.Hosting.AppHost` / `Aspire.Hosting.Dotnet`): Uses **`ServiceBroker.Net.Aspire.Hosting`** (`builder.AddServiceBroker("servicebroker", sqlDb)` + `.WithReference(broker)` + `.WaitFor(broker)`) to orchestrate SQL Server (with automatic idempotent `ENABLE_BROKER` creation script), the `servicebroker` container, `publisher-api`, and `order-worker`. `publisher-api` and `order-worker` bind dynamic HTTP endpoints via `ASPNETCORE_HTTP_PORTS`.
+  > In this repository, `AppHost` references `src/ServiceBroker.Net.Aspire.Hosting` via `<ProjectReference>` so live source changes are validated directly. External AppHost projects install `dotnet add package ServiceBroker.Net.Aspire.Hosting` from NuGet.org.
 - **`ServiceDefaults`**: Wires OpenTelemetry logging, metrics (`ServiceBrokerMetrics.MeterName`), tracing (`ServiceBrokerDiagnostics.ActivitySourceName`), opt-in OTLP export, service discovery, standard HTTP resilience, and `/health` + `/alive` endpoints.
 - **`Contracts`**: Shared `OrderSubmitted` event contract (`urn:message:aspire-demo:order-submitted:v1`) referencing `ServiceBroker.Net.Abstractions`.
 - **`PublisherApi`**: Minimal API exposing `POST /orders`, validating input, and publishing `OrderSubmitted` via `IPublishEndpoint` with zero SQL credentials.
@@ -58,6 +59,6 @@ Expected response: `202 Accepted` with `Location: /orders/ORD-1001` and the publ
   - **Traces**: End-to-end distributed trace spanning `publisher-api` (`POST /orders` -> `publish`) and `order-worker` (`process aspire-orders`), linked via W3C `traceparent` headers inside the message envelope.
   - **Metrics**: `servicebroker.*` client counters and histograms alongside ASP.NET Core, HTTP, and .NET runtime metrics.
   - **Structured Logs**: `OrderSubmittedConsumer` log entries correlated with the active trace ID.
-- **Broker WebUI** (`http://localhost:5000`): Inspect queues, active gRPC streams, subscriptions, scheduled messages, and dead-letter queues.
+- **Broker WebUI** (clickable **`Monitoring WebUI`** link on `servicebroker` in the Aspire Dashboard): Assigned a dynamic host port by DCP so multiple local runs never collide. Inspect queues, active gRPC streams, subscriptions, scheduled messages, and dead-letter queues.
 
 > **Broker-container telemetry:** Image `ghcr.io/monarch73/servicebroker.net:6.0.5` includes opt-in OpenTelemetry OTLP export (`OTEL_EXPORTER_OTLP_ENDPOINT`, wired via `.WithOtlpExporter()` in `AppHost/Program.cs`), so both client and broker-container traces and metrics appear in the Aspire Dashboard out of the box.

@@ -9,7 +9,9 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 
-string grpcAddress = builder.Configuration["ServiceBroker:GrpcAddress"] ?? "http://localhost:5001";
+string grpcAddress = builder.Configuration.GetConnectionString("servicebroker")
+    ?? builder.Configuration["ServiceBroker:GrpcAddress"]
+    ?? "http://localhost:5001";
 builder.Services.AddServiceBrokerClient(client =>
 {
     client.UseBrokerService(options =>

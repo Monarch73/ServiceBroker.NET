@@ -8,6 +8,7 @@
 [![NuGet - ServiceBroker.Net.Sagas](https://img.shields.io/nuget/v/ServiceBroker.Net.Sagas?label=NuGet%20Sagas&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Sagas)
 [![NuGet - ServiceBroker.Net.Outbox.Abstractions](https://img.shields.io/nuget/v/ServiceBroker.Net.Outbox.Abstractions?label=NuGet%20Outbox.Abstractions&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Outbox.Abstractions)
 [![NuGet - ServiceBroker.Net.EntityFrameworkCore](https://img.shields.io/nuget/v/ServiceBroker.Net.EntityFrameworkCore?label=NuGet%20EntityFrameworkCore&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore)
+[![NuGet - ServiceBroker.Net.Aspire.Hosting](https://img.shields.io/nuget/v/ServiceBroker.Net.Aspire.Hosting?label=NuGet%20Aspire.Hosting&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Aspire.Hosting)
 [![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](docs/developer-guide.md#building--running-tests-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#when-to-choose--when-not-to-choose)
@@ -59,7 +60,7 @@ flowchart LR
 | **DBA zero-DDL provisioning** | `GET /api/v1/topology/script?grantRole=sb_service_runtime` + `ProvisioningMode=ValidateOnly` | Managed via broker CLI/API definitions rather than SQL Server DBA change pipelines |
 | **OpenTelemetry observability** | Opt-in OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) with W3C `traceparent` + 46 `servicebroker.*` metrics + Grafana/Prometheus pack | Native or plugin-based Prometheus/OTel exporters depending on broker |
 | **Built-in RBAC WebUI** | Embedded dark-mode SPA (`:5000`) with strict CSP, redacted payloads, topology/DLQ/scheduled ops, & `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC | Separate management UI plugin/console; payload redaction and RBAC vary by platform |
-| **Licensing** | **100% MIT License** (all 6 NuGet packages + container image) | Open-source core or commercial enterprise tiers depending on distribution |
+| **Licensing** | **100% MIT License** (all 7 NuGet packages + container image) | Open-source core or commercial enterprise tiers depending on distribution |
 
 ---
 
@@ -104,6 +105,7 @@ dotnet add package ServiceBroker.Net.Testing             # Zero-Docker in-memory
 dotnet add package ServiceBroker.Net.Sagas               # Strongly typed state machines & sagas
 dotnet add package ServiceBroker.Net.Outbox.Abstractions # Provider-agnostic outbox/inbox contracts
 dotnet add package ServiceBroker.Net.EntityFrameworkCore # EF Core outbox, inbox & saga repositories
+dotnet add package ServiceBroker.Net.Aspire.Hosting      # .NET Aspire AppHost orchestration (SQL + Broker + OTLP)
 ```
 
 ### 3. Send & Consume in ~25 Lines
@@ -175,7 +177,7 @@ Steady-state broker memory stayed consistently at **`78–85 MiB` per replica**.
 - **[.NET Aspire Sample](samples/ServiceBroker.Net.Aspire/README.md)** — End-to-end local orchestration sample with SQL Server, Broker Service, Publisher API, and Consumer Worker.
 
 ### NuGet Package READMEs
-- [`ServiceBroker.Net.Abstractions`](src/ServiceBroker.Net.Abstractions/README.md) · [`ServiceBroker.Net.Client`](src/ServiceBroker.Net.Client/README.md) · [`ServiceBroker.Net.Testing`](src/ServiceBroker.Net.Testing/README.md) · [`ServiceBroker.Net.Outbox.Abstractions`](src/ServiceBroker.Net.Outbox.Abstractions/README.md) · [`ServiceBroker.Net.Sagas`](src/ServiceBroker.Net.Sagas/README.md) · [`ServiceBroker.Net.EntityFrameworkCore`](src/ServiceBroker.Net.EntityFrameworkCore/README.md)
+- [`ServiceBroker.Net.Abstractions`](src/ServiceBroker.Net.Abstractions/README.md) · [`ServiceBroker.Net.Client`](src/ServiceBroker.Net.Client/README.md) · [`ServiceBroker.Net.Testing`](src/ServiceBroker.Net.Testing/README.md) · [`ServiceBroker.Net.Outbox.Abstractions`](src/ServiceBroker.Net.Outbox.Abstractions/README.md) · [`ServiceBroker.Net.Sagas`](src/ServiceBroker.Net.Sagas/README.md) · [`ServiceBroker.Net.EntityFrameworkCore`](src/ServiceBroker.Net.EntityFrameworkCore/README.md) · [`ServiceBroker.Net.Aspire.Hosting`](src/ServiceBroker.Net.Aspire.Hosting/README.md)
 
 ---
 

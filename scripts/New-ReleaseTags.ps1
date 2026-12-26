@@ -1,11 +1,11 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Creates and pushes annotated Git tags for all 6 ServiceBroker.NET publishing workflows in dependency order.
+    Creates and pushes annotated Git tags for all 7 ServiceBroker.NET publishing workflows in dependency order.
 
 .DESCRIPTION
     Creates annotated Git tags using a single SemVer 2.0 -Version and a single -Message reused across
-    all 6 publishing workflows, grouped into 3 dependency tiers:
+    all 7 publishing workflows, grouped into 3 dependency tiers:
 
       Tier 1:
         - client/v<Version>   (.github/workflows/publish-nuget.yml)
@@ -14,6 +14,7 @@
       Tier 2:
         - sagas/v<Version>    (.github/workflows/publish-sagas-nuget.yml)
         - outbox/v<Version>   (.github/workflows/publish-outbox-nuget.yml)
+        - aspire/v<Version>   (.github/workflows/publish-aspire-nuget.yml)
 
       Tier 3:
         - efcore/v<Version>   (.github/workflows/publish-efcore-nuget.yml)
@@ -26,7 +27,7 @@
     SemVer 2.0 version without a leading 'v' (for example: '6.0.0' or '6.0.0-preview.1').
 
 .PARAMETER Message
-    Annotated tag message reused verbatim for all 6 tags.
+    Annotated tag message reused verbatim for all 7 tags.
 
 .PARAMETER Remote
     Git remote to push tags to. Defaults to 'origin'.
@@ -42,7 +43,7 @@
     Optional delay in seconds between tiers when -WaitForWorkflows is not specified (0..3600).
 
 .PARAMETER NoPush
-    Create all 6 annotated tags locally in dependency order without pushing them to the remote,
+    Create all 7 annotated tags locally in dependency order without pushing them to the remote,
     and print the ordered push commands afterward.
 
 .PARAMETER SyncReferencesAfterRelease
@@ -56,7 +57,7 @@
 .EXAMPLE
     pwsh ./scripts/New-ReleaseTags.ps1 -Version 6.0.0 -Message "Release v6.0.0" -WhatIf
 
-    Previews all 6 tags and push commands without creating or pushing any tags.
+    Previews all 7 tags and push commands without creating or pushing any tags.
 
 .EXAMPLE
     pwsh ./scripts/New-ReleaseTags.ps1 -Version 6.0.0 -Message "Release v6.0.0" -WaitForWorkflows
@@ -73,7 +74,7 @@
 .EXAMPLE
     pwsh ./scripts/New-ReleaseTags.ps1 -Version 6.0.0-preview.1 -Message "Preview release 6.0.0-preview.1" -NoPush
 
-    Creates all 6 annotated tags locally without pushing them to origin.
+    Creates all 7 annotated tags locally without pushing them to origin.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -119,10 +120,11 @@ $tiers = @(
     }
     @{
         Number = 2
-        Label  = 'Tier 2 (Sagas & Outbox Abstractions)'
+        Label  = 'Tier 2 (Sagas, Outbox Abstractions & Aspire Hosting)'
         Items  = @(
             [pscustomobject]@{ Tier = 2; Tag = "sagas/v$Version";  Workflow = 'publish-sagas-nuget.yml' }
             [pscustomobject]@{ Tier = 2; Tag = "outbox/v$Version"; Workflow = 'publish-outbox-nuget.yml' }
+            [pscustomobject]@{ Tier = 2; Tag = "aspire/v$Version"; Workflow = 'publish-aspire-nuget.yml' }
         )
     }
     @{
@@ -196,7 +198,7 @@ if (-not $NoPush) {
     }
 }
 
-# Ensure none of the 6 tags already exist locally
+# Ensure none of the 7 tags already exist locally
 $existingLocal = [System.Collections.Generic.List[string]]::new()
 foreach ($item in $allItems) {
     $null = & git rev-parse -q --verify "refs/tags/$($item.Tag)" 2>$null
@@ -208,7 +210,7 @@ if ($existingLocal.Count -gt 0) {
     throw "The following tag(s) already exist locally: $($existingLocal -join ', '). Remove or choose a new -Version."
 }
 
-# Ensure none of the 6 tags already exist on the remote
+# Ensure none of the 7 tags already exist on the remote
 if (-not $NoPush) {
     $tagRefs = @($allItems | ForEach-Object { "refs/tags/$($_.Tag)" })
     $remoteTagLines = @(& git ls-remote --tags $Remote @tagRefs 2>$null)

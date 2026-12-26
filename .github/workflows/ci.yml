@@ -44,6 +44,9 @@ jobs:
       - name: Run Unit Tests
         run: dotnet test src/ServiceBroker.Net.Tests --configuration Release --no-build --blame-hang-timeout 60s --filter TestCategory=Unit --verbosity normal
 
+      - name: Run Aspire Hosting Unit Tests
+        run: dotnet test src/ServiceBroker.Net.Aspire.Hosting.Tests --configuration Release --no-build --blame-hang-timeout 60s --filter TestCategory=Unit --verbosity normal
+
   sql-integration-tests:
     name: SQL Server Integration Tests
     needs: build-and-unit-tests

@@ -110,3 +110,7 @@ dotnet_diagnostic.RCS1060.severity = warning
 [src/ServiceBroker.Net.Tests/**/*.cs]
 # Allow Method_Scenario_ExpectedOutcome test naming convention
 dotnet_diagnostic.CA1707.severity = none
+
+[src/ServiceBroker.Net.Aspire.Hosting.Tests/**.cs]
+# Allow Method_Scenario_ExpectedOutcome test naming convention
+dotnet_diagnostic.CA1707.severity = none

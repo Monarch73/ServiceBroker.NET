@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Aspire.Hosting</RootNamespace>
+    <PackageId>ServiceBroker.Net.Aspire.Hosting</PackageId>
+    <Description>Official .NET Aspire hosting integration for ServiceBroker.NET: orchestrates SQL Server with ENABLE_BROKER, ServiceBroker.Net.Service container endpoints, readiness probes, and OpenTelemetry export.</Description>
+    <PackageTags>$(PackageTags);aspire;hosting;app-host</PackageTags>
+    <IsPackable>true</IsPackable>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <MinVerTagPrefix>aspire/v</MinVerTagPrefix>
+    <!-- Prevent root CPM transitive pinning from promoting Aspire's transitive dependencies (e.g. Grpc.Tools, SqlClient) into the packed .nuspec. -->
+    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting" />
+    <PackageReference Include="Aspire.Hosting.SqlServer" />
+    <!-- Override vulnerable transitive dependencies reported by NU1903 in Aspire.Hosting.SqlServer 17.0.2 for downstream consumers. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+    <PackageReference Include="YamlDotNet" />
+    <PackageReference Include="MinVer" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ServiceBroker.Net.Aspire.Hosting.Tests" />
+  </ItemGroup>
+
+</Project>
