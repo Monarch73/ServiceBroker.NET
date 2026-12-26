@@ -277,6 +277,19 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         return queue.PendingCount;
     }
 
+    public bool HasActiveDeliveries()
+    {
+        foreach (InMemoryEndpointQueue queue in _queues.Values)
+        {
+            if (queue.ActiveDeliveryCount > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public Task InjectRawEnvelopeAsync(
         string endpointName,
         ReadOnlyMemory<byte> rawEnvelopeJsonUtf8,

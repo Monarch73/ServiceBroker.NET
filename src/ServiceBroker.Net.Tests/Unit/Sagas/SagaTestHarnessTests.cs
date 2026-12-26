@@ -1,5 +1,7 @@
+using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
@@ -47,6 +49,117 @@ public sealed class SagaTestHarnessTests
     public async Task OrderWorkflow_AdvancingManualTimeProvider_FiresTimeoutAndTransitionsToCancelled_SqliteEfCore()
     {
         await RunOrderTimeoutWorkflowAsync(useEntityFramework: true);
+    }
+
+    [TestMethod]
+    public async Task SqliteEfCore_ProbesWhileConsumerHoldsPendingTransaction_DoNotThrowAndObserveStateAfterCommit()
+    {
+        var clock = new ManualTimeProvider();
+        var interceptor = new TransactionHoldingInterceptor();
+        await using SqliteConnection connection = CreateOpenSqliteConnection();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDbContext<HarnessSagaDbContext>(o => o.UseSqlite(connection).AddInterceptors(interceptor));
+        services.AddServiceBrokerTestHarness(cfg =>
+        {
+            cfg.AddSagaStateMachine<OrderSagaStateMachine, OrderSagaState, OrderSagaDefinition>()
+                .EntityFrameworkRepository<OrderSagaState, HarnessSagaDbContext>();
+            cfg.ConfigureEndpoints();
+        }, harnessOptions =>
+        {
+            harnessOptions.TimeProvider = clock;
+            harnessOptions.TestTimeout = TimeSpan.FromSeconds(5);
+            harnessOptions.TestInactivityTimeout = TimeSpan.FromMilliseconds(50);
+        });
+
+        await using ServiceProvider provider = services.BuildServiceProvider(new ServiceProviderOptions
+        {
+            ValidateScopes = true,
+            ValidateOnBuild = true,
+        });
+
+        await EnsureDatabaseCreatedAsync(provider, TestContext.CancellationToken);
+
+        ITestHarness harness = provider.GetRequiredService<ITestHarness>();
+        await harness.StartAsync(TestContext.CancellationToken);
+
+        try
+        {
+            ISagaStateMachineTestHarness<OrderSagaStateMachine, OrderSagaState> sagaHarness =
+                harness.GetSagaStateMachineHarness<OrderSagaStateMachine, OrderSagaState>();
+
+            Guid orderId = Guid.CreateVersion7();
+
+            // Phase 1: untracked/new saga while initial consumer holds an open SQLite transaction.
+            interceptor.ArmNextTransaction();
+            try
+            {
+                await harness.Bus.PublishAsync(
+                    new OrderSubmitted(orderId, 42m),
+                    cancellationToken: TestContext.CancellationToken);
+
+                await interceptor.WaitForTransactionStartedAsync(TestContext.CancellationToken);
+
+                Task<bool> initialWait = sagaHarness.ContainsInStateAsync(
+                    orderId,
+                    sagaHarness.StateMachine.AwaitingPayment,
+                    TestContext.CancellationToken);
+
+                await Task.Delay(50, TestContext.CancellationToken);
+                Assert.IsFalse(initialWait.IsFaulted, initialWait.Exception?.ToString());
+
+                interceptor.Release();
+                Assert.IsTrue(await initialWait);
+            }
+            finally
+            {
+                interceptor.Release();
+            }
+
+            Assert.IsTrue(await sagaHarness.Consumed.AnyAsync<OrderSubmitted>(
+                msg => msg.OrderId == orderId,
+                TestContext.CancellationToken));
+
+            // Phase 2: already-tracked saga transitioning on timeout while consumer holds an open SQLite transaction.
+            interceptor.ArmNextTransaction();
+            try
+            {
+                clock.Advance(PaymentTimeoutDelay);
+
+                await interceptor.WaitForTransactionStartedAsync(TestContext.CancellationToken);
+
+                Task<bool> cancelWait = sagaHarness.ContainsInStateAsync(
+                    orderId,
+                    sagaHarness.StateMachine.Cancelled,
+                    TestContext.CancellationToken);
+
+                await Task.Delay(50, TestContext.CancellationToken);
+                Assert.IsFalse(cancelWait.IsFaulted, cancelWait.Exception?.ToString());
+
+                interceptor.Release();
+                Assert.IsTrue(await cancelWait);
+            }
+            finally
+            {
+                interceptor.Release();
+            }
+
+            Assert.IsTrue(await sagaHarness.Consumed.AnyAsync<PaymentExpired>(
+                msg => msg.OrderId == orderId,
+                TestContext.CancellationToken));
+
+            await using AsyncServiceScope scope = provider.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<HarnessSagaDbContext>();
+            OrderSagaState persisted = await db.Set<OrderSagaState>()
+                .SingleAsync(s => s.CorrelationId == orderId, TestContext.CancellationToken);
+            Assert.AreEqual(sagaHarness.StateMachine.Cancelled.Name, persisted.CurrentState);
+        }
+        finally
+        {
+            interceptor.Release();
+            await harness.StopAsync(CancellationToken.None);
+        }
     }
 
     [TestMethod]
@@ -767,6 +880,71 @@ public sealed class SagaTestHarnessTests
             base.OnModelCreating(modelBuilder);
             modelBuilder.AddServiceBrokerOutboxInboxEntities(o => o.EnableFilteredIndexes = false);
             modelBuilder.AddServiceBrokerSagaState<OrderSagaState>();
+        }
+    }
+
+    private sealed class TransactionHoldingInterceptor : DbTransactionInterceptor
+    {
+        private readonly Lock _gate = new();
+        private TaskCompletionSource? _started;
+        private TaskCompletionSource? _release;
+
+        public void ArmNextTransaction()
+        {
+            lock (_gate)
+            {
+                _started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        public Task WaitForTransactionStartedAsync(CancellationToken cancellationToken)
+        {
+            TaskCompletionSource? started;
+            lock (_gate)
+            {
+                started = _started;
+            }
+
+            return started is null
+                ? Task.CompletedTask
+                : started.Task.WaitAsync(cancellationToken);
+        }
+
+        public void Release()
+        {
+            TaskCompletionSource? release;
+            lock (_gate)
+            {
+                release = _release;
+                _started = null;
+                _release = null;
+            }
+
+            release?.TrySetResult();
+        }
+
+        public override async ValueTask<DbTransaction> TransactionStartedAsync(
+            DbConnection connection,
+            TransactionEndEventData eventData,
+            DbTransaction result,
+            CancellationToken cancellationToken = default)
+        {
+            TaskCompletionSource? started;
+            TaskCompletionSource? release;
+            lock (_gate)
+            {
+                started = _started;
+                release = _release;
+            }
+
+            if (started is not null && release is not null)
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return result;
         }
     }
 

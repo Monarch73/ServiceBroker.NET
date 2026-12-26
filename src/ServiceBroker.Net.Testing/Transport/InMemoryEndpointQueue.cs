@@ -135,6 +135,17 @@ internal sealed class InMemoryEndpointQueue : IDisposable
         }
     }
 
+    public int ActiveDeliveryCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pending.Count + _inFlight.Count;
+            }
+        }
+    }
+
     public void Register(ClientEndpointRegistration endpoint, string? ownerInstanceId = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);

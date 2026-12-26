@@ -10,10 +10,13 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
     where TStateMachine : ServiceBrokerStateMachine<TState>
     where TState : class, ISagaState
 {
+    private static readonly TimeSpan ActiveDeliveryPollInterval = TimeSpan.FromMilliseconds(10);
+
     private readonly SagaProbeList<TState> _created;
     private readonly SagaProbeList<TState> _sagas;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly TestHarnessOptions _options;
+    private readonly Func<bool> _hasActiveDeliveries;
 
     public SagaStateMachineTestHarness(
         TStateMachine stateMachine,
@@ -22,7 +25,8 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
         IServiceScopeFactory scopeFactory,
         ConsumedMessageList consumed,
         FaultedMessageList faulted,
-        TestHarnessOptions options)
+        TestHarnessOptions options,
+        Func<bool> hasActiveDeliveries)
     {
         ArgumentNullException.ThrowIfNull(stateMachine);
         ArgumentNullException.ThrowIfNull(created);
@@ -31,12 +35,14 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
         ArgumentNullException.ThrowIfNull(consumed);
         ArgumentNullException.ThrowIfNull(faulted);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(hasActiveDeliveries);
 
         StateMachine = stateMachine;
         _created = created;
         _sagas = sagas;
         _scopeFactory = scopeFactory;
         _options = options;
+        _hasActiveDeliveries = hasActiveDeliveries;
 
         HashSet<Type> sagaConsumerTypes = BuildSagaConsumerTypeSet(stateMachine);
 
@@ -79,6 +85,7 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
         while (true)
         {
             int versionBefore = _sagas.GetVersion();
+            bool shouldWaitForActiveDeliveries = false;
             if (!_sagas.Contains(correlationId))
             {
                 if (checkedRepository || _created.Contains(correlationId))
@@ -86,11 +93,20 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
                     return true;
                 }
 
-                checkedRepository = true;
-                TState? persisted = await FindInRepositoryAsync(correlationId, cancellationToken).ConfigureAwait(false);
-                if (persisted is null)
+                // Defer the one-shot backing repository lookup while harness deliveries are in flight
+                // so single-connection providers (e.g., SQLite in-memory) do not hit a pending transaction.
+                if (_hasActiveDeliveries())
                 {
-                    return true;
+                    shouldWaitForActiveDeliveries = true;
+                }
+                else
+                {
+                    checkedRepository = true;
+                    TState? persisted = await FindInRepositoryAsync(correlationId, cancellationToken).ConfigureAwait(false);
+                    if (persisted is null)
+                    {
+                        return true;
+                    }
                 }
             }
 
@@ -100,8 +116,12 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
                 return false;
             }
 
-            bool signaled = await _sagas.WaitForChangeAsync(versionBefore, remaining, cancellationToken).ConfigureAwait(false);
-            if (!signaled)
+            TimeSpan waitSlice = shouldWaitForActiveDeliveries
+                ? MinPositive(remaining, ActiveDeliveryPollInterval)
+                : remaining;
+
+            bool signaled = await _sagas.WaitForChangeAsync(versionBefore, waitSlice, cancellationToken).ConfigureAwait(false);
+            if (!signaled && waitSlice >= remaining)
             {
                 return false;
             }
@@ -145,15 +165,25 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
                 return correlationId;
             }
 
-            // Query the backing repository once up-front to support pre-seeded sagas
-            // without opening competing scopes on every observer wakeup (e.g., SQLite in-memory).
-            if (!checkedRepository)
+            // Query the backing repository once up-front only for untracked sagas when no harness
+            // deliveries are in flight, preventing competing scopes from racing an active local
+            // transaction (e.g., SQLite in-memory shared connection).
+            bool isTrackedByHarness = _sagas.Contains(correlationId) || _created.Contains(correlationId);
+            bool shouldWaitForActiveDeliveries = false;
+            if (!checkedRepository && !isTrackedByHarness)
             {
-                checkedRepository = true;
-                TState? persisted = await FindInRepositoryAsync(correlationId, cancellationToken).ConfigureAwait(false);
-                if (persisted is not null && MatchesState(persisted, expectedStateName))
+                if (_hasActiveDeliveries())
                 {
-                    return correlationId;
+                    shouldWaitForActiveDeliveries = true;
+                }
+                else
+                {
+                    checkedRepository = true;
+                    TState? persisted = await FindInRepositoryAsync(correlationId, cancellationToken).ConfigureAwait(false);
+                    if (persisted is not null && MatchesState(persisted, expectedStateName))
+                    {
+                        return correlationId;
+                    }
                 }
             }
 
@@ -163,8 +193,12 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
                 return null;
             }
 
-            bool signaled = await _sagas.WaitForChangeAsync(versionBefore, remaining, cancellationToken).ConfigureAwait(false);
-            if (!signaled)
+            TimeSpan waitSlice = shouldWaitForActiveDeliveries
+                ? MinPositive(remaining, ActiveDeliveryPollInterval)
+                : remaining;
+
+            bool signaled = await _sagas.WaitForChangeAsync(versionBefore, waitSlice, cancellationToken).ConfigureAwait(false);
+            if (!signaled && waitSlice >= remaining)
             {
                 return null;
             }
@@ -182,6 +216,8 @@ internal sealed class SagaStateMachineTestHarness<TStateMachine, TState>
 
         return await queryRepository.FindByIdAsync(correlationId, cancellationToken).ConfigureAwait(false);
     }
+
+    private static TimeSpan MinPositive(TimeSpan a, TimeSpan b) => a <= b ? a : b;
 
     private static bool MatchesState(TState instance, string? expectedStateName) =>
         expectedStateName is null

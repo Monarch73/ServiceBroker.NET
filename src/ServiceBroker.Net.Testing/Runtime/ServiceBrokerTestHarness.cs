@@ -174,7 +174,8 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
             _scopeFactory,
             _consumed,
             _faulted,
-            _options);
+            _options,
+            _state.HasActiveDeliveries);
     }
 
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(
