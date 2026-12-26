@@ -40,6 +40,7 @@ flowchart LR
 - **High-Throughput Concurrency & Strict Partition Ordering:** Pooled recycled dialogs create independent Service Broker conversation groups for parallel consumption, while optional `PartitionKey` hashing (`XxHash32`) pins related messages (e.g., `OrderId`) to strict FIFO ordering even across multiple `Service` and `Client` replicas.
 - **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Process up to `MessageLimit` messages per invocation for bulk database writes, search indexing, and batched outbound calls with full broker-held SQL transaction durability, delivery lease heartbeating, pre-batch per-item poison isolation, OpenTelemetry batch span links, and zero-Docker `ITestHarness` parity. Uses strictly additive opt-in stream pipelining (`allow_pipelined_batch_delivery = 7` on `ConsumeStreamInit`) with zero SQL schema or WebUI changes (`CurrentSchemaVersion` stays `3`).
 - **Native Message Scheduling & Cancellation (`IMessageScheduler`):** Schedule durable point-to-point commands and multicast events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on `[sb].[q_scheduler]` and `[sb].[ScheduledMessages]` (Schema v2)—zero table polling, survives `Service` host restarts, supports deadlock-free cancellation, atomic consume-and-schedule on `DeliveryAck`, and first-class transactional EF Core Outbox & Inbox scheduling.
+- **Sagas & State Machines (`ServiceBroker.Net.Sagas`):** Strongly typed, compile-time-generic state machines (`ServiceBrokerStateMachine<TState>`) compiling down to standard `IConsumer<TMessage>` adapters with zero `Reflection.Emit`, fork-join `CompositeEvent`, parameterized `CorrelateBy`, scheduling with stale-token protection (`x-sb-saga-schedule-token`), in-memory rollback, transactional EF Core repositories (`Optimistic` and `Pessimistic` locking), and event-driven `ITestHarness` probes.
 - **Four-Tier Reliability:**
   1. **Tier 1 (Client):** In-process immediate retries (`Immediate`, `Interval`, `Intervals`, `Exponential` + jitter, `Handle<T>` / `Ignore<T>`) with `0` SQL rollbacks.
   2. **Tier 2 (Service):** Durable delayed redelivery via native `BEGIN CONVERSATION TIMER` (survives Client & Service restarts and immediately releases conversation-group locks).
@@ -59,7 +60,8 @@ flowchart LR
 | `src/ServiceBroker.Net.Client` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Client) | HTTP/2 gRPC client SDK for publishers, senders, request clients, and consumers. Zero SQL dependencies. |
 | `src/ServiceBroker.Net.Testing` | [NuGet](https://www.nuget.org/packages/ServiceBroker.Net.Testing) ([README](src/ServiceBroker.Net.Testing/README.md)) | Zero-Docker in-memory test harness (`ITestHarness`) for testing consumers, publishers, and request clients through the real `Client` pipeline. |
 | `src/ServiceBroker.Net.Outbox.Abstractions` | Project / Upcoming NuGet ([README](src/ServiceBroker.Net.Outbox.Abstractions/README.md)) | Provider-agnostic transactional outbox & consumer inbox contracts, records, options, and OTel metrics (`ADR-011`). Zero EF Core/SQL/gRPC dependencies. |
-| `src/ServiceBroker.Net.EntityFrameworkCore` | Project / Upcoming NuGet ([README](src/ServiceBroker.Net.EntityFrameworkCore/README.md)) | Bring-your-own-driver EF Core (`Relational` only) transactional outbox & consumer inbox provider for SQL Server, PostgreSQL, SQLite, and generic polling. |
+| `src/ServiceBroker.Net.Sagas` | Project / Upcoming NuGet ([README](src/ServiceBroker.Net.Sagas/README.md)) | Strongly typed, compile-time-generic saga & state-machine engine with scheduling, stale-token guard, composite events, and in-memory persistence. Zero EF Core/SQL dependencies. |
+| `src/ServiceBroker.Net.EntityFrameworkCore` | Project / Upcoming NuGet ([README](src/ServiceBroker.Net.EntityFrameworkCore/README.md)) | Bring-your-own-driver EF Core (`Relational` only) transactional outbox, consumer inbox, and saga repository provider for SQL Server, PostgreSQL, SQLite, and generic locking/polling. |
 | `src/ServiceBroker.Net.Service` | Linux Docker Image | Production broker service (gRPC `:5001` + Monitoring WebUI / Management REST / Health `:5000`). Runs non-root. |
 | `src/ServiceBroker.Net.TestBench` | Linux Docker Image *(non-prod)* | E2E orchestration REST API + **Streamable HTTP MCP server** (`/mcp`) for automated tests & AI agents. |
 | `src/ServiceBroker.Net.Tests` | MSTest 4.x Host | Unified `Unit`, `Integration` (SQL 2019 & 2022), `E2E` (Docker), and `Performance` test suites. |
@@ -453,11 +455,12 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive extensibility seams for outbox/inbox providers (`IBrokerOutgoingSink`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer`, `IRawBrokerTransportDispatcher`) |
 | `ServiceBroker.Net.Outbox.Abstractions` | `ServiceBroker.Net.Outbox` | Provider-agnostic outbox/inbox contracts (`IOutboxStore`, `IInboxStore`, `IOutboxMessageBuffer`, `IOutboxDeliveryService`), records, `OutboxOptions`, and `ServiceBrokerOutboxMetrics` |
-| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore` | `AddEntityFrameworkOutbox<TDbContext>(...)` and `UseEntityFrameworkInbox<TDbContext>()` fluent registration extensions |
-| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Configuration` | `AddServiceBrokerOutboxInboxEntities(...)`, `OutboxModelOptions`, `IEntityFrameworkOutboxConfigurator`, `EfCoreOutboxOptions` |
+| `ServiceBroker.Net.Sagas` | `ServiceBroker.Net.Sagas` | `ISagaState`, `ServiceBrokerStateMachine<TState>`, `SagaDefinition<TState>`, `AddSagaStateMachine`, `ConfigureSaga`, `InMemoryRepository`, activities, correlation, scheduling, and diagnostics (`9001`–`9010`) |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore` | `AddEntityFrameworkOutbox<TDbContext>(...)`, `UseEntityFrameworkInbox<TDbContext>()`, and `EntityFrameworkRepository<TState, TDbContext>(...)` fluent registration extensions |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Configuration` | `AddServiceBrokerOutboxInboxEntities(...)`, `OutboxModelOptions`, `IEntityFrameworkOutboxConfigurator`, `EfCoreOutboxOptions`, `AddServiceBrokerSagaState<TState>(...)`, `SagaClassMap<TState>`, `SagaModelOptions<TState>`, and `EfCoreSagaRepositoryOptions` |
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Entities` | `OutboxMessage` and `InboxState` EF Core persistence entities |
-| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Locking` | `IOutboxLockStrategy`, `SqlServerOutboxLockStrategy`, `PostgresOutboxLockStrategy`, `GenericOutboxLockStrategy`, `AutoDetectOutboxLockStrategy` |
-| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, and awaitable probe lists (`Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`) |
+| `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Locking` | `IOutboxLockStrategy`, `ISagaLockStrategy`, SQL Server, PostgreSQL, Generic, and AutoDetect lock strategies |
+| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, `ISagaStateMachineTestHarness<TStateMachine, TState>`, and awaitable probe lists (`Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `Created`, `Sagas`) |
 
 ```bash
 # For publisher, sender, and consumer applications:
@@ -469,7 +472,8 @@ dotnet add package ServiceBroker.Net.Abstractions
 # For zero-Docker in-memory consumer/publisher unit tests:
 dotnet add package ServiceBroker.Net.Testing
 
-# Transactional Outbox & Consumer Inbox (upcoming NuGet packages; use ProjectReference until published):
+# Sagas & Transactional Outbox / Consumer Inbox (upcoming NuGet packages; use ProjectReference until published):
+# dotnet add package ServiceBroker.Net.Sagas
 # dotnet add package ServiceBroker.Net.Outbox.Abstractions
 # dotnet add package ServiceBroker.Net.EntityFrameworkCore
 ```
@@ -845,6 +849,26 @@ builder.Services.AddServiceBrokerClient(cfg =>
 ```
 
 Inside `UseEntityFrameworkInbox<TDbContext>()`, downstream `context.*` and DI-injected `IPublishEndpoint` / `ISendEndpointProvider` calls write exclusively to `OutboxMessages` (zero piggybacked sends/publishes on `DeliveryAck`), while `context.RespondAsync(...)` remains buffered on `DeliveryAck`. See [`src/ServiceBroker.Net.EntityFrameworkCore/README.md`](src/ServiceBroker.Net.EntityFrameworkCore/README.md) and [`src/ServiceBroker.Net.Outbox.Abstractions/README.md`](src/ServiceBroker.Net.Outbox.Abstractions/README.md) for full details.
+
+### Optional: Sagas & State Machines (`ServiceBroker.Net.Sagas`)
+
+Model long-running workflows with compile-time-generic state machines, durable timeouts, fork-join `CompositeEvent`, parameterized `CorrelateBy`, and atomic Saga + Outbox + Inbox commits:
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("https://localhost:5001"));
+    cfg.AddEntityFrameworkOutbox<OrdersDbContext>(o => o.UseBusOutbox());
+    cfg.UseEntityFrameworkInbox<OrdersDbContext>();
+
+    cfg.AddSagaStateMachine<OrderStateMachine, OrderState>()
+        .EntityFrameworkRepository<OrderState, OrdersDbContext>(); // or .InMemoryRepository()
+
+    cfg.ConfigureEndpoints(); // single shared convention endpoint (e.g. "order")
+});
+```
+
+See [`src/ServiceBroker.Net.Sagas/README.md`](src/ServiceBroker.Net.Sagas/README.md) for the complete `OrderStateMachine` quickstart, DSL reference, scheduling/stale-token protection, `PartitionKey = CorrelationId` ordering guidance, observability (`9001`–`9010`), and `ITestHarness` testing.
 
 ---
 

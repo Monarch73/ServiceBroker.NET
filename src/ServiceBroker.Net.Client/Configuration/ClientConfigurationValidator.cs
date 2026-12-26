@@ -138,10 +138,10 @@ internal static partial class ClientConfigurationValidator
     {
         ArgumentNullException.ThrowIfNull(consumerType);
         List<Type> consumedTypes = GetConsumedMessageTypes(consumerType);
-        if (consumerType.IsAbstract || consumerType.IsInterface || consumedTypes.Count == 0)
+        if (consumerType.IsAbstract || consumerType.IsInterface || consumerType.IsGenericTypeDefinition || consumedTypes.Count == 0)
         {
             throw new ServiceBrokerConfigurationException(
-                $"Type '{consumerType.FullName}' must be a concrete class implementing at least one IConsumer<TMessage> interface.");
+                $"Type '{consumerType.FullName}' must be a concrete non-open-generic class implementing at least one IConsumer<TMessage> interface.");
         }
 
         for (int i = 0; i < consumedTypes.Count; i++)

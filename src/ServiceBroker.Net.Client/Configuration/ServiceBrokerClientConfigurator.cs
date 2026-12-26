@@ -170,18 +170,29 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         where TConsumer : class
         where TDefinition : class, IConsumerDefinition
     {
-        RegisterConsumerType(typeof(TConsumer));
-        IConsumerDefinition definition = CreateConsumerDefinition(typeof(TDefinition));
-        ValidateConsumerDefinition(definition);
+        AddConsumer(typeof(TConsumer), CreateConsumerDefinition(typeof(TDefinition)));
+        return this;
+    }
 
-        if (definition.ConsumerType != typeof(TConsumer))
+    public void AddConsumer(Type consumerType, IConsumerDefinition? definition = null)
+    {
+        ArgumentNullException.ThrowIfNull(consumerType);
+        RegisterConsumerType(consumerType);
+
+        if (definition is null)
         {
-            throw new ServiceBrokerConfigurationException(
-                $"Consumer definition '{typeof(TDefinition).FullName}' targets consumer '{definition.ConsumerType.FullName}', expected '{typeof(TConsumer).FullName}'.");
+            return;
         }
 
-        _explicitDefinitions[typeof(TConsumer)] = definition;
-        return this;
+        ValidateConsumerDefinition(definition);
+
+        if (definition.ConsumerType != consumerType)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Consumer definition '{definition.GetType().FullName}' targets consumer '{definition.ConsumerType.FullName}', expected '{consumerType.FullName}'.");
+        }
+
+        _explicitDefinitions[consumerType] = definition;
     }
 
     public IServiceBrokerClientConfigurator AddConsumers(params ReadOnlySpan<Assembly> assemblies)

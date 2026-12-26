@@ -7,7 +7,7 @@ Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET
 ## Key Features
 
 - **Real Client Pipeline, Zero Mocks:** Runs `OutgoingMessagePipeline`, `MessageDispatcher`, `DeliveryExecutionCoordinator`, and `ConsumeStreamWorker` end-to-end against an in-memory broker.
-- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `HasRegisteredEndpoint(string)`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `HasRegisteredEndpoint(string)`, scoped `GetConsumerHarness<TConsumer>()`, and event-driven `GetSagaStateMachineHarness<TStateMachine, TState>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
 - **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Test `ConfigureBatchConsumer<TConsumer, TMessage>(...)`, `ManualTimeProvider` `TimeLimit` flushes, `PartitionKey` FIFO pipelining, `MaxClientCreditsPerStream` credit validation, `harness.Consumed.SelectAsync<Batch<T>>()` and `SelectAsync<T>()`, and per-item `Fault<T>` / DLQ assertions with zero Docker.
 - **Temporary / Per-Instance Fan-Out Endpoints:** Test `TemporaryEndpoint(...)` fan-out delivery, graceful teardown on `StopAsync()`, virtual-time orphan reaping with `TimeProvider`, and `EnableDeadLetterQueue = false` with `PublishFaults = true`.
 - **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
@@ -85,6 +85,7 @@ services.AddServiceBrokerTestHarness();
 | `Faulted` | `FaultedMessageRecord` | Failed consumer/pipeline attempts with the original `Exception` instance, `RetryAttempt`, and `RedeliveryAttempt`. |
 | `DeadLettered` | `DeadLetteredMessageRecord` | Terminal DLQ deliveries with `DeadLetterReason`, `DeadLetterEnvelope`, `FaultMetadata`, and `RawBodyBase64` for corrupt payloads. |
 | `GetConsumerHarness<TConsumer>()` | `IConsumerTestHarness<TConsumer>` | Live filtered `Consumed` and `Faulted` probes scoped to a single consumer CLR type. |
+| `GetSagaStateMachineHarness<TStateMachine, TState>()` | `ISagaStateMachineTestHarness<TStateMachine, TState>` | Event-driven (zero-polling-sleep) `Created`, `Sagas`, `Consumed`, `Faulted`, `ExistsAsync`, `NotExistsAsync`, `Contains`, `ContainsInState`, and `ContainsInStateAsync` probes. |
 
 ## Virtual Time (`TimeProvider`) Tip
 
@@ -351,12 +352,76 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<Fault>());
 - **gRPC HTTP/2 framing & TLS:** Network disconnects, mTLS handshakes, HTTP/2 flow control, and Protobuf serialization are bypassed in favor of the in-memory `IBrokerGrpcTransport`.
 - **Simulated abandons & multi-consumer fault attribution:** `SimulateDeliveryAbandonAsync` assumes the abandoned consumer execution is held or canceled by the test (in memory it does not sever a TCP/HTTP2 stream), and when multiple consumers share the exact same endpoint and message type, `Faulted` records attribute the attempt to all bound consumer types on that message contract.
 
+## Testing Sagas & State Machines (`GetSagaStateMachineHarness`)
+
+`ITestHarness.GetSagaStateMachineHarness<TStateMachine, TState>()` returns an event-driven `ISagaStateMachineTestHarness<TStateMachine, TState>` backed by `ISagaObserver<TState>` (`TaskCompletionSource` wakeups with wall-clock `TestHarnessOptions.TestTimeout`, so frozen virtual clocks never deadlock) and `ISagaQueryRepository<TState>`. It works identically with `InMemorySagaRepository<TState>` and SQLite `EntityFrameworkSagaRepository<TState, TDbContext>`:
+
+- **`Created` / `Sagas` (`ISagaProbeList<TState>`):** Expose `Count`, `Snapshot()`, `Contains(Guid)`, `AnyAsync(Guid, CancellationToken)`, `AnyAsync(Func<TState, bool>?, CancellationToken)`, and `SelectAsync(Func<TState, bool>?, CancellationToken)`. `Created` retains instances even after finalization/deletion; `Sagas` tracks currently active instances.
+- **State & Existence Assertions:** `ExistsAsync(Guid, CancellationToken)`, `ExistsAsync(Guid, SagaState, CancellationToken)`, `NotExistsAsync(Guid, CancellationToken)`, `Contains(Guid)`, `ContainsInState(Guid, SagaState)`, and `ContainsInStateAsync(Guid, SagaState, CancellationToken)`.
+- **`Consumed` / `Faulted`:** Filtered live to the saga state machine's event consumer adapters.
+
+### Virtual-Time Scheduling & SQLite EF Core Example
+
+```csharp
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using ServiceBroker.Net.EntityFrameworkCore;
+using ServiceBroker.Net.Sagas;
+using ServiceBroker.Net.Testing;
+
+var manualTime = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+await using var connection = new SqliteConnection("Data Source=:memory:");
+await connection.OpenAsync();
+
+var services = new ServiceCollection();
+services.AddDbContext<OrdersDbContext>(opt => opt.UseSqlite(connection));
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.AddSagaStateMachine<OrderStateMachine, OrderState>()
+            .EntityFrameworkRepository<OrderState, OrdersDbContext>(repo =>
+            {
+                repo.UseGenericLocking(); // Or omit for AutoDetect (uses Generic on SQLite)
+            });
+
+        cfg.ConfigureEndpoints();
+    },
+    harness => harness.TimeProvider = manualTime);
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+await using (AsyncServiceScope init = sp.CreateAsyncScope())
+{
+    await init.ServiceProvider.GetRequiredService<OrdersDbContext>().Database.EnsureCreatedAsync();
+}
+
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+ISagaStateMachineTestHarness<OrderStateMachine, OrderState> sagaHarness =
+    harness.GetSagaStateMachineHarness<OrderStateMachine, OrderState>();
+
+Guid orderId = Guid.CreateVersion7();
+await harness.Bus.PublishAsync(new OrderSubmitted(orderId, 49.95m));
+
+Assert.IsNotNull(await sagaHarness.ExistsAsync(orderId, sagaHarness.StateMachine.AwaitingPayment));
+Assert.IsTrue(await sagaHarness.ContainsInStateAsync(orderId, sagaHarness.StateMachine.AwaitingPayment));
+Assert.IsTrue(await sagaHarness.Consumed.AnyAsync<OrderSubmitted>(m => m.OrderId == orderId));
+
+// Advance virtual time to fire the saga's scheduled timeout deterministically
+manualTime.Advance(TimeSpan.FromMinutes(15));
+Assert.IsTrue(await sagaHarness.NotExistsAsync(orderId));
+Assert.IsTrue(await sagaHarness.Created.AnyAsync(orderId));
+```
+
 ## Testing EF Core Outbox & Consumer Inbox Flows
 
 When combining `AddServiceBrokerTestHarness(...)` with [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) (for example, backed by SQLite in-memory), `ITestHarness.StartAsync()` and `StopAsync()` automatically manage all registered `IServiceBrokerHostedService` instances—starting and stopping `OutboxDeliveryService<TDbContext>` and `InboxCleanupService<TDbContext>` alongside the in-memory client stream without starting unrelated user `IHostedService` registrations.
 
 ## Documentation & Resources
 
+- **Sagas Package (upcoming NuGet):** [`ServiceBroker.Net.Sagas`](../ServiceBroker.Net.Sagas/README.md)
 - **EF Core Outbox/Inbox Package (upcoming NuGet):** [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md)
 - **Outbox Abstractions Package (upcoming NuGet):** [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md)
 - **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)

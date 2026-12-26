@@ -1,7 +1,9 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Sagas;
 using ServiceBroker.Net.Testing.Observation;
 using ServiceBroker.Net.Testing.Transport;
 
@@ -17,6 +19,10 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     private readonly ConsumedMessageList _consumed;
     private readonly FaultedMessageList _faulted;
     private readonly DeadLetteredMessageList _deadLettered;
+    private readonly SagaHarnessRegistry _sagaRegistry;
+    private readonly IServiceProvider _serviceProvider;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly TestHarnessOptions _options;
     private readonly IReadOnlyList<IServiceBrokerHostedService> _serviceBrokerHostedServices;
     private readonly IEndpointStreamStateProvider? _streamStateProvider;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
@@ -35,6 +41,10 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         ConsumedMessageList consumed,
         FaultedMessageList faulted,
         DeadLetteredMessageList deadLettered,
+        SagaHarnessRegistry sagaRegistry,
+        IServiceProvider serviceProvider,
+        IServiceScopeFactory scopeFactory,
+        TestHarnessOptions options,
         IEnumerable<IHostedService> hostedServices,
         IEndpointStreamStateProvider? streamStateProvider = null)
     {
@@ -47,6 +57,10 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         ArgumentNullException.ThrowIfNull(consumed);
         ArgumentNullException.ThrowIfNull(faulted);
         ArgumentNullException.ThrowIfNull(deadLettered);
+        ArgumentNullException.ThrowIfNull(sagaRegistry);
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+        ArgumentNullException.ThrowIfNull(scopeFactory);
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(hostedServices);
 
         Bus = bus;
@@ -58,6 +72,10 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         _consumed = consumed;
         _faulted = faulted;
         _deadLettered = deadLettered;
+        _sagaRegistry = sagaRegistry;
+        _serviceProvider = serviceProvider;
+        _scopeFactory = scopeFactory;
+        _options = options;
         _serviceBrokerHostedServices = [.. hostedServices.OfType<IServiceBrokerHostedService>()];
         _streamStateProvider = streamStateProvider;
     }
@@ -140,6 +158,24 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     public IConsumerTestHarness<TConsumer> GetConsumerHarness<TConsumer>()
         where TConsumer : class =>
         new ConsumerTestHarness<TConsumer>(_consumed, _faulted);
+
+    public ISagaStateMachineTestHarness<TStateMachine, TState> GetSagaStateMachineHarness<TStateMachine, TState>()
+        where TStateMachine : ServiceBrokerStateMachine<TState>
+        where TState : class, ISagaState
+    {
+        TStateMachine stateMachine = _serviceProvider.GetRequiredService<TStateMachine>();
+        string machineName = stateMachine.CompiledGraph.MachineName;
+        (SagaProbeList<TState> created, SagaProbeList<TState> sagas) = _sagaRegistry.GetOrCreateProbes<TState>(machineName);
+
+        return new SagaStateMachineTestHarness<TStateMachine, TState>(
+            stateMachine,
+            created,
+            sagas,
+            _scopeFactory,
+            _consumed,
+            _faulted,
+            _options);
+    }
 
     public IRequestClient<TRequest> CreateRequestClient<TRequest>(
         string? destinationEndpoint = null,

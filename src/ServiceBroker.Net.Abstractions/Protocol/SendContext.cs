@@ -37,6 +37,13 @@ public class SendContext
     public DateTimeOffset? ScheduledEnqueueTime { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional caller-supplied schedule token identifier (for example, pre-allocated by a saga)
+    /// used when scheduling a message for future delivery instead of generating a new UUIDv7 token.
+    /// Cannot be <see cref="Guid.Empty"/> when specified.
+    /// </summary>
+    public Guid? ScheduleTokenId { get; set; }
+
+    /// <summary>
     /// Gets or sets the optional partition key guaranteeing strict FIFO ordering across dialog pool slots.
     /// </summary>
     public string? PartitionKey { get; set; }

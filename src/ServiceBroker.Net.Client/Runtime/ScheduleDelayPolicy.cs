@@ -54,4 +54,27 @@ internal static class ScheduleDelayPolicy
 
     public static DateTimeOffset ValidateDelay(TimeSpan delay, TimeProvider timeProvider) =>
         ScheduleDelayLimits.ValidateDelay(delay, timeProvider);
+
+    public static Guid ResolveScheduleTokenId(Guid? requestedTokenId)
+    {
+        if (requestedTokenId is not { } tokenId)
+        {
+            return Guid.CreateVersion7();
+        }
+
+        if (tokenId == Guid.Empty)
+        {
+            throw new ArgumentException("SendContext.ScheduleTokenId cannot be Guid.Empty.", nameof(requestedTokenId));
+        }
+
+        return tokenId;
+    }
+
+    public static void ValidateOptionalScheduleTokenId(Guid? requestedTokenId)
+    {
+        if (requestedTokenId is { } tokenId && tokenId == Guid.Empty)
+        {
+            throw new ArgumentException("SendContext.ScheduleTokenId cannot be Guid.Empty.", nameof(requestedTokenId));
+        }
+    }
 }

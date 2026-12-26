@@ -13,6 +13,7 @@
     </ProjectReference>
     <ProjectReference Include="..\ServiceBroker.Net.EntityFrameworkCore\ServiceBroker.Net.EntityFrameworkCore.csproj" />
     <ProjectReference Include="..\ServiceBroker.Net.Outbox.Abstractions\ServiceBroker.Net.Outbox.Abstractions.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Sagas\ServiceBroker.Net.Sagas.csproj" />
     <ProjectReference Include="..\ServiceBroker.Net.Service\ServiceBroker.Net.Service.csproj">
       <Aliases>global,ServiceAsm</Aliases>
     </ProjectReference>

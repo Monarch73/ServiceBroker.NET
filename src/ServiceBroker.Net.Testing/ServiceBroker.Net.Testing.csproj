@@ -17,6 +17,7 @@
   <ItemGroup>
     <ProjectReference Include="..\ServiceBroker.Net.Abstractions\ServiceBroker.Net.Abstractions.csproj" />
     <ProjectReference Include="..\ServiceBroker.Net.Client\ServiceBroker.Net.Client.csproj" />
+    <ProjectReference Include="..\ServiceBroker.Net.Sagas\ServiceBroker.Net.Sagas.csproj" />
   </ItemGroup>
 
   <ItemGroup>

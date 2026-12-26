@@ -1,7 +1,8 @@
-# 07 — Sagas & State Machines (`ServiceBroker.Net.Sagas`)
+# [DONE] 07 — Sagas & State Machines (`ServiceBroker.Net.Sagas`)
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented across Waves 1–7 ([Execution Plan](./7/README.md)). |
 | **Priority** | **#7** (`v2.3` Workflows & Advanced Routing) |
 | **Estimated Adoption Multiplier** | **8 / 10** — Major migration blocker for teams using MassTransit `MassTransitStateMachine<T>` for order fulfillment, payment orchestration, or timeout-driven business workflows. |
 | **Relative Effort** | `XL` |

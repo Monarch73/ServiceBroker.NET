@@ -10,6 +10,8 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// </summary>
 internal sealed class ConsumeContextAccessor : IBrokerConsumeOutgoingScope
 {
+    private AtomicOutgoingBuffer? _currentOutgoingBuffer;
+
     public ConsumeContext? Current { get; set; }
 
     public IBrokerOutgoingSink? CurrentSink { get; private set; }
@@ -26,6 +28,16 @@ internal sealed class ConsumeContextAccessor : IBrokerConsumeOutgoingScope
         return new SinkScope(this, previous);
     }
 
+    public IDisposable PushOutgoingBuffer(AtomicOutgoingBuffer buffer)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        AtomicOutgoingBuffer? previous = _currentOutgoingBuffer;
+        _currentOutgoingBuffer = buffer;
+        return new OutgoingBufferScope(this, previous);
+    }
+
+    public void ClearBufferedOutgoing() => _currentOutgoingBuffer?.Clear();
+
     private sealed class SinkScope(ConsumeContextAccessor accessor, IBrokerOutgoingSink? previous) : IDisposable
     {
         private ConsumeContextAccessor? _accessor = accessor;
@@ -33,6 +45,16 @@ internal sealed class ConsumeContextAccessor : IBrokerConsumeOutgoingScope
         public void Dispose()
         {
             Interlocked.Exchange(ref _accessor, null)?.CurrentSink = previous;
+        }
+    }
+
+    private sealed class OutgoingBufferScope(ConsumeContextAccessor accessor, AtomicOutgoingBuffer? previous) : IDisposable
+    {
+        private ConsumeContextAccessor? _accessor = accessor;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _accessor, null)?._currentOutgoingBuffer = previous;
         }
     }
 }

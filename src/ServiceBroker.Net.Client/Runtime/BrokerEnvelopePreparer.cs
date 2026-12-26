@@ -196,13 +196,14 @@ internal sealed class BrokerEnvelopePreparer(
         TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
+        ScheduleDelayPolicy.ValidateOptionalScheduleTokenId(prepared.Context.ScheduleTokenId);
         ScheduleDelayPolicy.ClassifyOptional(
             prepared.Context.ScheduledEnqueueTime,
             timeProvider,
             out DateTimeOffset scheduledUtc,
             out bool isFuture);
 
-        Guid? scheduleTokenId = isFuture ? Guid.CreateVersion7() : null;
+        Guid? scheduleTokenId = isFuture ? ScheduleDelayPolicy.ResolveScheduleTokenId(prepared.Context.ScheduleTokenId) : null;
         DateTimeOffset? scheduledEnqueueTimeUtc = isFuture ? scheduledUtc : null;
 
         PreparedOutgoingEnvelope envelope = prepared.ToPreparedOutgoingEnvelope(
@@ -227,7 +228,7 @@ internal sealed class BrokerEnvelopePreparer(
             out DateTimeOffset scheduledUtc,
             out bool isFuture);
 
-        var tokenId = Guid.CreateVersion7();
+        Guid tokenId = ScheduleDelayPolicy.ResolveScheduleTokenId(prepared.Context.ScheduleTokenId);
         PreparedOutgoingEnvelope envelope = prepared.ToPreparedOutgoingEnvelope(
             operationKind,
             endpointName,

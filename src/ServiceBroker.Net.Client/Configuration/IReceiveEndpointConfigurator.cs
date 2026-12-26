@@ -37,6 +37,11 @@ public interface IReceiveEndpointConfigurator
     /// <summary>Binds a registered (or newly registered) consumer class to this receive endpoint.</summary>
     IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class;
 
+    /// <summary>Binds a registered (or newly registered) concrete consumer type to this receive endpoint.</summary>
+    /// <param name="consumerType">The concrete, non-abstract, non-open-generic consumer type implementing <see cref="IConsumer{TMessage}"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator ConfigureConsumer(Type consumerType);
+
     /// <summary>
     /// Binds a batch consumer implementing <see cref="IConsumer{TMessage}"/> for <see cref="Batch{TMessage}"/>
     /// to this receive endpoint with optional batch threshold configuration.

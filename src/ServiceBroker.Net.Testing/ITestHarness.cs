@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Sagas;
 
 namespace ServiceBroker.Net.Testing;
 
@@ -67,6 +68,16 @@ public interface ITestHarness : IAsyncDisposable
     /// <returns>An <see cref="IConsumerTestHarness{TConsumer}"/> bound to this harness's probes.</returns>
     IConsumerTestHarness<TConsumer> GetConsumerHarness<TConsumer>()
         where TConsumer : class;
+
+    /// <summary>
+    /// Returns a live event-driven saga test harness scoped to <typeparamref name="TStateMachine"/> and <typeparamref name="TState"/>.
+    /// </summary>
+    /// <typeparam name="TStateMachine">The concrete saga state machine type.</typeparam>
+    /// <typeparam name="TState">The saga state CLR type.</typeparam>
+    /// <returns>An <see cref="ISagaStateMachineTestHarness{TStateMachine, TState}"/> bound to this harness's probes and query repository.</returns>
+    ISagaStateMachineTestHarness<TStateMachine, TState> GetSagaStateMachineHarness<TStateMachine, TState>()
+        where TStateMachine : ServiceBrokerStateMachine<TState>
+        where TState : class, ISagaState;
 
     /// <summary>
     /// Creates an <see cref="IRequestClient{TRequest}"/> routed through the in-memory broker.

@@ -1296,6 +1296,7 @@ internal sealed partial class MessageDispatcher
                     await consumer.ConsumeAsync(effectiveContext, innerCt).ConfigureAwait(false);
                 }
             },
+            context.OutgoingBuffer,
             cancellationToken);
     }
 
@@ -1306,12 +1307,16 @@ internal sealed partial class MessageDispatcher
         IReadOnlyList<Type> filterTypes,
         CircuitBreakerGate? circuitBreaker,
         Func<IServiceProvider, ConsumeContext<TMessage>, CancellationToken, Task> invokeConsumers,
+        AtomicOutgoingBuffer? outgoingBuffer,
         CancellationToken cancellationToken)
         where TMessage : class
     {
         ConsumeContextAccessor accessor = scopedProvider.GetRequiredService<ConsumeContextAccessor>();
         ConsumeContext? previous = accessor.Current;
         string? previousEndpointName = accessor.CurrentEndpointName;
+        using IDisposable? outgoingBufferScope = outgoingBuffer is not null
+            ? accessor.PushOutgoingBuffer(outgoingBuffer)
+            : null;
         accessor.Current = consumeContext;
         accessor.CurrentEndpointName = endpointName;
         try
@@ -1515,6 +1520,7 @@ internal sealed partial class MessageDispatcher
                 var consumer = (IConsumer<Batch<TMessage>>)sp.GetRequiredService(consumerType);
                 await consumer.ConsumeAsync(effectiveContext, innerCt).ConfigureAwait(false);
             },
+            items[^1].OutgoingBuffer,
             cancellationToken).ConfigureAwait(false);
     }
 

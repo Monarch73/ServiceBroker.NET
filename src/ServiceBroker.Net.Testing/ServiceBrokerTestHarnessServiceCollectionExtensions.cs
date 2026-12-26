@@ -9,6 +9,7 @@ using ServiceBroker.Net.Client.Runtime;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Sagas.Persistence;
 using ServiceBroker.Net.Testing.Observation;
 using ServiceBroker.Net.Testing.Runtime;
 using ServiceBroker.Net.Testing.Transport;
@@ -118,6 +119,8 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
         services.TryAddSingleton<IFaultedMessageList>(static sp => sp.GetRequiredService<FaultedMessageList>());
         services.TryAddSingleton<DeadLetteredMessageList>();
         services.TryAddSingleton<IDeadLetteredMessageList>(static sp => sp.GetRequiredService<DeadLetteredMessageList>());
+        services.TryAddSingleton<SagaHarnessRegistry>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton(typeof(ISagaObserver<>), typeof(HarnessSagaObserver<>)));
     }
 
     private static void RegisterTransportAndHarness(IServiceCollection services)
@@ -178,6 +181,10 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
             sp.GetRequiredService<ConsumedMessageList>(),
             sp.GetRequiredService<FaultedMessageList>(),
             sp.GetRequiredService<DeadLetteredMessageList>(),
+            sp.GetRequiredService<SagaHarnessRegistry>(),
+            sp,
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            sp.GetRequiredService<TestHarnessOptions>(),
             sp.GetServices<IHostedService>(),
             sp.GetService<IEndpointStreamStateProvider>()));
         services.AddSingleton<ITestHarness>(static sp => sp.GetRequiredService<ServiceBrokerTestHarness>());

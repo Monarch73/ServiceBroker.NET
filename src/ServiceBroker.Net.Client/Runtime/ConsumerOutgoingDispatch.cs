@@ -19,6 +19,7 @@ internal static class ConsumerOutgoingDispatch
         TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
+        ScheduleDelayPolicy.ValidateOptionalScheduleTokenId(prepared.Context.ScheduleTokenId);
         Guid? tokenId = null;
         DateTimeOffset? scheduledUtc = null;
 
@@ -27,7 +28,7 @@ internal static class ConsumerOutgoingDispatch
             ScheduleDelayPolicy.ValidateAndClassify(rawScheduled, timeProvider, out DateTimeOffset classifiedUtc, out bool isFuture);
             if (isFuture)
             {
-                tokenId = Guid.CreateVersion7();
+                tokenId = ScheduleDelayPolicy.ResolveScheduleTokenId(prepared.Context.ScheduleTokenId);
                 scheduledUtc = classifiedUtc;
             }
         }
@@ -58,7 +59,7 @@ internal static class ConsumerOutgoingDispatch
             out DateTimeOffset scheduledUtc,
             out bool isFuture);
 
-        var tokenId = Guid.CreateVersion7();
+        Guid tokenId = ScheduleDelayPolicy.ResolveScheduleTokenId(prepared.Context.ScheduleTokenId);
         await CaptureOrBufferAsync(
             prepared,
             operationKind,

@@ -28,13 +28,14 @@ internal static class ClientTransportScheduleHelper
             ? endpointName
             : prepared.Envelope.MessageType;
 
+        ScheduleDelayPolicy.ValidateOptionalScheduleTokenId(prepared.Context.ScheduleTokenId);
         if (prepared.Context.ScheduledEnqueueTime is { } rawScheduled)
         {
             ScheduleDelayPolicy.ValidateAndClassify(rawScheduled, timeProvider, out DateTimeOffset scheduledUtc, out bool isFuture);
             if (isFuture)
             {
                 var scheduled = new ScheduledTransportMessage(
-                    Guid.CreateVersion7(),
+                    ScheduleDelayPolicy.ResolveScheduleTokenId(prepared.Context.ScheduleTokenId),
                     operationKind,
                     outgoing,
                     scheduledUtc);
@@ -72,9 +73,9 @@ internal static class ClientTransportScheduleHelper
             ? endpointName
             : prepared.Envelope.MessageType;
 
+        Guid tokenId = ScheduleDelayPolicy.ResolveScheduleTokenId(prepared.Context.ScheduleTokenId);
         if (isFuture)
         {
-            var tokenId = Guid.CreateVersion7();
             var scheduled = new ScheduledTransportMessage(
                 tokenId,
                 operationKind,
@@ -88,7 +89,7 @@ internal static class ClientTransportScheduleHelper
 
         await DispatchImmediateSingleAsync(transport, operationKind, outgoing, metricTarget, cancellationToken)
             .ConfigureAwait(false);
-        return new ScheduledMessageHandle(Guid.CreateVersion7(), prepared.Envelope.MessageId, nowUtc);
+        return new ScheduledMessageHandle(tokenId, prepared.Envelope.MessageId, nowUtc);
     }
 
     public static async Task DispatchBatchAsync(

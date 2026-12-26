@@ -31,4 +31,10 @@ public interface IBrokerConsumeOutgoingScope
     /// <param name="sink">The outgoing sink to activate.</param>
     /// <returns>A disposable token restoring the previous sink on disposal.</returns>
     IDisposable PushSink(IBrokerOutgoingSink sink);
+
+    /// <summary>
+    /// Discards any buffered outgoing sends, publishes, scheduled messages, and responses accumulated
+    /// on the current consume attempt. Safe no-op outside a consume scope.
+    /// </summary>
+    void ClearBufferedOutgoing();
 }

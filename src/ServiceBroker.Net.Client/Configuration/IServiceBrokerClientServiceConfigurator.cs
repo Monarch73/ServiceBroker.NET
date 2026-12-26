@@ -21,4 +21,12 @@ public interface IServiceBrokerClientServiceConfigurator
     /// </summary>
     /// <param name="configure">The post-registration configuration callback.</param>
     void ConfigurePostRegistration(Action<IServiceCollection> configure);
+
+    /// <summary>
+    /// Registers a concrete consumer type implementing one or more <c>IConsumer&lt;TMessage&gt;</c> interfaces
+    /// together with an optional explicit <see cref="IConsumerDefinition"/>.
+    /// </summary>
+    /// <param name="consumerType">The concrete, non-abstract, non-open-generic consumer type.</param>
+    /// <param name="definition">Optional explicit consumer definition overriding any scanned definition.</param>
+    void AddConsumer(Type consumerType, IConsumerDefinition? definition = null);
 }

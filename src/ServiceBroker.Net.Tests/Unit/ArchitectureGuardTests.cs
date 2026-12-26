@@ -7,6 +7,7 @@ using ServiceBroker.Net.EntityFrameworkCore.Entities;
 using ServiceBroker.Net.EntityFrameworkCore.Runtime;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Outbox;
+using ServiceBroker.Net.Sagas;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.TestBench;
 using ServiceBroker.Net.Testing;
@@ -275,7 +276,7 @@ public sealed partial class ArchitectureGuardTests
         Dictionary<string, HashSet<string>> allowedByNamespace = new(StringComparer.Ordinal)
         {
             [$"{nsPrefix}.Entities"] = [],
-            [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Entities"],
+            [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Entities", $"{nsPrefix}.Locking"],
             [$"{nsPrefix}.Locking"] = [$"{nsPrefix}.Entities"],
             [$"{nsPrefix}.Stores"] = [$"{nsPrefix}.Entities", $"{nsPrefix}.Configuration", $"{nsPrefix}.Locking"],
             [$"{nsPrefix}.Runtime"] = [$"{nsPrefix}.Entities", $"{nsPrefix}.Configuration", $"{nsPrefix}.Locking", $"{nsPrefix}.Stores"],
@@ -441,6 +442,114 @@ public sealed partial class ArchitectureGuardTests
             0,
             violations.Count,
             $"Found layered namespace dependency violations in ServiceBroker.Net.Testing:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [TestMethod]
+    public void SagasAssemblyHasZeroEfCoreSqlClientTestingServiceAndTestBenchDependencies()
+    {
+        Assembly sagasAssembly = typeof(ISagaState).Assembly;
+        Assert.AreEqual("ServiceBroker.Net.Sagas", sagasAssembly.GetName().Name);
+
+        string[] referencedNames = sagasAssembly
+            .GetReferencedAssemblies()
+            .Select(static a => a.Name ?? string.Empty)
+            .ToArray();
+
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference EntityFrameworkCore.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("SqlClient", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference SqlClient.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference Npgsql.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference Sqlite.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Testing", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference ServiceBroker.Net.Testing.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Equals("ServiceBroker.Net.Service", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference ServiceBroker.Net.Service.");
+        Assert.IsFalse(
+            referencedNames.Any(static name => name.Contains("TestBench", StringComparison.OrdinalIgnoreCase)),
+            "ServiceBroker.Net.Sagas MUST NEVER reference ServiceBroker.Net.TestBench.");
+    }
+
+    [TestMethod]
+    public void SagasInternalNamespacesHaveZeroCyclesAndRespectLayeredDependencies()
+    {
+        const string nsPrefix = "ServiceBroker.Net.Sagas";
+        Dictionary<string, HashSet<string>> allowedByNamespace = new(StringComparer.Ordinal)
+        {
+            [$"{nsPrefix}.Exceptions"] = [],
+            [$"{nsPrefix}.Diagnostics"] = [],
+            [$"{nsPrefix}.Activities"] = [$"{nsPrefix}.Exceptions", $"{nsPrefix}.Diagnostics"],
+            [$"{nsPrefix}.Configuration"] = [$"{nsPrefix}.Exceptions", $"{nsPrefix}.Diagnostics", $"{nsPrefix}.Activities"],
+            [$"{nsPrefix}.Persistence"] = [$"{nsPrefix}.Exceptions", $"{nsPrefix}.Diagnostics", $"{nsPrefix}.Configuration"],
+            [$"{nsPrefix}.Runtime"] =
+            [
+                $"{nsPrefix}.Exceptions",
+                $"{nsPrefix}.Diagnostics",
+                $"{nsPrefix}.Activities",
+                $"{nsPrefix}.Configuration",
+                $"{nsPrefix}.Persistence",
+            ],
+            [nsPrefix] =
+            [
+                $"{nsPrefix}.Exceptions",
+                $"{nsPrefix}.Diagnostics",
+                $"{nsPrefix}.Activities",
+                $"{nsPrefix}.Configuration",
+                $"{nsPrefix}.Persistence",
+                $"{nsPrefix}.Runtime",
+            ],
+        };
+
+        Dictionary<string, HashSet<string>> graph = BuildProjectNamespaceDependencyGraph(
+            Path.Combine("src", "ServiceBroker.Net.Sagas"),
+            nsPrefix);
+
+        var color = new Dictionary<string, int>(StringComparer.Ordinal);
+        var stack = new List<string>();
+        var cycles = new List<string>();
+        foreach (string node in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (color.GetValueOrDefault(node) == 0)
+            {
+                DetectCycles(node, graph, color, stack, cycles);
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            cycles.Count,
+            $"Detected circular internal namespace dependencies in ServiceBroker.Net.Sagas:{Environment.NewLine}{string.Join(Environment.NewLine, cycles)}");
+
+        var violations = new List<string>();
+        foreach (string sourceNs in graph.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        {
+            if (!allowedByNamespace.TryGetValue(sourceNs, out HashSet<string>? allowedTargets))
+            {
+                violations.Add($"Undeclared Sagas internal namespace '{sourceNs}' is not in the layered DAG matrix.");
+                continue;
+            }
+
+            foreach (string targetNs in graph[sourceNs].OrderBy(static k => k, StringComparer.Ordinal))
+            {
+                if (!allowedByNamespace.ContainsKey(targetNs) || !allowedTargets.Contains(targetNs))
+                {
+                    violations.Add($"{sourceNs} -> {targetNs}: prohibited dependency edge (violates Sagas layered namespace DAG).");
+                }
+            }
+        }
+
+        Assert.AreEqual(
+            0,
+            violations.Count,
+            $"Found layered namespace dependency violations in ServiceBroker.Net.Sagas:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
     [TestMethod]

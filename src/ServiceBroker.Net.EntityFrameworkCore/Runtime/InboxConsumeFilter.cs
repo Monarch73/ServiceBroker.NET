@@ -8,6 +8,7 @@ using ServiceBroker.Net.EntityFrameworkCore.Locking;
 using ServiceBroker.Net.EntityFrameworkCore.Stores;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Outbox;
+using ServiceBroker.Net.Sagas.Exceptions;
 
 namespace ServiceBroker.Net.EntityFrameworkCore.Runtime;
 
@@ -21,7 +22,6 @@ public sealed class InboxConsumeFilter<TDbContext> : IConsumeFilter
     where TDbContext : DbContext
 {
     private const int MaxClaimAttempts = 2;
-    private static readonly TimeSpan RollbackTimeout = TimeSpan.FromSeconds(2);
 
     private readonly TDbContext _dbContext;
     private readonly EfCoreOutboxOptions _options;
@@ -77,18 +77,51 @@ public sealed class InboxConsumeFilter<TDbContext> : IConsumeFilter
         ArgumentNullException.ThrowIfNull(next);
 
         string endpointName = ResolveEndpointName(context);
-        int executionAttempt = 0;
+        bool hasOuterTransaction = _dbContext.Database.CurrentTransaction is not null;
         bool shouldNotify = false;
 
-        await _dbContext.Database.CreateExecutionStrategy().ExecuteAsync(async ct =>
+        for (int concurrencyAttempt = 0; ; concurrencyAttempt++)
         {
-            if (executionAttempt++ > 0)
+            int executionAttempt = 0;
+            try
+            {
+                if (hasOuterTransaction)
+                {
+                    shouldNotify = await ExecuteWithInboxAsync(context, next, endpointName, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await _dbContext.Database.CreateExecutionStrategy().ExecuteAsync(async ct =>
+                    {
+                        if (executionAttempt++ > 0)
+                        {
+                            _dbContext.ChangeTracker.Clear();
+                            _outgoingScope.ClearBufferedOutgoing();
+                        }
+
+                        shouldNotify = await ExecuteWithInboxAsync(context, next, endpointName, ct).ConfigureAwait(false);
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+
+                break;
+            }
+            catch (SagaConcurrencyException ex) when (!hasOuterTransaction && concurrencyAttempt < ex.MaxConcurrencyRetries)
             {
                 _dbContext.ChangeTracker.Clear();
-            }
+                _outgoingScope.ClearBufferedOutgoing();
 
-            shouldNotify = await ExecuteWithInboxAsync(context, next, endpointName, ct).ConfigureAwait(false);
-        }, cancellationToken).ConfigureAwait(false);
+                TimeSpan delay = EfCoreSagaRepositoryOptions.ComputeRetryDelay(
+                    concurrencyAttempt + 1,
+                    ex.RetryBaseDelay,
+                    ex.RetryMaxDelay);
+
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, _timeProvider, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
 
         if (shouldNotify)
         {
@@ -145,7 +178,9 @@ public sealed class InboxConsumeFilter<TDbContext> : IConsumeFilter
                 {
                     if (ownedTransaction is not null)
                     {
-                        await SafeRollbackAsync(ownedTransaction).ConfigureAwait(false);
+                        await EfCoreSagaMetadataHelper.SafeRollbackAsync(
+                            ownedTransaction,
+                            ex => OutboxRuntimeLog.InboxRollbackFailed(_logger, typeof(TDbContext).Name, ex)).ConfigureAwait(false);
                         await ownedTransaction.DisposeAsync().ConfigureAwait(false);
                         ownedTransaction = null;
                     }
@@ -209,7 +244,9 @@ public sealed class InboxConsumeFilter<TDbContext> : IConsumeFilter
             {
                 if (ownedTransaction is not null && !committed)
                 {
-                    await SafeRollbackAsync(ownedTransaction).ConfigureAwait(false);
+                    await EfCoreSagaMetadataHelper.SafeRollbackAsync(
+                        ownedTransaction,
+                        ex => OutboxRuntimeLog.InboxRollbackFailed(_logger, typeof(TDbContext).Name, ex)).ConfigureAwait(false);
                 }
 
                 if (ownsTransaction)
@@ -358,18 +395,5 @@ public sealed class InboxConsumeFilter<TDbContext> : IConsumeFilter
     {
         ServiceBrokerOutboxMetrics.RecordInboxDuplicateSkipped(endpointName);
         OutboxRuntimeLog.InboxDuplicateSkipped(_logger, messageId, endpointName, typeof(TDbContext).Name);
-    }
-
-    private async Task SafeRollbackAsync(IDbContextTransaction transaction)
-    {
-        try
-        {
-            using var rollbackCts = new CancellationTokenSource(RollbackTimeout);
-            await transaction.RollbackAsync(rollbackCts.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            OutboxRuntimeLog.InboxRollbackFailed(_logger, typeof(TDbContext).Name, ex);
-        }
     }
 }

@@ -123,10 +123,14 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     public CircuitBreakerPolicyDefinition? CircuitBreakerPolicy { get; private set; }
     public RateLimitPolicyDefinition? RateLimitPolicy { get; private set; }
 
-    public IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class
+    public IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class =>
+        ConfigureConsumer(typeof(TConsumer));
+
+    public IReceiveEndpointConfigurator ConfigureConsumer(Type consumerType)
     {
-        _registerConsumer(typeof(TConsumer));
-        AddConsumerType(typeof(TConsumer));
+        ArgumentNullException.ThrowIfNull(consumerType);
+        _registerConsumer(consumerType);
+        AddConsumerType(consumerType);
         return this;
     }
 

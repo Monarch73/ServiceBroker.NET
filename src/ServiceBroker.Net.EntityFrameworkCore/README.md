@@ -172,6 +172,90 @@ All strategies resolve schema, table, and column names dynamically from EF Core 
 
 `InboxState` deduplicates by `(MessageId, EndpointName)`. If a single receive endpoint hosts multiple consumers bound to **different** polymorphic interfaces of the same concrete message type, `MessageDispatcher` dispatches each consumer group independently. To ensure clean per-consumer deduplication with `UseEntityFrameworkInbox<TDbContext>()`, place consumers bound to different polymorphic contracts on **distinct receive endpoints**.
 
+## Saga Persistence (`ServiceBroker.Net.Sagas`)
+
+`ServiceBroker.Net.EntityFrameworkCore` provides `EntityFrameworkSagaRepository<TState, TDbContext>` for durable state-machine persistence with optimistic concurrency retries, provider-agnostic pessimistic row locking, and single-transaction Saga + Outbox + Inbox atomicity.
+
+### Saga Model Mapping (`AddServiceBrokerSagaState` / `SagaClassMap`)
+
+Map each `ISagaState` entity inside your domain `DbContext.OnModelCreating` using either `AddServiceBrokerSagaState<TState>(...)` or a subclass of `SagaClassMap<TState>`:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using ServiceBroker.Net.EntityFrameworkCore.Configuration;
+using ServiceBroker.Net.Sagas;
+
+// Option 1: fluent ModelBuilder helper
+modelBuilder.AddServiceBrokerSagaState<OrderState>(opt =>
+{
+    opt.Schema = "messaging";         // optional; defaults to model default
+    opt.TableName = "OrderSagas";     // defaults to typeof(TState).Name
+    opt.CurrentStateMaxLength = 64;   // default: SagaModelOptions<TState>.DefaultCurrentStateMaxLength (64)
+});
+
+// Option 2: SagaClassMap<TState> for custom properties/indexes
+public sealed class OrderStateMap : SagaClassMap<OrderState>
+{
+    protected override string? Schema => "messaging";
+    protected override string? TableName => "OrderSagas";
+
+    protected override void ConfigureEntity(EntityTypeBuilder<OrderState> builder)
+    {
+        builder.Property(x => x.TotalAmount).HasPrecision(18, 2);
+    }
+}
+```
+
+Standard mapping applied by both helpers: primary key `PK_{TableName}` on `CorrelationId` (`ValueGeneratedNever()`), required `CurrentState` (`MaxLength(64)` default), required `Version` marked `IsConcurrencyToken()`, and index `IX_{TableName}_CurrentState` on `(CurrentState)`.
+
+### Configuring `EntityFrameworkRepository<TState, TDbContext>`
+
+```csharp
+using ServiceBroker.Net.EntityFrameworkCore;
+using ServiceBroker.Net.Sagas;
+
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("https://localhost:5001"));
+    cfg.AddEntityFrameworkOutbox<OrdersDbContext>(o => o.UseBusOutbox());
+    cfg.UseEntityFrameworkInbox<OrdersDbContext>();
+
+    cfg.AddSagaStateMachine<OrderStateMachine, OrderState>()
+        .EntityFrameworkRepository<OrderState, OrdersDbContext>(repo =>
+        {
+            repo.ConcurrencyMode = SagaConcurrencyMode.Optimistic; // or Pessimistic
+            repo.MaxConcurrencyRetries = 5;                        // default: EfCoreSagaRepositoryOptions.DefaultMaxConcurrencyRetries (5)
+            repo.RetryBaseDelay = TimeSpan.FromMilliseconds(25);   // default: 25ms
+            repo.RetryMaxDelay = TimeSpan.FromMilliseconds(500);   // default: 500ms
+            // Optional explicit lock strategy (AutoDetect is the default):
+            // repo.UseSqlServer();
+            // repo.UsePostgres();
+            // repo.UseGenericLocking();
+            // repo.UseLockStrategy<CustomSagaLockStrategy>();
+        });
+
+    cfg.ConfigureEndpoints();
+});
+```
+
+### Optimistic vs Pessimistic Locking Strategies (`ISagaLockStrategy`)
+
+All strategies resolve schema, table, and key column names dynamically from EF Core `IEntityType` metadata and `ISqlGenerationHelper.DelimitIdentifier` (zero DB-driver package dependencies):
+
+| Method | `SagaLockStrategyKind` | Behavior |
+| :--- | :--- | :--- |
+| *(default — omit)* | `AutoDetect` | Inspects `dbContext.Database.ProviderName` (`Microsoft.EntityFrameworkCore.SqlServer` → SQL Server, `Npgsql.EntityFrameworkCore.PostgreSQL` → PostgreSQL, otherwise Generic). |
+| `repo.UseSqlServer()` | `SqlServer` | Tracked `SELECT * FROM [schema].[Table] WITH (UPDLOCK, ROWLOCK) WHERE [CorrelationId] = @p0`. |
+| `repo.UsePostgres()` | `Postgres` | Tracked `SELECT * FROM "schema"."Table" WHERE "CorrelationId" = @p0 FOR UPDATE`. |
+| `repo.UseGenericLocking()` | `Generic` | EF Core LINQ lookup backed by optimistic `Version` concurrency (SQLite/other providers). |
+| `repo.UseLockStrategy<T>()` | `Custom` | Resolves a caller-supplied non-abstract `ISagaLockStrategy` implementation from DI. |
+
+### Single-Transaction Saga + Outbox + Inbox Atomicity
+
+- **Repository-owned transaction:** When no transaction is open on `TDbContext`, `EntityFrameworkSagaRepository` runs inside `dbContext.Database.CreateExecutionStrategy().ExecuteAsync(...)`. On `DbUpdateConcurrencyException` or initial-insert PK races, it rolls back, calls `ChangeTracker.Clear()`, clears buffered outgoing sends/publishes/schedules via `IBrokerConsumeOutgoingScope.ClearBufferedOutgoing()`, waits jittered backoff via `TimeProvider`, and retries cleanly.
+- **Inbox-owned transaction (`UseEntityFrameworkInbox<TDbContext>()`):** When `dbContext.Database.CurrentTransaction != null`, `EntityFrameworkSagaRepository` joins `InboxConsumeFilter`'s transaction without nesting `CreateExecutionStrategy()` or `BeginTransactionAsync()`. `InboxState`, `TState`, domain entities, and `OutboxMessage` rows (including scheduled timeouts) commit in **one** SQL transaction. On conflict, throwing `SagaConcurrencyException` causes `InboxConsumeFilter` to roll back the entire transaction, clear `ChangeTracker`, clear buffered outgoing messages, and retry safely under `EnableRetryOnFailure()`.
+
 ## Testing with `ITestHarness`, SQLite & `TimeProvider`
 
 `ServiceBroker.Net.Testing`'s `ITestHarness` automatically discovers, starts, and stops `OutboxDeliveryService<TDbContext>` and `InboxCleanupService<TDbContext>` via `IServiceBrokerHostedService`—even in bare `ServiceCollection` unit tests without a full `IHost`:
@@ -234,6 +318,7 @@ Inject a custom `TimeProvider` singleton (or set `TestHarnessOptions.TimeProvide
 
 ## Documentation & Resources
 
+- **Sagas Package (upcoming NuGet):** [`ServiceBroker.Net.Sagas`](../ServiceBroker.Net.Sagas/README.md)
 - **Outbox Abstractions Package:** [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md)
 - **Client SDK Package:** [`ServiceBroker.Net.Client`](../ServiceBroker.Net.Client/README.md)
 - **Testing Harness Package:** [`ServiceBroker.Net.Testing`](../ServiceBroker.Net.Testing/README.md)
