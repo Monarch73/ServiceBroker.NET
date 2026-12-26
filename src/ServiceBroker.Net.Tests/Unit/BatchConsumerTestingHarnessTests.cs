@@ -239,7 +239,11 @@ public sealed class BatchConsumerTestingHarnessTests
         await harness.Bus.PublishAsync(new HarnessBatchEvent("d2"), TestContext.CancellationToken);
 
         Assert.IsTrue(await harness.Faulted.AnyAsync<Batch<HarnessBatchEvent>>(cancellationToken: TestContext.CancellationToken));
-        await timeProvider.WaitForOneShotTimerAsync(TimeSpan.FromSeconds(5), cancellationToken: TestContext.CancellationToken);
+        // Wait for both failed batch items to arm their delayed-redelivery timers before advancing virtual time.
+        await timeProvider.WaitForOneShotTimerAsync(
+            TimeSpan.FromSeconds(5),
+            expectedCount: 2,
+            cancellationToken: TestContext.CancellationToken);
 
         timeProvider.Advance(TimeSpan.FromSeconds(5));
 

@@ -105,10 +105,12 @@ internal sealed class ManualTimeProvider : TimeProvider
     public async Task WaitForOneShotTimerAsync(
         TimeSpan expectedDelay,
         TimeSpan? wallClockTimeout = null,
+        int expectedCount = 1,
         CancellationToken cancellationToken = default)
     {
         TimeSpan timeout = wallClockTimeout ?? DefaultWaitTimeout;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(expectedCount, 1);
 
         long startTimestamp = TimeProvider.System.GetTimestamp();
 
@@ -117,7 +119,7 @@ internal sealed class ManualTimeProvider : TimeProvider
             TaskCompletionSource waiter;
             lock (_gate)
             {
-                if (HasOneShotTimerLocked(expectedDelay))
+                if (CountOneShotTimersLocked(expectedDelay) >= expectedCount)
                 {
                     return;
                 }
@@ -130,7 +132,7 @@ internal sealed class ManualTimeProvider : TimeProvider
             if (remaining <= TimeSpan.Zero)
             {
                 RemoveWaiter(waiter);
-                throw new TimeoutException($"Timed out waiting for a one-shot timer with delay {expectedDelay}.");
+                throw CreateTimerWaitTimeoutException(expectedDelay, expectedCount, innerException: null);
             }
 
             try
@@ -140,7 +142,7 @@ internal sealed class ManualTimeProvider : TimeProvider
             catch (TimeoutException ex)
             {
                 RemoveWaiter(waiter);
-                throw new TimeoutException($"Timed out waiting for a one-shot timer with delay {expectedDelay}.", ex);
+                throw CreateTimerWaitTimeoutException(expectedDelay, expectedCount, ex);
             }
             catch
             {
@@ -150,8 +152,21 @@ internal sealed class ManualTimeProvider : TimeProvider
         }
     }
 
-    private bool HasOneShotTimerLocked(TimeSpan expectedDelay)
+    private static TimeoutException CreateTimerWaitTimeoutException(
+        TimeSpan expectedDelay,
+        int expectedCount,
+        Exception? innerException)
     {
+        string message = expectedCount > 1
+            ? $"Timed out waiting for {expectedCount} one-shot timers with delay {expectedDelay}."
+            : $"Timed out waiting for a one-shot timer with delay {expectedDelay}.";
+
+        return new TimeoutException(message, innerException);
+    }
+
+    private int CountOneShotTimersLocked(TimeSpan expectedDelay)
+    {
+        int count = 0;
         for (int i = 0; i < _timers.Count; i++)
         {
             ManualTimer candidate = _timers[i];
@@ -160,11 +175,11 @@ internal sealed class ManualTimeProvider : TimeProvider
                 && candidate.DueAtUtc is { } dueAt
                 && dueAt - _utcNow == expectedDelay)
             {
-                return true;
+                count++;
             }
         }
 
-        return false;
+        return count;
     }
 
     private void RemoveWaiter(TaskCompletionSource waiter)
