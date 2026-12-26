@@ -273,6 +273,7 @@ public sealed class Phase5ConcurrencyAndResiliencyUnitTests
         public FakeConsumeStream? ActiveStream { get; private set; }
         public Task SecondStreamOpened => _secondStreamTcs.Task;
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _registerCalls);

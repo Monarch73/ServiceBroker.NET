@@ -26,6 +26,7 @@ public sealed class PipelineDiagnosticsService
     private readonly ManagementOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly EndpointRoutingResolver? _routingResolver;
+    private readonly ITemporaryEndpointStore? _temporaryEndpointStore;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PipelineDiagnosticsService"/> class.
@@ -38,7 +39,8 @@ public sealed class PipelineDiagnosticsService
         IReceiveEndpointDiagnostics receiveDiagnostics,
         IOptions<ManagementOptions>? options = null,
         TimeProvider? timeProvider = null,
-        EndpointRoutingResolver? routingResolver = null)
+        EndpointRoutingResolver? routingResolver = null,
+        ITemporaryEndpointStore? temporaryEndpointStore = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
@@ -54,6 +56,7 @@ public sealed class PipelineDiagnosticsService
         _options = options?.Value ?? new ManagementOptions();
         _timeProvider = timeProvider ?? TimeProvider.System;
         _routingResolver = routingResolver;
+        _temporaryEndpointStore = temporaryEndpointStore;
     }
 
     /// <summary>
@@ -85,9 +88,11 @@ public sealed class PipelineDiagnosticsService
 
         IReadOnlyList<SubscriptionDto> subscriptions = await TryListSubscriptionsAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
+        IReadOnlyList<TemporaryEndpointRecord> temporaryEndpoints = await TryListTemporaryEndpointsAsync(model.SchemaName, cancellationToken)
+            .ConfigureAwait(false);
         IReadOnlyList<ConnectedClientStreamDto> connectedClients = _receiveDiagnostics.GetConnectedClients();
 
-        List<EndpointDiagnosticsDto> endpoints = BuildEndpointDiagnostics(model, snapshot);
+        List<EndpointDiagnosticsDto> endpoints = BuildEndpointDiagnostics(model, snapshot, temporaryEndpoints);
         long retryDepth = GetQueueRowCount(snapshot.QueueStats, model.RetryQueueName);
         long busDepth = GetQueueRowCount(snapshot.QueueStats, model.BusInitiatorQueueName);
         long schedulerQueueDepth = GetQueueRowCount(snapshot.QueueStats, model.SchedulerQueueName);
@@ -119,9 +124,10 @@ public sealed class PipelineDiagnosticsService
 
     private List<EndpointDiagnosticsDto> BuildEndpointDiagnostics(
         ITopologyModel model,
-        BrokerDiagnosticsCatalogSnapshot snapshot)
+        BrokerDiagnosticsCatalogSnapshot snapshot,
+        IReadOnlyList<TemporaryEndpointRecord> temporaryEndpoints)
     {
-        var endpointList = new List<EndpointDiagnosticsDto>(model.Endpoints.Count);
+        var endpointList = new List<EndpointDiagnosticsDto>(model.Endpoints.Count + temporaryEndpoints.Count);
         var seenQueueNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (EndpointTopologyModel ep in model.Endpoints)
@@ -129,6 +135,15 @@ public sealed class PipelineDiagnosticsService
             seenQueueNames.Add(ep.QueueName);
             seenQueueNames.Add(ep.DeadLetterQueueName);
             endpointList.Add(CreateConfiguredEndpointDto(ep, snapshot.QueueStats));
+        }
+
+        foreach (TemporaryEndpointRecord temp in temporaryEndpoints)
+        {
+            seenQueueNames.Add(temp.QueueName);
+            if (temp.HasDeadLetterQueue)
+            {
+                seenQueueNames.Add(temp.DeadLetterQueueName!);
+            }
         }
 
         // Surface any provisioned endpoint queues in SQL schema not yet in this replica's local _currentModel
@@ -141,7 +156,41 @@ public sealed class PipelineDiagnosticsService
             }
         }
 
+        foreach (TemporaryEndpointRecord temp in temporaryEndpoints
+            .OrderBy(static t => t.EndpointName, StringComparer.OrdinalIgnoreCase))
+        {
+            endpointList.Add(CreateTemporaryEndpointDto(temp, snapshot.QueueStats));
+        }
+
         return endpointList;
+    }
+
+    private EndpointDiagnosticsDto CreateTemporaryEndpointDto(
+        TemporaryEndpointRecord record,
+        IReadOnlyDictionary<string, (bool IsReceiveEnabled, long RowCount)> queueStats)
+    {
+        bool hasPrimary = queueStats.TryGetValue(record.QueueName, out (bool IsReceiveEnabled, long RowCount) primaryStat);
+        bool flaggedDisabled = _receiveDiagnostics.IsQueueDisabled(record.EndpointName);
+        bool hasDeadLetterQueue = record.HasDeadLetterQueue;
+        string dlqQueueName = hasDeadLetterQueue ? record.DeadLetterQueueName! : string.Empty;
+        string dlqServiceUri = hasDeadLetterQueue ? record.DeadLetterServiceName! : string.Empty;
+
+        return new EndpointDiagnosticsDto(
+            EndpointName: record.EndpointName,
+            QueueName: record.QueueName,
+            ServiceUri: record.ServiceName,
+            DeadLetterQueueName: dlqQueueName,
+            DeadLetterServiceUri: dlqServiceUri,
+            IsReceiveEnabled: hasPrimary ? primaryStat.IsReceiveEnabled : !flaggedDisabled,
+            IsFlaggedDisabled: hasPrimary ? !primaryStat.IsReceiveEnabled : flaggedDisabled,
+            QueueDepth: hasPrimary ? primaryStat.RowCount : 0,
+            DeadLetterDepth: hasDeadLetterQueue ? GetQueueRowCount(queueStats, dlqQueueName) : 0,
+            ReceiveBatchCount: _receiveDiagnostics.GetReceiveBatchCount(record.EndpointName),
+            DeadLetterEndpoint: _routingResolver?.Resolve(record.ServiceName)?.DeadLetterEndpoint,
+            IsTemporary: true,
+            ExpiresAtUtc: record.ExpiresAtUtc,
+            OwnerInstanceId: record.OwnerInstanceId,
+            HasDeadLetterQueue: hasDeadLetterQueue);
     }
 
     private EndpointDiagnosticsDto CreateConfiguredEndpointDto(
@@ -233,6 +282,25 @@ public sealed class PipelineDiagnosticsService
         try
         {
             return await _subscriptions.ListSubscriptionsAsync(schemaName, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
+        {
+            return [];
+        }
+    }
+
+    private async Task<IReadOnlyList<TemporaryEndpointRecord>> TryListTemporaryEndpointsAsync(
+        string schemaName,
+        CancellationToken ct)
+    {
+        if (_temporaryEndpointStore is null)
+        {
+            return [];
+        }
+
+        try
+        {
+            return await _temporaryEndpointStore.ListAsync(schemaName, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
         {

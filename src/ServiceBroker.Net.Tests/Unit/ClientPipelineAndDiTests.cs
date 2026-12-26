@@ -380,6 +380,7 @@ public sealed class ClientPipelineAndDiTests
         public List<OutgoingTransportMessage> SentMessages { get; } = [];
         public List<OutgoingTransportMessage> PublishedMessages { get; } = [];
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

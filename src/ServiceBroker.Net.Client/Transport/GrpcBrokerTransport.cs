@@ -112,15 +112,42 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
 
     public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(endpoint);
         RegisterEndpointRequest request = GrpcProtoMapper.ToRegisterEndpointRequest(
             _options,
             endpoint,
             ComputeTimeoutMs(endpoint.ReceiveWaitTimeout));
 
         return ExecuteUnaryRpcAsync(
-            (Request: request, endpoint.EndpointName),
+            (Request: request, endpoint.EndpointName, endpoint.IsTemporary),
             static (client, state, _, ct) => (Task)client.RegisterEndpointAsync(state.Request, cancellationToken: ct).ResponseAsync,
             static state => $"Failed to register endpoint '{state.EndpointName}' with ServiceBroker.Net.Service.",
+            cancellationToken,
+            includeTraceMetadata: false,
+            specialRpcExceptionMapper: static (ex, state) =>
+                state.IsTemporary
+                    ? GrpcRpcExceptionMapper.TranslateTemporaryRegistration(
+                        ex,
+                        state.EndpointName,
+                        $"Failed to register temporary endpoint '{state.EndpointName}' with ServiceBroker.Net.Service.")
+                    : null);
+    }
+
+    public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        UnregisterEndpointRequest request = GrpcProtoMapper.ToUnregisterEndpointRequest(_options.ClientInstanceId, endpoint.EndpointName);
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, endpoint.EndpointName),
+            static async (client, state, headers, ct) =>
+            {
+                UnregisterEndpointResponse response = await client
+                    .UnregisterEndpointAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return response.Unregistered;
+            },
+            static state => $"Failed to unregister temporary endpoint '{state.EndpointName}' with ServiceBroker.Net.Service.",
             cancellationToken,
             includeTraceMetadata: false);
     }
@@ -356,7 +383,8 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         Func<BrokerService.BrokerServiceClient, TState, Metadata?, CancellationToken, Task> rpcCall,
         Func<TState, string> errorContextFactory,
         CancellationToken cancellationToken,
-        bool includeTraceMetadata = true)
+        bool includeTraceMetadata = true,
+        Func<RpcException, TState, Exception?>? specialRpcExceptionMapper = null)
     {
         Metadata? headers = includeTraceMetadata ? CreateTraceMetadata() : null;
         try
@@ -369,6 +397,11 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
         }
         catch (RpcException ex)
         {
+            if (!cancellationToken.IsCancellationRequested && specialRpcExceptionMapper?.Invoke(ex, state) is { } mappedException)
+            {
+                throw mappedException;
+            }
+
             throw GrpcRpcExceptionMapper.Translate(ex, errorContextFactory(state));
         }
     }

@@ -198,6 +198,45 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
             cancellationToken);
     }
 
+    public Task<IReadOnlyList<Guid>> DeleteByTargetAndReturnHandlesAsync(
+        string schemaName,
+        string targetService,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetService);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.DialogPoolTableName);
+
+        return _transactionFactory.ExecuteAutonomousAsync<IReadOnlyList<Guid>>(
+            async (tx, ct) =>
+            {
+                SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(tx);
+                var handles = new List<Guid>();
+
+                await using var cmd = new SqlCommand(
+                    $"""
+                     DELETE FROM {tableName}
+                     OUTPUT DELETED.[ConversationHandle]
+                     WHERE [TargetService] = @target;
+                     """,
+                    sqlTx.Connection,
+                    sqlTx.Transaction);
+                cmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = targetService });
+
+                await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    Guid handle = reader.GetGuid(0);
+                    if (handle != Guid.Empty && !handles.Contains(handle))
+                    {
+                        handles.Add(handle);
+                    }
+                }
+
+                return handles;
+            },
+            cancellationToken);
+    }
+
     public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) =>
         _transactionFactory.ExecuteAutonomousAsync(
             async (tx, ct) =>

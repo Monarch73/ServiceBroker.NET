@@ -819,6 +819,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         }
 
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) => Task.FromResult(0);
     }
 
     private sealed class StubDelayedRetryStore : IDelayedRetryStore

@@ -171,7 +171,7 @@ public sealed class ServiceCoordinatorAndReplyDecompositionUnitTests
 
         Assert.IsFalse(typeof(EndpointReceiveCoordinator).IsPublic, "EndpointReceiveCoordinator must be internal.");
         Assert.IsFalse(typeof(IDisposable).IsAssignableFrom(typeof(EndpointReceiveCoordinator)), "EndpointReceiveCoordinator must not own disposable resources.");
-        Assert.AreEqual(7, typeof(EndpointReceiveCoordinator).GetConstructors().Single().GetParameters().Length);
+        Assert.AreEqual(8, typeof(EndpointReceiveCoordinator).GetConstructors().Single().GetParameters().Length);
 
         ParameterInfo[] grpcParams = typeof(BrokerGrpcService).GetConstructors().Single().GetParameters();
         Assert.IsTrue(grpcParams.Any(static p => p.ParameterType == typeof(IEndpointReceiveCoordinator)));
@@ -625,6 +625,8 @@ public sealed class ServiceCoordinatorAndReplyDecompositionUnitTests
             Task.FromResult<IReadOnlyList<SubscriptionDto>>([]);
         public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
+        public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class RecordingStubTransactionFactory : IBrokerTransactionFactory

@@ -959,6 +959,9 @@ public sealed class SelectiveDlqManagementServiceUnitTests
 
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class RecordingDispatcher : IBrokerMessageDispatcher
@@ -1098,6 +1101,9 @@ public sealed class SelectiveDlqManagementServiceUnitTests
 
         public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
+
+        public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubReceiveDiagnostics : IReceiveEndpointDiagnostics

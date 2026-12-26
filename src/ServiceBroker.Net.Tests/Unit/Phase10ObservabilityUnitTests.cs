@@ -385,6 +385,7 @@ public sealed class Phase10ObservabilityUnitTests
     {
         public List<OutgoingTransportMessage> SentMessages { get; } = [];
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
         {

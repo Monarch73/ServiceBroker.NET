@@ -1,7 +1,8 @@
-# 10 — Temporary / Per-Instance Fan-Out Endpoints
+# 10 — Temporary / Per-Instance Fan-Out Endpoints [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented and verified (`docs/fullfeature/10/README.md`). |
 | **Priority** | **#10** (`v2.2` Security & Core Parity) |
 | **Estimated Adoption Multiplier** | **7.5 / 10** — Essential pattern for horizontally scaled microservices needing every replica to receive broadcast events (in-memory cache invalidation, config reload, live SignalR/WebSocket fan-out). |
 | **Relative Effort** | `M` |

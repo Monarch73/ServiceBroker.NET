@@ -110,16 +110,20 @@ internal sealed class ReceivePipelineState : IReceiveEndpointDiagnostics, IDispo
         }
     }
 
-    public void IncrementActiveSqlWorker(string endpointName)
+    public void IncrementActiveSqlWorker(string endpointName, bool isTemporary = false)
     {
         Interlocked.Increment(ref _activeSqlWorkerCount);
-        ServiceBrokerMetrics.AdjustActiveSqlWorkers(endpointName, +1);
+        ServiceBrokerMetrics.AdjustActiveSqlWorkers(
+            ServiceBrokerDiagnostics.GetMetricDestinationName(endpointName, isTemporary),
+            +1);
     }
 
-    public void DecrementActiveSqlWorker(string endpointName)
+    public void DecrementActiveSqlWorker(string endpointName, bool isTemporary = false)
     {
         Interlocked.Decrement(ref _activeSqlWorkerCount);
-        ServiceBrokerMetrics.AdjustActiveSqlWorkers(endpointName, -1);
+        ServiceBrokerMetrics.AdjustActiveSqlWorkers(
+            ServiceBrokerDiagnostics.GetMetricDestinationName(endpointName, isTemporary),
+            -1);
     }
 
     public void IncrementSqlReceiveRoundTrip() =>

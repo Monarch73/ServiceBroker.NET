@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Client.Configuration;
@@ -18,4 +19,10 @@ internal sealed record ClientEndpointRegistration(
     KillSwitchPolicyDefinition? KillSwitchPolicy = null,
     CircuitBreakerPolicyDefinition? CircuitBreakerPolicy = null,
     RateLimitPolicyDefinition? RateLimitPolicy = null,
-    bool PublishFaults = false);
+    bool PublishFaults = false,
+    bool IsTemporary = false,
+    TimeSpan? OrphanTtl = null,
+    bool EnableDeadLetterQueue = true)
+{
+    public string MetricEndpointName => ServiceBrokerDiagnostics.GetMetricDestinationName(EndpointName, IsTemporary);
+}

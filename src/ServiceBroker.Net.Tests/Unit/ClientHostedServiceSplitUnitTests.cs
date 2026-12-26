@@ -875,6 +875,7 @@ public sealed class ClientHostedServiceSplitUnitTests
 
         public int RegisterCount => Volatile.Read(ref _registerCount);
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _registerCount);
@@ -964,6 +965,7 @@ public sealed class ClientHostedServiceSplitUnitTests
 
     private sealed class NoOpTransport : IBrokerGrpcTransport
     {
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;

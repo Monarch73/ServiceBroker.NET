@@ -7,6 +7,7 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 ## Key Features
 
 - **Zero SQL Credentials in Apps:** Only `ServiceBroker.Net.Service` talks to SQL Server; clients connect over gRPC (port `5001`).
+- **Temporary / Per-Instance Fan-Out Endpoints:** Register ephemeral per-replica endpoints via `TemporaryEndpoint(...)` with deterministic SHA-256 `tmp-{prefix}-{hash12}` slugs, configurable disconnect TTL and optional DLQ, graceful shutdown unregister, `ValidateOnly` fail-fast validation, and cardinality-safe `"tmp:*"` metrics.
 - **Familiar Ergonomics:** `IBus`, `IMessageScheduler`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with scoped DI lifetimes.
 - **Native Message Scheduling & Cancellation:** Schedule commands/events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on the broker with zero table polling, atomic consume-and-schedule via `DeliveryAck.downstream_schedules`, and deadlock-free cancellation.
 - **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
@@ -34,12 +35,12 @@ dotnet add package ServiceBroker.Net.Client
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions, client runtime & `IServiceBrokerHostedService` marker |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, `ITemporaryEndpointConfigurator`, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity and Kill Switch `Paused`/`Degraded` reporting |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext` (`ScheduledEnqueueTime`, `DestinationEndpoint`), `ServiceBrokerHeaders`, `[MessageType]` |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException` |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTOs |
 
@@ -359,6 +360,57 @@ builder.Services.AddServiceBrokerClient(cfg =>
 - **Precedence:** `Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint(...)` (matching explicit `ReceiveEndpoint` callbacks execute after the definition with zero duplicate filters).
 - **DI Filter Registration:** Endpoint consume filters added inside `ConsumerDefinition<T>` or `ConfigureEndpoints()` are automatically registered as `Scoped` via `TryAddScoped`.
 - **Fail-Fast Validation:** Definitions require a public parameterless constructor (they run before `IServiceProvider` is built). Duplicate distinct scanned definitions for the same consumer, invalid `EndpointName`, or `ConcurrentMessageLimit < 1` throw `ServiceBrokerConfigurationException`.
+
+## Temporary / Per-Instance Fan-Out Endpoints
+
+Use `TemporaryEndpoint(...)` when every running replica of an application needs its own isolated copy of published broadcast events (for example, local cache invalidation, configuration reload, or live push fan-out).
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri("https://broker.internal:5001");
+        opt.ApplicationName = "catalog-api";
+    });
+
+    // Explicit prefix -> deterministic tmp-cache-sync-{instanceHash12}
+    cfg.TemporaryEndpoint("cache-sync", ep =>
+    {
+        ep.TtlAfterDisconnect = TimeSpan.FromMinutes(2); // Default: 5 minutes (valid: 1s..24h)
+        ep.EnableDeadLetterQueue = false;                // Default: false for transient fan-out
+        ep.PublishFaults = false;
+        ep.ConfigureConsumer<CacheInvalidatedConsumer>();
+    });
+
+    // Default prefix overload -> uses ServiceBrokerClientOptions.ApplicationName
+    cfg.TemporaryEndpoint(ep =>
+    {
+        ep.ConfigureConsumer<ConfigReloadConsumer>();
+    });
+});
+```
+
+- **`ITemporaryEndpointConfigurator` (`: IReceiveEndpointConfigurator`):**
+  - `TtlAfterDisconnect` (default `5 min`, valid `1s..24h` via `ServiceBrokerClientDefaults.MinTemporaryEndpointTtl` / `MaxTemporaryEndpointTtl`): lease duration after disconnect before the broker may reap the orphaned endpoint (server clamps values above `MaxTemporaryEndpointTtl`).
+  - `EnableDeadLetterQueue` (default `false`): when `false`, no paired `_dlq` SQL queue/service is created; terminal dead-letters skip DLQ writes cleanly on the broker while still honoring `CustomErrorEndpoint` and `PublishFaults`.
+- **Deterministic SHA-256 Slug Generation (`TemporaryEndpointSlugGenerator`):**
+  - Slugs are materialized in `BuildSnapshot()` **after** `BuildAndValidateOptions()` resolves `ApplicationName` and `ClientInstanceId`, so `TemporaryEndpoint(...)` may be called before or after `UseBrokerService(...)`.
+  - Format: `tmp-{sanitizedPrefix}-{instanceHash12}` (`<= 64` chars), where `instanceHash12` is the first 12 lowercase hex chars of `SHA256(ClientInstanceId)`.
+  - Raw prefixes are lowercased, non-`[a-z0-9_-]` characters collapse to `'-'`, redundant leading `tmp-`/`tmp_` segments are stripped, and empty inputs fall back to `"ep"`. Prefixes longer than 47 characters are deterministically truncated with an 8-char SHA-256 prefix hash (`tmp-{truncated}-{prefixHash8}-{instanceHash12}`) to prevent collisions while keeping SQL queue names well below SQL Server's 128-character limit.
+  - Duplicate resolved slugs or collisions with durable `ReceiveEndpoint` names throw `ServiceBrokerConfigurationException`.
+- **`ConsumerDefinition<T>` & `PublishFaults` Interop:** Consumers bound inside `TemporaryEndpoint` inherit `ConsumerDefinition<T>` defaults (concurrency, retries, resilience, `PublishFaults`) unless explicitly overridden on the temporary endpoint configurator, without `ConsumerDefinition<T>.EndpointName` clobbering the temporary slug or temporary flags. Calling `ConfigureEndpoints()` will not create duplicate durable queues for consumers already bound to a temporary endpoint.
+- **Graceful Shutdown Unregister:** During `ServiceBrokerClientHostedService.StopAsync`, the client drains in-flight deliveries, closes `ConsumeStream`, and then calls `UnregisterEndpointAsync` (`ClientLogEventIds.TemporaryEndpointUnregistered = 7001` on success, `TemporaryEndpointUnregisterFailed = 7002` warning on failure).
+- **`ValidateOnly` Fail-Fast Behavior:** When the broker runs with `ProvisioningMode = ValidateOnly` or `None` and `AllowTemporaryEndpointDdl = false`, `RegisterEndpoint` returns gRPC `FailedPrecondition`. The client logs `ClientLogEventIds.TemporaryEndpointValidationRejected = 7003` (`Error`) and maps the rejection to `ServiceBrokerConfigurationException` so startup fails fast instead of retrying indefinitely. Reaching the broker's `MaxTemporaryEndpoints` cap maps gRPC `ResourceExhausted` to `TemporaryEndpointLimitExceededException`.
+- **Cardinality-Safe Metrics:** All client OpenTelemetry metrics collapse temporary endpoint names to `ServiceBrokerDiagnostics.TemporaryEndpointMetricLabel` (`"tmp:*"`), while `Activity` spans and structured logs retain the actual slug.
+
+### Structured Log Event IDs (`7001`–`7003`)
+
+| EventId | Name | Level | Meaning |
+| :---: | :--- | :--- | :--- |
+| `7001` | `TemporaryEndpointUnregistered` | `Information` | Temporary endpoint unregistered gracefully during shutdown |
+| `7002` | `TemporaryEndpointUnregisterFailed` | `Warning` | Graceful `UnregisterEndpoint` RPC failed (orphan reaper will clean up after TTL) |
+| `7003` | `TemporaryEndpointValidationRejected` | `Error` | Broker rejected temporary endpoint provisioning (`ValidateOnly`/`None` with `AllowTemporaryEndpointDdl = false`) |
 
 ## Automatic `Fault<T>` Event Publishing
 

@@ -13,7 +13,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Current framework metadata schema version stored in <c>[sb].[SchemaVersions]</c>.
     /// </summary>
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     /// <summary>
     /// Default SQL Server schema owning Service Broker queues and metadata tables.
@@ -33,7 +33,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string LibraryVersion = "2.1.0";
+    public const string LibraryVersion = "2.2.0";
 
     /// <summary>
     /// Canonical initial schema version description preserved for historical reference.
@@ -43,7 +43,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical current schema version description recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.1 topology with native message scheduling";
+    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.2 topology with temporary fan-out endpoints";
 
     /// <summary>
     /// Metadata table tracking applied topology schema versions and <c>service_broker_guid</c>.
@@ -69,6 +69,11 @@ public sealed class TopologyModel : ITopologyModel
     /// Metadata table storing durable public scheduled messages keyed by <c>TokenId</c>.
     /// </summary>
     public const string ScheduledMessagesTableName = "ScheduledMessages";
+
+    /// <summary>
+    /// Metadata table tracking ephemeral per-instance fan-out endpoints and their lease state.
+    /// </summary>
+    public const string TemporaryEndpointsTableName = "TemporaryEndpoints";
 
     /// <summary>
     /// SQL Server queue name prefix for Service Broker queues.
@@ -155,6 +160,7 @@ public sealed class TopologyModel : ITopologyModel
         DialogPoolTableName,
         DelayedRetryStateTableName,
         ScheduledMessagesTableName,
+        TemporaryEndpointsTableName,
     ];
 
     private TopologyModel(
@@ -533,6 +539,40 @@ public sealed class TopologyModel : ITopologyModel
             FormatEndpointDeadLetterServiceUri(servicePrefix, validEndpoint),
             enableNativePoisonMessageHandling,
             validDeadLetterEndpoint);
+    }
+
+    /// <summary>
+    /// Builds a validated <see cref="EndpointTopologyModel"/> for a temporary per-instance fan-out endpoint
+    /// without mutating durable <see cref="Endpoints"/>.
+    /// </summary>
+    /// <param name="servicePrefix">The Service Broker URI prefix.</param>
+    /// <param name="endpointName">The validated temporary endpoint slug.</param>
+    /// <param name="enableNativePoisonMessageHandling">Whether native poison handling is enabled on the primary queue.</param>
+    /// <param name="enableDeadLetterQueue">Whether a paired native DLQ queue and service should be provisioned.</param>
+    /// <param name="deadLetterEndpoint">Optional custom target endpoint slug whose paired native DLQ receives terminal dead-letters.</param>
+    /// <returns>An immutable <see cref="EndpointTopologyModel"/> marked as temporary.</returns>
+    public static EndpointTopologyModel BuildTemporaryEndpointModel(
+        string servicePrefix,
+        string endpointName,
+        bool enableNativePoisonMessageHandling = true,
+        bool enableDeadLetterQueue = false,
+        string? deadLetterEndpoint = null)
+    {
+        string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
+        string? validDeadLetterEndpoint = string.IsNullOrWhiteSpace(deadLetterEndpoint)
+            ? null
+            : SqlIdentifierValidator.ValidateEndpointName(deadLetterEndpoint);
+
+        return new EndpointTopologyModel(
+            validEndpoint,
+            FormatEndpointQueueName(validEndpoint),
+            FormatEndpointServiceUri(servicePrefix, validEndpoint),
+            enableDeadLetterQueue ? FormatEndpointDeadLetterQueueName(validEndpoint) : string.Empty,
+            enableDeadLetterQueue ? FormatEndpointDeadLetterServiceUri(servicePrefix, validEndpoint) : string.Empty,
+            enableNativePoisonMessageHandling,
+            validDeadLetterEndpoint,
+            IsTemporary: true,
+            HasDeadLetterQueue: enableDeadLetterQueue);
     }
 
     /// <summary>

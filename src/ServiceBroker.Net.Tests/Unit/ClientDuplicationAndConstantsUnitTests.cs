@@ -622,6 +622,7 @@ public sealed class ClientDuplicationAndConstantsUnitTests
         public ConcurrentQueue<IReadOnlyList<OutgoingTransportMessage>> PublishedBatches { get; } = new();
         public ConcurrentQueue<ReadOnlyMemory<byte>> RequestEnvelopes { get; } = new();
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

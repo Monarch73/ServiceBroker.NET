@@ -12,6 +12,7 @@ namespace ServiceBroker.Net.Client.Resilience;
 internal sealed partial class EndpointRateLimiter : IDisposable
 {
     private readonly string _endpointName;
+    private readonly string _metricEndpointName;
     private readonly RateLimitAlgorithm _algorithm;
     private readonly int _permitLimit;
     private readonly TimeSpan _window;
@@ -43,7 +44,8 @@ internal sealed partial class EndpointRateLimiter : IDisposable
         string endpointName,
         RateLimitPolicyDefinition policy,
         TimeProvider timeProvider,
-        ILogger<EndpointRateLimiter> logger)
+        ILogger<EndpointRateLimiter> logger,
+        string? metricEndpointName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         ArgumentNullException.ThrowIfNull(policy);
@@ -66,6 +68,7 @@ internal sealed partial class EndpointRateLimiter : IDisposable
         }
 
         _endpointName = endpointName;
+        _metricEndpointName = string.IsNullOrWhiteSpace(metricEndpointName) ? endpointName : metricEndpointName;
         _algorithm = policy.Algorithm;
         _permitLimit = policy.PermitLimit;
         _window = policy.Window;
@@ -228,7 +231,7 @@ internal sealed partial class EndpointRateLimiter : IDisposable
         if (recordMetricAndLog)
         {
             double waitDurationMs = _timeProvider.GetElapsedTime(waitStartTimestamp).TotalMilliseconds;
-            ServiceBrokerMetrics.RecordRateLimitWait(_endpointName, waitDurationMs);
+            ServiceBrokerMetrics.RecordRateLimitWait(_metricEndpointName, waitDurationMs);
             LogRateLimitWaitThrottled(_logger, _endpointName, waitDurationMs);
         }
     }

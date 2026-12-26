@@ -8,6 +8,7 @@ namespace ServiceBroker.Net.Client.Transport;
 internal interface IBrokerGrpcTransport : IAsyncDisposable
 {
     Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
+    Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken);
     Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);
     Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken);
     Task<int> PublishAsync(OutgoingTransportMessage message, CancellationToken cancellationToken);

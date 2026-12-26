@@ -176,6 +176,10 @@ internal sealed partial class BrokerAuthorizationInterceptor(
                 _authorizer.Authorize(principal, BrokerAclOperation.RegisterEndpoint, registerRequest.EndpointName);
                 break;
 
+            case UnregisterEndpointRequest unregisterRequest:
+                _authorizer.Authorize(principal, BrokerAclOperation.RegisterEndpoint, unregisterRequest.EndpointName);
+                break;
+
             case SendRequest sendRequest:
                 if (sendRequest.Message is not null)
                 {

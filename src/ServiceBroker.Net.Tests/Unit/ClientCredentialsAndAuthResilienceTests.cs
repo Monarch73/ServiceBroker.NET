@@ -724,6 +724,7 @@ public sealed class ClientCredentialsAndAuthResilienceTests
 
     private sealed class StubBrokerTransport : IBrokerGrpcTransport
     {
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -765,6 +766,7 @@ public sealed class ClientCredentialsAndAuthResilienceTests
     private sealed class ScriptedBrokerTransport(
         Func<CancellationToken, Task<IBrokerConsumeStream>> onOpenStream) : IBrokerGrpcTransport
     {
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

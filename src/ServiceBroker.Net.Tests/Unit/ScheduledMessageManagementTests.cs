@@ -477,6 +477,9 @@ public sealed class ScheduledMessageManagementTests
 
         public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
+
+        public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubReceiveDiagnostics : IReceiveEndpointDiagnostics

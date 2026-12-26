@@ -17,8 +17,23 @@ public static class ServiceBrokerDiagnostics
     /// <summary>The OpenTelemetry <c>messaging.system</c> semantic attribute value.</summary>
     public const string MessagingSystem = "mssql.service_broker";
 
+    /// <summary>
+    /// Bounded-cardinality destination label emitted on all OpenTelemetry metrics for temporary fan-out endpoints.
+    /// </summary>
+    public const string TemporaryEndpointMetricLabel = "tmp:*";
+
     /// <summary>The shared <see cref="System.Diagnostics.ActivitySource"/> used by Client and Service components.</summary>
     public static readonly ActivitySource ActivitySource = new(ActivitySourceName, "2.0.0");
+
+    /// <summary>
+    /// Returns the cardinality-safe <c>messaging.destination.name</c> value for metrics.
+    /// Temporary endpoints always collapse to <see cref="TemporaryEndpointMetricLabel"/> (<c>"tmp:*"</c>).
+    /// </summary>
+    /// <param name="endpointName">The logical receive endpoint name.</param>
+    /// <param name="isTemporary"><see langword="true"/> if the endpoint is temporary/ephemeral; otherwise <see langword="false"/>.</param>
+    /// <returns><see cref="TemporaryEndpointMetricLabel"/> for temporary endpoints, or <paramref name="endpointName"/> for durable endpoints.</returns>
+    public static string GetMetricDestinationName(string endpointName, bool isTemporary) =>
+        isTemporary ? TemporaryEndpointMetricLabel : endpointName;
 
     /// <summary>OpenTelemetry Messaging Semantic Convention and ServiceBroker.NET tag names.</summary>
     public static class Tags
@@ -88,6 +103,19 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Lifecycle observer kind identifier (bounded cardinality).</summary>
         public const string ServiceBrokerObserverKind = "servicebroker.observer.kind";
+
+        /// <summary>Bounded teardown reason for temporary endpoint removal metrics.</summary>
+        public const string ServiceBrokerTemporaryTeardownReason = "servicebroker.temporary.reason";
+    }
+
+    /// <summary>Bounded teardown reason values for <see cref="Tags.ServiceBrokerTemporaryTeardownReason"/>.</summary>
+    public static class TemporaryTeardownReasons
+    {
+        /// <summary>Temporary endpoint was gracefully unregistered by its owning client.</summary>
+        public const string Unregistered = "unregistered";
+
+        /// <summary>Expired or orphaned temporary endpoint was reaped by the broker.</summary>
+        public const string Reaped = "reaped";
     }
 
     /// <summary>Bounded lifecycle observer kind values for <see cref="Tags.ServiceBrokerObserverKind"/>.</summary>

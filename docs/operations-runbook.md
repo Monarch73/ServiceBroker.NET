@@ -213,3 +213,88 @@ Automated runtime code **never** executes `END CONVERSATION WITH CLEANUP`. For r
    { "confirmForce": true, "olderThanMinutes": 60, "maxDialogs": 100 }
    ```
 3. Reset `AllowAdministrativeDialogCleanup=false` after cleanup.
+
+---
+
+## 6. Temporary / Per-Instance Fan-Out Endpoints
+
+Temporary fan-out endpoints allow horizontally scaled service replicas to receive isolated copies of broadcast events using ephemeral `tmp-{prefix}-{hash12}` SQL queues tracked in Schema v3 (`[sb].[TemporaryEndpoints]`).
+
+### 6.1 Monitoring in WebUI & Management API
+- **Monitoring WebUI (`/`):**
+  - Displays the **Ephemeral** KPI (`#kpiEphemeral`) separately from durable **Endpoints** (`#kpiEndpoints`).
+  - Lists temporary endpoints in a visually separated **Ephemeral Fan-Out Endpoints** card (`#ephemeralEndpointsCard` / `#ephemeralEndpointsBody`) with an `Ephemeral` badge (`.badge-ephemeral`), **Owner Instance**, **Status** (`Active`, `Expired`, or `DISABLED`), **Queue**, **Depth**, **Expiry (UTC) / TTL**, **DLQ** (`Disabled` when `hasDeadLetterQueue == false`), and gated **Inspect DLQ** actions.
+  - Excludes DLQ-less temporary endpoints from `#dlqEndpointSelect` and renders temporary topology SVG nodes with a violet dashed stroke (`[Ephemeral]`) and muted `No DLQ` box when DLQ is disabled.
+- **Management REST API (`:5000`):**
+  - `GET /api/v1/diagnostics/overview` includes temporary endpoints in `endpoints[]` with `isTemporary`, `expiresAtUtc`, `ownerInstanceId`, and `hasDeadLetterQueue`.
+  - DLQ peek/replay/purge endpoints return `404 Not Found` (`ManagementResourceNotFoundException`) when targeting a temporary endpoint with `hasDeadLetterQueue == false`.
+
+### 6.2 Configuration & Zero-DDL Guardrails
+
+```json
+{
+  "ServiceBroker": {
+    "SqlServer": {
+      "ProvisioningMode": "ValidateOnly",
+      "AllowTemporaryEndpointDdl": true,
+      "MaxTemporaryEndpoints": 256,
+      "TemporaryEndpointReaperInterval": "00:00:30",
+      "MaxTemporaryEndpointTtl": "01:00:00"
+    }
+  }
+}
+```
+
+| Setting | Default | Bounds / Behavior |
+| :--- | :--- | :--- |
+| `AllowTemporaryEndpointDdl` | `false` | Fail-closed guardrail for `ValidateOnly` and `None` modes (`AutoCreate` always allows temporary DDL). When `false`, temporary registration fails with `FailedPrecondition` (`EventId 7009`) and clients fail fast (`Client` `EventId 7003`). |
+| `MaxTemporaryEndpoints` | `256` | Range `1..4096`. Enforced atomically via `sp_getapplock`, counting both `Active` (`0`) and `Draining` (`1`) rows. Same-owner re-registration remains idempotent even at the cap. |
+| `TemporaryEndpointReaperInterval` | `00:00:30` | Must be `>= 1s`. Controls how often `TemporaryEndpointReaperWorker` sweeps expired and deferred-drop `Draining` rows. |
+| `MaxTemporaryEndpointTtl` | `01:00:00` | Range `1s..24h`. Upper clamp applied to client-requested `TtlAfterDisconnect`. |
+
+When using `ValidateOnly` with `AllowTemporaryEndpointDdl = true`, generate minimal DBA grants using `TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, roleName, includeTemporaryEndpointDdlGrants: true)`. The default (`false`) grants `SELECT, INSERT, UPDATE, DELETE` on `[sb].[TemporaryEndpoints]` with **zero DDL permissions**.
+
+### 6.3 Feature #04 ACL Prefix Globs & Ownership Enforcement
+- **ACL Layer:** `RegisterEndpoint` and `UnregisterEndpoint` require `BrokerAclOperation.RegisterEndpoint`; `ConsumeStream` requires `BrokerAclOperation.Consume`. With `ImplicitRegisterEndpointForConsumers = true` (default), a single prefix glob authorizes the full lifecycle:
+  ```json
+  {
+    "Principal": "catalog-api",
+    "AllowConsume": ["tmp-cache-sync-*"]
+  }
+  ```
+- **Ownership Layer:** `[sb].[TemporaryEndpoints]` records both `OwnerPrincipalId` (when authenticated) and `OwnerInstanceId`. Cross-principal or cross-instance attempts to unregister, consume, or hijack an active temporary endpoint are denied (`PermissionDenied`, `EventId 7007`).
+
+### 6.4 Diagnostics, Event IDs & Cardinality-Safe Metrics
+
+Inspect active and draining rows directly in SQL Server:
+```sql
+SELECT [EndpointName], [State], [OwnerInstanceId], [OwnerPrincipalId],
+       [DeadLetterQueueName], [LastHeartbeatUtc], [ExpiresAtUtc]
+FROM [sb].[TemporaryEndpoints]
+ORDER BY [State] DESC, [ExpiresAtUtc] ASC;
+```
+
+**Cardinality-Safe OpenTelemetry Metrics:**
+- Every per-endpoint metric on both Client and Service collapses temporary endpoint names to `messaging.destination.name = "tmp:*"` (`ServiceBrokerDiagnostics.TemporaryEndpointMetricLabel`), preventing unbounded time-series cardinality. Full endpoint slugs remain in `Activity` spans and structured logs.
+- Dedicated bounded instruments:
+  - `servicebroker.temporary_endpoints.active` (`UpDownCounter<long>`, unit `{endpoint}`)
+  - `servicebroker.temporary_endpoints.created` (`Counter<long>`, unit `{endpoint}`)
+  - `servicebroker.temporary_endpoints.removed` (`Counter<long>`, unit `{endpoint}`, tagged by `servicebroker.temporary.reason`: `unregistered` or `reaped`)
+  - `servicebroker.temporary_endpoints.reap_deferred` (`Counter<long>`, unit `{event}`)
+
+**Troubleshooting by Event ID:**
+
+| Component | EventId | Name | Level | Diagnosis / Remediation |
+| :--- | :---: | :--- | :--- | :--- |
+| Service | `3006` | `TemporaryEndpointDeadLetterSkipped` | `Information` | Terminal failure on a DLQ-less temporary endpoint skipped SQL DLQ write cleanly (any configured `CustomErrorEndpoint` or `PublishFaults` still executed). |
+| Service | `7001` | `TemporaryEndpointRegistered` | `Information` | Temporary endpoint created or renewed. |
+| Service | `7002` | `TemporaryEndpointUnregistered` | `Information` | Temporary endpoint unregistered and dropped gracefully. |
+| Service | `7003` | `TemporaryEndpointDropDeferred` | `Warning` | `DROP SERVICE`/`DROP QUEUE` hit lock contention (`LOCK_TIMEOUT 3000`); row stays `State = Draining (1)` and `TemporaryEndpointReaperWorker` retries automatically. Investigate sustained occurrences for stuck `WAITFOR (RECEIVE)` sessions or open dialogs. |
+| Service | `7004` | `TemporaryEndpointOrphanReaped` | `Information` | Expired temporary endpoint reaped cleanly (zero `WITH CLEANUP`). Frequent events indicate ungraceful pod kills or `TtlAfterDisconnect` shorter than reconnect time. |
+| Service | `7005` / `7006` | `TemporaryEndpointReaperTransientOutage` / `Recovered` | `Warning` / `Information` | Transient SQL outage during reaper tick and subsequent recovery. |
+| Service | `7007` | `TemporaryEndpointOwnershipDenied` | `Warning` | Ownership mismatch on register/consume/unregister; verify `ClientInstanceId` uniqueness and principal identity. |
+| Service | `7008` | `TemporaryEndpointLimitReached` | `Warning` | Total `Active` + `Draining` rows reached `MaxTemporaryEndpoints`. Check for crash-looping replicas leaving un-reaped orphans, lower `TtlAfterDisconnect`, or raise `MaxTemporaryEndpoints`. |
+| Service | `7009` | `TemporaryEndpointDdlRejected` | `Warning` | Registration rejected because `ProvisioningMode` is `ValidateOnly`/`None` and `AllowTemporaryEndpointDdl = false`. |
+| Client | `7001` | `TemporaryEndpointUnregistered` | `Information` | Client unregistered temporary endpoint gracefully during shutdown. |
+| Client | `7002` | `TemporaryEndpointUnregisterFailed` | `Warning` | Graceful `UnregisterEndpoint` RPC failed; broker reaper will clean up after `TtlAfterDisconnect`. |
+| Client | `7003` | `TemporaryEndpointValidationRejected` | `Error` | Client failed fast on `FailedPrecondition` (`ValidateOnly`/`None` with `AllowTemporaryEndpointDdl = false`). Enable `AllowTemporaryEndpointDdl` with minimal DDL grants or switch to durable endpoints. |

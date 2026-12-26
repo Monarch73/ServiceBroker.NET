@@ -31,7 +31,8 @@ internal sealed class EndpointResilienceRegistry : IDisposable
                         endpoint.EndpointName,
                         ksPolicy,
                         timeProvider,
-                        loggerFactory.CreateLogger<KillSwitchCoordinator>())
+                        loggerFactory.CreateLogger<KillSwitchCoordinator>(),
+                        endpoint.MetricEndpointName)
                     : null;
 
                 CircuitBreakerGate? circuitBreaker = endpoint.CircuitBreakerPolicy is { IsEnabled: true } cbPolicy
@@ -39,7 +40,8 @@ internal sealed class EndpointResilienceRegistry : IDisposable
                         endpoint.EndpointName,
                         cbPolicy,
                         timeProvider,
-                        loggerFactory.CreateLogger<CircuitBreakerGate>())
+                        loggerFactory.CreateLogger<CircuitBreakerGate>(),
+                        endpoint.MetricEndpointName)
                     : null;
 
                 EndpointRateLimiter? rateLimiter = endpoint.RateLimitPolicy is { IsEnabled: true } rlPolicy
@@ -47,7 +49,8 @@ internal sealed class EndpointResilienceRegistry : IDisposable
                         endpoint.EndpointName,
                         rlPolicy,
                         timeProvider,
-                        loggerFactory.CreateLogger<EndpointRateLimiter>())
+                        loggerFactory.CreateLogger<EndpointRateLimiter>(),
+                        endpoint.MetricEndpointName)
                     : null;
 
                 pipelines[endpoint.EndpointName] = new EndpointResiliencePipeline(

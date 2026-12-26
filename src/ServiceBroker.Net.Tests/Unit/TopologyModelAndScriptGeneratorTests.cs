@@ -44,10 +44,10 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("q_reply_pod_0", model.StaticReplyQueueName);
         Assert.AreEqual("//servicebroker.net/services/broker/reply/pod-0", model.StaticReplyServiceUri);
 
-        Assert.AreEqual(2, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual(3, TopologyModel.CurrentSchemaVersion);
         Assert.AreEqual(3, model.MessageTypes.Count);
         Assert.AreEqual(4, model.Contracts.Count);
-        Assert.AreEqual(5, model.MetadataTables.Count);
+        Assert.AreEqual(6, model.MetadataTables.Count);
         Assert.AreEqual(2, model.Endpoints.Count);
 
         // Sorted deterministically: analytics before order-billing
@@ -107,7 +107,9 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(script1, "CREATE TABLE [sb].[ScheduledMessages]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "UQ_sb_ScheduledMessages_ConversationHandle", StringComparison.Ordinal);
         StringAssert.Contains(script1, "IX_sb_ScheduledMessages_Status_ScheduledEnqueueTimeUtc", StringComparison.Ordinal);
-        StringAssert.Contains(script1, "Schema v2", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE TABLE [sb].[TemporaryEndpoints]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "IX_sb_TemporaryEndpoints_State_ExpiresAtUtc", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "Schema v3", StringComparison.Ordinal);
     }
 
     [TestMethod]

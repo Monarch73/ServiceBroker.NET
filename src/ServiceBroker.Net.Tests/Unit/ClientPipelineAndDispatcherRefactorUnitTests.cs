@@ -707,6 +707,7 @@ public sealed class ClientPipelineAndDispatcherRefactorUnitTests
         public BrokerRequestTransportResponse? NextRequestResponse { get; set; }
         public List<(string? DestinationEndpoint, TimeSpan Timeout)> RequestCalls { get; } = [];
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

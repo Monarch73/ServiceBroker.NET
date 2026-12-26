@@ -97,6 +97,26 @@ internal sealed class SqlServerTransportOptionsValidator(
                 $"MaxMulticastBatchSize must be between {ServiceBrokerServiceDefaults.MinMulticastBatchSize} and {ServiceBrokerServiceDefaults.MaxMulticastBatchSize} (configured: {options.MaxMulticastBatchSize}).");
         }
 
+        if (options.MaxTemporaryEndpoints is < ServiceBrokerServiceDefaults.MinMaxTemporaryEndpoints or > ServiceBrokerServiceDefaults.MaxAllowedTemporaryEndpoints)
+        {
+            return ValidateOptionsResult.Fail(
+                $"MaxTemporaryEndpoints must be between {ServiceBrokerServiceDefaults.MinMaxTemporaryEndpoints} and {ServiceBrokerServiceDefaults.MaxAllowedTemporaryEndpoints} (configured: {options.MaxTemporaryEndpoints}).");
+        }
+
+        if (options.TemporaryEndpointReaperInterval < ServiceBrokerServiceDefaults.MinTemporaryEndpointReaperInterval)
+        {
+            return ValidateOptionsResult.Fail(
+                $"TemporaryEndpointReaperInterval must be at least {ServiceBrokerServiceDefaults.MinTemporaryEndpointReaperInterval.TotalSeconds} second(s).");
+        }
+
+        TimeSpan minTtl = TimeSpan.FromSeconds(ServiceBrokerServiceDefaults.MinTemporaryEndpointTtlSeconds);
+        TimeSpan maxTtl = TimeSpan.FromSeconds(ServiceBrokerServiceDefaults.MaxTemporaryEndpointTtlSeconds);
+        if (options.MaxTemporaryEndpointTtl < minTtl || options.MaxTemporaryEndpointTtl > maxTtl)
+        {
+            return ValidateOptionsResult.Fail(
+                $"MaxTemporaryEndpointTtl must be between {minTtl} and {maxTtl} (configured: {options.MaxTemporaryEndpointTtl}).");
+        }
+
         ValidateOptionsResult deadLetterRoutingResult = DeadLetterRoutingValidator.ValidateTransportOptions(options);
         if (deadLetterRoutingResult.Failed)
         {

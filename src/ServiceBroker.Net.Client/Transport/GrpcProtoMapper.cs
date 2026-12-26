@@ -76,11 +76,23 @@ internal static class GrpcProtoMapper
             ReceiveWaitTimeoutMs = receiveWaitTimeoutMs,
             EnableNativePoisonHandling = endpoint.EnableNativePoisonMessageHandling,
             PoisonRollbackThreshold = endpoint.PoisonRollbackThreshold,
+            IsTemporary = endpoint.IsTemporary,
+            OrphanTtlSeconds = endpoint.IsTemporary && endpoint.OrphanTtl is { } ttl
+                ? (int)Math.Clamp(Math.Ceiling(ttl.TotalSeconds), 1, int.MaxValue)
+                : 0,
+            EnableDeadLetterQueue = endpoint.EnableDeadLetterQueue,
         };
         request.SubscribedMessageTypes.AddRange(
             endpoint.ConsumerBindings.Select(static b => b.MessageTypeUrn).Distinct(StringComparer.Ordinal));
         return request;
     }
+
+    internal static UnregisterEndpointRequest ToUnregisterEndpointRequest(string clientInstanceId, string endpointName) =>
+        new()
+        {
+            ClientInstanceId = clientInstanceId ?? string.Empty,
+            EndpointName = endpointName ?? string.Empty,
+        };
 
     internal static ConsumeClientFrame ToConsumeStreamInitFrame(
         ServiceBrokerClientOptions options,
@@ -98,6 +110,7 @@ internal static class GrpcProtoMapper
                 EndpointName = endpoint.EndpointName,
                 InitialCredits = endpoint.ConcurrencyLimit,
                 ReceiveBatchSize = endpoint.ReceiveBatchSize,
+                IsTemporary = endpoint.IsTemporary,
             },
         };
     }

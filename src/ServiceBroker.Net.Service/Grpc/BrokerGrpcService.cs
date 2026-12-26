@@ -18,12 +18,15 @@ namespace ServiceBroker.Net.Service.Grpc;
 /// </summary>
 internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 {
+    private const string TemporaryEndpointPrefix = "tmp-";
+
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerMessageDispatcher _dispatcher;
     private readonly IScheduledMessageService _scheduledMessageService;
     private readonly ISubscriptionRegistry _subscriptionRegistry;
     private readonly IRequestCoordinator _requestCoordinator;
     private readonly IEndpointReceiveCoordinator _receiveCoordinator;
+    private readonly ITemporaryEndpointManager? _temporaryEndpointManager;
     private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
@@ -37,7 +40,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IEndpointReceiveCoordinator receiveCoordinator,
         IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ITemporaryEndpointManager? temporaryEndpointManager = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -57,6 +61,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         _options = options.Value;
         _serializer = serializer;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _temporaryEndpointManager = temporaryEndpointManager;
     }
 
     public override async Task<RegisterEndpointResponse> RegisterEndpoint(
@@ -65,10 +70,31 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     {
         try
         {
-            Topology.EndpointTopologyModel endpoint = await _topologyStateProvider.RegisterEndpointAsync(
-                request.EndpointName,
-                request.EnableNativePoisonHandling,
-                context.CancellationToken).ConfigureAwait(false);
+            Topology.EndpointTopologyModel endpoint;
+            if (request.IsTemporary)
+            {
+                if (_temporaryEndpointManager is null)
+                {
+                    throw new InvalidOperationException("TemporaryEndpointManager is required for temporary endpoint registration.");
+                }
+
+                endpoint = await _temporaryEndpointManager.RegisterAsync(
+                    request.EndpointName,
+                    request.ClientInstanceId,
+                    request.ApplicationName,
+                    request.OrphanTtlSeconds,
+                    request.EnableNativePoisonHandling,
+                    request.EnableDeadLetterQueue,
+                    context.GetBrokerPrincipal(),
+                    context.CancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                endpoint = await _topologyStateProvider.RegisterEndpointAsync(
+                    request.EndpointName,
+                    request.EnableNativePoisonHandling,
+                    context.CancellationToken).ConfigureAwait(false);
+            }
 
             if (request.PoisonRollbackThreshold > 0)
             {
@@ -89,6 +115,35 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             {
                 ProvisionedOrValidated = true,
                 ServiceInstanceId = _topologyStateProvider.ServiceInstanceId,
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<UnregisterEndpointResponse> UnregisterEndpoint(
+        UnregisterEndpointRequest request,
+        ServerCallContext context)
+    {
+        try
+        {
+            if (_temporaryEndpointManager is null)
+            {
+                throw new InvalidOperationException("TemporaryEndpointManager is required for temporary endpoint unregistration.");
+            }
+
+            (bool unregistered, bool deferredDrop) = await _temporaryEndpointManager.UnregisterAsync(
+                request.EndpointName,
+                request.ClientInstanceId,
+                context.GetBrokerPrincipal(),
+                context.CancellationToken).ConfigureAwait(false);
+
+            return new UnregisterEndpointResponse
+            {
+                Unregistered = unregistered,
+                DeferredDrop = deferredDrop,
             };
         }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
@@ -126,7 +181,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 partitionKey,
                 context.CancellationToken).ConfigureAwait(false);
 
-            ServiceBrokerMetrics.RecordMessageSent(request.Message.EndpointName, ServiceBrokerDiagnostics.Components.Service);
+            ServiceBrokerMetrics.RecordMessageSent(
+                GetMetricDestinationName(request.Message.EndpointName),
+                ServiceBrokerDiagnostics.Components.Service);
             return new SendResponse { MessageId = envelope.MessageId.ToString("D") };
         }
         catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
@@ -154,7 +211,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             await _dispatcher.SendBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
             foreach ((string endpointName, _, _) in items)
             {
-                ServiceBrokerMetrics.RecordMessageSent(endpointName, ServiceBrokerDiagnostics.Components.Service);
+                ServiceBrokerMetrics.RecordMessageSent(
+                    GetMetricDestinationName(endpointName),
+                    ServiceBrokerDiagnostics.Components.Service);
             }
 
             return response;
@@ -274,7 +333,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 timeout,
                 context.CancellationToken).ConfigureAwait(false);
 
-            ServiceBrokerMetrics.RecordMessageSent(destination, ServiceBrokerDiagnostics.Components.Service);
+            ServiceBrokerMetrics.RecordMessageSent(
+                GetMetricDestinationName(destination),
+                ServiceBrokerDiagnostics.Components.Service);
             return new BrokerResponseMessage
             {
                 IsFault = result.IsFault,
@@ -394,6 +455,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             new RpcException(new Status(StatusCode.Unauthenticated, "Authentication required.")),
         BrokerAuthorizationException =>
             new RpcException(new Status(StatusCode.PermissionDenied, BrokerAuthorizer.GenericDeniedMessage)),
+        TemporaryEndpointLimitExceededException =>
+            new RpcException(new Status(StatusCode.ResourceExhausted, exception.Message)),
         RequestTimeoutException => new RpcException(new Status(StatusCode.DeadlineExceeded, exception.Message)),
         ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException =>
             new RpcException(new Status(StatusCode.InvalidArgument, exception.Message)),
@@ -416,6 +479,11 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 faultEx.RemoteExceptionType,
                 faultEx.RemoteMessage,
                 faultEx.ErrorCode));
+
+    private static string GetMetricDestinationName(string destination) =>
+        ServiceBrokerDiagnostics.GetMetricDestinationName(
+            destination,
+            destination.StartsWith(TemporaryEndpointPrefix, StringComparison.OrdinalIgnoreCase));
 
     private static bool TryMapToRpcException(Exception exception, [NotNullWhen(true)] out RpcException? rpcException)
     {

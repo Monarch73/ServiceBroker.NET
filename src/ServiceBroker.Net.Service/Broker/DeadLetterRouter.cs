@@ -97,6 +97,16 @@ public sealed partial class DeadLetterRouter
             targetDlqServiceUri = TopologyModel.FormatEndpointDeadLetterServiceUri(model.ServicePrefix, normalizedTarget);
             customDeadLetterEndpoint = normalizedTarget;
         }
+        else if (!endpoint.HasDeadLetterQueue)
+        {
+            if (_logger is not null)
+            {
+                Guid messageId = parsedEnvelope?.MessageId ?? Guid.Empty;
+                LogTemporaryDeadLetterSkipped(_logger, endpoint.EndpointName, reason, messageId, fault.ExceptionType);
+            }
+
+            return;
+        }
         else
         {
             targetDlqServiceUri = endpoint.DeadLetterServiceUri;
@@ -131,7 +141,7 @@ public sealed partial class DeadLetterRouter
             .ConfigureAwait(false);
 
         Interlocked.Increment(ref _deadLetteredCount);
-        ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.EndpointName, reason);
+        ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.MetricEndpointName, reason);
         if (_logger is not null)
         {
             Guid messageId = parsedEnvelope?.MessageId ?? Guid.Empty;
@@ -255,5 +265,17 @@ public sealed partial class DeadLetterRouter
         string endpointName,
         string deadLetterEndpoint,
         DeadLetterReason reason,
+        string exceptionType);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.TemporaryEndpointDeadLetterSkipped,
+        EventName = "TemporaryEndpointDeadLetterSkipped",
+        Level = LogLevel.Information,
+        Message = "Skipped native DLQ write for message {MessageId} on DLQ-less temporary endpoint '{EndpointName}' (Reason={Reason}, Exception={ExceptionType}).")]
+    private static partial void LogTemporaryDeadLetterSkipped(
+        ILogger logger,
+        string endpointName,
+        DeadLetterReason reason,
+        Guid messageId,
         string exceptionType);
 }

@@ -168,6 +168,9 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     public int GetPendingScheduledMessageCount() =>
         _state.PendingScheduledCount;
 
+    public bool HasRegisteredEndpoint(string endpointName) =>
+        _state.HasRegisteredEndpoint(endpointName);
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)

@@ -113,4 +113,12 @@ public interface ITestHarness : IAsyncDisposable
     /// </summary>
     /// <returns>The pending scheduled message count.</returns>
     int GetPendingScheduledMessageCount();
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="endpointName"/> is currently registered
+    /// and has not been unregistered or expired as an orphaned temporary endpoint.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name to check.</param>
+    /// <returns><see langword="true"/> if currently registered; otherwise <see langword="false"/>.</returns>
+    bool HasRegisteredEndpoint(string endpointName);
 }

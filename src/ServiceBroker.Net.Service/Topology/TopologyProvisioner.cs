@@ -424,8 +424,11 @@ public sealed class TopologyProvisioner
         string scheduledMessagesTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
             schemaName,
             TopologyModel.ScheduledMessagesTableName);
+        string temporaryEndpointsTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            schemaName,
+            TopologyModel.TemporaryEndpointsTableName);
         await using var purgeCommand = new SqlCommand(
-            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};",
+            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};\nDELETE FROM {temporaryEndpointsTable};",
             connection,
             transaction);
         await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

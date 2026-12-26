@@ -14,4 +14,8 @@ public sealed record EndpointDiagnosticsDto(
     long QueueDepth,
     long DeadLetterDepth,
     long ReceiveBatchCount,
-    string? DeadLetterEndpoint = null);
+    string? DeadLetterEndpoint = null,
+    bool IsTemporary = false,
+    DateTimeOffset? ExpiresAtUtc = null,
+    string? OwnerInstanceId = null,
+    bool HasDeadLetterQueue = true);

@@ -341,6 +341,7 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
 
     private sealed class SingleEventStreamTransport(IBrokerConsumeStream stream) : IBrokerGrpcTransport
     {
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;
@@ -405,6 +406,7 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
         public List<IReadOnlyList<OutgoingTransportMessage>> SendBatches { get; } = [];
         public List<IReadOnlyList<OutgoingTransportMessage>> PublishBatches { get; } = [];
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -444,6 +446,7 @@ public sealed class Phase8TransactionsAndLeaseUnitTests
     {
         public HeartbeatConsumeStream? Stream { get; private set; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken) => Task.CompletedTask;

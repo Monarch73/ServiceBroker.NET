@@ -1,7 +1,7 @@
 # 04 - Service Broker Integration
 
-**Document ID:** `SPEC-04`  
-**Status:** Draft (Specification v2.0 — Client–Server Architecture)  
+**Document ID:** `SPEC-04`
+**Status:** Draft (Specification v2.0 — Client–Server Architecture)
 **Scope:** Exact mapping between ServiceBroker.NET concepts and Microsoft SQL Server Service Broker primitives inside **`ServiceBroker.Net.Service`** (`ADR-011`), object naming conventions, T-SQL contracts, lifecycle state machines, provisioning, permissions, and migrations.
 
 > **Architecture Boundary (`ADR-011`):** All SQL Server Service Broker T-SQL operations, metadata tables, dialog pools, queues, and connections documented in this specification execute **exclusively inside `ServiceBroker.Net.Service`** (with read-only/fault-injection inspection also available to the non-production `ServiceBroker.Net.TestBench` container). `ServiceBroker.Net.Client` connects solely to `ServiceBroker.Net.Service` over gRPC and never touches SQL Server directly.
@@ -72,7 +72,8 @@ All framework-owned SQL Server objects live in a configurable schema (default **
 | **Reply Service (per service replica)** | `//servicebroker.net/services/{service}/reply/{instanceId}` | `//servicebroker.net/services/broker/reply/a1b2c3d4e5f6` |
 | **Delayed Retry Queue** | `[{schema}].[q_retry]` | `[sb].[q_retry]` |
 | **Delayed Retry Service** | `//servicebroker.net/services/system/retry` | `//servicebroker.net/services/system/retry` |
-| **Metadata Tables** | `[{schema}].[SchemaVersions]`, `[Subscriptions]`, `[DialogPool]`, `[DelayedRetryState]` | `[sb].[Subscriptions]` |
+| **Temporary Endpoint Queue / Service** | `[{schema}].[q_tmp_{safeSlug}]` / `//servicebroker.net/services/tmp-{slug}` | `[sb].[q_tmp_cache_sync_a1b2c3d4e5f6]` (optional `_dlq` pair when `EnableDeadLetterQueue = true`) |
+| **Metadata Tables** | `[{schema}].[SchemaVersions]`, `[Subscriptions]`, `[DialogPool]`, `[DelayedRetryState]`, `[ScheduledMessages]`, `[TemporaryEndpoints]` | `[sb].[TemporaryEndpoints]` |
 
 > **Note on Service Broker Service Names:** Service Broker service names are database-wide (not schema-scoped) and case-sensitive byte-for-byte in routing (`BINARY` comparison). All ServiceBroker.NET service names are strictly lowercase URI strings. When multiple isolated environments share one database (not recommended, but possible), an optional `ServicePrefix` (default `//servicebroker.net`) prevents collisions.
 
@@ -217,6 +218,44 @@ stateDiagram-v2
      - Receiving `Error` (e.g., `-8490` remote service not found, `-8494` dialog lifetime exceeded, contract violation) parses the XML error, logs `EventId 3002`, increments `servicebroker.dialog.errors`, invalidates the broken slot in `DialogPoolManager` / `[sb].[DialogPool]`, executes `END CONVERSATION @handle;`, and commits.
    - **Producer Send-Time Recovery:** If a producer calls `SEND ON CONVERSATION (@handle)` against a cached dialog that transitioned to `ER`/`DI`/`DO`/`CD` before the initiator cleaner invalidated it (SQL errors `8426`, `8429`, `8462`), the transport catches the error, replaces the slot autonomously, and retries `SEND` seamlessly.
 5. **Strict Prohibition:** `END CONVERSATION @handle WITH CLEANUP` MUST NEVER appear in automated messaging runtime code paths (`Service` workers/transport, `Client`, `Abstractions`). It is allowed strictly behind the explicitly double-confirmed, opt-in administrative Management API / WebUI endpoint (`POST /api/v1/admin/cleanup-dialogs`, `ADR-012`).
+
+### 5.3 Temporary / Per-Instance Fan-Out Endpoints & 6-Step Zero-`WITH CLEANUP` Teardown
+
+Schema v3 (`TopologyModel.CurrentSchemaVersion = 3`, `LibraryVersion = "2.2.0"`) adds the 6th framework metadata table `[sb].[TemporaryEndpoints]` to track ephemeral per-instance fan-out endpoints and their disconnect leases without mutating durable `BrokerEngine._currentModel`:
+
+```sql
+CREATE TABLE [sb].[TemporaryEndpoints] (
+    [EndpointName]          NVARCHAR(128) NOT NULL,
+    [QueueName]             NVARCHAR(128) NOT NULL,
+    [ServiceName]           NVARCHAR(256) NOT NULL,
+    [DeadLetterQueueName]   NVARCHAR(128) NULL,
+    [DeadLetterServiceName] NVARCHAR(256) NULL,
+    [OwnerInstanceId]       NVARCHAR(128) NOT NULL,
+    [OwnerPrincipalId]      NVARCHAR(256) NULL,
+    [ApplicationName]       NVARCHAR(128) NOT NULL,
+    [OrphanTtlSeconds]      INT           NOT NULL,
+    [State]                 TINYINT       NOT NULL DEFAULT (0), -- 0 = Active, 1 = Draining
+    [CreatedAtUtc]          DATETIME2(3)  NOT NULL,
+    [LastHeartbeatUtc]      DATETIME2(3)  NOT NULL,
+    [ExpiresAtUtc]          DATETIME2(3)  NOT NULL,
+    CONSTRAINT [PK_sb_TemporaryEndpoints] PRIMARY KEY CLUSTERED ([EndpointName])
+);
+
+CREATE NONCLUSTERED INDEX [IX_sb_TemporaryEndpoints_State_ExpiresAtUtc]
+ON [sb].[TemporaryEndpoints] ([State], [ExpiresAtUtc] ASC)
+INCLUDE ([EndpointName], [QueueName], [ServiceName], [DeadLetterQueueName], [DeadLetterServiceName], [OwnerInstanceId]);
+```
+
+Capacity limits (`SqlServerTransportOptions.MaxTemporaryEndpoints`, default `256`, range `1..4096`) are enforced atomically in `SqlTemporaryEndpointStore.RegisterOrRenewAsync` via `sp_getapplock` (`ServiceBroker.Net:TempEndpoints:{schemaName}`), counting both `Active` (`0`) and `Draining` (`1`) rows while allowing same-owner re-registration idempotently.
+
+Both graceful `UnregisterEndpoint` RPCs and `TemporaryEndpointReaperWorker` sweeps execute the same idempotent **6-step teardown & deferred retry protocol** (**zero `WITH CLEANUP`**):
+
+1. **Mark `Draining` & Evict Cache:** Update `[sb].[TemporaryEndpoints].[State] = 1` (`Draining`) and remove the endpoint from `TemporaryEndpointManager`'s in-memory cache.
+2. **Remove Subscriptions:** Delete all `[sb].[Subscriptions]` rows for the temporary `ServiceName` via `ISubscriptionRegistry.DeleteSubscriptionsForServiceAsync(...)` and immediately invalidate the local subscription cache.
+3. **Retire Pooled Dialogs:** Call `IDialogPool.RetireTargetServiceAsync(...)` for the primary temporary service (and paired DLQ service, if enabled), evicting pool slots, deleting matching `[sb].[DialogPool]` rows, and ending each handle with standard `END CONVERSATION @handle;`.
+4. **Drain & End Conversations:** Drain queued messages from the temporary queue(s) in bounded non-blocking batches (`RECEIVE TOP (100)`, up to 20 batches, `waitTimeoutMs = 0`) plus best-effort `sys.conversation_endpoints` lookup, closing every distinct handle with standard `END CONVERSATION @handle;` (**never `WITH CLEANUP`**).
+5. **Lock-Timeout-Bounded Drop:** Execute `SET LOCK_TIMEOUT 3000;` followed by `IF EXISTS ... DROP SERVICE` (before `DROP QUEUE`) for the primary and optional DLQ objects so contention with a closing `WAITFOR (RECEIVE)` fails fast rather than blocking.
+6. **Delete Row or Defer Retry:** On successful drop, `DELETE FROM [sb].[TemporaryEndpoints]` and record `servicebroker.temporary_endpoints.removed` (`unregistered` or `reaped`). If Step 5 hits lock contention or an in-use SQL error, leave the row in `State = Draining (1)`, record `servicebroker.temporary_endpoints.reap_deferred`, log `EventId 7003`, and let `TemporaryEndpointReaperWorker` retry on subsequent ticks.
 
 ---
 
@@ -430,7 +469,8 @@ SEND ON CONVERSATION (@dlqDialogHandle)
 | :--- | :--- |
 | **`ServiceBroker.Net.Client` Applications** | **NONE.** Clients connect exclusively to `ServiceBroker.Net.Service` over gRPC (`ADR-011`) and hold zero SQL Server credentials or permissions (`NFR-009`). |
 | **Provisioner / DBA Deployment (`AutoCreate` or Management API script export)** | `CREATE SCHEMA` (or pre-created `[sb]` schema), `CREATE TABLE`, `CREATE MESSAGE TYPE`, `CREATE CONTRACT`, `CREATE QUEUE`, `CREATE SERVICE`, `ALTER ON SCHEMA::[sb]` (or `db_ddladmin` during deployment only). |
-| **`ServiceBroker.Net.Service` Runtime Principal (`ValidateOnly` / `None`)** | **Zero DDL permissions.** `GRANT SEND ON SERVICE::[//servicebroker.net/services/{target}]` (for configured endpoints, DLQs, and retry service), `GRANT RECEIVE ON [sb].[q_{endpoint}]`, `[sb].[q_{service}_bus]`, `[sb].[q_retry]`, `[sb].[q_{endpoint}_dlq]` (if DLQ replay/peek enabled), `GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]`, `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, and `GRANT SELECT ON [sb].[SchemaVersions]`. |
+| **`ServiceBroker.Net.Service` Runtime Principal (`ValidateOnly` / `None`)** | **Zero DDL permissions.** `GRANT SEND ON SERVICE::[//servicebroker.net/services/{target}]` (for configured endpoints, DLQs, retry, and scheduler services), `GRANT RECEIVE ON [sb].[q_{endpoint}]`, `[sb].[q_{service}_bus]`, `[sb].[q_retry]`, `[sb].[q_scheduler]`, `[sb].[q_{endpoint}_dlq]` (if DLQ replay/peek enabled), `GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]`, `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, `[sb].[TemporaryEndpoints]`, and `GRANT SELECT ON [sb].[SchemaVersions]`. |
+| **Optional Temporary Endpoint DDL (`AllowTemporaryEndpointDdl = true`)** | Opt-in helper `TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(..., includeTemporaryEndpointDdlGrants: true)` appends minimal DDL grants (`GRANT CREATE QUEUE`, `GRANT CREATE SERVICE`, `GRANT ALTER ON SCHEMA::[sb]`, and `GRANT REFERENCES ON CONTRACT::` for the messaging and DLQ contracts). Default `includeTemporaryEndpointDdlGrants: false` keeps zero DDL permissions. |
 | **`ServiceBroker.Net.Service` Request/Response Reply Endpoint** | Same as Service Runtime + `CREATE QUEUE` & `CREATE SERVICE` (if dynamic per-replica reply queues are used in `AutoCreate`) OR pre-provisioned static `ReplyEndpointName` per replica (zero DDL permissions; see [10 - Security](10-security.md) and `OQ-03`). |
 | **`ValidateOnly`, HealthCheck & Monitoring WebUI Inspection** | `GRANT VIEW DEFINITION ON SCHEMA::[sb]` (and Service Broker objects) + `GRANT VIEW DATABASE STATE` (opt-in for live `sys.transmission_queue` and `sys.conversation_endpoints` diagnostics in WebUI/HealthCheck; degrades gracefully if denied). |
 | **`ServiceBroker.Net.TestBench` (Non-Production Only)** | Test-environment elevated permissions on test databases (`sb_test_*`) for inside-view DMV queries, test DB seeding, and guarded fault injection (`NFR-022`). |
@@ -440,11 +480,13 @@ SEND ON CONVERSATION (@dlqDialogHandle)
 ## 9. Upgrade and Migration Strategy
 
 1. **Metadata Schema Versioning (`[sb].[SchemaVersions]`):**
+   - Current schema version: **`3`** (`LibraryVersion = "2.2.0"`, `CurrentSchemaDescription = "ServiceBroker.NET v2.2 topology with temporary fan-out endpoints"`).
    ```sql
    CREATE TABLE [sb].[SchemaVersions] (
        [Version]          INT           NOT NULL PRIMARY KEY,
        [Description]      NVARCHAR(256) NOT NULL,
        [LibraryVersion]   NVARCHAR(64)  NOT NULL,
+       [ServiceBrokerGuid] UNIQUEIDENTIFIER NOT NULL,
        [AppliedAtUtc]     DATETIME2(3)  NOT NULL DEFAULT (SYSUTCDATETIME())
    );
    ```
@@ -454,8 +496,8 @@ SEND ON CONVERSATION (@dlqDialogHandle)
    - A future breaking transport protocol (`v2`) would introduce `//servicebroker.net/v2/contracts/messaging` alongside `v1` contracts on existing services via `ALTER SERVICE [//servicebroker.net/services/<endpoint>] (ADD CONTRACT [//servicebroker.net/v2/contracts/messaging])`, enabling zero-downtime rolling upgrades!
 3. **Database Restore / Cloning Awareness:**
    - Restoring a SQL Server backup disables Service Broker (`is_broker_enabled = 0`).
-   - Running `ALTER DATABASE [db] SET NEW_BROKER` invalidates all existing dialogs in `[sb].[DialogPool]` and `[sb].[DelayedRetryState]`.
-   - ServiceBroker.NET stores the current `service_broker_guid` in `[sb].[SchemaVersions]` (or validates handles against `sys.conversation_endpoints`) so if a database was restored with `NEW_BROKER`, stale rows in `[sb].[DialogPool]` are automatically purged and re-established cleanly!
+   - Running `ALTER DATABASE [db] SET NEW_BROKER` invalidates all existing dialogs in `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, and active lease state in `[sb].[TemporaryEndpoints]`.
+   - ServiceBroker.NET stores the current `service_broker_guid` in `[sb].[SchemaVersions]` (or validates handles against `sys.conversation_endpoints`) so if a database was restored with `NEW_BROKER`, stale rows in `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, and `[sb].[TemporaryEndpoints]` are automatically purged and re-established cleanly!
 
 ---
 

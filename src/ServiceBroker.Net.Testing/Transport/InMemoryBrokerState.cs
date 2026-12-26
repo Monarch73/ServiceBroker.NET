@@ -16,6 +16,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     private const int MinDelayedRedeliverySeconds = 1;
 
     private readonly TestHarnessOptions _options;
+    private readonly string _clientInstanceId;
     private readonly InMemorySizeValidator _sizeValidator;
     private readonly InMemoryEnvelopeCodec _codec;
     private readonly IInMemoryBrokerObserver _observer;
@@ -43,6 +44,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(observer);
 
         _options = options;
+        _clientInstanceId = clientOptions.ClientInstanceId;
         _sizeValidator = new InMemorySizeValidator(options, clientOptions);
         _codec = new InMemoryEnvelopeCodec(serializer);
         _timeProvider = timeProvider;
@@ -59,16 +61,47 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 
-        InMemoryEndpointQueue queue = GetOrCreateQueue(endpoint.EndpointName);
-        queue.Register(endpoint);
+        InMemoryEndpointQueue queue = GetOrCreateActiveQueue(endpoint.EndpointName);
+        queue.Register(endpoint, _clientInstanceId);
+    }
+
+    public bool UnregisterEndpoint(ClientEndpointRegistration endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        if (!_queues.TryRemove(endpoint.EndpointName, out InMemoryEndpointQueue? queue))
+        {
+            return false;
+        }
+
+        queue.Dispose();
+        _ = queue.DetachActiveStream(suppressOrphanTimer: true);
+        return true;
+    }
+
+    public bool HasRegisteredEndpoint(string endpointName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
+
+        if (!_queues.TryGetValue(endpointName, out InMemoryEndpointQueue? queue))
+        {
+            return false;
+        }
+
+        if (TryReapIfExpired(queue))
+        {
+            return false;
+        }
+
+        return queue.IsRegistered;
     }
 
     public InMemoryConsumeStream OpenConsumeStream(ClientEndpointRegistration endpoint)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 
-        InMemoryEndpointQueue queue = GetOrCreateQueue(endpoint.EndpointName);
-        queue.Register(endpoint);
+        InMemoryEndpointQueue queue = GetOrCreateActiveQueue(endpoint.EndpointName);
+        queue.Register(endpoint, _clientInstanceId);
 
         var stream = new InMemoryConsumeStream(this, queue);
         queue.AttachStream(stream, endpoint.ConcurrencyLimit);
@@ -230,9 +263,12 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     public int GetPendingDeliveryCount(string endpointName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
-        return _queues.TryGetValue(endpointName, out InMemoryEndpointQueue? queue)
-            ? queue.PendingCount
-            : 0;
+        if (!_queues.TryGetValue(endpointName, out InMemoryEndpointQueue? queue) || TryReapIfExpired(queue))
+        {
+            return 0;
+        }
+
+        return queue.PendingCount;
     }
 
     public Task InjectRawEnvelopeAsync(
@@ -337,7 +373,8 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
         foreach (InMemoryEndpointQueue queue in _queues.Values)
         {
-            InMemoryConsumeStream? stream = queue.DetachActiveStream();
+            queue.Dispose();
+            InMemoryConsumeStream? stream = queue.DetachActiveStream(suppressOrphanTimer: true);
             if (stream is not null)
             {
                 await stream.DisposeAsync().ConfigureAwait(false);
@@ -610,6 +647,11 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         DeadLetterReason reason,
         FaultMetadata fault)
     {
+        if (queue.IsTemporary && !queue.EnableDeadLetterQueue)
+        {
+            return;
+        }
+
         DateTimeOffset now = _timeProvider.GetUtcNow();
         MessageEnvelope? enrichedEnvelope = parsedEnvelope is null
             ? null
@@ -709,6 +751,11 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
         foreach (InMemoryEndpointQueue queue in _queues.Values)
         {
+            if (TryReapIfExpired(queue))
+            {
+                continue;
+            }
+
             if (queue.IsSubscribedToAny(messageTypes))
             {
                 matchedQueues.Add(queue);
@@ -760,6 +807,19 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             $"No registered endpoint is subscribed to request message type '{typeName}'.");
     }
 
+    private InMemoryEndpointQueue GetOrCreateActiveQueue(string endpointName)
+    {
+        if (_queues.TryGetValue(endpointName, out InMemoryEndpointQueue? existing))
+        {
+            if (!TryReapIfExpired(existing))
+            {
+                return existing;
+            }
+        }
+
+        return GetOrCreateQueue(endpointName);
+    }
+
     private InMemoryEndpointQueue GetOrCreateQueue(string endpointName) =>
         _queues.GetOrAdd(
             endpointName,
@@ -767,7 +827,26 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
                 name,
                 $"{InMemoryBrokerConventions.ServiceUriPrefix}{name}",
                 _timeProvider,
-                _options.DeliveryLeaseDuration));
+                _options.DeliveryLeaseDuration,
+                ReapQueueIfExpired));
+
+    private bool TryReapIfExpired(InMemoryEndpointQueue queue)
+    {
+        if (!queue.IsExpired(_timeProvider.GetUtcNow()))
+        {
+            return false;
+        }
+
+        if (_queues.TryRemove(KeyValuePair.Create(queue.EndpointName, queue)))
+        {
+            queue.Dispose();
+        }
+
+        return true;
+    }
+
+    private void ReapQueueIfExpired(InMemoryEndpointQueue queue) =>
+        _ = TryReapIfExpired(queue);
 
     private InMemoryQueuedDelivery CreateDelivery(
         string serviceName,

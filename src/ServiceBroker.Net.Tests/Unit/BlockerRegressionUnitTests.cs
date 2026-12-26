@@ -297,6 +297,7 @@ public sealed class BlockerRegressionUnitTests
 
         public void AllowConnect() => Volatile.Write(ref _canConnect, 1);
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             if (Volatile.Read(ref _canConnect) == 0)
@@ -336,6 +337,7 @@ public sealed class BlockerRegressionUnitTests
     {
         public DrainRaceConsumeStream? FirstStream { get; private set; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             if (endpoint.EndpointName == "ep-two")
@@ -371,6 +373,7 @@ public sealed class BlockerRegressionUnitTests
     {
         public DrainRaceConsumeStream? Stream { get; private set; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<IBrokerConsumeStream> OpenConsumeStreamAsync(

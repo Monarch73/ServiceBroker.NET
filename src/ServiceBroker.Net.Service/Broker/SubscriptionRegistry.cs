@@ -139,6 +139,27 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
     }
 
     /// <summary>
+    /// Permanently removes all subscription rows for <paramref name="subscriberService"/> and immediately
+    /// invalidates the local cache.
+    /// </summary>
+    /// <returns>The number of subscription rows deleted.</returns>
+    public async Task<int> DeleteSubscriptionsForServiceAsync(
+        string schemaName,
+        string subscriberService,
+        CancellationToken cancellationToken = default)
+    {
+        string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
+        string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberService);
+
+        int deletedCount = await _store
+            .DeleteSubscriptionsForServiceAsync(validSchema, validServiceUri, cancellationToken)
+            .ConfigureAwait(false);
+
+        InvalidateCache();
+        return deletedCount;
+    }
+
+    /// <summary>
     /// Pure helper resolving and deduplicating subscriber service URIs across a polymorphic <paramref name="messageTypes"/> list.
     /// </summary>
     internal static IReadOnlyList<string> ResolveFromIndex(

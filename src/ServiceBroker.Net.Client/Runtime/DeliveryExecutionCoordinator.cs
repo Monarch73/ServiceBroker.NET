@@ -84,7 +84,7 @@ internal sealed partial class DeliveryExecutionCoordinator
             }
 
             await stream.SendSettlementAsync(dispatchResult.Settlement, streamAbortToken).ConfigureAwait(false);
-            RecordSettlementMetrics(endpoint.EndpointName, dispatchResult.Settlement);
+            RecordSettlementMetrics(endpoint, dispatchResult.Settlement);
 
             // Only replenish flow-control credit if not shutting down, draining, half-closing, or dropped.
             if (!stopAcceptingToken.IsCancellationRequested
@@ -125,15 +125,15 @@ internal sealed partial class DeliveryExecutionCoordinator
         }
     }
 
-    private void RecordSettlementMetrics(string endpointName, DeliverySettlementRequest settlement)
+    private void RecordSettlementMetrics(ClientEndpointRegistration endpoint, DeliverySettlementRequest settlement)
     {
         if (!settlement.IsAck)
         {
             if (settlement.NackAction == ClientNackAction.DeadLetter
                 && settlement.FaultPublishes is { Count: > 0 } faultPublishes)
             {
-                ServiceBrokerMetrics.RecordFaultPublished(endpointName, ServiceBrokerDiagnostics.Components.Client, faultPublishes.Count);
-                LogFaultEventPublished(_logger, endpointName, settlement.DeliveryId, faultPublishes.Count);
+                ServiceBrokerMetrics.RecordFaultPublished(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Client, faultPublishes.Count);
+                LogFaultEventPublished(_logger, endpoint.EndpointName, settlement.DeliveryId, faultPublishes.Count);
             }
 
             return;
@@ -143,7 +143,10 @@ internal sealed partial class DeliveryExecutionCoordinator
         {
             foreach (OutgoingTransportMessage send in sends)
             {
-                ServiceBrokerMetrics.RecordMessageSent(send.EndpointName, ServiceBrokerDiagnostics.Components.Client);
+                string destination = ServiceBrokerDiagnostics.GetMetricDestinationName(
+                    send.EndpointName,
+                    TemporaryEndpointSlugGenerator.HasTemporaryPrefix(send.EndpointName));
+                ServiceBrokerMetrics.RecordMessageSent(destination, ServiceBrokerDiagnostics.Components.Client);
             }
         }
 

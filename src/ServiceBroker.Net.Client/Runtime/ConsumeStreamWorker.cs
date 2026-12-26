@@ -62,6 +62,8 @@ internal sealed partial class ConsumeStreamWorker
         _resiliencePipeline = resiliencePipeline ?? EndpointResiliencePipeline.Empty;
     }
 
+    public ClientEndpointRegistration Endpoint => _endpoint;
+
     public Task? PumpTask { get; private set; }
 
     public async Task ConnectInitialAsync(CancellationToken abortExecutionToken, CancellationToken startupToken)
@@ -74,6 +76,16 @@ internal sealed partial class ConsumeStreamWorker
                 .OpenConsumeStreamAsync(_endpoint, abortExecutionToken, startupToken)
                 .ConfigureAwait(false);
         }
+        catch (ServiceBrokerConfigurationException ex) when (_endpoint.IsTemporary)
+        {
+            LogTemporaryEndpointValidationRejected(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+            throw;
+        }
+        catch (TemporaryEndpointLimitExceededException ex) when (_endpoint.IsTemporary)
+        {
+            LogTemporaryEndpointValidationRejected(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+            throw;
+        }
         catch (BrokerAuthorizationException ex)
         {
             Volatile.Write(ref _lastFailureWasAuthorizationDenied, 1);
@@ -84,7 +96,10 @@ internal sealed partial class ConsumeStreamWorker
             Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
             LogAuthenticationFailed(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException and not ServiceBrokerConfigurationException)
+        catch (Exception ex) when (ex is not OutOfMemoryException
+            and not OperationCanceledException
+            and not ServiceBrokerConfigurationException
+            and not TemporaryEndpointLimitExceededException)
         {
             Volatile.Write(ref _lastFailureWasAuthorizationDenied, 0);
             LogStreamError(_logger, _endpoint.EndpointName, ex);
@@ -96,7 +111,7 @@ internal sealed partial class ConsumeStreamWorker
         _stateTracker.SetInitialState(_endpoint.EndpointName, initialState);
         if (initialState == EndpointStreamState.Connected)
         {
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
             Interlocked.Exchange(ref _currentStream, initialStream);
         }
     }
@@ -216,7 +231,7 @@ internal sealed partial class ConsumeStreamWorker
                 return (null, true);
             }
 
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Client, +1);
             Interlocked.Exchange(ref _currentStream, reconnected);
             if (stopAcceptingToken.IsCancellationRequested)
             {
@@ -473,7 +488,7 @@ internal sealed partial class ConsumeStreamWorker
         EndpointStreamState previous = _stateTracker.TransitionState(_endpoint.EndpointName, next);
         if (IsStreamActiveState(previous) && !IsStreamActiveState(next))
         {
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client, -1);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(_endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Client, -1);
         }
     }
 
@@ -577,4 +592,11 @@ internal sealed partial class ConsumeStreamWorker
         Level = LogLevel.Error,
         Message = "gRPC ConsumeStream authorization denied for endpoint '{EndpointName}'; backing off to max reconnect delay: {Reason}")]
     private static partial void LogAuthorizationDenied(ILogger logger, string endpointName, string reason);
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.TemporaryEndpointValidationRejected,
+        EventName = "TemporaryEndpointValidationRejected",
+        Level = LogLevel.Error,
+        Message = "Temporary endpoint '{EndpointName}' registration was rejected by ServiceBroker.Net.Service; failing startup fast: {Reason}")]
+    private static partial void LogTemporaryEndpointValidationRejected(ILogger logger, string endpointName, string reason);
 }

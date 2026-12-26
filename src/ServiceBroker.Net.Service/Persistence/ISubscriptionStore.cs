@@ -50,6 +50,18 @@ public interface ISubscriptionStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Autonomously deletes all subscription rows belonging to <paramref name="subscriberService"/>.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="subscriberService">The subscriber Service Broker service URI.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The number of subscription rows deleted.</returns>
+    Task<int> DeleteSubscriptionsForServiceAsync(
+        string schemaName,
+        string subscriberService,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Autonomously loads all <c>(MessageType, SubscriberService)</c> pairs from <c>[sb].[Subscriptions]</c>.
     /// </summary>
     /// <param name="schemaName">The target SQL schema name.</param>

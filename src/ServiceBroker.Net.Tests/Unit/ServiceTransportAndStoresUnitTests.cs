@@ -954,6 +954,21 @@ public sealed class ServiceTransportAndStoresUnitTests
             return Task.CompletedTask;
         }
 
+        public Task<IReadOnlyList<Guid>> DeleteByTargetAndReturnHandlesAsync(
+            string schemaName,
+            string targetService,
+            CancellationToken cancellationToken = default)
+        {
+            List<Guid> handles = [];
+            foreach ((string Initiator, string Target, int Slot) key in _slots.Keys.Where(k => k.Target == targetService).ToArray())
+            {
+                handles.Add(_slots[key].ConversationHandle);
+                _slots.Remove(key);
+            }
+
+            return Task.FromResult<IReadOnlyList<Guid>>(handles);
+        }
+
         public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(ServiceBrokerGuid);
 
@@ -1019,6 +1034,15 @@ public sealed class ServiceTransportAndStoresUnitTests
         {
             int removed = _rows.RemoveAll(r => r.MessageType == messageType && r.SubscriberService == subscriberService);
             return Task.FromResult(removed > 0);
+        }
+
+        public Task<int> DeleteSubscriptionsForServiceAsync(
+            string schemaName,
+            string subscriberService,
+            CancellationToken cancellationToken = default)
+        {
+            int removed = _rows.RemoveAll(r => string.Equals(r.SubscriberService, subscriberService, StringComparison.OrdinalIgnoreCase));
+            return Task.FromResult(removed);
         }
 
         public Task<IReadOnlyList<(string MessageType, string SubscriberService)>> LoadSubscriptionIndexAsync(

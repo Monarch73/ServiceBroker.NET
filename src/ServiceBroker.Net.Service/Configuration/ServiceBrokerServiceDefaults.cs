@@ -74,6 +74,13 @@ internal static class ServiceBrokerServiceDefaults
     public const int MaxDialogCleanupCount = 500;
     public const int MaxTransmissionQueueErrorsCount = 50;
 
+    public const int MinMaxTemporaryEndpoints = 1;
+    public const int DefaultMaxTemporaryEndpoints = 256;
+    public const int MaxAllowedTemporaryEndpoints = 4_096;
+    public const int DefaultTemporaryEndpointTtlSeconds = 300;
+    public const int MinTemporaryEndpointTtlSeconds = 1;
+    public const int MaxTemporaryEndpointTtlSeconds = 86_400;
+
     public static readonly TimeSpan DefaultReceiveWaitTimeout = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan DefaultDeliveryLeaseTimeout = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultMaxDeliveryLeaseDuration = TimeSpan.FromMinutes(5);
@@ -84,6 +91,9 @@ internal static class ServiceBrokerServiceDefaults
     public static readonly TimeSpan DefaultSqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultSubscriptionCacheTtl = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultTemporaryEndpointReaperInterval = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan MinTemporaryEndpointReaperInterval = TimeSpan.FromSeconds(1);
+    public static readonly TimeSpan DefaultMaxTemporaryEndpointTtl = TimeSpan.FromHours(1);
     public static readonly TimeSpan DefaultManagementCookieExpiration = TimeSpan.FromHours(8);
     public static readonly IReadOnlyList<string> DefaultJwtPrincipalClaimTypes = ["client_id", "azp", "sub"];
     public static readonly IReadOnlyList<string> DefaultOidcScopes = ["openid", "profile"];

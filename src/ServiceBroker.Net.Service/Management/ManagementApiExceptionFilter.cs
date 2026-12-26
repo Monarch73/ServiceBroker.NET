@@ -32,6 +32,13 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
                 detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
                 statusCode: StatusCodes.Status403Forbidden);
         }
+        catch (ManagementResourceNotFoundException ex)
+        {
+            return Results.Problem(
+                title: ResourceNotFoundTitle,
+                detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
+                statusCode: StatusCodes.Status404NotFound);
+        }
         catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException)
         {
             return Results.Problem(

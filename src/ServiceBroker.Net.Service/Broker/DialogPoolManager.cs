@@ -261,6 +261,63 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         }
     }
 
+    /// <summary>
+    /// Evicts all pooled dialog slots targeting <paramref name="targetServiceUri"/>, deletes matching rows
+    /// from <c>[sb].[DialogPool]</c>, and closes each distinct handle via standard <c>END CONVERSATION</c>.
+    /// </summary>
+    public async Task<int> RetireTargetServiceAsync(
+        string schemaName,
+        string targetServiceUri,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(schemaName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
+
+        var handlesToClose = new HashSet<Guid>();
+        foreach (KeyValuePair<DialogSlotKey, CachedDialogSlot> kvp in _slots)
+        {
+            if (string.Equals(kvp.Key.TargetService, targetServiceUri, StringComparison.OrdinalIgnoreCase)
+                && _slots.TryRemove(kvp))
+            {
+                if (kvp.Value.ConversationHandle != Guid.Empty)
+                {
+                    handlesToClose.Add(kvp.Value.ConversationHandle);
+                }
+            }
+        }
+
+        IReadOnlyList<Guid> persistedHandles = await _store
+            .DeleteByTargetAndReturnHandlesAsync(schemaName, targetServiceUri, cancellationToken)
+            .ConfigureAwait(false);
+
+        foreach (Guid handle in persistedHandles)
+        {
+            if (handle != Guid.Empty)
+            {
+                handlesToClose.Add(handle);
+            }
+        }
+
+        if (handlesToClose.Count == 0)
+        {
+            return 0;
+        }
+
+        await _transactionFactory.ExecuteAutonomousAsync(
+            async (tx, ct) =>
+            {
+                foreach (Guid handle in handlesToClose)
+                {
+                    await _transport
+                        .TryEndConversationIgnoringDialogErrorsAsync(tx, handle, ct)
+                        .ConfigureAwait(false);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return handlesToClose.Count;
+    }
+
     private bool NeedsRotation(CachedDialogSlot slot, DateTimeOffset utcNow) =>
         utcNow >= slot.ExpiresAtUtc || slot.MessageCount >= _options.MaxMessagesPerDialog;
 

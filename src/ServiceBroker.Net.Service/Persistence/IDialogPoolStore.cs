@@ -93,6 +93,19 @@ public interface IDialogPoolStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Autonomously deletes all persisted dialog pool rows targeting <paramref name="targetService"/> and
+    /// returns their conversation handles so the caller can close them cleanly.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="targetService">The target Service Broker service URI.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The distinct conversation handles deleted from <c>[sb].[DialogPool]</c>.</returns>
+    Task<IReadOnlyList<Guid>> DeleteByTargetAndReturnHandlesAsync(
+        string schemaName,
+        string targetService,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Autonomously queries the current database's <c>service_broker_guid</c> from <c>sys.databases</c>.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>

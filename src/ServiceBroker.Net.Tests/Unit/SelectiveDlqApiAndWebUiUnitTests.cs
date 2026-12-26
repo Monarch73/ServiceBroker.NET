@@ -732,6 +732,7 @@ public sealed partial class SelectiveDlqApiAndWebUiUnitTests
             var store = new InMemoryDeadLetterHarness(CreateSeedEntries(model.DlqMessageTypeUri, model.ServicePrefix));
             builder.Services.Replace(ServiceDescriptor.Singleton<ITopologyStateProvider>(new StubTopologyStateProvider(model)));
             builder.Services.Replace(ServiceDescriptor.Singleton<IDeadLetterQueueStore>(store));
+            builder.Services.Replace(ServiceDescriptor.Singleton<ITemporaryEndpointStore, StubTemporaryEndpointStore>());
             builder.Services.Replace(ServiceDescriptor.Singleton<IServiceBrokerTransport>(store));
             builder.Services.Replace(ServiceDescriptor.Singleton<IBrokerTransactionFactory>(new StubTransactionFactory(store)));
             builder.Services.Replace(ServiceDescriptor.Singleton<IDialogPool>(new StubDialogPool(store)));
@@ -1095,6 +1096,9 @@ public sealed partial class SelectiveDlqApiAndWebUiUnitTests
 
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubDispatcher : IBrokerMessageDispatcher
@@ -1111,5 +1115,38 @@ public sealed partial class SelectiveDlqApiAndWebUiUnitTests
             Task.CompletedTask;
         public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
+    }
+
+    private sealed class StubTemporaryEndpointStore : ITemporaryEndpointStore
+    {
+        public Task<TemporaryEndpointRegistrationResult> RegisterOrRenewAsync(string schemaName, TemporaryEndpointRecord record, int maxTemporaryEndpoints, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<bool> TryRenewLeaseAsync(string schemaName, string endpointName, string ownerInstanceId, string? ownerPrincipalId, DateTimeOffset lastHeartbeatUtc, DateTimeOffset expiresAtUtc, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<bool> MarkDrainingAsync(string schemaName, string endpointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<bool> DeleteAsync(string schemaName, string endpointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<TemporaryEndpointRecord?> GetByNameAsync(string schemaName, string endpointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TemporaryEndpointRecord?>(null);
+
+        public Task<IReadOnlyList<TemporaryEndpointRecord>> ListAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TemporaryEndpointRecord>>([]);
+
+        public Task<IReadOnlyList<TemporaryEndpointRecord>> ListExpiredOrDrainingAsync(string schemaName, DateTimeOffset nowUtc, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TemporaryEndpointRecord>>([]);
+
+        public Task ExecuteProvisioningStatementsAsync(ITopologyModel model, EndpointTopologyModel endpoint, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task DrainAndEndConversationsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<bool> TryDropObjectsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
+            Task.FromResult(true);
     }
 }

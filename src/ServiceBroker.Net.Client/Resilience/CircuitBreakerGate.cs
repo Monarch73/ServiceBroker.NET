@@ -12,6 +12,7 @@ namespace ServiceBroker.Net.Client.Resilience;
 internal sealed partial class CircuitBreakerGate
 {
     private readonly string _endpointName;
+    private readonly string _metricEndpointName;
     private readonly CircuitBreakerPolicyDefinition _policy;
     private readonly TimeProvider _timeProvider;
     private readonly long _originTimestamp;
@@ -29,7 +30,8 @@ internal sealed partial class CircuitBreakerGate
         string endpointName,
         CircuitBreakerPolicyDefinition policy,
         TimeProvider timeProvider,
-        ILogger<CircuitBreakerGate> logger)
+        ILogger<CircuitBreakerGate> logger,
+        string? metricEndpointName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         ArgumentNullException.ThrowIfNull(policy);
@@ -42,6 +44,7 @@ internal sealed partial class CircuitBreakerGate
         }
 
         _endpointName = endpointName;
+        _metricEndpointName = string.IsNullOrWhiteSpace(metricEndpointName) ? endpointName : metricEndpointName;
         _policy = policy;
         _timeProvider = timeProvider;
         _originTimestamp = timeProvider.GetTimestamp();
@@ -165,7 +168,7 @@ internal sealed partial class CircuitBreakerGate
 
         if (rejectedRetryAfter is { } retryAfter)
         {
-            ServiceBrokerMetrics.RecordCircuitBreakerRejected(_endpointName);
+            ServiceBrokerMetrics.RecordCircuitBreakerRejected(_metricEndpointName);
             throw new CircuitBreakerOpenException(_endpointName, retryAfter);
         }
 
@@ -173,7 +176,7 @@ internal sealed partial class CircuitBreakerGate
         {
             LogCircuitBreakerHalfOpen(_logger, _endpointName);
             ServiceBrokerMetrics.RecordCircuitBreakerStateTransition(
-                _endpointName,
+                _metricEndpointName,
                 ServiceBrokerDiagnostics.ResilienceStates.HalfOpen);
         }
 
@@ -260,14 +263,14 @@ internal sealed partial class CircuitBreakerGate
                 windowTotal,
                 _policy.ResetInterval.TotalSeconds);
             ServiceBrokerMetrics.RecordCircuitBreakerStateTransition(
-                _endpointName,
+                _metricEndpointName,
                 ServiceBrokerDiagnostics.ResilienceStates.Open);
         }
         else if (closed)
         {
             LogCircuitBreakerClosed(_logger, _endpointName);
             ServiceBrokerMetrics.RecordCircuitBreakerStateTransition(
-                _endpointName,
+                _metricEndpointName,
                 ServiceBrokerDiagnostics.ResilienceStates.Closed);
         }
     }

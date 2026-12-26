@@ -35,6 +35,7 @@ flowchart LR
 
 - **100% Native SQL Server Service Broker (Zero Polling Tables):** Every queue, dead-letter queue (DLQ), reply queue, and delayed retry wakeup uses native `CREATE QUEUE`, `WAITFOR (RECEIVE)`, multi-handle multicast `SEND ON CONVERSATION (@h1, @h2, ...)`, and `BEGIN CONVERSATION TIMER`. Zero table-polling loops.
 - **Zero SQL Credentials on Clients:** `ServiceBroker.Net.Service` is the **sole** runtime component connecting to SQL Server (`Microsoft.Data.SqlClient`). Application services using `ServiceBroker.Net.Client` communicate exclusively over HTTP/2 gRPC with zero SQL dependencies or firewall routes to port `1433`.
+- **Temporary / Per-Instance Fan-Out Endpoints:** Declare ephemeral per-replica endpoints via `cfg.TemporaryEndpoint("cache-sync", ep => ...)` so horizontally scaled service instances each receive their own isolated copy of broadcast events (cache invalidation, config reload, live fan-out). Backed by SQL Schema v3 (`[sb].[TemporaryEndpoints]`), deterministic SHA-256 `tmp-{prefix}-{hash12}` slugs, server-driven lease renewal, zero-`WITH CLEANUP` graceful teardown and orphan reaping, `AllowTemporaryEndpointDdl` fail-closed protection in `ValidateOnly`/`None` modes, `MaxTemporaryEndpoints` capacity capping, cardinality-safe `"tmp:*"` OpenTelemetry metrics, and a visually separated **Ephemeral Fan-Out Endpoints** panel in the Monitoring WebUI.
 - **Broker-Held Transactional `RECEIVE` & Atomic Consume-and-Forward:** `ServiceBroker.Net.Service` holds the SQL `RECEIVE` transaction open while streaming a message to a connected client. Downstream `context.SendAsync`, `context.PublishAsync`, and `context.RespondAsync` calls inside `IConsumer<T>` buffer on the client and piggyback on the gRPC `ACK` frame—committing incoming `RECEIVE` + all downstream sends in **one single ACID SQL Server transaction**. If the consumer throws, crashes, or exceeds its delivery lease, buffers discard and SQL rolls back cleanly (`0%` committed message loss).
 - **High-Throughput Concurrency & Strict Partition Ordering:** Pooled recycled dialogs create independent Service Broker conversation groups for parallel consumption, while optional `PartitionKey` hashing (`XxHash32`) pins related messages (e.g., `OrderId`) to strict FIFO ordering even across multiple `Service` and `Client` replicas.
 - **Native Message Scheduling & Cancellation (`IMessageScheduler`):** Schedule durable point-to-point commands and multicast events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on `[sb].[q_scheduler]` and `[sb].[ScheduledMessages]` (Schema v2)—zero table polling, survives `Service` host restarts, supports deadlock-free cancellation, atomic consume-and-schedule on `DeliveryAck`, and first-class transactional EF Core Outbox & Inbox scheduling.
@@ -243,8 +244,12 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `ServiceBroker__Management__MaxDeadLetterScanBytes` | `67108864` | Maximum cumulative payload bytes scanned or buffered per selective peek, replay, or purge operation (`64 MiB`). |
 | `ServiceBroker__Management__MaxDialogCleanupCount` | `500` | Upper bound for `MaxDialogs` accepted by administrative dialog cleanup operations. |
 | `ServiceBroker__Management__MaxTransmissionQueueErrorsCount` | `50` | Maximum number of `sys.transmission_queue` error rows returned in management overview diagnostics. |
+| `ServiceBroker__AllowTemporaryEndpointDdl` | `false` | Permits dynamic DDL for temporary fan-out endpoints when `ProvisioningMode` is `ValidateOnly` or `None` (`AutoCreate` always allows it). |
+| `ServiceBroker__MaxTemporaryEndpoints` | `256` | Maximum concurrent temporary endpoints (counting `Active` and `Draining` rows; valid `1..4096`). |
+| `ServiceBroker__TemporaryEndpointReaperInterval` | `00:00:30` | Sweep interval for reaping expired and deferred-drop (`Draining`) temporary endpoints. |
+| `ServiceBroker__MaxTemporaryEndpointTtl` | `01:00:00` | Maximum server-enforced disconnect TTL for temporary endpoints (client requests are clamped; valid `1s..24h`). |
 
-> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. Schema v2 includes `[sb].[ScheduledMessages]`, `[sb].[q_scheduler]`, and the dedicated scheduler contract/service (`//servicebroker.net/v1/contracts/scheduler`). See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
+> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. Schema v3 (`LibraryVersion = "2.2.0"`) includes `[sb].[ScheduledMessages]`, `[sb].[TemporaryEndpoints]`, `[sb].[q_scheduler]`, and the dedicated scheduler contract/service (`//servicebroker.net/v1/contracts/scheduler`). Temporary fan-out endpoints fail closed in `ValidateOnly`/`None` unless `AllowTemporaryEndpointDdl=true` and minimal temporary DDL grants are applied. See the [DBA & Operations Runbook](docs/operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
 
 ### Management API Summary (`:5000`)
 
@@ -257,7 +262,7 @@ Key environment variables for `ServiceBroker.Net.Service`:
 | `POST /api/v1/endpoints/{name}/dlq/replay` | Replays matching dead-lettered messages atomically back to their resolved target (optional filters, `messageIds`, and `targetEndpoint` override; increments `sb-dlq-replay-count`). |
 | `DELETE /api/v1/endpoints/{name}/dlq` | Purges matching dead-lettered messages atomically from the endpoint DLQ (requires `confirm: true`; supports filters, `messageIds`, and `queueEntryKeys` including corrupt/unparseable rows). |
 | `GET /api/v1/subscriptions` / `DELETE /api/v1/subscriptions` | Lists or removes durable Pub/Sub subscriptions. |
-| `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v2 T-SQL + least-privilege grants, or validates database topology. |
+| `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v3 T-SQL + least-privilege grants, or validates database topology. |
 | `GET /api/v1/auth/me` | Returns `ManagementAuthMeDto` (`Cache-Control: no-store`) with resolved roles, effective `ManagementCapabilitiesDto`, and optional OIDC `LoginUrl`/`LogoutUrl`. |
 | `GET /api/v1/auth/login` / `POST /api/v1/auth/logout` | Initiates OIDC Authorization Code + PKCE sign-in (open-redirect guarded) or signs out the cookie session (`OpenIdConnect` mode only; logout is CSRF-protected). |
 | `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `Admin` role and `AllowAdministrativeDialogCleanup=true`). |
@@ -439,11 +444,11 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `ServiceBrokerException`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, rejections & rate-limit waits), & secret redaction |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, temporary endpoint metrics with `"tmp:*"` label, rejections & rate-limit waits), & secret redaction |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTO contracts |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI registration & client runtime |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, kill switch, circuit breaker, rate limiting, `ConsumerDefinition<T>`, and receive endpoint configurators |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client configuration, retry/redelivery, kill switch, circuit breaker, rate limiting, `ConsumerDefinition<T>`, `ITemporaryEndpointConfigurator`, and receive endpoint configurators |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive extensibility seams for outbox/inbox providers (`IBrokerOutgoingSink`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer`, `IRawBrokerTransportDispatcher`) |
 | `ServiceBroker.Net.Outbox.Abstractions` | `ServiceBroker.Net.Outbox` | Provider-agnostic outbox/inbox contracts (`IOutboxStore`, `IInboxStore`, `IOutboxMessageBuffer`, `IOutboxDeliveryService`), records, `OutboxOptions`, and `ServiceBrokerOutboxMetrics` |
@@ -655,6 +660,32 @@ await host.RunAsync();
 When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
 
 For client-side resilience (**Kill Switch**, **Circuit Breaker**, **Rate Limiting** with `FixedWindow`/`SlidingWindow`/`TokenBucket` — zero extra NuGet packages, `TimeProvider`-native) and convention-based **`ConsumerDefinition<TConsumer>`** registration, see [`src/ServiceBroker.Net.Client/README.md`](src/ServiceBroker.Net.Client/README.md). Each resilience policy can be configured globally on `IServiceBrokerClientConfigurator` (with independent per-endpoint runtime state) or overridden/opted out via `.None()` per endpoint or consumer definition.
+
+### Temporary / Per-Instance Fan-Out Endpoints
+
+Use `TemporaryEndpoint(...)` when every running replica of a service needs its own isolated copy of published broadcast events (for example, in-memory cache invalidation or live configuration reload):
+
+```csharp
+builder.Services.AddServiceBrokerClient(bus =>
+{
+    bus.UseBrokerService(opt =>
+    {
+        opt.ServiceAddress = new Uri("https://broker.internal:5001");
+        opt.ApplicationName = "catalog-api";
+    });
+
+    // Generates deterministic tmp-cache-sync-{hash12} per ClientInstanceId
+    bus.TemporaryEndpoint("cache-sync", ep =>
+    {
+        ep.TtlAfterDisconnect = TimeSpan.FromMinutes(2); // Default: 5 minutes
+        ep.EnableDeadLetterQueue = false;                // Default: false for transient fan-out
+        ep.PublishFaults = false;
+        ep.ConfigureConsumer<CacheInvalidatedConsumer>();
+    });
+});
+```
+
+On graceful shutdown, the client drains in-flight messages, closes `ConsumeStream`, and calls `UnregisterEndpoint` so the broker tears down subscriptions, dialogs, and SQL objects cleanly without `WITH CLEANUP`. Crashed instances are reaped automatically once `TtlAfterDisconnect` expires. In the Monitoring WebUI (`/`), ephemeral endpoints appear in a dedicated **Ephemeral Fan-Out Endpoints** panel separate from durable queues, with UTC expiry, remaining TTL, owner instance ID, and DLQ status.
 
 ### Message Scheduling & Cancellation (`IMessageScheduler`)
 

@@ -7,7 +7,8 @@ Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET
 ## Key Features
 
 - **Real Client Pipeline, Zero Mocks:** Runs `OutgoingMessagePipeline`, `MessageDispatcher`, `DeliveryExecutionCoordinator`, and `ConsumeStreamWorker` end-to-end against an in-memory broker.
-- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `HasRegisteredEndpoint(string)`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Temporary / Per-Instance Fan-Out Endpoints:** Test `TemporaryEndpoint(...)` fan-out delivery, graceful teardown on `StopAsync()`, virtual-time orphan reaping with `TimeProvider`, and `EnableDeadLetterQueue = false` with `PublishFaults = true`.
 - **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
 - **Fault & Edge-Case Simulation:** Inject raw/corrupt envelope bytes (`InjectRawEnvelopeAsync`) and simulate broker delivery rollbacks / poison-message quarantine (`SimulateDeliveryAbandonAsync`).
 - **Override Existing Registrations:** Call `AddServiceBrokerTestHarness()` after an app's `AddServiceBrokerClient(...)` setup (e.g., in `WebApplicationFactory`) to swap in the in-memory transport cleanly.
@@ -188,6 +189,53 @@ manualTime.Advance(TimeSpan.FromSeconds(30)); // Allows Circuit Breaker HalfOpen
 
 - **Circuit Breaker:** Fast-failed deliveries throw `CircuitBreakerOpenException` inside `IConsumeFilter`s, so `harness.Faulted` captures them directly.
 - **Kill Switch:** When tripped, the in-memory `ConsumeStream` receives zero `GrantCredits` frames and stops dispatching until `manualTime.Advance(...)` fires `RestartTimeout` for the single probe credit.
+
+## Testing Temporary / Per-Instance Fan-Out Endpoints
+
+`InMemoryBrokerState` and `InMemoryBrokerGrpcTransport` model temporary endpoint registration, ownership, `UnregisterEndpointAsync`, virtual-time orphan reaping, and DLQ-less terminal failures with zero SQL or Docker:
+
+- **`ITestHarness.HasRegisteredEndpoint(string endpointName)`:** Returns `true` only while the endpoint is currently registered and has not been unregistered or reaped as an expired orphan.
+- **Fan-Out & Graceful Teardown:** Declare multiple temporary endpoints (or distinct prefixes) subscribed to the same event contract; each receives its own copy of published events, and calling `StopAsync()` unregisters temporary endpoints cleanly so `HasRegisteredEndpoint(...)` returns `false`.
+- **Virtual-Time Orphan Reaping (`TimeProvider`):** Supply a virtual `TimeProvider` (such as `FakeTimeProvider` or a manual `TimeProvider`) via `TestHarnessOptions.TimeProvider`. When a temporary stream detaches without calling `UnregisterEndpointAsync`, advancing the virtual clock past `TtlAfterDisconnect` triggers orphan reaping via `TimeProvider.CreateTimer` and removes the endpoint and its subscriptions.
+- **`EnableDeadLetterQueue = false` with `PublishFaults = true`:** When a consumer on a DLQ-less temporary endpoint fails terminally, `harness.DeadLettered` records zero entries while `Fault<T>` / `Fault` events are still published atomically when `PublishFaults = true`.
+
+```csharp
+var fakeTime = new FakeTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.TemporaryEndpoint("cache-sync-a", ep =>
+        {
+            ep.TtlAfterDisconnect = TimeSpan.FromMinutes(2);
+            ep.EnableDeadLetterQueue = false; // Default
+            ep.PublishFaults = true;          // Fault<T> still publishes without DLQ
+            ep.ConfigureConsumer<CacheInvalidatedConsumer>();
+        });
+
+        cfg.TemporaryEndpoint("cache-sync-b", ep =>
+        {
+            ep.ConfigureConsumer<CacheInvalidatedConsumer>();
+        });
+
+        cfg.ReceiveEndpoint("fault-alerts", ep =>
+        {
+            ep.ConfigureConsumer<FaultAlertConsumer>();
+        });
+    },
+    harness => harness.TimeProvider = fakeTime);
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+await harness.Bus.PublishAsync(new CacheInvalidated("products"));
+Assert.AreEqual(2, (await harness.Consumed.SelectAsync<CacheInvalidated>()).Count);
+
+// Graceful shutdown unregisters temporary endpoints cleanly
+await harness.StopAsync();
+Assert.IsFalse(harness.HasRegisteredEndpoint(tempEndpointName));
+```
 
 ## Testing `Fault<T>` Events & Lifecycle Observers
 

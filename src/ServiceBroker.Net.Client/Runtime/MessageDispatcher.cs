@@ -169,7 +169,7 @@ internal sealed partial class MessageDispatcher
         CancellationToken stopAcceptingToken)
     {
         long startTimestamp = _timeProvider.GetTimestamp();
-        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Client);
+        ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Client);
 
         if (!TryDeserializeEnvelope(
                 endpoint,
@@ -308,7 +308,7 @@ internal sealed partial class MessageDispatcher
         catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
         {
             ServiceBrokerMetrics.RecordMessageConsumed(
-                endpoint.EndpointName,
+                endpoint.MetricEndpointName,
                 ServiceBrokerDiagnostics.Outcomes.DeadLetter,
                 _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
@@ -348,7 +348,7 @@ internal sealed partial class MessageDispatcher
         }
 
         ServiceBrokerMetrics.RecordMessageConsumed(
-            endpoint.EndpointName,
+            endpoint.MetricEndpointName,
             metricOutcome,
             _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
@@ -405,7 +405,7 @@ internal sealed partial class MessageDispatcher
             endpoint.UnhandledMessagePolicy);
 
         ServiceBrokerMetrics.RecordMessageConsumed(
-            endpoint.EndpointName,
+            endpoint.MetricEndpointName,
             metricOutcome,
             _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
@@ -581,7 +581,7 @@ internal sealed partial class MessageDispatcher
                 cancellationToken).ConfigureAwait(false);
 
             ServiceBrokerMetrics.RecordMessageConsumed(
-                endpoint.EndpointName,
+                endpoint.MetricEndpointName,
                 ServiceBrokerDiagnostics.Outcomes.Ack,
                 _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
@@ -693,7 +693,7 @@ internal sealed partial class MessageDispatcher
 
         int nextAttempt = retryAttempt + 1;
         consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, nextAttempt);
-        ServiceBrokerMetrics.RecordMessageRetried(endpoint.EndpointName, ServiceBrokerDiagnostics.RetryTiers.Immediate);
+        ServiceBrokerMetrics.RecordMessageRetried(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.RetryTiers.Immediate);
         LogImmediateRetryScheduled(
             _logger,
             endpoint.EndpointName,
@@ -764,7 +764,7 @@ internal sealed partial class MessageDispatcher
         }
 
         ServiceBrokerMetrics.RecordMessageConsumed(
-            endpoint.EndpointName,
+            endpoint.MetricEndpointName,
             metricOutcome,
             _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
 

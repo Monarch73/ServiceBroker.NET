@@ -2,7 +2,7 @@ using ServiceBroker.Net.Client.Configuration;
 
 namespace ServiceBroker.Net.Testing.Transport;
 
-internal sealed class InMemoryEndpointQueue
+internal sealed class InMemoryEndpointQueue : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly LinkedList<InMemoryQueuedDelivery> _pending = new();
@@ -11,12 +11,26 @@ internal sealed class InMemoryEndpointQueue
     private readonly HashSet<string> _subscribedMessageTypes = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _leaseDuration;
+    private readonly Action<InMemoryEndpointQueue>? _onOrphanExpired;
 
     private ClientEndpointRegistration? _endpoint;
     private InMemoryConsumeStream? _activeStream;
+    private ITimer? _orphanReapTimer;
     private int _credits;
+    private bool _isRegistered;
+    private bool _isTemporary;
+    private TimeSpan? _orphanTtl;
+    private bool _enableDeadLetterQueue = true;
+    private DateTimeOffset? _expiresAtUtc;
+    private string? _ownerInstanceId;
+    private bool _disposed;
 
-    public InMemoryEndpointQueue(string endpointName, string serviceName, TimeProvider timeProvider, TimeSpan leaseDuration)
+    public InMemoryEndpointQueue(
+        string endpointName,
+        string serviceName,
+        TimeProvider timeProvider,
+        TimeSpan leaseDuration,
+        Action<InMemoryEndpointQueue>? onOrphanExpired = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
@@ -26,11 +40,78 @@ internal sealed class InMemoryEndpointQueue
         ServiceName = serviceName;
         _timeProvider = timeProvider;
         _leaseDuration = leaseDuration;
+        _onOrphanExpired = onOrphanExpired;
     }
 
     public string EndpointName { get; }
 
     public string ServiceName { get; }
+
+    public bool IsRegistered
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _isRegistered && !_disposed;
+            }
+        }
+    }
+
+    public bool IsTemporary
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _isTemporary;
+            }
+        }
+    }
+
+    public TimeSpan? OrphanTtl
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _orphanTtl;
+            }
+        }
+    }
+
+    public bool EnableDeadLetterQueue
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _enableDeadLetterQueue;
+            }
+        }
+    }
+
+    public DateTimeOffset? ExpiresAtUtc
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _expiresAtUtc;
+            }
+        }
+    }
+
+    public string? OwnerInstanceId
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _ownerInstanceId;
+            }
+        }
+    }
 
     public ClientEndpointRegistration? Endpoint
     {
@@ -54,18 +135,41 @@ internal sealed class InMemoryEndpointQueue
         }
     }
 
-    public void Register(ClientEndpointRegistration endpoint)
+    public void Register(ClientEndpointRegistration endpoint, string? ownerInstanceId = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 
+        ITimer? timerToDispose;
         lock (_gate)
         {
             _endpoint = endpoint;
+            _isRegistered = true;
+            _isTemporary = endpoint.IsTemporary;
+            _orphanTtl = endpoint.OrphanTtl;
+            _enableDeadLetterQueue = endpoint.EnableDeadLetterQueue;
+            _ownerInstanceId = ownerInstanceId;
+            _expiresAtUtc = null;
+            timerToDispose = _orphanReapTimer;
+            _orphanReapTimer = null;
+
             _subscribedMessageTypes.Clear();
             foreach (ConsumerMessageBinding binding in endpoint.ConsumerBindings)
             {
                 _subscribedMessageTypes.Add(binding.MessageTypeUrn);
             }
+        }
+
+        timerToDispose?.Dispose();
+    }
+
+    public bool IsExpired(DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            return _isTemporary
+                && _activeStream is null
+                && _expiresAtUtc is { } expiresAt
+                && expiresAt <= now;
         }
     }
 
@@ -100,12 +204,17 @@ internal sealed class InMemoryEndpointQueue
     {
         ArgumentNullException.ThrowIfNull(stream);
 
+        ITimer? timerToDispose;
         lock (_gate)
         {
             _activeStream = stream;
             _credits = Math.Max(0, initialCredits);
+            _expiresAtUtc = null;
+            timerToDispose = _orphanReapTimer;
+            _orphanReapTimer = null;
         }
 
+        timerToDispose?.Dispose();
         TryDispatchAvailable();
     }
 
@@ -113,14 +222,18 @@ internal sealed class InMemoryEndpointQueue
     {
         ArgumentNullException.ThrowIfNull(stream);
 
+        ITimer? timerToDispose = null;
         lock (_gate)
         {
             if (ReferenceEquals(_activeStream, stream))
             {
                 _activeStream = null;
                 _credits = 0;
+                timerToDispose = ScheduleOrphanReapTimerLocked();
             }
         }
+
+        timerToDispose?.Dispose();
     }
 
     public void GrantCredits(InMemoryConsumeStream stream, int additionalCredits)
@@ -300,14 +413,64 @@ internal sealed class InMemoryEndpointQueue
         }
     }
 
-    public InMemoryConsumeStream? DetachActiveStream()
+    public InMemoryConsumeStream? DetachActiveStream(bool suppressOrphanTimer = false)
     {
+        ITimer? timerToDispose = null;
+        InMemoryConsumeStream? stream;
         lock (_gate)
         {
-            InMemoryConsumeStream? stream = _activeStream;
+            stream = _activeStream;
             _activeStream = null;
             _credits = 0;
-            return stream;
+            if (!suppressOrphanTimer && stream is not null)
+            {
+                timerToDispose = ScheduleOrphanReapTimerLocked();
+            }
         }
+
+        timerToDispose?.Dispose();
+        return stream;
+    }
+
+    public void Dispose()
+    {
+        ITimer? timerToDispose;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _isRegistered = false;
+            _subscribedMessageTypes.Clear();
+            timerToDispose = _orphanReapTimer;
+            _orphanReapTimer = null;
+        }
+
+        timerToDispose?.Dispose();
+    }
+
+    private ITimer? ScheduleOrphanReapTimerLocked()
+    {
+        if (_disposed || !_isTemporary || _orphanTtl is not { } ttl)
+        {
+            return null;
+        }
+
+        ITimer? previous = _orphanReapTimer;
+        TimeSpan effectiveTtl = ttl <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : ttl;
+        _expiresAtUtc = _timeProvider.GetUtcNow().Add(effectiveTtl);
+        _orphanReapTimer = _timeProvider.CreateTimer(
+            static state =>
+            {
+                var self = (InMemoryEndpointQueue)state!;
+                self._onOrphanExpired?.Invoke(self);
+            },
+            this,
+            effectiveTtl,
+            Timeout.InfiniteTimeSpan);
+        return previous;
     }
 }

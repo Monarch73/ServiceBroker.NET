@@ -95,6 +95,30 @@ public sealed class SqlServerTransportOptions
     /// </summary>
     public bool DeleteCompletedScheduledMessages { get; set; } = true;
 
+    /// <summary>
+    /// Gets or sets whether dynamic DDL for temporary fan-out endpoints is permitted when
+    /// <see cref="ProvisioningMode"/> is <see cref="ProvisioningMode.ValidateOnly"/> or <see cref="ProvisioningMode.None"/>
+    /// (default <see langword="false"/>).
+    /// </summary>
+    public bool AllowTemporaryEndpointDdl { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of temporary endpoints (counting both <c>Active</c> and <c>Draining</c> rows)
+    /// allowed concurrently on this broker (default 256, range 1..4096).
+    /// </summary>
+    public int MaxTemporaryEndpoints { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxTemporaryEndpoints;
+
+    /// <summary>
+    /// Gets or sets the interval at which expired or deferred-drop temporary endpoints are reaped (default 30 seconds).
+    /// </summary>
+    public TimeSpan TemporaryEndpointReaperInterval { get; set; } = ServiceBrokerServiceDefaults.DefaultTemporaryEndpointReaperInterval;
+
+    /// <summary>
+    /// Gets or sets the maximum server-enforced disconnect TTL allowed for temporary endpoints (default 1 hour, range 1s..24h).
+    /// Client-requested values exceeding this limit are clamped.
+    /// </summary>
+    public TimeSpan MaxTemporaryEndpointTtl { get; set; } = ServiceBrokerServiceDefaults.DefaultMaxTemporaryEndpointTtl;
+
     /// <summary>Gets the pre-configured receive endpoints.</summary>
     public IList<EndpointTopologyDefinition> Endpoints { get; } = [];
 

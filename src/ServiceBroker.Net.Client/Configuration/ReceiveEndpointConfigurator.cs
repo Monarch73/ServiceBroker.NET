@@ -2,7 +2,8 @@ using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
-internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Type> registerConsumer) : IReceiveEndpointConfigurator
+internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Type> registerConsumer)
+    : ITemporaryEndpointConfigurator
 {
     private readonly Action<Type> _registerConsumer = registerConsumer;
     private readonly List<Type> _consumerTypes = [];
@@ -10,6 +11,28 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     private ExplicitPropertyFlags _explicitProperties;
 
     public string EndpointName { get; } = endpointName;
+
+    public bool IsTemporary { get; internal set; }
+
+    public TimeSpan TtlAfterDisconnect
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.TtlAfterDisconnect;
+        }
+    } = ServiceBrokerClientDefaults.DefaultTemporaryEndpointTtl;
+
+    public bool EnableDeadLetterQueue
+    {
+        get;
+        set
+        {
+            field = value;
+            _explicitProperties |= ExplicitPropertyFlags.EnableDeadLetterQueue;
+        }
+    } = true;
 
     public int ConcurrencyLimit
     {
@@ -169,10 +192,20 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         }
     }
 
-    public ReceiveEndpointConfigurator Clone()
+    internal void ResetDefaultEnableDeadLetterQueue(bool defaultValue)
     {
-        var clone = new ReceiveEndpointConfigurator(EndpointName, _registerConsumer)
+        ExplicitPropertyFlags previousFlags = _explicitProperties;
+        EnableDeadLetterQueue = defaultValue;
+        _explicitProperties = previousFlags;
+    }
+
+    public ReceiveEndpointConfigurator Clone(string? endpointNameOverride = null)
+    {
+        var clone = new ReceiveEndpointConfigurator(endpointNameOverride ?? EndpointName, _registerConsumer)
         {
+            IsTemporary = IsTemporary,
+            TtlAfterDisconnect = TtlAfterDisconnect,
+            EnableDeadLetterQueue = EnableDeadLetterQueue,
             ConcurrencyLimit = ConcurrencyLimit,
             ReceiveBatchSize = ReceiveBatchSize,
             ReceiveWaitTimeout = ReceiveWaitTimeout,
@@ -196,6 +229,20 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     public void ApplyExplicitOverridesTo(ReceiveEndpointConfigurator target)
     {
         ArgumentNullException.ThrowIfNull(target);
+
+        if (IsTemporary)
+        {
+            target.IsTemporary = true;
+            if ((_explicitProperties & ExplicitPropertyFlags.TtlAfterDisconnect) != 0)
+            {
+                target.TtlAfterDisconnect = TtlAfterDisconnect;
+            }
+
+            if ((_explicitProperties & ExplicitPropertyFlags.EnableDeadLetterQueue) != 0)
+            {
+                target.EnableDeadLetterQueue = EnableDeadLetterQueue;
+            }
+        }
 
         if ((_explicitProperties & ExplicitPropertyFlags.ConcurrencyLimit) != 0)
         {
@@ -288,5 +335,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         UnhandledMessagePolicy = 1 << 5,
         ExpiredMessagePolicy = 1 << 6,
         PublishFaults = 1 << 7,
+        TtlAfterDisconnect = 1 << 8,
+        EnableDeadLetterQueue = 1 << 9,
     }
 }

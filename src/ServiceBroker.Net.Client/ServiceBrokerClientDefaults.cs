@@ -156,6 +156,26 @@ public static class ServiceBrokerClientDefaults
     public const int DefaultRateLimitSegmentsPerWindow = 4;
 
     /// <summary>
+    /// Canonical endpoint name prefix applied to all temporary per-instance fan-out endpoints.
+    /// </summary>
+    public const string TemporaryEndpointPrefix = "tmp-";
+
+    /// <summary>
+    /// Default lease duration after disconnect before a temporary endpoint may be reaped (5 minutes).
+    /// </summary>
+    public static readonly TimeSpan DefaultTemporaryEndpointTtl = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Minimum allowed lease duration after disconnect for a temporary endpoint (1 second).
+    /// </summary>
+    public static readonly TimeSpan MinTemporaryEndpointTtl = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Maximum allowed lease duration after disconnect for a temporary endpoint (24 hours).
+    /// </summary>
+    public static readonly TimeSpan MaxTemporaryEndpointTtl = TimeSpan.FromHours(24);
+
+    /// <summary>
     /// Gets the default maximum serialized message payload size in bytes (4 MiB).
     /// </summary>
     public static int DefaultMaxMessageSizeBytes => 4 * 1024 * 1024;

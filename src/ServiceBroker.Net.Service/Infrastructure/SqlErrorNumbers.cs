@@ -10,6 +10,7 @@ internal static class SqlErrorNumbers
     public const int UserPermissionDenied = 297;
     public const int ViewStatePermissionDenied = 300;
     public const int DeadlockVictim = 1205;
+    public const int LockRequestTimeout = 1222;
     public const int DialogClosed = 8426;
     public const int DialogErrored = 8429;
     public const int DialogNotFound = 8462;

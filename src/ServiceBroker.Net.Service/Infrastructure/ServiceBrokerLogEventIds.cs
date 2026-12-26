@@ -29,6 +29,7 @@ internal static class ServiceBrokerLogEventIds
     public const int MessageDeadLetteredToCustomEndpoint = 3003;
     public const int FaultEventPublished = 3004;
     public const int FaultPublishValidationRejected = 3005;
+    public const int TemporaryEndpointDeadLetterSkipped = 3006;
 
     public const int ReceiveWorkerTransientOutage = 4001;
     public const int ReceiveWorkerConnectivityRecovered = 4002;
@@ -60,4 +61,14 @@ internal static class ServiceBrokerLogEventIds
     public const int ManagementAuditOperationExecuted = 6106;
     public const int ManagementCsrfRejected = 6107;
     public const int ManagementSessionSignedOut = 6108;
+
+    public const int TemporaryEndpointRegistered = 7001;
+    public const int TemporaryEndpointUnregistered = 7002;
+    public const int TemporaryEndpointDropDeferred = 7003;
+    public const int TemporaryEndpointOrphanReaped = 7004;
+    public const int TemporaryEndpointReaperTransientOutage = 7005;
+    public const int TemporaryEndpointReaperRecovered = 7006;
+    public const int TemporaryEndpointOwnershipDenied = 7007;
+    public const int TemporaryEndpointLimitReached = 7008;
+    public const int TemporaryEndpointDdlRejected = 7009;
 }

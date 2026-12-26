@@ -815,6 +815,7 @@ public sealed class ClientLifecycleObserversUnitTests
 
         public Func<ClientEndpointRegistration, IBrokerConsumeStream>? OpenStreamOverride { get; init; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             OnRegisterEndpoint?.Invoke(endpoint) ?? Task.CompletedTask;
 

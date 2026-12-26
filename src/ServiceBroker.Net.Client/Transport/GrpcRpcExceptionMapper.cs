@@ -28,4 +28,19 @@ internal static class GrpcRpcExceptionMapper
             _ => new BrokerUnavailableException($"{contextMessage} [gRPC {ex.StatusCode}: {detail}]", ex),
         };
     }
+
+    public static Exception? TranslateTemporaryRegistration(RpcException ex, string endpointName, string contextMessage)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        string detail = SensitiveDataRedactor.ScrubSecrets(ex.Status.Detail);
+
+        return ex.StatusCode switch
+        {
+            StatusCode.ResourceExhausted =>
+                new TemporaryEndpointLimitExceededException(endpointName, maxTemporaryEndpoints: 0, $"{contextMessage} ({detail})", ex),
+            StatusCode.FailedPrecondition =>
+                new ServiceBrokerConfigurationException($"{contextMessage} ({detail})", ex),
+            _ => null,
+        };
+    }
 }

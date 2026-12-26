@@ -146,6 +146,26 @@ public static class ServiceBrokerMetrics
         unit: "{error}",
         description: "Total isolated exceptions thrown by lifecycle observers.");
 
+    private static readonly UpDownCounter<long> TemporaryEndpointsActiveCounter = Meter.CreateUpDownCounter<long>(
+        "servicebroker.temporary_endpoints.active",
+        unit: "{endpoint}",
+        description: "Current number of active temporary fan-out endpoints.");
+
+    private static readonly Counter<long> TemporaryEndpointsCreatedCounter = Meter.CreateCounter<long>(
+        "servicebroker.temporary_endpoints.created",
+        unit: "{endpoint}",
+        description: "Total temporary fan-out endpoints created.");
+
+    private static readonly Counter<long> TemporaryEndpointsRemovedCounter = Meter.CreateCounter<long>(
+        "servicebroker.temporary_endpoints.removed",
+        unit: "{endpoint}",
+        description: "Total temporary fan-out endpoints removed, grouped by bounded teardown reason.");
+
+    private static readonly Counter<long> TemporaryEndpointsReapDeferredCounter = Meter.CreateCounter<long>(
+        "servicebroker.temporary_endpoints.reap_deferred",
+        unit: "{event}",
+        description: "Total temporary endpoint drop attempts deferred due to SQL lock contention.");
+
     /// <summary>Records one or more point-to-point sent messages.</summary>
     public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
         MessagesSentCounter.Add(
@@ -347,4 +367,32 @@ public static class ServiceBrokerMetrics
         ObserverErrorsCounter.Add(
             1,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerObserverKind, observerKind));
+
+    /// <summary>
+    /// Adjusts the gauge of active temporary fan-out endpoints (+1 on creation, -1 on removal).
+    /// </summary>
+    /// <param name="delta">The signed change in active temporary endpoint count.</param>
+    public static void AdjustActiveTemporaryEndpoints(long delta) =>
+        TemporaryEndpointsActiveCounter.Add(delta);
+
+    /// <summary>
+    /// Records creation of a temporary fan-out endpoint.
+    /// </summary>
+    public static void RecordTemporaryEndpointCreated() =>
+        TemporaryEndpointsCreatedCounter.Add(1);
+
+    /// <summary>
+    /// Records removal of a temporary fan-out endpoint using a bounded teardown reason tag.
+    /// </summary>
+    /// <param name="reason">The bounded teardown reason (see <see cref="ServiceBrokerDiagnostics.TemporaryTeardownReasons"/>).</param>
+    public static void RecordTemporaryEndpointRemoved(string reason) =>
+        TemporaryEndpointsRemovedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerTemporaryTeardownReason, reason));
+
+    /// <summary>
+    /// Records a temporary endpoint SQL drop attempt deferred due to lock contention or in-use state.
+    /// </summary>
+    public static void RecordTemporaryEndpointReapDeferred() =>
+        TemporaryEndpointsReapDeferredCounter.Add(1);
 }

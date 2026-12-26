@@ -12,6 +12,8 @@ namespace ServiceBroker.Net.Client.Configuration;
 internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? services = null)
     : IServiceBrokerClientConfigurator, IServiceBrokerClientServiceConfigurator
 {
+    private sealed record PendingTemporaryEndpoint(string? NamePrefix, ReceiveEndpointConfigurator Configurator);
+
     private readonly IServiceCollection? _services = services;
     private readonly List<Action<IServiceCollection>> _postRegistrationCallbacks = [];
     private readonly List<Action<ServiceBrokerClientOptions>> _optionCallbacks = [];
@@ -23,6 +25,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     private readonly List<Type> _globalSendFilters = [];
     private readonly List<Type> _globalPublishFilters = [];
     private readonly Dictionary<string, ReceiveEndpointConfigurator> _endpoints = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<PendingTemporaryEndpoint> _pendingTemporaryEndpoints = [];
     private readonly Dictionary<Type, IConsumerDefinition> _explicitDefinitions = [];
     private readonly Dictionary<Type, IConsumerDefinition> _scannedDefinitions = [];
     private readonly Dictionary<Type, RequestClientRegistration> _requestClients = [];
@@ -225,6 +228,35 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         return this;
     }
 
+    public IServiceBrokerClientConfigurator TemporaryEndpoint(string namePrefix, Action<ITemporaryEndpointConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(namePrefix);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        var endpointCfg = new ReceiveEndpointConfigurator(string.Empty, RegisterConsumerType)
+        {
+            IsTemporary = true,
+        };
+        endpointCfg.ResetDefaultEnableDeadLetterQueue(false);
+        configure(endpointCfg);
+        _pendingTemporaryEndpoints.Add(new PendingTemporaryEndpoint(namePrefix, endpointCfg));
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator TemporaryEndpoint(Action<ITemporaryEndpointConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+
+        var endpointCfg = new ReceiveEndpointConfigurator(string.Empty, RegisterConsumerType)
+        {
+            IsTemporary = true,
+        };
+        endpointCfg.ResetDefaultEnableDeadLetterQueue(false);
+        configure(endpointCfg);
+        _pendingTemporaryEndpoints.Add(new PendingTemporaryEndpoint(NamePrefix: null, endpointCfg));
+        return this;
+    }
+
     public IServiceBrokerClientConfigurator ConfigureEndpoints()
     {
         _configureEndpointsInvoked = true;
@@ -307,7 +339,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
 
         ServiceBrokerClientOptions options = BuildAndValidateOptions();
         RegisterExplicitMessageTypes(registry);
-        Dictionary<string, ReceiveEndpointConfigurator> effectiveEndpoints = ResolveEffectiveEndpoints(endpointNameFormatter);
+        Dictionary<string, ReceiveEndpointConfigurator> effectiveEndpoints = ResolveEffectiveEndpoints(endpointNameFormatter, options);
 
         var builtEndpoints = new List<ClientEndpointRegistration>(effectiveEndpoints.Count);
         foreach (ReceiveEndpointConfigurator ep in effectiveEndpoints.Values.OrderBy(static e => e.EndpointName, StringComparer.Ordinal))
@@ -351,13 +383,16 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         }
     }
 
-    private Dictionary<string, ReceiveEndpointConfigurator> ResolveEffectiveEndpoints(IEndpointNameFormatter endpointNameFormatter)
+    private Dictionary<string, ReceiveEndpointConfigurator> ResolveEffectiveEndpoints(
+        IEndpointNameFormatter endpointNameFormatter,
+        ServiceBrokerClientOptions options)
     {
-        var effectiveEndpoints = new Dictionary<string, ReceiveEndpointConfigurator>(_endpoints.Count, StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, ReceiveEndpointConfigurator> allExplicitEndpoints = BuildExplicitEndpointMap(options);
+        var effectiveEndpoints = new Dictionary<string, ReceiveEndpointConfigurator>(allExplicitEndpoints.Count, StringComparer.OrdinalIgnoreCase);
 
         if (!_configureEndpointsInvoked)
         {
-            foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
+            foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in allExplicitEndpoints)
             {
                 effectiveEndpoints[kvp.Key] = kvp.Value.Clone();
             }
@@ -366,11 +401,11 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         }
 
         var explicitlyBoundConsumers = new HashSet<Type>(
-            _endpoints.Values.SelectMany(static e => e.ConsumerTypes));
+            allExplicitEndpoints.Values.SelectMany(static e => e.ConsumerTypes));
         var endpointDefinitions = new Dictionary<string, List<IConsumerDefinition>>(StringComparer.OrdinalIgnoreCase);
         var autoBoundConsumers = new Dictionary<string, List<Type>>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
+        foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in allExplicitEndpoints)
         {
             foreach (Type consumerType in kvp.Value.ConsumerTypes)
             {
@@ -406,12 +441,18 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             }
         }
 
-        var allEndpointNames = new HashSet<string>(_endpoints.Keys, StringComparer.OrdinalIgnoreCase);
+        var allEndpointNames = new HashSet<string>(allExplicitEndpoints.Keys, StringComparer.OrdinalIgnoreCase);
         allEndpointNames.UnionWith(autoBoundConsumers.Keys);
 
         foreach (string endpointName in allEndpointNames)
         {
+            bool isExplicit = allExplicitEndpoints.TryGetValue(endpointName, out ReceiveEndpointConfigurator? explicitEndpoint);
             var merged = new ReceiveEndpointConfigurator(endpointName, RegisterConsumerType);
+            if (isExplicit && explicitEndpoint!.IsTemporary)
+            {
+                merged.IsTemporary = true;
+                merged.ResetDefaultEnableDeadLetterQueue(false);
+            }
 
             if (endpointDefinitions.TryGetValue(endpointName, out List<IConsumerDefinition>? definitions))
             {
@@ -421,10 +462,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
                 }
             }
 
-            if (_endpoints.TryGetValue(endpointName, out ReceiveEndpointConfigurator? explicitEndpoint))
-            {
-                explicitEndpoint.ApplyExplicitOverridesTo(merged);
-            }
+            explicitEndpoint?.ApplyExplicitOverridesTo(merged);
 
             if (autoBoundConsumers.TryGetValue(endpointName, out List<Type>? consumers))
             {
@@ -438,6 +476,43 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         }
 
         return effectiveEndpoints;
+    }
+
+    private Dictionary<string, ReceiveEndpointConfigurator> BuildExplicitEndpointMap(ServiceBrokerClientOptions options)
+    {
+        var allExplicit = new Dictionary<string, ReceiveEndpointConfigurator>(
+            _endpoints.Count + _pendingTemporaryEndpoints.Count,
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, ReceiveEndpointConfigurator> kvp in _endpoints)
+        {
+            allExplicit[kvp.Key] = kvp.Value;
+        }
+
+        foreach (PendingTemporaryEndpoint pending in _pendingTemporaryEndpoints)
+        {
+            if (string.IsNullOrWhiteSpace(options.ClientInstanceId))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    "ServiceBrokerClientOptions.ClientInstanceId must not be null or whitespace when configuring a temporary endpoint.");
+            }
+
+            string effectivePrefix = pending.NamePrefix ?? options.ApplicationName;
+            string slug = TemporaryEndpointSlugGenerator.Generate(effectivePrefix, options.ClientInstanceId);
+            ClientConfigurationValidator.ValidateEndpointName(slug);
+
+            if (allExplicit.TryGetValue(slug, out ReceiveEndpointConfigurator? existing))
+            {
+                string message = existing.IsTemporary
+                    ? $"Duplicate temporary endpoint prefix '{effectivePrefix}' (resolved slug '{slug}') configured on ServiceBroker.Net.Client."
+                    : $"Temporary endpoint '{slug}' collides with an existing durable receive endpoint of the same name.";
+                throw new ServiceBrokerConfigurationException(message);
+            }
+
+            allExplicit[slug] = pending.Configurator.Clone(slug);
+        }
+
+        return allExplicit;
     }
 
     private ClientEndpointRegistration CompileEndpointRegistration(
@@ -477,7 +552,10 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             killSwitch.IsEnabled ? killSwitch : null,
             circuitBreaker.IsEnabled ? circuitBreaker : null,
             rateLimit.IsEnabled ? rateLimit : null,
-            ep.PublishFaults ?? options.PublishFaults);
+            ep.PublishFaults ?? options.PublishFaults,
+            ep.IsTemporary,
+            ep.IsTemporary ? ep.TtlAfterDisconnect : null,
+            ep.EnableDeadLetterQueue);
     }
 
     private void RegisterConsumerType(Type consumerType)

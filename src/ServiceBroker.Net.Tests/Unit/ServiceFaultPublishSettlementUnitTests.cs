@@ -536,6 +536,7 @@ public sealed class ServiceFaultPublishSettlementUnitTests
             return Task.CompletedTask;
         }
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) => Task.FromResult(0);
     }
 
     private sealed class FakeDelayedRetryStore : IDelayedRetryStore

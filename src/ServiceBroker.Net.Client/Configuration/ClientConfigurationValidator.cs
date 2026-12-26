@@ -113,6 +113,15 @@ internal static partial class ClientConfigurationValidator
             throw new ServiceBrokerConfigurationException(
                 $"Endpoint '{endpoint.EndpointName}' ReceiveWaitTimeout must be greater than zero.");
         }
+
+        if (endpoint.IsTemporary
+            && (endpoint.TtlAfterDisconnect < ServiceBrokerClientDefaults.MinTemporaryEndpointTtl
+                || endpoint.TtlAfterDisconnect > ServiceBrokerClientDefaults.MaxTemporaryEndpointTtl))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Temporary endpoint '{endpoint.EndpointName}' TtlAfterDisconnect must be between " +
+                $"{ServiceBrokerClientDefaults.MinTemporaryEndpointTtl} and {ServiceBrokerClientDefaults.MaxTemporaryEndpointTtl}.");
+        }
     }
 
     public static List<Type> GetConsumedMessageTypes(Type consumerType)

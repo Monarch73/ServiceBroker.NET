@@ -79,7 +79,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         Assert.AreSame(engine, provider.GetRequiredService<IBrokerMessageDispatcher>());
 
         IHostedService[] hostedServices = provider.GetServices<IHostedService>().ToArray();
-        Assert.AreEqual(7, hostedServices.Length, "Expected exactly 7 IHostedService registrations with zero duplicates.");
+        Assert.AreEqual(8, hostedServices.Length, "Expected exactly 8 IHostedService registrations with zero duplicates.");
         Assert.AreEqual(1, hostedServices.OfType<InitiatorBusCleanerWorker>().Count());
         Assert.AreEqual(1, hostedServices.OfType<GrpcSecurityStartupHostedService>().Count());
         Assert.AreEqual(1, hostedServices.OfType<ManagementSecurityStartupHostedService>().Count());
@@ -91,6 +91,10 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         ScheduledMessageWorker[] scheduledWorkers = hostedServices.OfType<ScheduledMessageWorker>().ToArray();
         Assert.AreEqual(1, scheduledWorkers.Length);
         Assert.AreSame(provider.GetRequiredService<ScheduledMessageWorker>(), scheduledWorkers[0]);
+
+        TemporaryEndpointReaperWorker[] reaperWorkers = hostedServices.OfType<TemporaryEndpointReaperWorker>().ToArray();
+        Assert.AreEqual(1, reaperWorkers.Length);
+        Assert.AreSame(provider.GetRequiredService<TemporaryEndpointReaperWorker>(), reaperWorkers[0]);
 
         ReplyEndpointManager[] replyHosted = hostedServices.OfType<ReplyEndpointManager>().ToArray();
         Assert.AreEqual(1, replyHosted.Length);
@@ -677,6 +681,9 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             InvalidatedHandles.Add((schemaName, conversationHandle));
             return Task.CompletedTask;
         }
+
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubSubscriptionRegistry : ISubscriptionRegistry
@@ -717,6 +724,12 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             string subscriberService,
             CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
+
+        public Task<int> DeleteSubscriptionsForServiceAsync(
+            string schemaName,
+            string subscriberService,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubRequestCoordinator : IRequestCoordinator
@@ -791,6 +804,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         public Task UpsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task DeleteByInitiatorAsync(string schemaName, string initiatorService, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task DeleteSlotIfHandleMatchesAsync(string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<Guid>> DeleteByTargetAndReturnHandlesAsync(string schemaName, string targetService, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<Guid>>([]);
         public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => Task.FromResult(Guid.Empty);
         public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
     }

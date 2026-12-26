@@ -109,8 +109,17 @@ internal sealed partial class MessageSettlementProcessor
             cancellationToken).ConfigureAwait(false);
 
         _pipelineState.IncrementQuarantinedPoison();
-        ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.EndpointName);
-        LogPoisonMessageQuarantined(_logger, endpoint.EndpointName, message.ConversationHandle, message.MessageSequenceNumber, rollbackCount);
+        ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.MetricEndpointName);
+        string quarantineOutcome = endpoint.HasDeadLetterQueue || !string.IsNullOrWhiteSpace(endpoint.DeadLetterEndpoint)
+            ? "to native DLQ"
+            : "(discarded; DLQ disabled)";
+        LogPoisonMessageQuarantined(
+            _logger,
+            endpoint.EndpointName,
+            message.ConversationHandle,
+            message.MessageSequenceNumber,
+            rollbackCount,
+            quarantineOutcome);
     }
 
     public Task<SettlementOutcome> ProcessSettlementAsync(
@@ -425,7 +434,7 @@ internal sealed partial class MessageSettlementProcessor
             }
 
             ServiceBrokerMetrics.RecordFaultPublished(
-                endpoint.EndpointName,
+                endpoint.MetricEndpointName,
                 ServiceBrokerDiagnostics.Components.Service,
                 faultPublishes.Count);
             LogFaultEventPublished(_logger, endpoint.EndpointName, nack.DeliveryId, faultPublishes.Count);
@@ -650,7 +659,7 @@ internal sealed partial class MessageSettlementProcessor
         if (settlementKind == SettlementKind.LeaseExpired)
         {
             _pipelineState.IncrementLeaseExpiration();
-            ServiceBrokerMetrics.RecordLeaseExpired(endpoint.EndpointName);
+            ServiceBrokerMetrics.RecordLeaseExpired(endpoint.MetricEndpointName);
             int leaseTimeoutSeconds = (int)_options.DeliveryLeaseTimeout.TotalSeconds;
             if (!suppressPoisonRecording)
             {
@@ -730,8 +739,14 @@ internal sealed partial class MessageSettlementProcessor
         EventId = ServiceBrokerLogEventIds.PoisonMessageQuarantined,
         EventName = "PoisonMessageQuarantined",
         Level = LogLevel.Critical,
-        Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' to native DLQ after {RollbackCount} consecutive rollbacks.")]
-    private static partial void LogPoisonMessageQuarantined(ILogger logger, string endpointName, Guid conversationHandle, long messageSequenceNumber, int rollbackCount);
+        Message = "PoisonMessageGuard quarantined message (Handle={ConversationHandle}, Seq={MessageSequenceNumber}) on endpoint '{EndpointName}' {QuarantineOutcome} after {RollbackCount} consecutive rollbacks.")]
+    private static partial void LogPoisonMessageQuarantined(
+        ILogger logger,
+        string endpointName,
+        Guid conversationHandle,
+        long messageSequenceNumber,
+        int rollbackCount,
+        string quarantineOutcome);
 
     [LoggerMessage(
         EventId = ServiceBrokerLogEventIds.FaultEventPublished,

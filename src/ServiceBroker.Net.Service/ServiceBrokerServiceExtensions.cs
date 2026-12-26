@@ -93,6 +93,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IBrokerTransactionFactory, SqlBrokerTransactionFactory>();
         services.AddSingleton<IDialogPoolStore, SqlDialogPoolStore>();
         services.AddSingleton<ISubscriptionStore, SqlSubscriptionStore>();
+        services.AddSingleton<ITemporaryEndpointStore, SqlTemporaryEndpointStore>();
         services.AddSingleton<IDelayedRetryStore, SqlDelayedRetryStore>();
         services.AddSingleton<IScheduledMessageStore, SqlScheduledMessageStore>();
         services.AddSingleton<IDynamicReplyTopologyStore, SqlDynamicReplyTopologyStore>();
@@ -128,6 +129,13 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IRequestCoordinator>(sp => sp.GetRequiredService<RequestReplyCoordinator>());
         services.AddSingleton<DelayedRetryWorker>();
         services.AddSingleton<ScheduledMessageWorker>();
+        services.AddSingleton<TemporaryEndpointManager>();
+        services.AddSingleton<ITemporaryEndpointManager>(sp => sp.GetRequiredService<TemporaryEndpointManager>());
+        services.AddSingleton<TemporaryEndpointReaperWorker>(sp => new TemporaryEndpointReaperWorker(
+            sp.GetRequiredService<ITemporaryEndpointManager>(),
+            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>(),
+            sp.GetRequiredService<ILogger<TemporaryEndpointReaperWorker>>(),
+            sp.GetService<TimeProvider>()));
         services.AddSingleton<PipelineDiagnosticsService>();
         services.AddSingleton<TopologyManagementService>();
         services.AddSingleton<DeadLetterManagementService>();
@@ -137,6 +145,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddHostedService<InitiatorBusCleanerWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ScheduledMessageWorker>());
+        services.AddHostedService(sp => sp.GetRequiredService<TemporaryEndpointReaperWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());
 
         return services;

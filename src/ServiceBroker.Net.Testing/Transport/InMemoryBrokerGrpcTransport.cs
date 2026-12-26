@@ -23,6 +23,14 @@ internal sealed class InMemoryBrokerGrpcTransport : IBrokerGrpcTransport
         return Task.CompletedTask;
     }
 
+    public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return Task.FromResult(_state.UnregisterEndpoint(endpoint));
+    }
+
     public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(message);

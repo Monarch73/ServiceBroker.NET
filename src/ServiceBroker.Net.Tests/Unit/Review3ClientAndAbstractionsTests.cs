@@ -437,6 +437,7 @@ public sealed class Review3ClientAndAbstractionsTests
         public List<(string? Destination, Guid RequestMessageId, ReadOnlyMemory<byte> EnvelopeJsonUtf8)> Requests { get; } = [];
         public BrokerRequestTransportResponse? NextRequestResponse { get; set; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task SendAsync(OutgoingTransportMessage message, CancellationToken cancellationToken)

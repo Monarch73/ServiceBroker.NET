@@ -546,6 +546,7 @@ public sealed class ClientAndProtocolMajorUnitTests
         public BrokerRequestTransportResponse? NextRequestResponse { get; set; }
         public bool ThrowOnBatch { get; set; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 
@@ -595,6 +596,7 @@ public sealed class ClientAndProtocolMajorUnitTests
     {
         private int _opened;
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) =>
             Task.CompletedTask;
 

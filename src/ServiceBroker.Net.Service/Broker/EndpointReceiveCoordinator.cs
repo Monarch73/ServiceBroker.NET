@@ -27,6 +27,7 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
     private readonly EndpointReceiveWorker _receiveWorker;
     private readonly SqlServerTransportOptions _options;
     private readonly IHostApplicationLifetime _hostLifetime;
+    private readonly ITemporaryEndpointManager? _temporaryEndpointManager;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
 
@@ -40,7 +41,8 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         IOptions<SqlServerTransportOptions> options,
         IHostApplicationLifetime hostLifetime,
         ILogger<EndpointReceiveCoordinator>? logger = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ITemporaryEndpointManager? temporaryEndpointManager = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(pipelineState);
@@ -55,6 +57,7 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         _hostLifetime = hostLifetime;
         _logger = logger ?? (ILogger)NullLogger<EndpointReceiveCoordinator>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _temporaryEndpointManager = temporaryEndpointManager;
     }
 
     /// <summary>Records an endpoint's poison rollback quarantine threshold (<c>1..4</c>, strictly below SQL Server's 5-rollback limit).</summary>
@@ -71,9 +74,30 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         ArgumentNullException.ThrowIfNull(session);
 
         ConsumeSessionInit init = session.Init;
-        EndpointTopologyModel endpoint = await _topologyStateProvider
-            .RegisterEndpointAsync(init.EndpointName, cancellationToken: callCancellationToken)
-            .ConfigureAwait(false);
+        EndpointTopologyModel endpoint;
+        TimeSpan? temporaryOrphanTtl = null;
+        if (init.IsTemporary)
+        {
+            if (_temporaryEndpointManager is null)
+            {
+                throw new InvalidOperationException("TemporaryEndpointManager is required for temporary ConsumeStream sessions.");
+            }
+
+            (EndpointTopologyModel Endpoint, TimeSpan OrphanTtl) resolved = await _temporaryEndpointManager
+                .TryResolveActiveEndpointAsync(init.EndpointName, init.ClientInstanceId, init.Principal, callCancellationToken)
+                .ConfigureAwait(false)
+                ?? throw new ServiceBrokerConfigurationException(
+                    $"Temporary endpoint '{init.EndpointName}' does not exist or is draining. Re-register before starting ConsumeStream.");
+
+            endpoint = resolved.Endpoint;
+            temporaryOrphanTtl = resolved.OrphanTtl;
+        }
+        else
+        {
+            endpoint = await _topologyStateProvider
+                .RegisterEndpointAsync(init.EndpointName, cancellationToken: callCancellationToken)
+                .ConfigureAwait(false);
+        }
 
         int initialCredits = Math.Clamp(
             init.InitialCredits <= 0 ? 1 : init.InitialCredits,
@@ -95,14 +119,32 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
             PrincipalId: init.Principal?.IsAuthenticated == true ? init.Principal.PrincipalId : null,
             AuthenticationScheme: init.Principal?.IsAuthenticated == true ? init.Principal.AuthenticationScheme : null));
 
-        ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, +1);
+        ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service, +1);
         LogClientConnected(_logger, init.ClientInstanceId, endpoint.EndpointName, initialCredits);
 
         using var creditWindow = new CreditWindow(initialCredits);
         using var stopAcceptingCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken, _hostLifetime.ApplicationStopping);
         using var readerCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken);
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken);
+        using var leaseRenewalCts = CancellationTokenSource.CreateLinkedTokenSource(callCancellationToken);
         var pending = new ConcurrentDictionary<string, PendingDelivery>(StringComparer.Ordinal);
+        var leaseRenewalState = temporaryOrphanTtl.HasValue && _temporaryEndpointManager is not null
+            ? new TemporaryLeaseRenewalState(
+                _temporaryEndpointManager,
+                init,
+                endpoint.EndpointName,
+                temporaryOrphanTtl.Value,
+                _timeProvider)
+            : null;
+
+        if (leaseRenewalState is not null)
+        {
+            await leaseRenewalState.TryRenewNowAsync(force: true, callCancellationToken).ConfigureAwait(false);
+        }
+
+        Task leaseRenewalTask = leaseRenewalState is not null
+            ? RunTemporaryLeaseRenewalLoopAsync(leaseRenewalState, leaseRenewalCts.Token)
+            : Task.CompletedTask;
 
         // Notify client gracefully if server host begins shutting down
         Task drainingNotifyTask = Task.CompletedTask;
@@ -114,7 +156,7 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         });
 
         Task readerTask = Task.Run(
-            () => ReadClientEventsLoopAsync(session, creditWindow, pending, stopAcceptingCts, readerCts.Token, callCancellationToken),
+            () => ReadClientEventsLoopAsync(session, creditWindow, pending, stopAcceptingCts, leaseRenewalState, readerCts.Token, callCancellationToken),
             CancellationToken.None);
 
         var workerContext = new ReceiveWorkerContext(
@@ -164,6 +206,7 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         {
             await stopAcceptingCts.CancelAsync().ConfigureAwait(false);
             await readerCts.CancelAsync().ConfigureAwait(false);
+            await leaseRenewalCts.CancelAsync().ConfigureAwait(false);
             if (!allWorkers.IsCompleted)
             {
                 await abortCts.CancelAsync().ConfigureAwait(false);
@@ -187,11 +230,20 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
                 // Normal termination.
             }
 
+            try
+            {
+                await leaseRenewalTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Normal termination.
+            }
+
             await shutdownReg.DisposeAsync().ConfigureAwait(false);
             await Volatile.Read(ref drainingNotifyTask).ConfigureAwait(false);
 
             _pipelineState.UnregisterConnectedStream(streamId);
-            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service, -1);
+            ServiceBrokerMetrics.AdjustActiveGrpcStreams(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service, -1);
             LogClientDisconnected(_logger, init.ClientInstanceId, endpoint.EndpointName);
         }
     }
@@ -212,6 +264,7 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         CreditWindow creditWindow,
         ConcurrentDictionary<string, PendingDelivery> pending,
         CancellationTokenSource stopAcceptingCts,
+        TemporaryLeaseRenewalState? leaseRenewalState,
         CancellationToken readerCancellationToken,
         CancellationToken callCancellationToken)
     {
@@ -248,6 +301,11 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
                         break;
 
                     case ConsumeClientEventKind.Heartbeat:
+                        if (leaseRenewalState is not null)
+                        {
+                            await leaseRenewalState.TryRenewNowAsync(force: false, callCancellationToken).ConfigureAwait(false);
+                        }
+
                         if (pending.TryGetValue(clientEvent.DeliveryId, out PendingDelivery? hbTarget))
                         {
                             DateTimeOffset? extended = hbTarget.TryExtendLease(_timeProvider.GetUtcNow(), _options.DeliveryLeaseTimeout);
@@ -349,6 +407,80 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
         }
 
         await allWorkers.ConfigureAwait(false);
+    }
+
+    internal static TimeSpan ComputeLeaseRenewalInterval(TimeSpan orphanTtl) =>
+        TimeSpan.FromSeconds(Math.Clamp(orphanTtl.TotalSeconds / 2.0, 0.25, 30.0));
+
+    internal static TimeSpan ComputeHeartbeatRenewalInterval(TimeSpan orphanTtl) =>
+        TimeSpan.FromSeconds(Math.Max(0.25, orphanTtl.TotalSeconds / 3.0));
+
+    private static async Task RunTemporaryLeaseRenewalLoopAsync(
+        TemporaryLeaseRenewalState renewalState,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan period = ComputeLeaseRenewalInterval(renewalState.OrphanTtl);
+        using var timer = new PeriodicTimer(period, renewalState.TimeProvider);
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await renewalState.TryRenewNowAsync(force: true, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Normal stream teardown.
+        }
+    }
+
+    private sealed class TemporaryLeaseRenewalState(
+        ITemporaryEndpointManager manager,
+        ConsumeSessionInit init,
+        string endpointName,
+        TimeSpan orphanTtl,
+        TimeProvider timeProvider)
+    {
+        private readonly TimeSpan _minHeartbeatRenewalInterval = ComputeHeartbeatRenewalInterval(orphanTtl);
+        private long _lastRenewalTimestamp;
+        private int _hasRenewed;
+
+        public TimeSpan OrphanTtl { get; } = orphanTtl;
+
+        public TimeProvider TimeProvider { get; } = timeProvider;
+
+        public async Task TryRenewNowAsync(bool force, CancellationToken cancellationToken)
+        {
+            if (!force && Volatile.Read(ref _hasRenewed) == 1)
+            {
+                TimeSpan elapsed = TimeProvider.GetElapsedTime(Volatile.Read(ref _lastRenewalTimestamp));
+                if (elapsed < _minHeartbeatRenewalInterval)
+                {
+                    return;
+                }
+            }
+
+            try
+            {
+                bool renewed = await manager
+                    .RenewLeaseAsync(endpointName, init.ClientInstanceId, init.Principal, OrphanTtl, cancellationToken)
+                    .ConfigureAwait(false);
+                if (renewed)
+                {
+                    Volatile.Write(ref _lastRenewalTimestamp, TimeProvider.GetTimestamp());
+                    Volatile.Write(ref _hasRenewed, 1);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Stream closing.
+            }
+            catch (Exception ex) when (SqlTransientErrorDetector.IsTransient(ex) || SqlTransientErrorDetector.IsSqlException(ex))
+            {
+                // Best-effort lease renewal; next timer tick will retry.
+            }
+        }
     }
 
     [LoggerMessage(

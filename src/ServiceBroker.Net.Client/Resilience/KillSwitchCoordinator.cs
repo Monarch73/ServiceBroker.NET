@@ -11,6 +11,7 @@ namespace ServiceBroker.Net.Client.Resilience;
 internal sealed partial class KillSwitchCoordinator : IDisposable
 {
     private readonly string _endpointName;
+    private readonly string _metricEndpointName;
     private readonly KillSwitchPolicyDefinition _policy;
     private readonly TimeProvider _timeProvider;
     private readonly long _originTimestamp;
@@ -37,7 +38,8 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
         string endpointName,
         KillSwitchPolicyDefinition policy,
         TimeProvider timeProvider,
-        ILogger<KillSwitchCoordinator> logger)
+        ILogger<KillSwitchCoordinator> logger,
+        string? metricEndpointName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         ArgumentNullException.ThrowIfNull(policy);
@@ -50,6 +52,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
         }
 
         _endpointName = endpointName;
+        _metricEndpointName = string.IsNullOrWhiteSpace(metricEndpointName) ? endpointName : metricEndpointName;
         _policy = policy;
         _timeProvider = timeProvider;
         _originTimestamp = timeProvider.GetTimestamp();
@@ -341,14 +344,14 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                     windowTotal,
                     _policy.RestartTimeout.TotalSeconds);
                 ServiceBrokerMetrics.RecordKillSwitchStateTransition(
-                    _endpointName,
+                    _metricEndpointName,
                     ServiceBrokerDiagnostics.ResilienceStates.Open);
                 break;
 
             case TransitionKind.Closed:
                 LogKillSwitchClosed(_logger, _endpointName, creditsToGrant);
                 ServiceBrokerMetrics.RecordKillSwitchStateTransition(
-                    _endpointName,
+                    _metricEndpointName,
                     ServiceBrokerDiagnostics.ResilienceStates.Closed);
                 break;
 
@@ -359,7 +362,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                     "probe delivery failed",
                     _policy.RestartTimeout.TotalSeconds);
                 ServiceBrokerMetrics.RecordKillSwitchStateTransition(
-                    _endpointName,
+                    _metricEndpointName,
                     ServiceBrokerDiagnostics.ResilienceStates.Open);
                 break;
         }
@@ -485,7 +488,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
 
         LogKillSwitchProbing(_logger, _endpointName);
         ServiceBrokerMetrics.RecordKillSwitchStateTransition(
-            _endpointName,
+            _metricEndpointName,
             ServiceBrokerDiagnostics.ResilienceStates.HalfOpen);
         CompleteReconnectWaiters(reconnectWaiters);
         NotifyStateChanged(onStateChanged, stateVersion, KillSwitchState.HalfOpen);

@@ -148,6 +148,30 @@ internal sealed class SqlSubscriptionStore : ISubscriptionStore
             cancellationToken);
     }
 
+    public Task<int> DeleteSubscriptionsForServiceAsync(
+        string schemaName,
+        string subscriberService,
+        CancellationToken cancellationToken = default)
+    {
+        string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
+        string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberService);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, TopologyModel.SubscriptionsTableName);
+
+        return _transactionFactory.ExecuteAutonomousAsync(
+            async (tx, ct) =>
+            {
+                SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(tx);
+                await using var cmd = new SqlCommand(
+                    $"DELETE FROM {tableName} WHERE [SubscriberService] = @subscriberService;",
+                    sqlTx.Connection,
+                    sqlTx.Transaction);
+                cmd.Parameters.Add(new SqlParameter("@subscriberService", SqlDbType.NVarChar, 256) { Value = validServiceUri });
+
+                return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            },
+            cancellationToken);
+    }
+
     public Task<IReadOnlyList<(string MessageType, string SubscriberService)>> LoadSubscriptionIndexAsync(
         string schemaName,
         CancellationToken cancellationToken = default)

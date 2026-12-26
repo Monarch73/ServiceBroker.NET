@@ -8,4 +8,5 @@ internal sealed record ConsumeSessionInit(
     int ReceiveBatchSize,
     string ClientInstanceId,
     string ApplicationName,
-    BrokerPrincipal? Principal = null);
+    BrokerPrincipal? Principal = null,
+    bool IsTemporary = false);

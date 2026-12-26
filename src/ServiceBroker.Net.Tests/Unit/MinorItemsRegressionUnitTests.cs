@@ -320,6 +320,7 @@ public sealed class MinorItemsRegressionUnitTests
     {
         public bool FailSecondEndpoint { get; set; }
 
+        public Task<bool> UnregisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken) => Task.FromResult(false);
         public Task RegisterEndpointAsync(ClientEndpointRegistration endpoint, CancellationToken cancellationToken)
         {
             if (FailSecondEndpoint && endpoint.EndpointName == "ep-2")

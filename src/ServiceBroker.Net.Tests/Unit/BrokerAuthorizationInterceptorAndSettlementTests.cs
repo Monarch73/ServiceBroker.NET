@@ -996,6 +996,11 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
             string messageType,
             string subscriberService,
             CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+        public Task<int> DeleteSubscriptionsForServiceAsync(
+            string schemaName,
+            string subscriberService,
+            CancellationToken cancellationToken = default) => Task.FromResult(0);
     }
 
     private sealed class StubAsyncStreamReader<T>(IReadOnlyList<T> items) : IAsyncStreamReader<T>
@@ -1260,6 +1265,8 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
             Task.CompletedTask;
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubDelayedRetryStore : IDelayedRetryStore

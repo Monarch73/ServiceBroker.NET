@@ -77,7 +77,7 @@ internal sealed partial class EndpointReceiveWorker
     {
         ArgumentNullException.ThrowIfNull(workerContext);
 
-        if (!await TryAcquireGlobalSlotAsync(workerContext.Endpoint.EndpointName, stopAcceptingToken).ConfigureAwait(false))
+        if (!await TryAcquireGlobalSlotAsync(workerContext.Endpoint, stopAcceptingToken).ConfigureAwait(false))
         {
             return;
         }
@@ -175,7 +175,7 @@ internal sealed partial class EndpointReceiveWorker
                 await session.DisposeAsync().ConfigureAwait(false);
             }
 
-            _pipelineState.DecrementActiveSqlWorker(workerContext.Endpoint.EndpointName);
+            _pipelineState.DecrementActiveSqlWorker(workerContext.Endpoint.EndpointName, workerContext.Endpoint.IsTemporary);
             _pipelineState.ReleaseGlobalWorkerSlot();
         }
     }
@@ -260,12 +260,12 @@ internal sealed partial class EndpointReceiveWorker
             LeaseExpiresAt: initialLeaseExpiry,
             ExpectsResponse: expectsResponse);
 
-    private async Task<bool> TryAcquireGlobalSlotAsync(string endpointName, CancellationToken stopAcceptingToken)
+    private async Task<bool> TryAcquireGlobalSlotAsync(EndpointTopologyModel endpoint, CancellationToken stopAcceptingToken)
     {
         try
         {
             await _pipelineState.WaitForGlobalWorkerSlotAsync(stopAcceptingToken).ConfigureAwait(false);
-            _pipelineState.IncrementActiveSqlWorker(endpointName);
+            _pipelineState.IncrementActiveSqlWorker(endpoint.EndpointName, endpoint.IsTemporary);
             return true;
         }
         catch (OperationCanceledException)
@@ -390,7 +390,7 @@ internal sealed partial class EndpointReceiveWorker
         int deliveredAppMessages = 0;
         try
         {
-            ServiceBrokerMetrics.RecordSqlReceiveBatchSize(workerContext.Endpoint.EndpointName, batch.Count);
+            ServiceBrokerMetrics.RecordSqlReceiveBatchSize(workerContext.Endpoint.MetricEndpointName, batch.Count);
 
             bool countedAppBatch = false;
             bool shouldRollbackOuter = false;
@@ -555,7 +555,7 @@ internal sealed partial class EndpointReceiveWorker
         CancellationToken abortToken)
     {
         EndpointTopologyModel endpoint = workerContext.Endpoint;
-        ServiceBrokerMetrics.RecordMessageReceived(endpoint.EndpointName, ServiceBrokerDiagnostics.Components.Service);
+        ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service);
         using Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
             endpoint.EndpointName,
             parsedEnvelope,
@@ -678,7 +678,7 @@ internal sealed partial class EndpointReceiveWorker
         if (isQueueDisabled)
         {
             _pipelineState.MarkQueueDisabled(endpoint.EndpointName, _timeProvider.GetUtcNow());
-            ServiceBrokerMetrics.RecordQueueDisabled(endpoint.EndpointName);
+            ServiceBrokerMetrics.RecordQueueDisabled(endpoint.MetricEndpointName);
             LogQueueDisabledDetected(_logger, endpoint.EndpointName, endpoint.QueueName);
         }
 

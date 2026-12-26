@@ -1797,6 +1797,7 @@ public sealed partial class ManagementSecurityKestrelE2ETests
             builder.Services.Replace(ServiceDescriptor.Singleton<IBrokerCatalogStore, FakeBrokerCatalogStore>());
             builder.Services.Replace(ServiceDescriptor.Singleton<IDeadLetterQueueStore, FakeDeadLetterQueueStore>());
             builder.Services.Replace(ServiceDescriptor.Singleton<IScheduledMessageStore, FakeScheduledMessageStore>());
+            builder.Services.Replace(ServiceDescriptor.Singleton<ITemporaryEndpointStore, FakeTemporaryEndpointStore>());
 
             builder.Services.AddHealthChecks().AddServiceBrokerHealthCheck();
 
@@ -1954,6 +1955,9 @@ public sealed partial class ManagementSecurityKestrelE2ETests
 
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class FakeDialogMaintenanceStore : IDialogMaintenanceStore
@@ -2016,6 +2020,21 @@ public sealed partial class ManagementSecurityKestrelE2ETests
 
         public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
             Task.FromResult(_items.TryRemove($"{messageType}|{subscriberService}", out _));
+
+        public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default)
+        {
+            int removed = 0;
+            foreach (KeyValuePair<string, SubscriptionDto> kvp in _items)
+            {
+                if (string.Equals(kvp.Value.SubscriberService, subscriberService, StringComparison.OrdinalIgnoreCase)
+                    && _items.TryRemove(kvp.Key, out _))
+                {
+                    removed++;
+                }
+            }
+
+            return Task.FromResult(removed);
+        }
     }
 
     private sealed class FakeBrokerCatalogStore : IBrokerCatalogStore
@@ -2128,5 +2147,38 @@ public sealed partial class ManagementSecurityKestrelE2ETests
 
         public Task<long> CountPendingAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult(1L);
+    }
+
+    private sealed class FakeTemporaryEndpointStore : ITemporaryEndpointStore
+    {
+        public Task<TemporaryEndpointRegistrationResult> RegisterOrRenewAsync(string schemaName, TemporaryEndpointRecord record, int maxTemporaryEndpoints, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<bool> TryRenewLeaseAsync(string schemaName, string endpointName, string ownerInstanceId, string? ownerPrincipalId, DateTimeOffset lastHeartbeatUtc, DateTimeOffset expiresAtUtc, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<bool> MarkDrainingAsync(string schemaName, string endpointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<bool> DeleteAsync(string schemaName, string endpointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<TemporaryEndpointRecord?> GetByNameAsync(string schemaName, string endpointName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TemporaryEndpointRecord?>(null);
+
+        public Task<IReadOnlyList<TemporaryEndpointRecord>> ListAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TemporaryEndpointRecord>>([]);
+
+        public Task<IReadOnlyList<TemporaryEndpointRecord>> ListExpiredOrDrainingAsync(string schemaName, DateTimeOffset nowUtc, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TemporaryEndpointRecord>>([]);
+
+        public Task ExecuteProvisioningStatementsAsync(ITopologyModel model, EndpointTopologyModel endpoint, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task DrainAndEndConversationsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<bool> TryDropObjectsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
+            Task.FromResult(true);
     }
 }

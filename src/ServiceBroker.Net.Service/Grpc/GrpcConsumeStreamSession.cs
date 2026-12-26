@@ -58,7 +58,8 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             ReceiveBatchSize: wireInit.ReceiveBatchSize,
             ClientInstanceId: wireInit.ClientInstanceId,
             ApplicationName: wireInit.ApplicationName,
-            Principal: principal ?? BrokerPrincipal.Anonymous);
+            Principal: principal ?? BrokerPrincipal.Anonymous,
+            IsTemporary: wireInit.IsTemporary);
 
         return new GrpcConsumeStreamSession(requestStream, responseStream, init);
     }

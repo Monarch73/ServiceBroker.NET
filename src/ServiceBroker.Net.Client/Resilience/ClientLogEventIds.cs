@@ -19,4 +19,7 @@ internal static class ClientLogEventIds
     public const int FaultEventBuildFailed = 6002;
     public const int FaultOfFaultSuppressed = 6003;
     public const int ObserverCallbackFaulted = 6004;
+    public const int TemporaryEndpointUnregistered = 7001;
+    public const int TemporaryEndpointUnregisterFailed = 7002;
+    public const int TemporaryEndpointValidationRejected = 7003;
 }

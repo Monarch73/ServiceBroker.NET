@@ -309,9 +309,37 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
 
         await Task.WhenAll(workers.Select(static w => w.FinalizeAsync())).ConfigureAwait(false);
 
+        await UnregisterTemporaryEndpointsAsync(workers, cancellationToken).ConfigureAwait(false);
+
         _workers.Clear();
         _stateTracker.Clear();
         Dispose();
+    }
+
+    private async Task UnregisterTemporaryEndpointsAsync(ConsumeStreamWorker[] workers, CancellationToken cancellationToken)
+    {
+        foreach (ConsumeStreamWorker worker in workers)
+        {
+            if (!worker.Endpoint.IsTemporary)
+            {
+                continue;
+            }
+
+            try
+            {
+                bool unregistered = await _transport
+                    .UnregisterEndpointAsync(worker.Endpoint, cancellationToken)
+                    .ConfigureAwait(false);
+                if (unregistered)
+                {
+                    LogTemporaryEndpointUnregistered(_logger, worker.Endpoint.EndpointName);
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogTemporaryEndpointUnregisterFailed(_logger, worker.Endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
+            }
+        }
     }
 
     [LoggerMessage(
@@ -352,4 +380,18 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         Level = LogLevel.Warning,
         Message = "ServiceBroker.Net.Client '{ApplicationName}' has AllowInsecureCredentials enabled against cleartext endpoint '{ServiceAddress}'. Use HTTPS in production to protect credentials in transit.")]
     private static partial void LogInsecureCredentialsWarning(ILogger logger, string applicationName, string serviceAddress);
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.TemporaryEndpointUnregistered,
+        EventName = "TemporaryEndpointUnregistered",
+        Level = LogLevel.Information,
+        Message = "Gracefully unregistered temporary endpoint '{EndpointName}' from ServiceBroker.Net.Service.")]
+    private static partial void LogTemporaryEndpointUnregistered(ILogger logger, string endpointName);
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.TemporaryEndpointUnregisterFailed,
+        EventName = "TemporaryEndpointUnregisterFailed",
+        Level = LogLevel.Warning,
+        Message = "Failed to gracefully unregister temporary endpoint '{EndpointName}'; broker reaper will reclaim it after TTL expires: {Reason}")]
+    private static partial void LogTemporaryEndpointUnregisterFailed(ILogger logger, string endpointName, string reason);
 }

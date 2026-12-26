@@ -105,6 +105,23 @@ public interface IServiceBrokerClientConfigurator
     /// <summary>Explicitly configures a named receive endpoint and its bound consumers (<c>FR-017</c>).</summary>
     IServiceBrokerClientConfigurator ReceiveEndpoint(string endpointName, Action<IReceiveEndpointConfigurator> configure);
 
+    /// <summary>
+    /// Configures a temporary, per-instance fan-out receive endpoint whose deterministic slug is derived
+    /// from <paramref name="namePrefix"/> and <see cref="ServiceBrokerClientOptions.ClientInstanceId"/>.
+    /// </summary>
+    /// <param name="namePrefix">Logical prefix sanitized into the generated <c>tmp-{prefix}-{hash12}</c> slug.</param>
+    /// <param name="configure">Configuration callback for <see cref="ITemporaryEndpointConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator TemporaryEndpoint(string namePrefix, Action<ITemporaryEndpointConfigurator> configure);
+
+    /// <summary>
+    /// Configures a temporary, per-instance fan-out receive endpoint using
+    /// <see cref="ServiceBrokerClientOptions.ApplicationName"/> as the logical slug prefix.
+    /// </summary>
+    /// <param name="configure">Configuration callback for <see cref="ITemporaryEndpointConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator TemporaryEndpoint(Action<ITemporaryEndpointConfigurator> configure);
+
     /// <summary>Automatically binds any registered consumers not yet assigned to an explicit endpoint using <see cref="IEndpointNameFormatter"/> (<c>FR-017</c>).</summary>
     IServiceBrokerClientConfigurator ConfigureEndpoints();
 

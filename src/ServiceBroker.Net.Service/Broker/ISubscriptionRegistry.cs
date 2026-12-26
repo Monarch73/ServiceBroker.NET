@@ -64,4 +64,17 @@ public interface ISubscriptionRegistry
         string messageType,
         string subscriberService,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Permanently removes all subscription rows for <paramref name="subscriberService"/> and immediately
+    /// invalidates the local cache.
+    /// </summary>
+    /// <param name="schemaName">The database schema name.</param>
+    /// <param name="subscriberService">The subscriber Service Broker service URI.</param>
+    /// <param name="cancellationToken">Token used to cancel the operation.</param>
+    /// <returns>The number of subscription rows deleted.</returns>
+    Task<int> DeleteSubscriptionsForServiceAsync(
+        string schemaName,
+        string subscriberService,
+        CancellationToken cancellationToken = default);
 }

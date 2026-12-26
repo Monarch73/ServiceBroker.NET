@@ -99,4 +99,17 @@ public interface IDialogPool
         Guid conversationHandle,
         IBrokerTransactionContext? transaction = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Evicts all pooled dialog slots targeting <paramref name="targetServiceUri"/>, deletes matching rows
+    /// from <c>[sb].[DialogPool]</c>, and closes their handles via standard <c>END CONVERSATION</c>.
+    /// </summary>
+    /// <param name="schemaName">The database schema name.</param>
+    /// <param name="targetServiceUri">The target Service Broker service URI being retired.</param>
+    /// <param name="cancellationToken">Token used to cancel the operation.</param>
+    /// <returns>The number of distinct conversation handles retired.</returns>
+    Task<int> RetireTargetServiceAsync(
+        string schemaName,
+        string targetServiceUri,
+        CancellationToken cancellationToken = default);
 }

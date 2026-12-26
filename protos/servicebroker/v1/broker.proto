@@ -8,6 +8,9 @@ service BrokerService {
   // Endpoint declaration & subscription upsert
   rpc RegisterEndpoint (RegisterEndpointRequest) returns (RegisterEndpointResponse);
 
+  // Graceful teardown of a temporary / per-instance fan-out endpoint
+  rpc UnregisterEndpoint (UnregisterEndpointRequest) returns (UnregisterEndpointResponse);
+
   // Point-to-point Send (single and atomic multi-message batch)
   rpc Send (SendRequest) returns (SendResponse);
   rpc SendBatch (SendBatchRequest) returns (SendBatchResponse);
@@ -57,11 +60,24 @@ message RegisterEndpointRequest {
   int32 receive_wait_timeout_ms = 7;
   bool enable_native_poison_handling = 8;
   int32 poison_rollback_threshold = 9;
+  bool is_temporary = 10;
+  int32 orphan_ttl_seconds = 11;
+  bool enable_dead_letter_queue = 12;
 }
 
 message RegisterEndpointResponse {
   bool provisioned_or_validated = 1;
   string service_instance_id = 2;
+}
+
+message UnregisterEndpointRequest {
+  string client_instance_id = 1;
+  string endpoint_name = 2;
+}
+
+message UnregisterEndpointResponse {
+  bool unregistered = 1;
+  bool deferred_drop = 2;
 }
 
 message SendRequest { OutgoingMessage message = 1; }
@@ -112,6 +128,7 @@ message ConsumeStreamInit {
   string endpoint_name = 3;
   int32 initial_credits = 4;          // Matches Client ConcurrencyLimit
   int32 receive_batch_size = 5;
+  bool is_temporary = 6;
 }
 
 message GrantCredits { int32 additional_credits = 1; }

@@ -86,16 +86,18 @@ public static class TopologyScriptGenerator
 
     /// <summary>
     /// Generates least-privilege runtime <c>GRANT</c> statements for a SQL database role or principal (<c>SPEC-10</c>, <c>NFR-009</c>).
-    /// Grants zero DDL permissions.
+    /// Grants zero DDL permissions by default.
     /// </summary>
     /// <param name="model">The validated topology model.</param>
     /// <param name="roleName">The SQL database role or user identifier.</param>
     /// <param name="includeDlqReceiveGrant">Whether to grant <c>RECEIVE</c> on DLQ queues for Management API replay/peek.</param>
+    /// <param name="includeTemporaryEndpointDdlGrants">Whether to include minimal DDL grants required when <c>AllowTemporaryEndpointDdl</c> is enabled.</param>
     /// <returns>Deterministic T-SQL <c>GRANT</c> statements.</returns>
     public static string GenerateLeastPrivilegeGrantScript(
         ITopologyModel model,
         string roleName,
-        bool includeDlqReceiveGrant = true)
+        bool includeDlqReceiveGrant = true,
+        bool includeTemporaryEndpointDdlGrants = false)
     {
         ArgumentNullException.ThrowIfNull(model);
         string validRole = SqlIdentifierValidator.ValidateSqlObjectName(roleName);
@@ -103,11 +105,12 @@ public static class TopologyScriptGenerator
         string escapedSchema = SqlIdentifierValidator.EscapeBracketIdentifier(model.SchemaName);
 
         var sb = new StringBuilder(GrantScriptInitialCapacity);
-        sb.AppendLine(CultureInfo.InvariantCulture, $"-- Least-Privilege Runtime Grants for {escapedRole} (Zero DDL Permissions)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"-- Least-Privilege Runtime Grants for {escapedRole} ({(includeTemporaryEndpointDdlGrants ? "With Minimal Temporary Endpoint DDL" : "Zero DDL Permissions")})");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DialogPoolTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SubscriptionsTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DelayedRetryStateTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.ScheduledMessagesTableName)} TO {escapedRole};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.TemporaryEndpointsTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SchemaVersionsTableName)} TO {escapedRole};");
 
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -146,6 +149,17 @@ public static class TopologyScriptGenerator
         foreach (ServiceBrokerServiceDefinition service in model.Services)
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT VIEW DEFINITION ON SERVICE::{SqlIdentifierValidator.EscapeBracketIdentifier(service.ServiceUri)} TO {escapedRole};");
+        }
+
+        if (includeTemporaryEndpointDdlGrants)
+        {
+            sb.AppendLine();
+            sb.AppendLine("-- Optional minimal DDL grants for temporary fan-out endpoints (AllowTemporaryEndpointDdl = true)");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT CREATE QUEUE TO {escapedRole};");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT CREATE SERVICE TO {escapedRole};");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT ALTER ON SCHEMA::{escapedSchema} TO {escapedRole};");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT REFERENCES ON CONTRACT::{SqlIdentifierValidator.EscapeBracketIdentifier(model.MessagingContractUri)} TO {escapedRole};");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT REFERENCES ON CONTRACT::{SqlIdentifierValidator.EscapeBracketIdentifier(model.DlqContractUri)} TO {escapedRole};");
         }
 
         return sb.ToString();
@@ -193,12 +207,13 @@ public static class TopologyScriptGenerator
                 $"IF NOT EXISTS (SELECT 1 FROM sys.service_contracts WHERE name = N'{uriLiteral}')\n    CREATE CONTRACT {escapedUri} (\n        {bindings}\n    );");
         }
 
-        // 4. Five Permitted Non-Queue Operational Metadata Tables (ADR-001)
+        // 4. Six Permitted Non-Queue Operational Metadata Tables (ADR-001)
         statements.Add(BuildSchemaVersionsTableSql(model.SchemaName));
         statements.Add(BuildSubscriptionsTableSql(model.SchemaName));
         statements.Add(BuildDialogPoolTableSql(model.SchemaName));
         statements.Add(BuildDelayedRetryStateTableSql(model.SchemaName));
         statements.Add(BuildScheduledMessagesTableSql(model.SchemaName));
+        statements.Add(BuildTemporaryEndpointsTableSql(model.SchemaName));
 
         // 5. Native Service Broker Queues (STATUS = ON, RETENTION = OFF, NO ACTIVATION per ADR-010)
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -279,6 +294,133 @@ public static class TopologyScriptGenerator
                 DROP SERVICE {escapedService};
             IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{escapedSchemaLit}' AND q.name = N'{escapedQueueLit}')
                 DROP QUEUE {qualifiedQueue};
+            """;
+    }
+
+    /// <summary>
+    /// Generates idempotent T-SQL DDL statements to create a temporary fan-out endpoint's queue and service
+    /// (plus an optional paired DLQ queue and service).
+    /// </summary>
+    /// <param name="model">The durable topology model supplying schema and contract URIs.</param>
+    /// <param name="endpoint">The validated temporary endpoint topology model.</param>
+    /// <returns>Ordered idempotent DDL statements for provisioning the temporary endpoint.</returns>
+    public static IReadOnlyList<string> GenerateTemporaryEndpointCreateStatements(
+        ITopologyModel model,
+        EndpointTopologyModel endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        string schemaLiteral = EscapeSqlStringLiteral(model.SchemaName);
+        string queueNameLiteral = EscapeSqlStringLiteral(endpoint.QueueName);
+        string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, endpoint.QueueName);
+        string poisonStatus = endpoint.EnableNativePoisonMessageHandling ? PoisonStatusOn : PoisonStatusOff;
+        string serviceUriLiteral = EscapeSqlStringLiteral(endpoint.ServiceUri);
+        string escapedServiceUri = SqlIdentifierValidator.EscapeBracketIdentifier(endpoint.ServiceUri);
+        string escapedMessagingContract = SqlIdentifierValidator.EscapeBracketIdentifier(model.MessagingContractUri);
+
+        var statements = new List<string>(4)
+        {
+            $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});",
+            $"IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'{serviceUriLiteral}')\n    CREATE SERVICE {escapedServiceUri} ON QUEUE {qualifiedQueue} ({escapedMessagingContract});",
+        };
+
+        if (endpoint.HasDeadLetterQueue)
+        {
+            string dlqNameLiteral = EscapeSqlStringLiteral(endpoint.DeadLetterQueueName);
+            string qualifiedDlq = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, endpoint.DeadLetterQueueName);
+            string dlqServiceLiteral = EscapeSqlStringLiteral(endpoint.DeadLetterServiceUri);
+            string escapedDlqService = SqlIdentifierValidator.EscapeBracketIdentifier(endpoint.DeadLetterServiceUri);
+            string escapedDlqContract = SqlIdentifierValidator.EscapeBracketIdentifier(model.DlqContractUri);
+
+            statements.Add(
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{dlqNameLiteral}')\n    CREATE QUEUE {qualifiedDlq} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = ON);");
+            statements.Add(
+                $"IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'{dlqServiceLiteral}')\n    CREATE SERVICE {escapedDlqService} ON QUEUE {qualifiedDlq} ({escapedDlqContract});");
+        }
+
+        return statements;
+    }
+
+    /// <summary>
+    /// Generates an idempotent T-SQL script that drops a temporary endpoint's service(s) and queue(s)
+    /// under <c>SET LOCK_TIMEOUT 3000;</c> so lock contention fails fast instead of blocking.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="queueName">The primary temporary queue name.</param>
+    /// <param name="serviceUri">The primary temporary Service Broker service URI.</param>
+    /// <param name="deadLetterQueueName">Optional paired DLQ queue name.</param>
+    /// <param name="deadLetterServiceUri">Optional paired DLQ Service Broker service URI.</param>
+    /// <returns>An idempotent guarded drop script.</returns>
+    public static string GenerateTemporaryEndpointDropStatement(
+        string schemaName,
+        string queueName,
+        string serviceUri,
+        string? deadLetterQueueName = null,
+        string? deadLetterServiceUri = null)
+    {
+        string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
+        string validQueue = SqlIdentifierValidator.ValidateSqlObjectName(queueName);
+        string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, validQueue);
+        string escapedService = SqlIdentifierValidator.EscapeBracketIdentifier(serviceUri);
+        string schemaLit = EscapeSqlStringLiteral(validSchema);
+        string queueLit = EscapeSqlStringLiteral(validQueue);
+        string serviceLit = EscapeSqlStringLiteral(serviceUri);
+
+        var sb = new StringBuilder(512);
+        sb.AppendLine("SET LOCK_TIMEOUT 3000;");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"IF EXISTS (SELECT 1 FROM sys.services WHERE name = N'{serviceLit}')");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"    DROP SERVICE {escapedService};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLit}' AND q.name = N'{queueLit}')");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"    DROP QUEUE {qualifiedQueue};");
+
+        if (!string.IsNullOrWhiteSpace(deadLetterServiceUri) && !string.IsNullOrWhiteSpace(deadLetterQueueName))
+        {
+            string validDlqQueue = SqlIdentifierValidator.ValidateSqlObjectName(deadLetterQueueName);
+            string qualifiedDlqQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(validSchema, validDlqQueue);
+            string escapedDlqService = SqlIdentifierValidator.EscapeBracketIdentifier(deadLetterServiceUri);
+            string dlqQueueLit = EscapeSqlStringLiteral(validDlqQueue);
+            string dlqServiceLit = EscapeSqlStringLiteral(deadLetterServiceUri);
+
+            sb.AppendLine(CultureInfo.InvariantCulture, $"IF EXISTS (SELECT 1 FROM sys.services WHERE name = N'{dlqServiceLit}')");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"    DROP SERVICE {escapedDlqService};");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLit}' AND q.name = N'{dlqQueueLit}')");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"    DROP QUEUE {qualifiedDlqQueue};");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string BuildTemporaryEndpointsTableSql(string schemaName)
+    {
+        string schemaLiteral = EscapeSqlStringLiteral(schemaName);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.TemporaryEndpointsTableName);
+        string pkName = SqlIdentifierValidator.EscapeBracketIdentifier($"PK_{schemaName}_{TopologyModel.TemporaryEndpointsTableName}");
+        string ixNameLiteral = EscapeSqlStringLiteral($"IX_{schemaName}_{TopologyModel.TemporaryEndpointsTableName}_State_ExpiresAtUtc");
+        string ixName = SqlIdentifierValidator.EscapeBracketIdentifier($"IX_{schemaName}_{TopologyModel.TemporaryEndpointsTableName}_State_ExpiresAtUtc");
+
+        return $"""
+            IF NOT EXISTS (SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.TemporaryEndpointsTableName}')
+            CREATE TABLE {tableName} (
+                [EndpointName]          NVARCHAR(128) NOT NULL,
+                [QueueName]             NVARCHAR(128) NOT NULL,
+                [ServiceName]           NVARCHAR(256) NOT NULL,
+                [DeadLetterQueueName]   NVARCHAR(128) NULL,
+                [DeadLetterServiceName] NVARCHAR(256) NULL,
+                [OwnerInstanceId]       NVARCHAR(128) NOT NULL,
+                [OwnerPrincipalId]      NVARCHAR(256) NULL,
+                [ApplicationName]       NVARCHAR(128) NOT NULL,
+                [OrphanTtlSeconds]      INT           NOT NULL,
+                [State]                 TINYINT       NOT NULL DEFAULT (0),
+                [CreatedAtUtc]          DATETIME2(3)  NOT NULL,
+                [LastHeartbeatUtc]      DATETIME2(3)  NOT NULL,
+                [ExpiresAtUtc]          DATETIME2(3)  NOT NULL,
+                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([EndpointName])
+            );
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.TemporaryEndpointsTableName}' AND i.name = N'{ixNameLiteral}')
+                CREATE NONCLUSTERED INDEX {ixName}
+                ON {tableName} ([State], [ExpiresAtUtc] ASC)
+                INCLUDE ([EndpointName], [QueueName], [ServiceName], [DeadLetterQueueName], [DeadLetterServiceName], [OwnerInstanceId]);
             """;
     }
 

@@ -43,6 +43,7 @@ public sealed class DeadLetterManagementService
     private readonly IMessageSerializer _serializer;
     private readonly ManagementOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly ITemporaryEndpointStore? _temporaryEndpointStore;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DeadLetterManagementService"/> class.
@@ -57,7 +58,8 @@ public sealed class DeadLetterManagementService
         DeadLetterRouter deadLetterRouter,
         IMessageSerializer serializer,
         IOptions<ManagementOptions>? options = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ITemporaryEndpointStore? temporaryEndpointStore = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -78,6 +80,7 @@ public sealed class DeadLetterManagementService
         _serializer = serializer;
         _options = options?.Value ?? new ManagementOptions();
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _temporaryEndpointStore = temporaryEndpointStore;
     }
 
     /// <summary>
@@ -126,6 +129,9 @@ public sealed class DeadLetterManagementService
         long maxScanBytes = Math.Max(1L, _options.MaxDeadLetterScanBytes);
         string dlqQueueName = TopologyModel.FormatEndpointDeadLetterQueueName(validEndpoint);
         ITopologyModel model = _topologyStateProvider.CurrentModel;
+
+        await EnsureDeadLetterQueueEnabledForEndpointAsync(model.SchemaName, validEndpoint, cancellationToken)
+            .ConfigureAwait(false);
 
         Func<DeadLetterQueueEntry, bool>? predicate = filter.HasAnyFilter
             ? entry => filter.MatchesPeek(TryDeserializeDlq(entry.MessageBody), validEndpoint)
@@ -187,6 +193,8 @@ public sealed class DeadLetterManagementService
 
         await _topologyStateProvider.InitializeAsync(cancellationToken).ConfigureAwait(false);
         ITopologyModel model = _topologyStateProvider.CurrentModel;
+        await EnsureDeadLetterQueueEnabledForEndpointAsync(model.SchemaName, validEndpoint, cancellationToken)
+            .ConfigureAwait(false);
         EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
             model.ServicePrefix,
             validEndpoint,
@@ -288,6 +296,8 @@ public sealed class DeadLetterManagementService
         DeadLetterEntryFilter filter = DeadLetterEntryFilter.CreateForPurge(request);
         int clampedMax = Math.Clamp(request.MaxCount, 1, _options.MaxDeadLetterPurgeCount);
         ITopologyModel model = _topologyStateProvider.CurrentModel;
+        await EnsureDeadLetterQueueEnabledForEndpointAsync(model.SchemaName, validEndpoint, cancellationToken)
+            .ConfigureAwait(false);
         EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
             model.ServicePrefix,
             validEndpoint,
@@ -727,6 +737,35 @@ public sealed class DeadLetterManagementService
         headers[ServiceBrokerHeaders.ReplayedAt] = replayedAtUtc.ToString("O", CultureInfo.InvariantCulture);
 
         return original with { Headers = headers };
+    }
+
+    private async Task EnsureDeadLetterQueueEnabledForEndpointAsync(
+        string schemaName,
+        string endpointName,
+        CancellationToken cancellationToken)
+    {
+        if (_temporaryEndpointStore is null)
+        {
+            return;
+        }
+
+        TemporaryEndpointRecord? tempEndpoint;
+        try
+        {
+            tempEndpoint = await _temporaryEndpointStore
+                .GetByNameAsync(schemaName, endpointName, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
+        {
+            return;
+        }
+
+        if (tempEndpoint is not null && !tempEndpoint.HasDeadLetterQueue)
+        {
+            throw new ManagementResourceNotFoundException(
+                $"Dead-letter queue storage is disabled for temporary endpoint '{endpointName}'.");
+        }
     }
 
     private static DeadLetterEnvelope? TryDeserializeDlq(ReadOnlyMemory<byte> body)

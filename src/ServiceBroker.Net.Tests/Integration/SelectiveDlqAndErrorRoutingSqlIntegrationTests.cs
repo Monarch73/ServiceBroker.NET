@@ -705,7 +705,7 @@ public sealed partial class SelectiveDlqAndErrorRoutingSqlIntegrationTests
             TestContext.CancellationToken);
         Assert.IsNotNull(report);
         Assert.IsTrue(report.IsValid, $"Expected valid topology; errors: {string.Join("; ", report.Errors)}");
-        Assert.AreEqual(2, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual(3, TopologyModel.CurrentSchemaVersion);
         Assert.AreEqual(TopologyModel.CurrentSchemaVersion, report.SchemaVersion);
     }
 
