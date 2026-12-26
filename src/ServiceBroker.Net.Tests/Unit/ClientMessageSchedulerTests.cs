@@ -417,12 +417,13 @@ public sealed class ClientMessageSchedulerTests
         Assert.IsTrue(state.LocalCancelResult);
         Assert.IsTrue(state.CrossTxCancelResult);
 
-        // Only the committed follow-up remains pending.
-        Assert.AreEqual(1, harness.GetPendingScheduledMessageCount());
+        // Wait for DeliveryAck to flush the buffered follow-up schedule before asserting pending count.
         ScheduledMessageRecord? followUp = await harness.Scheduled.FirstOrDefaultAsync(
             static r => r.Message is ScheduledOrderCommand { OrderId: "committed-ok" },
             TestContext.CancellationToken);
         Assert.IsNotNull(followUp);
+        // Only the committed follow-up remains pending.
+        Assert.AreEqual(1, harness.GetPendingScheduledMessageCount());
         Assert.IsTrue(followUp.FromConsumerAck);
         Assert.AreEqual(rootCorrelationId, followUp.Envelope?.CorrelationId);
         Assert.AreEqual(triggerMessageId, followUp.Envelope?.CausationId);

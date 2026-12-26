@@ -704,8 +704,10 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             ? message
             : message with { TokenId = tokenId, ScheduledEnqueueTimeUtc = scheduledUtc };
 
-        _observer.OnScheduled(normalized, envelope, fromConsumerAck);
+        // Register the timer before notifying observers so PendingScheduledCount is already updated
+        // when callers awaiting harness.Scheduled resume.
         _messageScheduler.Schedule(normalized, fromConsumerAck, DispatchScheduledMessage);
+        _observer.OnScheduled(normalized, envelope, fromConsumerAck);
 
         return new ScheduledTransportResult(
             tokenId,
