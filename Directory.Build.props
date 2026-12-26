@@ -12,7 +12,7 @@
     <Company>ServiceBroker.NET</Company>
     <Product>ServiceBroker.NET</Product>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageTags>sql-server;service-broker;messaging;grpc;pubsub;dlq;dotnet</PackageTags>
+    <PackageTags>sql-server;service-broker;messaging;grpc;pubsub;dlq;outbox;sagas;opentelemetry;microservices;dotnet</PackageTags>
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/Monarch73/ServiceBroker.NET</RepositoryUrl>
     <PackageProjectUrl>https://github.com/Monarch73/ServiceBroker.NET</PackageProjectUrl>

@@ -57,6 +57,7 @@ else if (securityOptions.Grpc.Mode == GrpcAuthMode.MutualTls)
 }
 
 builder.Services.AddOpenApi();
+builder.Services.AddServiceBrokerOpenTelemetry(builder.Configuration);
 IHealthChecksBuilder healthChecks = builder.Services.AddHealthChecks();
 
 string? sqlConnection = builder.Configuration.GetConnectionString(ServiceBrokerServiceDefaults.ConnectionStringName);

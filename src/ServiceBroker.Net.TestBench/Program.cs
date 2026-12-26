@@ -24,6 +24,7 @@ builder.Services.AddHttpClient("ServiceManagement", (sp, client) =>
 });
 builder.Services.AddSingleton<TestBenchSqlInspector>();
 builder.Services.AddSingleton<TestBenchClientOrchestrator>();
+builder.Services.AddSingleton<TestBenchBenchmarkRunner>();
 
 builder.Services.AddOpenApi();
 builder.Services.AddHealthChecks();

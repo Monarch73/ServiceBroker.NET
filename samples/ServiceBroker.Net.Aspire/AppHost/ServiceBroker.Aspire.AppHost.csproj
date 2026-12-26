@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.2" />
+    <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.2" />
+    <PackageReference Include="Aspire.Hosting.SqlServer" Version="17.0.2" />
+    <!-- Override vulnerable transitive dependencies reported by NU1903 in Aspire.Hosting.SqlServer 17.0.2. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
+  </ItemGroup>
+</Project>

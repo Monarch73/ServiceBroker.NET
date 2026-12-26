@@ -1,0 +1,30 @@
+ServiceBroker.Net.Service has been deployed!
+
+1. gRPC Data Plane (internal Service):
+   {{ include "servicebroker.fullname" . }}-grpc.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.grpcPort }}
+   Configure clients with:
+     ServiceBrokerClientOptions.ServiceAddress = "http://{{ include "servicebroker.fullname" . }}-grpc.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.grpcPort }}"
+   (Use "https://" when TLS or MutualTls is configured.)
+
+2. Management WebUI, REST API & Health Probes (ClusterIP — isolated from app namespaces):
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "servicebroker.fullname" . }}-management {{ .Values.service.httpPort }}:{{ .Values.service.httpPort }}
+   WebUI:      http://127.0.0.1:{{ .Values.service.httpPort }}/
+   OpenAPI:    http://127.0.0.1:{{ .Values.service.httpPort }}/openapi/v1.json
+   Liveness:   http://127.0.0.1:{{ .Values.service.httpPort }}/health/live
+   Readiness:  http://127.0.0.1:{{ .Values.service.httpPort }}/health/ready
+
+3. Security & Provisioning Reminders:
+   - ProvisioningMode: {{ .Values.broker.provisioningMode }} (use ValidateOnly with a least-privilege SQL login in production).
+   - SQL Secret: {{ include "servicebroker.secretName" . }} (key: {{ .Values.sql.existingSecretKey }}).
+   {{- if .Values.networkPolicy.enabled }}
+   - NetworkPolicy is ENABLED. Configure networkPolicy.grpcIngressFrom, managementIngressFrom,
+     and monitoringIngressFrom in values.yaml to allow authorized namespaces/pods.
+   {{- end }}
+   {{- if not .Values.otel.endpoint }}
+   - OpenTelemetry OTLP export is disabled (opt-in). Set otel.endpoint to enable tracing and metrics export.
+     See deploy/observability/README.md for collector, Prometheus, and Grafana setup.
+   {{- end }}
+   {{- if .Values.serviceMonitor.enabled }}
+   - ServiceMonitor is ENABLED. Ensure an OTel Collector sidecar or custom /metrics exporter serves
+     port "{{ .Values.serviceMonitor.port }}" at "{{ .Values.serviceMonitor.path }}".
+   {{- end }}

@@ -1,10 +1,10 @@
 # ServiceBroker.Net.Sagas
 
-Strongly typed, compile-time-generic **saga and state machine engine** for [**ServiceBroker.NET**](../../README.md)—with zero `Reflection.Emit`, built-in scheduling and stale-timeout protection, in-memory persistence, transactional EF Core integration, and zero-Docker `ITestHarness` support.
+Strongly typed, compile-time-generic **saga and state machine engine** for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET)—with zero `Reflection.Emit`, built-in scheduling and stale-timeout protection, in-memory persistence, transactional EF Core integration, and zero-Docker `ITestHarness` support.
 
 ## Overview
 
-`ServiceBroker.Net.Sagas` compiles declarative state machines (`ServiceBrokerStateMachine<TState>`) into standard `IConsumer<TMessage>` adapters running directly on [`ServiceBroker.Net.Client`](../ServiceBroker.Net.Client/README.md).
+`ServiceBroker.Net.Sagas` compiles declarative state machines (`ServiceBrokerStateMachine<TState>`) into standard `IConsumer<TMessage>` adapters running directly on [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client).
 
 - **Zero External Broker/DB Dependencies:** References only `ServiceBroker.Net.Abstractions` and `ServiceBroker.Net.Client`.
 - **Single Shared Endpoint by Default:** `AddSagaStateMachine<TStateMachine, TState>()` + `ConfigureEndpoints()` binds all event adapters for a saga onto one convention endpoint (for example, `OrderStateMachine` → `"order"`), respecting `SagaDefinition<TState>` precedence (`Global < SagaDefinition < Explicit ReceiveEndpoint`).
@@ -14,24 +14,10 @@ Strongly typed, compile-time-generic **saga and state machine engine** for [**Se
 
 ## Installation
 
-> **Upcoming NuGet package:** `ServiceBroker.Net.Sagas` is configured for packaging (`sagas/v*` releases) and has not yet been published to NuGet.org. Until published, add a project reference directly in your repository:
-
-```xml
-<ProjectReference Include="..\path\to\src\ServiceBroker.Net.Sagas\ServiceBroker.Net.Sagas.csproj" />
-
-<!-- Optional: durable EF Core persistence, row locking & Outbox/Inbox atomicity -->
-<ProjectReference Include="..\path\to\src\ServiceBroker.Net.EntityFrameworkCore\ServiceBroker.Net.EntityFrameworkCore.csproj" />
-
-<!-- Optional: zero-Docker in-memory saga testing -->
-<ProjectReference Include="..\path\to\src\ServiceBroker.Net.Testing\ServiceBroker.Net.Testing.csproj" />
-```
-
-Once published:
-
 ```bash
 dotnet add package ServiceBroker.Net.Sagas
-dotnet add package ServiceBroker.Net.EntityFrameworkCore # optional
-dotnet add package ServiceBroker.Net.Testing             # optional
+dotnet add package ServiceBroker.Net.EntityFrameworkCore # optional: durable EF Core persistence & Outbox/Inbox atomicity
+dotnet add package ServiceBroker.Net.Testing             # optional: zero-Docker in-memory saga testing
 ```
 
 ## Quickstart
@@ -275,7 +261,7 @@ Schedule(() => PaymentTimeout, x => x.PaymentTimeoutTokenId, s =>
 
 ### EF Core Repository (`EntityFrameworkSagaRepository<TState, TDbContext>`)
 
-See [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) for full mapping and configuration details.
+See [`ServiceBroker.Net.EntityFrameworkCore`](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore) for full mapping and configuration details.
 
 | Mode (`SagaConcurrencyMode`) | Behavior |
 | :--- | :--- |
@@ -325,7 +311,7 @@ For strict per-saga FIFO message ordering across multiple worker replicas, set *
 
 ## Testing with `ITestHarness`
 
-Use `harness.GetSagaStateMachineHarness<TStateMachine, TState>()` from [`ServiceBroker.Net.Testing`](../ServiceBroker.Net.Testing/README.md) for event-driven (zero-polling-sleep) saga verification with both `InMemorySagaRepository<TState>` and SQLite `EntityFrameworkSagaRepository<TState, TDbContext>`:
+Use `harness.GetSagaStateMachineHarness<TStateMachine, TState>()` from [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing) for event-driven (zero-polling-sleep) saga verification with both `InMemorySagaRepository<TState>` and SQLite `EntityFrameworkSagaRepository<TState, TDbContext>`:
 
 ```csharp
 ISagaStateMachineTestHarness<OrderStateMachine, OrderState> sagaHarness =
@@ -345,10 +331,10 @@ Assert.IsTrue(await sagaHarness.NotExistsAsync(orderId)); // SetCompletedWhenFin
 
 ## Documentation & Resources
 
-- **EF Core Package:** [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md)
-- **Testing Harness Package:** [`ServiceBroker.Net.Testing`](../ServiceBroker.Net.Testing/README.md)
-- **Client SDK Package:** [`ServiceBroker.Net.Client`](../ServiceBroker.Net.Client/README.md)
-- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](../ServiceBroker.Net.Abstractions/README.md)
-- **Repository Root & Quickstart:** [`ServiceBroker.NET`](../../README.md)
-- **Feature Specification:** [`docs/fullfeature/07-sagas-and-state-machines.md`](../../docs/fullfeature/07-sagas-and-state-machines.md)
-- **License:** [MIT](../../LICENSE)
+- **EF Core Package:** [`ServiceBroker.Net.EntityFrameworkCore`](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore)
+- **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
+- **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
+- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
+- **Repository Root & Quickstart:** [`ServiceBroker.NET`](https://github.com/Monarch73/ServiceBroker.NET)
+- **Feature Specification:** [`docs/fullfeature/07-sagas-and-state-machines.md`](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/fullfeature/07-sagas-and-state-machines.md)
+- **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)

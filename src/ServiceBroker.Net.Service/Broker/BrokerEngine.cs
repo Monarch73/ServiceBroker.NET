@@ -17,6 +17,7 @@ namespace ServiceBroker.Net.Service.Broker;
 public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessageDispatcher, IDisposable
 {
     private const int MaxServiceInstanceIdLength = 48;
+    private const int MaxDeadlockRetries = 3;
 
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly IBrokerTransactionFactory _transactionFactory;
@@ -28,6 +29,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     private readonly ConcurrentDictionary<string, EndpointTopologyDefinition> _registeredEndpoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly ILogger<BrokerEngine>? _logger;
     private readonly EndpointRoutingResolver? _routingResolver;
+    private readonly TimeProvider _timeProvider;
     private TopologyModel _currentModel;
     private volatile bool _initialized;
 
@@ -42,7 +44,8 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         MulticastPublishEndpoint multicastPublish,
         IOptions<SqlServerTransportOptions> options,
         ILogger<BrokerEngine>? logger = null,
-        EndpointRoutingResolver? routingResolver = null)
+        EndpointRoutingResolver? routingResolver = null,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(transactionFactory);
@@ -59,6 +62,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         _options = options.Value;
         _logger = logger;
         _routingResolver = routingResolver;
+        _timeProvider = timeProvider ?? TimeProvider.System;
 
         foreach (EndpointTopologyDefinition ep in _options.Endpoints)
         {
@@ -204,14 +208,14 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
 
         string targetServiceUri = ResolveTargetServiceUri(endpointName);
 
-        await using IBrokerTransactionContext transaction = await _transactionFactory
-            .BeginTransactionAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        await SendOnTransactionAsync(transaction, targetServiceUri, envelopeUtf8Bytes, partitionKey, cancellationToken)
-            .ConfigureAwait(false);
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteTransactionalWithDeadlockRetryAsync(
+            async (transaction, ct) =>
+            {
+                await SendOnTransactionAsync(transaction, targetServiceUri, envelopeUtf8Bytes, partitionKey, ct)
+                    .ConfigureAwait(false);
+                return 0;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -255,19 +259,14 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
-        await using IBrokerTransactionContext transaction = await _transactionFactory
-            .BeginTransactionAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        int count = await PublishOnTransactionAsync(
-            transaction,
-            messageTypes,
-            envelopeUtf8Bytes,
-            partitionKey,
+        return await ExecuteTransactionalWithDeadlockRetryAsync(
+            (transaction, ct) => PublishOnTransactionAsync(
+                transaction,
+                messageTypes,
+                envelopeUtf8Bytes,
+                partitionKey,
+                ct),
             cancellationToken).ConfigureAwait(false);
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return count;
     }
 
     /// <summary>
@@ -297,18 +296,75 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// Atomically sends a batch of serialized canonical JSON envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
     /// Either every message in the batch commits together, or zero messages commit on failure.
     /// </summary>
-    public Task SendBatchAsync(
+    public async Task SendBatchAsync(
         IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
-        CancellationToken cancellationToken = default) =>
-        ExecuteBatchInTransactionAsync(
-            messages,
-            static m => m.EnvelopeUtf8Bytes.Length,
-            (transaction, item, ct) =>
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
+        {
+            return;
+        }
+
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        long totalPayloadLength = 0;
+        foreach ((_, ReadOnlyMemory<byte> envelopeUtf8Bytes, _) in messages)
+        {
+            EnforcePayloadSize(envelopeUtf8Bytes.Length);
+            totalPayloadLength += envelopeUtf8Bytes.Length;
+        }
+
+        EnforceBatchPayloadSize(totalPayloadLength);
+
+        var unorderedSlotsByTarget = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var resolved = new (string TargetServiceUri, int SlotIndex, ReadOnlyMemory<byte> EnvelopeUtf8Bytes)[messages.Count];
+        for (int i = 0; i < messages.Count; i++)
+        {
+            (string endpointName, ReadOnlyMemory<byte> payload, string? partitionKey) = messages[i];
+            string targetServiceUri = ResolveTargetServiceUri(endpointName);
+            int slotIndex;
+            if (string.IsNullOrEmpty(partitionKey))
             {
-                string targetServiceUri = ResolveTargetServiceUri(item.EndpointName);
-                return SendOnTransactionAsync(transaction, targetServiceUri, item.EnvelopeUtf8Bytes, item.PartitionKey, ct);
+                if (!unorderedSlotsByTarget.TryGetValue(targetServiceUri, out slotIndex))
+                {
+                    slotIndex = _dialogPool.SelectSlot(null, targetServiceUri);
+                    unorderedSlotsByTarget[targetServiceUri] = slotIndex;
+                }
+            }
+            else
+            {
+                slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
+            }
+
+            resolved[i] = (targetServiceUri, slotIndex, payload);
+        }
+
+        // Canonical lock ordering prevents AB-BA SQL conversation deadlocks while preserving per-slot FIFO order.
+        var ordered = resolved
+            .OrderBy(static item => item.TargetServiceUri, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static item => item.SlotIndex)
+            .ToArray();
+
+        await ExecuteTransactionalWithDeadlockRetryAsync(
+            async (transaction, ct) =>
+            {
+                TopologyModel model = _currentModel;
+                foreach ((string targetServiceUri, int slotIndex, ReadOnlyMemory<byte> payload) in ordered)
+                {
+                    await _dialogPool.SendWithRecoveryAsync(
+                        model,
+                        transaction,
+                        targetServiceUri,
+                        slotIndex,
+                        model.EnvelopeMessageTypeUri,
+                        payload,
+                        cancellationToken: ct).ConfigureAwait(false);
+                }
+
+                return 0;
             },
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Atomically publishes a batch of serialized canonical JSON event envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
@@ -339,23 +395,54 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         EnforceBatchPayloadSize(items.Sum(getPayloadLength));
 
-        await using IBrokerTransactionContext transaction = await _transactionFactory
-            .BeginTransactionAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        try
-        {
-            foreach (TItem item in items)
+        await ExecuteTransactionalWithDeadlockRetryAsync(
+            async (transaction, ct) =>
             {
-                await processItemAsync(transaction, item, cancellationToken).ConfigureAwait(false);
-            }
+                foreach (TItem item in items)
+                {
+                    await processItemAsync(transaction, item, ct).ConfigureAwait(false);
+                }
 
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch
+                return 0;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<TResult> ExecuteTransactionalWithDeadlockRetryAsync<TResult>(
+        Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> actionAsync,
+        CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; ; attempt++)
         {
-            await transaction.SafeRollbackAsync().ConfigureAwait(false);
-            throw;
+            await using IBrokerTransactionContext transaction = await _transactionFactory
+                .BeginTransactionAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            try
+            {
+                TResult result = await actionAsync(transaction, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                await transaction.SafeRollbackAsync().ConfigureAwait(false);
+
+                if (attempt < MaxDeadlockRetries
+                    && SqlTransientErrorDetector.IsDeadlock(ex)
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
+                        attempt,
+                        _options.SqlReconnectMinDelay,
+                        _options.SqlReconnectMaxDelay,
+                        isDeadlock: true);
+                    await Task.Delay(delay, _timeProvider, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                throw;
+            }
         }
     }
 

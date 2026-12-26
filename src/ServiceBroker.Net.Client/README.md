@@ -2,7 +2,7 @@
 
 Zero-SQL **gRPC HTTP/2 Client SDK** for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET)—a `.NET 10`, **MIT-licensed** durable messaging broker powered natively by **Microsoft SQL Server Service Broker**.
 
-Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Server credentials**, **zero `Microsoft.Data.SqlClient` dependencies**, and communicate exclusively over HTTP/2 gRPC with a running [`ServiceBroker.Net.Service`](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) container.
+Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Server credentials**, **zero `Microsoft.Data.SqlClient` dependencies**, and communicate exclusively over HTTP/2 gRPC with a running [`ServiceBroker.Net.Service`](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/configuration-and-security-reference.md#devops-quickstart-running-servicebrokernetservice) container.
 
 ## Key Features
 
@@ -29,7 +29,7 @@ dotnet add package ServiceBroker.Net.Client
 ### Prerequisites
 
 - **`.NET 10`** (`net10.0`)
-- A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2019 / 2022 / 2025 or Azure SQL Managed Instance.
+- A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/configuration-and-security-reference.md#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2019 / 2022 / 2025 or Azure SQL Managed Instance.
 
 ### Namespace Quick Reference
 
@@ -642,8 +642,8 @@ builder.Services.AddServiceBrokerClient(cfg =>
 
 ## Documentation & Resources
 
-- **Sagas & State Machines:** Add strongly typed state machines via [`ServiceBroker.Net.Sagas`](../ServiceBroker.Net.Sagas/README.md) *(built on the additive `IServiceBrokerClientServiceConfigurator.AddConsumer(Type, IConsumerDefinition?)`, `IReceiveEndpointConfigurator.ConfigureConsumer(Type)`, and `IBrokerConsumeOutgoingScope.ClearBufferedOutgoing()` extensibility seams; upcoming NuGet package)*.
-- **Transactional Outbox & Consumer Inbox:** Add `cfg.AddEntityFrameworkOutbox<TDbContext>(...)` and `ep.UseEntityFrameworkInbox<TDbContext>()` (or global `cfg.UseEntityFrameworkInbox<TDbContext>()`) to eliminate dual-writes and deduplicate deliveries in your application's own database. See [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) and [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md) *(upcoming NuGet packages; use project references until published)*.
+- **Sagas & State Machines:** Add strongly typed state machines via [`ServiceBroker.Net.Sagas`](https://www.nuget.org/packages/ServiceBroker.Net.Sagas) *(built on the additive `IServiceBrokerClientServiceConfigurator.AddConsumer(Type, IConsumerDefinition?)`, `IReceiveEndpointConfigurator.ConfigureConsumer(Type)`, and `IBrokerConsumeOutgoingScope.ClearBufferedOutgoing()` extensibility seams)*.
+- **Transactional Outbox & Consumer Inbox:** Add `cfg.AddEntityFrameworkOutbox<TDbContext>(...)` and `ep.UseEntityFrameworkInbox<TDbContext>()` (or global `cfg.UseEntityFrameworkInbox<TDbContext>()`) to eliminate dual-writes and deduplicate deliveries in your application's own database. See [`ServiceBroker.Net.EntityFrameworkCore`](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore) and [`ServiceBroker.Net.Outbox.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Outbox.Abstractions).
 - **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
 - **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)
 - **Technical Specification & ADRs:** [docs/spec](https://github.com/Monarch73/ServiceBroker.NET/tree/main/docs/spec)

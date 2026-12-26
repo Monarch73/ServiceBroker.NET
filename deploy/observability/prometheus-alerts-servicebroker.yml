@@ -1,0 +1,102 @@
+groups:
+  - name: servicebroker.rules
+    rules:
+      - alert: ServiceBrokerQueueDisabled
+        expr: increase(servicebroker_queue_disabled_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: servicebroker
+        annotations:
+          summary: "ServiceBroker queue disabled ({{ $labels.messaging_destination_name }})"
+          description: "SQL Server error 9617 / disabled queue detected on endpoint {{ $labels.messaging_destination_name }} within the last 5 minutes. Inspect GET /api/v1/diagnostics/overview and re-enable the queue after resolving the root cause."
+
+      - alert: ServiceBrokerPoisonMessageQuarantined
+        expr: increase(servicebroker_poison_quarantined_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Poison message quarantined on {{ $labels.messaging_destination_name }}"
+          description: "PoisonMessageGuard quarantined one or more messages to the dead-letter queue for endpoint {{ $labels.messaging_destination_name }} within the last 15 minutes."
+
+      - alert: ServiceBrokerDeadLetterGrowth
+        expr: sum by (messaging_destination_name) (increase(servicebroker_messages_dead_lettered_total[10m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Dead-letter queue growth on {{ $labels.messaging_destination_name }}"
+          description: "At least 5 messages were dead-lettered on endpoint {{ $labels.messaging_destination_name }} in the last 10 minutes (current value: {{ $value }}). Check GET /api/v1/diagnostics/overview for current live DLQ depth."
+
+      - alert: ServiceBrokerHighAuthzDenials
+        expr: sum by (servicebroker_acl_operation) (increase(servicebroker_authz_denied_total[5m])) >= 10
+        for: 2m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "High gRPC authorization denials for {{ $labels.servicebroker_acl_operation }}"
+          description: "At least 10 gRPC ACL denials occurred for operation {{ $labels.servicebroker_acl_operation }} in the last 5 minutes (current value: {{ $value }})."
+
+      - alert: ServiceBrokerConsumerLatencyHighP99
+        expr: histogram_quantile(0.99, sum by (le, messaging_destination_name) (rate(servicebroker_message_process_duration_milliseconds_bucket[5m]))) > 5000
+        for: 5m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "High consumer p99 latency on {{ $labels.messaging_destination_name }}"
+          description: "Consumer processing p99 latency exceeded 5000 ms on endpoint {{ $labels.messaging_destination_name }} (current value: {{ $value }} ms)."
+
+      - alert: ServiceBrokerFaultEventsSpike
+        expr: sum by (messaging_destination_name) (increase(servicebroker_faults_published_total[10m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Fault<T> event spike on {{ $labels.messaging_destination_name }}"
+          description: "At least 5 Fault<T> events were published from terminal failures on endpoint {{ $labels.messaging_destination_name }} in the last 10 minutes (current value: {{ $value }})."
+
+      - alert: ServiceBrokerObserverErrors
+        expr: sum by (servicebroker_observer_kind) (increase(servicebroker_observers_errors_total[10m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Lifecycle observer errors ({{ $labels.servicebroker_observer_kind }})"
+          description: "Isolated exceptions were thrown by {{ $labels.servicebroker_observer_kind }} observers in the last 10 minutes (current value: {{ $value }})."
+
+      - alert: ServiceBrokerLeaseExpirations
+        expr: sum by (messaging_destination_name) (increase(servicebroker_leases_expired_total[10m])) >= 3
+        for: 2m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Delivery lease expirations on {{ $labels.messaging_destination_name }}"
+          description: "At least 3 delivery leases expired without settlement on endpoint {{ $labels.messaging_destination_name }} in the last 10 minutes (current value: {{ $value }})."
+
+      - alert: ServiceBrokerKillSwitchTripped
+        expr: sum by (messaging_destination_name) (increase(servicebroker_kill_switch_transitions_total{servicebroker_resilience_state="open"}[5m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Kill switch tripped on {{ $labels.messaging_destination_name }}"
+          description: "Endpoint {{ $labels.messaging_destination_name }} transitioned its kill switch to open within the last 5 minutes."
+
+      - alert: ServiceBrokerOutboxDeliveryFailures
+        expr: sum(increase(servicebroker_outbox_delivery_failures_total[10m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+          component: servicebroker
+        annotations:
+          summary: "Outbox delivery failures detected"
+          description: "At least 5 outbox delivery failures occurred in the last 10 minutes (current value: {{ $value }})."

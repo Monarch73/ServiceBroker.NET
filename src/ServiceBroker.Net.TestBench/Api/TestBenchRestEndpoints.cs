@@ -116,6 +116,21 @@ public static class TestBenchRestEndpoints
         .Produces(StatusCodes.Status403Forbidden)
         .Produces(StatusCodes.Status503ServiceUnavailable);
 
+        group.MapPost("/benchmark/run", (
+            [FromBody] BenchmarkRunRequest request,
+            TestBenchBenchmarkRunner runner,
+            CancellationToken ct) =>
+            ExecuteSafeAsync(async () =>
+            {
+                BenchmarkRunResponse result = await runner.RunAsync(request, ct).ConfigureAwait(false);
+                return Results.Ok(result);
+            }))
+        .WithName("RunTestBenchBenchmark")
+        .Produces<BenchmarkRunResponse>(StatusCodes.Status200OK)
+        .Produces(StatusCodes.Status400BadRequest)
+        .Produces(StatusCodes.Status503ServiceUnavailable)
+        .Produces(StatusCodes.Status504GatewayTimeout);
+
         return endpoints;
     }
 

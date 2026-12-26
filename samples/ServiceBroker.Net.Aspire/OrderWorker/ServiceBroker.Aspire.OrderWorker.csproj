@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <PackageReference Include="ServiceBroker.Net.Client" Version="6.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Contracts\ServiceBroker.Aspire.Contracts.csproj" />
+    <ProjectReference Include="..\ServiceDefaults\ServiceBroker.Aspire.ServiceDefaults.csproj" />
+  </ItemGroup>
+</Project>

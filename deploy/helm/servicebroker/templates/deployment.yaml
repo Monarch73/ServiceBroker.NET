@@ -1,0 +1,141 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "servicebroker.fullname" . }}
+  labels:
+    {{- include "servicebroker.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.hpa.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "servicebroker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "servicebroker.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "servicebroker.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: {{ .Chart.Name }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.httpPort }}
+              protocol: TCP
+            - name: grpc
+              containerPort: {{ .Values.service.grpcPort }}
+              protocol: TCP
+          env:
+            - name: ConnectionStrings__ServiceBroker
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "servicebroker.secretName" . }}
+                  key: {{ .Values.sql.existingSecretKey | quote }}
+            - name: ServiceBroker__HttpPort
+              value: {{ .Values.service.httpPort | quote }}
+            - name: ServiceBroker__GrpcPort
+              value: {{ .Values.service.grpcPort | quote }}
+            - name: ServiceBroker__ProvisioningMode
+              value: {{ .Values.broker.provisioningMode | quote }}
+            - name: ServiceBroker__SchemaName
+              value: {{ .Values.broker.schemaName | quote }}
+            - name: ServiceBroker__DialogPoolSize
+              value: {{ .Values.broker.dialogPoolSize | quote }}
+            - name: ServiceBroker__MaxTotalSqlReceiveWorkers
+              value: {{ .Values.broker.maxTotalSqlReceiveWorkers | quote }}
+            - name: ServiceBroker__MaxClientCreditsPerStream
+              value: {{ .Values.broker.maxClientCreditsPerStream | quote }}
+            - name: ServiceBroker__ShutdownTimeout
+              value: {{ .Values.broker.shutdownTimeout | quote }}
+            - name: ServiceBroker__AllowTemporaryEndpointDdl
+              value: {{ .Values.broker.allowTemporaryEndpointDdl | quote }}
+            - name: ServiceBroker__MaxTemporaryEndpoints
+              value: {{ .Values.broker.maxTemporaryEndpoints | quote }}
+            {{- if .Values.broker.replyEndpointName }}
+            - name: ServiceBroker__ReplyEndpointName
+              value: {{ .Values.broker.replyEndpointName | quote }}
+            {{- end }}
+            - name: ServiceBroker__Management__EnableWebUi
+              value: {{ .Values.management.enableWebUi | quote }}
+            - name: ServiceBroker__Management__EnableOpenApi
+              value: {{ .Values.management.enableOpenApi | quote }}
+            - name: ServiceBroker__Management__ReadOnlyMode
+              value: {{ .Values.management.readOnlyMode | quote }}
+            - name: ServiceBroker__Management__EnablePayloadInspection
+              value: {{ .Values.management.enablePayloadInspection | quote }}
+            - name: ServiceBroker__Management__AllowAdministrativeDialogCleanup
+              value: {{ .Values.management.allowAdministrativeDialogCleanup | quote }}
+            - name: ServiceBroker__Security__Grpc__Mode
+              value: {{ .Values.security.grpcMode | quote }}
+            - name: ServiceBroker__Security__Management__Mode
+              value: {{ .Values.security.managementMode | quote }}
+            {{- if .Values.otel.endpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.otel.endpoint | quote }}
+            {{- if .Values.otel.protocol }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ .Values.otel.protocol | quote }}
+            {{- end }}
+            {{- if .Values.otel.serviceName }}
+            - name: OTEL_SERVICE_NAME
+              value: {{ .Values.otel.serviceName | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          startupProbe:
+            {{- toYaml .Values.probes.startupProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.probes.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.probes.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

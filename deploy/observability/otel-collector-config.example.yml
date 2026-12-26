@@ -1,0 +1,35 @@
+# Minimal OpenTelemetry Collector configuration bridging OTLP from ServiceBroker.Net.Service
+# (and client services) to a Prometheus scrape endpoint on :8889/metrics.
+# Suitable for Docker Compose or a Kubernetes Deployment / sidecar container.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 5s
+    send_batch_size: 1024
+
+exporters:
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+    send_timestamps: true
+    metric_expiration: 5m
+    resource_to_telemetry_conversion:
+      enabled: true
+  # Uncomment for local troubleshooting:
+  # debug:
+  #   verbosity: detailed
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]
+      # exporters: [prometheus, debug]

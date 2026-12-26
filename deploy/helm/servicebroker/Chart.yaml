@@ -1,0 +1,18 @@
+apiVersion: v2
+name: servicebroker
+description: Production Helm chart for ServiceBroker.Net.Service — a SQL Server Service Broker gRPC messaging platform for .NET.
+type: application
+version: 1.0.0
+appVersion: "6.0.4"
+keywords:
+  - sql-server
+  - service-broker
+  - messaging
+  - grpc
+  - dotnet
+home: https://github.com/Monarch73/ServiceBroker.NET
+sources:
+  - https://github.com/Monarch73/ServiceBroker.NET
+maintainers:
+  - name: Monarch73
+    url: https://github.com/Monarch73

@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-unit-tests:
+    name: Format, Build & Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore ServiceBroker.Net.slnx
+
+      - name: Verify Code Formatting
+        run: dotnet format ServiceBroker.Net.slnx --verify-no-changes --no-restore
+
+      - name: Build (Release)
+        run: dotnet build ServiceBroker.Net.slnx --configuration Release --no-restore -p:ContinuousIntegrationBuild=true
+
+      - name: Run Unit Tests
+        run: dotnet test src/ServiceBroker.Net.Tests --configuration Release --no-build --blame-hang-timeout 60s --filter TestCategory=Unit --verbosity normal
+
+  sql-integration-tests:
+    name: SQL Server Integration Tests
+    needs: build-and-unit-tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Run SQL Server Integration Tests
+        run: dotnet test src/ServiceBroker.Net.Tests --configuration Release --blame-hang-timeout 180s --filter TestCategory=Integration --verbosity normal

@@ -1,0 +1,100 @@
+# Isolated Benchmark Stack (Non-Production Only - NFR-022):
+# Starts SQL Server 2022, auto-provisions [sb_test_bench] with Service Broker enabled,
+# builds ServiceBroker.Net.Service (plus an optional second replica under --profile multi-replica),
+# and builds ServiceBroker.Net.TestBench to drive repeatable throughput and latency benchmarks.
+#
+# Usage:
+#   ./benchmarks/run-benchmarks.ps1
+#   ./benchmarks/run-benchmarks.sh
+
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD}"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q \"SELECT 1\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    networks:
+      - servicebroker-bench-net
+
+  mssql-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      mssql:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD}"
+    entrypoint:
+      - /bin/bash
+      - -c
+      - /opt/mssql-tools18/bin/sqlcmd -S mssql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -Q "IF DB_ID(N'sb_test_bench') IS NULL CREATE DATABASE [sb_test_bench]; ALTER DATABASE [sb_test_bench] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;"
+    networks:
+      - servicebroker-bench-net
+
+  servicebroker-service:
+    build:
+      context: ..
+      dockerfile: src/ServiceBroker.Net.Service/Dockerfile
+    depends_on:
+      mssql-init:
+        condition: service_completed_successfully
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
+      ConnectionStrings__ServiceBroker: "Server=mssql,1433;Database=sb_test_bench;User Id=sa;Password=${MSSQL_SA_PASSWORD};Encrypt=True;TrustServerCertificate=True;"
+      ServiceBroker__ProvisioningMode: "AutoCreate"
+      ServiceBroker__DialogPoolSize: "32"
+      ServiceBroker__MaxTotalSqlReceiveWorkers: "64"
+    ports:
+      - "${BENCH_SERVICE_HTTP_PORT:-15000}:5000"
+      - "${BENCH_SERVICE_GRPC_PORT:-15001}:5001"
+    networks:
+      - servicebroker-bench-net
+
+  servicebroker-service-2:
+    profiles: ["multi-replica"]
+    build:
+      context: ..
+      dockerfile: src/ServiceBroker.Net.Service/Dockerfile
+    depends_on:
+      mssql-init:
+        condition: service_completed_successfully
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
+      ConnectionStrings__ServiceBroker: "Server=mssql,1433;Database=sb_test_bench;User Id=sa;Password=${MSSQL_SA_PASSWORD};Encrypt=True;TrustServerCertificate=True;"
+      ServiceBroker__ProvisioningMode: "AutoCreate"
+      ServiceBroker__DialogPoolSize: "32"
+      ServiceBroker__MaxTotalSqlReceiveWorkers: "64"
+    ports:
+      - "${BENCH_SERVICE2_HTTP_PORT:-15002}:5000"
+      - "${BENCH_SERVICE2_GRPC_PORT:-15003}:5001"
+    networks:
+      - servicebroker-bench-net
+
+  servicebroker-testbench:
+    build:
+      context: ..
+      dockerfile: src/ServiceBroker.Net.TestBench/Dockerfile
+    depends_on:
+      servicebroker-service:
+        condition: service_started
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Development"
+      TestBench__SqlConnectionString: "Server=mssql,1433;Database=sb_test_bench;User Id=sa;Password=${MSSQL_SA_PASSWORD};Encrypt=True;TrustServerCertificate=True;"
+      TestBench__ServiceGrpcUrl: "http://servicebroker-service:5001"
+      TestBench__ServiceHttpUrl: "http://servicebroker-service:5000"
+      TestBench__AllowedTestDatabasePrefix: "sb_test_"
+    ports:
+      - "${BENCH_TESTBENCH_HTTP_PORT:-15100}:5100"
+    networks:
+      - servicebroker-bench-net
+
+networks:
+  servicebroker-bench-net:
+    driver: bridge

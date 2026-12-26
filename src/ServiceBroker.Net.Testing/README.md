@@ -417,13 +417,13 @@ Assert.IsTrue(await sagaHarness.Created.AnyAsync(orderId));
 
 ## Testing EF Core Outbox & Consumer Inbox Flows
 
-When combining `AddServiceBrokerTestHarness(...)` with [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md) (for example, backed by SQLite in-memory), `ITestHarness.StartAsync()` and `StopAsync()` automatically manage all registered `IServiceBrokerHostedService` instances—starting and stopping `OutboxDeliveryService<TDbContext>` and `InboxCleanupService<TDbContext>` alongside the in-memory client stream without starting unrelated user `IHostedService` registrations.
+When combining `AddServiceBrokerTestHarness(...)` with [`ServiceBroker.Net.EntityFrameworkCore`](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore) (for example, backed by SQLite in-memory), `ITestHarness.StartAsync()` and `StopAsync()` automatically manage all registered `IServiceBrokerHostedService` instances—starting and stopping `OutboxDeliveryService<TDbContext>` and `InboxCleanupService<TDbContext>` alongside the in-memory client stream without starting unrelated user `IHostedService` registrations.
 
 ## Documentation & Resources
 
-- **Sagas Package (upcoming NuGet):** [`ServiceBroker.Net.Sagas`](../ServiceBroker.Net.Sagas/README.md)
-- **EF Core Outbox/Inbox Package (upcoming NuGet):** [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md)
-- **Outbox Abstractions Package (upcoming NuGet):** [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md)
+- **Sagas Package:** [`ServiceBroker.Net.Sagas`](https://www.nuget.org/packages/ServiceBroker.Net.Sagas)
+- **EF Core Outbox/Inbox Package:** [`ServiceBroker.Net.EntityFrameworkCore`](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore)
+- **Outbox Abstractions Package:** [`ServiceBroker.Net.Outbox.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Outbox.Abstractions)
 - **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
 - **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
 - **Repository & Broker Service Setup:** [github.com/Monarch73/ServiceBroker.NET](https://github.com/Monarch73/ServiceBroker.NET)

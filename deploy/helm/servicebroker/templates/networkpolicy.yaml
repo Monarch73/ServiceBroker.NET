@@ -1,0 +1,47 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "servicebroker.fullname" . }}
+  labels:
+    {{- include "servicebroker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "servicebroker.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  {{- $hasGrpc := gt (len .Values.networkPolicy.grpcIngressFrom) 0 }}
+  {{- $hasMgmt := gt (len .Values.networkPolicy.managementIngressFrom) 0 }}
+  {{- $hasMon := gt (len .Values.networkPolicy.monitoringIngressFrom) 0 }}
+  {{- if or $hasGrpc $hasMgmt $hasMon }}
+  ingress:
+    {{- if $hasGrpc }}
+    # Allow gRPC data-plane traffic (:5001) only from explicitly configured peers.
+    - from:
+        {{- toYaml .Values.networkPolicy.grpcIngressFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.grpcPort }}
+    {{- end }}
+    {{- if $hasMgmt }}
+    # Isolate the Management/WebUI/Health HTTP control-plane port (:5000) to operator namespaces.
+    - from:
+        {{- toYaml .Values.networkPolicy.managementIngressFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.httpPort }}
+    {{- end }}
+    {{- if $hasMon }}
+    # Allow monitoring scrapers to reach the management/metrics control-plane port (:5000).
+    - from:
+        {{- toYaml .Values.networkPolicy.monitoringIngressFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.httpPort }}
+    {{- end }}
+  {{- else }}
+  # Zero-trust default: deny all pod-to-pod ingress until peer selectors are explicitly configured.
+  ingress: []
+  {{- end }}
+{{- end }}

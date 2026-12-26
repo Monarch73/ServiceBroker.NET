@@ -39,7 +39,7 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 | **16** | [Multi-Tenancy & Virtual Hosts](./16-multi-tenancy-and-virtual-hosts.md) | Planned | **5.5 / 10** | `L–XL` | `v3.0` Scale, Isolation & Polyglot | `Client`, `Service`, `WebUi` | `04`, `06` |
 | **17** | [Distributed Routing Slips / Courier](./17-routing-slips-courier.md) | Planned | **5 / 10** | `L` | `v3.0` Scale, Isolation & Polyglot | New `ServiceBroker.Net.Courier` | `01`, `09` |
 | **18** | [Polyglot Client SDKs (TypeScript/Node.js, Python, Go)](./18-polyglot-client-sdks.md) | Planned | **5 / 10** | `XL` | `v3.0` Scale, Isolation & Polyglot | `protos`, conformance tests, external/sub-repo SDKs | `04` (auth headers), `03`/`11`/`14` wire freeze |
-| **19** | [GitHub Discoverability, DevOps Adoption & Legal-Safe Positioning](./19-github-and-devops-adoption.md) | Planned | **8.5 / 10** | `S–M` | `v2.2+` Adoption & DevOps | `README.md`, `deploy/`, `.github/workflows/`, `docs/` | None (recommended after `06`, `08`, `09`) |
+| **19** | [GitHub Discoverability, DevOps Adoption & Legal-Safe Positioning](./19-github-and-devops-adoption.md) | **Done** | **8.5 / 10** | `S–M` | `v2.2+` Adoption & DevOps | `README.md`, `deploy/`, `.github/workflows/`, `docs/` | None (recommended after `06`, `08`, `09`) |
 
 ---
 

@@ -111,6 +111,9 @@ jobs:
       - name: Run Unit Tests
         run: dotnet test --configuration Release --no-build --filter TestCategory=Unit --verbosity normal
 
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -119,7 +122,7 @@ jobs:
         with:
           context: .
           file: src/ServiceBroker.Net.Service/Dockerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: false
           build-args: SERVICE_VERSION=${{ steps.version.outputs.semver }}
           cache-from: type=gha
@@ -144,10 +147,13 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -198,8 +204,10 @@ jobs:
         with:
           context: .
           file: src/ServiceBroker.Net.Service/Dockerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: SERVICE_VERSION=${{ needs.build-and-verify.outputs.version }}
@@ -212,6 +220,16 @@ jobs:
           subject-name: ${{ steps.meta.outputs.image_name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign Container Image Digest (Cosign Keyless OIDC)
+        env:
+          COSIGN_YES: 'true'
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_NAME}@${DIGEST}"
 
       - name: Create or Update GitHub Release
         shell: bash
@@ -233,7 +251,19 @@ jobs:
 
           - **Registry:** \`${IMAGE_NAME}\`
           - **Tag:** \`${VER}\`
+          - **Platforms:** \`linux/amd64\`, \`linux/arm64\`
           - **Digest:** \`${DIGEST}\`
+          - **SBOM / Provenance:** Attached via BuildKit SPDX SBOM and SLSA provenance attestations
+
+          ### Verify Signature & Supply Chain
+
+          \`\`\`bash
+          cosign verify ${IMAGE_NAME}@${DIGEST} \\
+            --certificate-identity-regexp "^https://github\\.com/${GH_REPO}/\\.github/workflows/publish-service-docker\\.yml@" \\
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+          docker buildx imagetools inspect ${IMAGE_NAME}@${DIGEST}
+          \`\`\`
           EOF
           )"
 
@@ -245,6 +275,8 @@ jobs:
             FLAGS=(--repo "$GH_REPO" --title "Broker Service v${VER}" --notes "$NOTES" --generate-notes)
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               FLAGS+=(--prerelease)
+            else
+              FLAGS+=(--latest)
             fi
             gh release create "$TAG" "${FLAGS[@]}"
           fi

@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG BUILDPLATFORM=linux/amd64
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
 COPY .editorconfig global.json Directory.Build.props Directory.Packages.props ./

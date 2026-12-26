@@ -1,6 +1,6 @@
 # ServiceBroker.Net.Outbox.Abstractions
 
-Provider-agnostic transactional outbox and consumer inbox contracts, immutable records, options, exceptions, and OpenTelemetry metrics for [**ServiceBroker.NET**](../../README.md).
+Provider-agnostic transactional outbox and consumer inbox contracts, immutable records, options, exceptions, and OpenTelemetry metrics for [**ServiceBroker.NET**](https://github.com/Monarch73/ServiceBroker.NET).
 
 ## Architectural Placement (`ADR-011` / `ADR-001`)
 
@@ -8,7 +8,7 @@ Outbox and inbox tables **always** live strictly inside the **client application
 
 ## Zero Heavy Dependencies
 
-`ServiceBroker.Net.Outbox.Abstractions` references **only** [`ServiceBroker.Net.Abstractions`](../ServiceBroker.Net.Abstractions/README.md). It has:
+`ServiceBroker.Net.Outbox.Abstractions` references **only** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions). It has:
 
 - **Zero** Entity Framework Core dependencies
 - **Zero** SQL or database-driver dependencies (`SqlClient`, `Npgsql`, `Sqlite`, etc.)
@@ -16,14 +16,6 @@ Outbox and inbox tables **always** live strictly inside the **client application
 - **Zero** `ServiceBroker.Net.Client` runtime dependencies
 
 ## Installation
-
-> **Upcoming NuGet package:** `ServiceBroker.Net.Outbox.Abstractions` is configured for packaging (`outbox/v*` releases) and has not yet been published to NuGet.org. Until published, add a project reference directly in your repository:
-
-```xml
-<ProjectReference Include="..\path\to\src\ServiceBroker.Net.Outbox.Abstractions\ServiceBroker.Net.Outbox.Abstractions.csproj" />
-```
-
-Once published:
 
 ```bash
 dotnet add package ServiceBroker.Net.Outbox.Abstractions
@@ -78,10 +70,10 @@ All instruments are `Counter<long>` metrics attached directly to `ServiceBrokerM
 
 ## Documentation & Resources
 
-- **EF Core Provider Package:** [`ServiceBroker.Net.EntityFrameworkCore`](../ServiceBroker.Net.EntityFrameworkCore/README.md)
-- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](../ServiceBroker.Net.Abstractions/README.md)
-- **Client SDK Package:** [`ServiceBroker.Net.Client`](../ServiceBroker.Net.Client/README.md)
-- **Repository Root & Quickstart:** [`ServiceBroker.NET`](../../README.md)
-- **Feature Specification:** [`docs/fullfeature/02-transactional-outbox-and-inbox.md`](../../docs/fullfeature/02-transactional-outbox-and-inbox.md)
-- **Architecture & ADRs:** [`docs/spec`](../../docs/spec/README.md)
-- **License:** [MIT](../../LICENSE)
+- **EF Core Provider Package:** [`ServiceBroker.Net.EntityFrameworkCore`](https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore)
+- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
+- **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
+- **Repository Root & Quickstart:** [`ServiceBroker.NET`](https://github.com/Monarch73/ServiceBroker.NET)
+- **Feature Specification:** [`docs/fullfeature/02-transactional-outbox-and-inbox.md`](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/fullfeature/02-transactional-outbox-and-inbox.md)
+- **Architecture & ADRs:** [`docs/spec`](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/spec/README.md)
+- **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)

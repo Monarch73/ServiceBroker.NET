@@ -455,6 +455,7 @@ public sealed class Review3TestBenchUnitTests
         builder.Services.AddSingleton<IHttpClientFactory>(new StubHttpClientFactory(handler));
         builder.Services.AddSingleton<TestBenchSqlInspector>();
         builder.Services.AddSingleton<TestBenchClientOrchestrator>();
+        builder.Services.AddSingleton<TestBenchBenchmarkRunner>();
 
         WebApplication app = builder.Build();
         app.MapTestBenchRestApi();

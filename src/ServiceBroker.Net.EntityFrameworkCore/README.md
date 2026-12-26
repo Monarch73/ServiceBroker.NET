@@ -1,6 +1,6 @@
 # ServiceBroker.Net.EntityFrameworkCore
 
-Provider-agnostic Entity Framework Core **transactional outbox** and **consumer inbox** integration for [**ServiceBroker.Net.Client**](../ServiceBroker.Net.Client/README.md).
+Provider-agnostic Entity Framework Core **transactional outbox** and **consumer inbox** integration for [**ServiceBroker.Net.Client**](https://www.nuget.org/packages/ServiceBroker.Net.Client).
 
 ## Overview & Bring-Your-Own-Driver Design
 
@@ -11,14 +11,6 @@ Provider-agnostic Entity Framework Core **transactional outbox** and **consumer 
 - **Retrying Execution Strategy Safe:** All explicit transactions run inside `dbContext.Database.CreateExecutionStrategy().ExecuteAsync(...)`, so `EnableRetryOnFailure()` works out of the box.
 
 ## Installation
-
-> **Upcoming NuGet package:** `ServiceBroker.Net.EntityFrameworkCore` is configured for packaging (`efcore/v*` releases) and has not yet been published to NuGet.org. Until published, add a project reference directly in your repository:
-
-```xml
-<ProjectReference Include="..\path\to\src\ServiceBroker.Net.EntityFrameworkCore\ServiceBroker.Net.EntityFrameworkCore.csproj" />
-```
-
-Once published:
 
 ```bash
 dotnet add package ServiceBroker.Net.EntityFrameworkCore
@@ -318,12 +310,12 @@ Inject a custom `TimeProvider` singleton (or set `TestHarnessOptions.TimeProvide
 
 ## Documentation & Resources
 
-- **Sagas Package (upcoming NuGet):** [`ServiceBroker.Net.Sagas`](../ServiceBroker.Net.Sagas/README.md)
-- **Outbox Abstractions Package:** [`ServiceBroker.Net.Outbox.Abstractions`](../ServiceBroker.Net.Outbox.Abstractions/README.md)
-- **Client SDK Package:** [`ServiceBroker.Net.Client`](../ServiceBroker.Net.Client/README.md)
-- **Testing Harness Package:** [`ServiceBroker.Net.Testing`](../ServiceBroker.Net.Testing/README.md)
-- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](../ServiceBroker.Net.Abstractions/README.md)
-- **Repository Root & Quickstart:** [`ServiceBroker.NET`](../../README.md)
-- **Feature Specification:** [`docs/fullfeature/02-transactional-outbox-and-inbox.md`](../../docs/fullfeature/02-transactional-outbox-and-inbox.md)
-- **Architecture & ADRs:** [`docs/spec`](../../docs/spec/README.md)
-- **License:** [MIT](../../LICENSE)
+- **Sagas Package:** [`ServiceBroker.Net.Sagas`](https://www.nuget.org/packages/ServiceBroker.Net.Sagas)
+- **Outbox Abstractions Package:** [`ServiceBroker.Net.Outbox.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Outbox.Abstractions)
+- **Client SDK Package:** [`ServiceBroker.Net.Client`](https://www.nuget.org/packages/ServiceBroker.Net.Client)
+- **Testing Harness Package:** [`ServiceBroker.Net.Testing`](https://www.nuget.org/packages/ServiceBroker.Net.Testing)
+- **Abstractions Package:** [`ServiceBroker.Net.Abstractions`](https://www.nuget.org/packages/ServiceBroker.Net.Abstractions)
+- **Repository Root & Quickstart:** [`ServiceBroker.NET`](https://github.com/Monarch73/ServiceBroker.NET)
+- **Feature Specification:** [`docs/fullfeature/02-transactional-outbox-and-inbox.md`](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/fullfeature/02-transactional-outbox-and-inbox.md)
+- **Architecture & ADRs:** [`docs/spec`](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/spec/README.md)
+- **License:** [MIT](https://github.com/Monarch73/ServiceBroker.NET/blob/main/LICENSE)

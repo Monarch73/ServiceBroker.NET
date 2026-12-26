@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="AppHost/ServiceBroker.Aspire.AppHost.csproj" />
+  <Project Path="Contracts/ServiceBroker.Aspire.Contracts.csproj" />
+  <Project Path="OrderWorker/ServiceBroker.Aspire.OrderWorker.csproj" />
+  <Project Path="PublisherApi/ServiceBroker.Aspire.PublisherApi.csproj" />
+  <Project Path="ServiceDefaults/ServiceBroker.Aspire.ServiceDefaults.csproj" />
+</Solution>

@@ -1,0 +1,183 @@
+# Default values for ServiceBroker.Net.Service.
+# Override per environment using a custom values file or --set flags.
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/monarch73/servicebroker.net
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion ("6.0.4").
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  # Specifies whether a ServiceAccount should be created.
+  create: true
+  # Automatically mount a ServiceAccount's API credentials.
+  automount: false
+  # Annotations to add to the ServiceAccount.
+  annotations: {}
+  # The name of the ServiceAccount to use.
+  # If not set and create is true, a name is generated using the fullname template.
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+service:
+  type: ClusterIP
+  grpcPort: 5001
+  # Set to "kubernetes.io/h2c" for cleartext HTTP/2 or "tls" / "kubernetes.io/tls" when TLS/mTLS is enabled.
+  grpcAppProtocol: kubernetes.io/h2c
+  httpPort: 5000
+  annotations: {}
+
+sql:
+  # Name of an existing Kubernetes Secret containing the SQL Server connection string.
+  existingSecret: "servicebroker-sql"
+  # Key inside existingSecret (or the chart-managed Secret when createSecret is true).
+  existingSecretKey: "connection-string"
+  # Set true only for ephemeral/dev environments to have the chart create the Secret.
+  createSecret: false
+  # Plain-text connection string used only when createSecret is true.
+  connectionString: ""
+
+# Verified ServiceBroker__* runtime settings (mapped from SqlServerTransportOptions).
+broker:
+  # Zero-DDL production default. Options: ValidateOnly, AutoCreate, None.
+  provisioningMode: ValidateOnly
+  schemaName: sb
+  dialogPoolSize: 16
+  maxTotalSqlReceiveWorkers: 64
+  maxClientCreditsPerStream: 256
+  shutdownTimeout: "00:00:30"
+  allowTemporaryEndpointDdl: false
+  maxTemporaryEndpoints: 256
+  # Optional pre-provisioned static reply endpoint name; omitted when empty.
+  replyEndpointName: ""
+
+# Verified ServiceBroker__Management__* settings (mapped from ManagementOptions).
+management:
+  enableWebUi: true
+  enableOpenApi: true
+  readOnlyMode: false
+  enablePayloadInspection: false
+  allowAdministrativeDialogCleanup: false
+
+# Verified ServiceBroker__Security__* authentication modes.
+# Use extraEnv / extraVolumes / extraVolumeMounts to pass mTLS certificates, API keys, JWT/OIDC, or ACL rules.
+security:
+  # Options: None, ApiKey, JwtBearer, MutualTls.
+  grpcMode: None
+  # Options: Anonymous, ApiKey, OpenIdConnect, JwtBearer, ForwardedHeaders.
+  managementMode: Anonymous
+
+# Opt-in OpenTelemetry OTLP export (Q1 Option B).
+# Disabled completely when endpoint is empty (zero overhead or behavior change).
+# Example:
+#   otel:
+#     endpoint: "http://otel-collector:4317"
+#     protocol: "grpc"
+#     serviceName: "servicebroker-service"
+otel:
+  endpoint: ""
+  protocol: ""
+  serviceName: ""
+
+# Additional environment variables (e.g. ServiceBroker__Endpoints__*, TLS paths, ACL rules).
+extraEnv: []
+# Additional envFrom sources (e.g. ConfigMap or Secret refs).
+extraEnvFrom: []
+# Additional volumes (e.g. TLS/mTLS certificate Secrets or OTel sidecar config).
+extraVolumes: []
+# Additional volume mounts on the servicebroker container.
+extraVolumeMounts: []
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1654
+  runAsGroup: 1654
+  fsGroup: 1654
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+probes:
+  startupProbe:
+    httpGet:
+      path: /health/live
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 12
+  livenessProbe:
+    httpGet:
+      path: /health/live
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readinessProbe:
+    httpGet:
+      path: /health/ready
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# Allow graceful drain (broker.shutdownTimeout is 30s) before SIGKILL.
+terminationGracePeriodSeconds: 45
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+hpa:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 75
+
+# Isolates the management/health port (5000) from application namespaces while allowing gRPC (5001).
+# Zero-trust default: empty peer lists deny all pod-to-pod ingress until peers are explicitly configured.
+networkPolicy:
+  enabled: true
+  grpcIngressFrom: []
+  managementIngressFrom: []
+  monitoringIngressFrom: []
+
+# Prometheus Operator ServiceMonitor.
+# Disabled by default: ServiceBroker.Net.Service exports metrics via opt-in OTLP rather than a built-in /metrics endpoint.
+# Enable this only when pairing with an OpenTelemetry Collector sidecar or custom /metrics exporter.
+# See deploy/observability/README.md for collector and Prometheus scraping setup.
+serviceMonitor:
+  enabled: false
+  port: metrics
+  path: /metrics
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}

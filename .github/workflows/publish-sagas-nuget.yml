@@ -318,6 +318,8 @@ jobs:
             FLAGS=(--repo "$GH_REPO" --title "Sagas v${VER}" --generate-notes)
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               FLAGS+=(--prerelease)
+            else
+              FLAGS+=(--latest=false)
             fi
             gh release create "$TAG" \
               artifacts/nupkg/*.nupkg \
