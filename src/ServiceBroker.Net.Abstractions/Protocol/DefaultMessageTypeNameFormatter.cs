@@ -80,6 +80,19 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
             || string.Equals(urn, Fault.MessageTypeUrn, StringComparison.Ordinal));
 
     /// <summary>
+    /// Determines whether <paramref name="messageType"/> is a closed generic <see cref="Batch{TMessage}"/> wrapper.
+    /// </summary>
+    /// <param name="messageType">The CLR type to inspect.</param>
+    /// <returns><see langword="true"/> if <paramref name="messageType"/> is a closed <see cref="Batch{TMessage}"/>; otherwise <see langword="false"/>.</returns>
+    public static bool IsClosedGenericBatchType(Type messageType)
+    {
+        ArgumentNullException.ThrowIfNull(messageType);
+        return messageType.IsGenericType
+            && !messageType.IsGenericTypeDefinition
+            && messageType.GetGenericTypeDefinition() == typeof(Batch<>);
+    }
+
+    /// <summary>
     /// Determines whether <paramref name="messageType"/> is a closed generic <see cref="Fault{TMessage}"/> contract.
     /// </summary>
     /// <param name="messageType">The CLR message contract type.</param>
@@ -216,10 +229,37 @@ public sealed partial class DefaultMessageTypeNameFormatter : IMessageTypeNameFo
             && version >= 1;
     }
 
+    /// <summary>
+    /// Validates that <paramref name="messageType"/> is not a <see cref="Batch{TMessage}"/> or nested
+    /// <see cref="Batch{TMessage}"/> wrapper, since batch wrappers are client-side collection types rather than wire contracts.
+    /// </summary>
+    /// <param name="messageType">The CLR type to validate.</param>
+    /// <exception cref="ServiceBrokerConfigurationException">Thrown when <paramref name="messageType"/> is a closed <see cref="Batch{TMessage}"/> type.</exception>
+    internal static void ThrowIfBatchContractType(Type messageType)
+    {
+        ArgumentNullException.ThrowIfNull(messageType);
+        if (!IsClosedGenericBatchType(messageType))
+        {
+            return;
+        }
+
+        Type innerType = messageType.GetGenericArguments()[0];
+        if (IsClosedGenericBatchType(innerType))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Nested batch wrapper type '{messageType.FullName}' is prohibited. Batch<TMessage> is a client-side collection wrapper, not a wire message contract.");
+        }
+
+        throw new ServiceBrokerConfigurationException(
+            $"Batch wrapper type '{messageType.FullName}' cannot be used as a wire message contract. Batch<TMessage> is a client-side collection wrapper; use the inner message contract '{innerType.FullName}' instead.");
+    }
+
     /// <inheritdoc />
     public string FormatMessageType(Type messageType)
     {
         ArgumentNullException.ThrowIfNull(messageType);
+
+        ThrowIfBatchContractType(messageType);
 
         if (IsClosedGenericFaultType(messageType))
         {

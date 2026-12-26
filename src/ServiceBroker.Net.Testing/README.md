@@ -8,6 +8,7 @@ Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET
 
 - **Real Client Pipeline, Zero Mocks:** Runs `OutgoingMessagePipeline`, `MessageDispatcher`, `DeliveryExecutionCoordinator`, and `ConsumeStreamWorker` end-to-end against an in-memory broker.
 - **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `HasRegisteredEndpoint(string)`, and scoped `GetConsumerHarness<TConsumer>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Test `ConfigureBatchConsumer<TConsumer, TMessage>(...)`, `ManualTimeProvider` `TimeLimit` flushes, `PartitionKey` FIFO pipelining, `MaxClientCreditsPerStream` credit validation, `harness.Consumed.SelectAsync<Batch<T>>()` and `SelectAsync<T>()`, and per-item `Fault<T>` / DLQ assertions with zero Docker.
 - **Temporary / Per-Instance Fan-Out Endpoints:** Test `TemporaryEndpoint(...)` fan-out delivery, graceful teardown on `StopAsync()`, virtual-time orphan reaping with `TimeProvider`, and `EnableDeadLetterQueue = false` with `PublishFaults = true`.
 - **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
 - **Fault & Edge-Case Simulation:** Inject raw/corrupt envelope bytes (`InjectRawEnvelopeAsync`) and simulate broker delivery rollbacks / poison-message quarantine (`SimulateDeliveryAbandonAsync`).
@@ -190,6 +191,53 @@ manualTime.Advance(TimeSpan.FromSeconds(30)); // Allows Circuit Breaker HalfOpen
 - **Circuit Breaker:** Fast-failed deliveries throw `CircuitBreakerOpenException` inside `IConsumeFilter`s, so `harness.Faulted` captures them directly.
 - **Kill Switch:** When tripped, the in-memory `ConsumeStream` receives zero `GrantCredits` frames and stops dispatching until `manualTime.Advance(...)` fires `RestartTimeout` for the single probe credit.
 
+## Testing Batch Consumers (`IConsumer<Batch<T>>`)
+
+`ITestHarness` supports full in-memory parity for `IConsumer<Batch<TMessage>>` without SQL Server or Docker:
+
+- **`TestHarnessOptions.MaxClientCreditsPerStream` (default `256`):** Mirrors the broker service's credit cap. Opening a pipelined batch stream whose `EffectiveInitialCredits` exceeds `MaxClientCreditsPerStream` throws `ServiceBrokerConfigurationException`.
+- **`ManualTimeProvider` / `TimeProvider` `TimeLimit` Flush:** Partial batches flush deterministically when virtual time advances by `BatchOptions.TimeLimit` (zero wall-clock sleeps).
+- **Dual Probe Assertions (`Batch<T>` and `T`):** `HarnessConsumeObserverFilter` records both the batch wrapper (`harness.Consumed.SelectAsync<Batch<T>>()`) and every individual item (`harness.Consumed.SelectAsync<T>()`), as well as corresponding `harness.Faulted` entries and `IConsumerTestHarness<TConsumer>` records.
+- **`EmptyPayload` Wrapper Note:** Because `Batch<T>` implements `IReadOnlyList<ConsumeContext<T>>`, `HarnessConsumeObserverFilter` detects it via `DefaultMessageTypeNameFormatter.IsClosedGenericBatchType` and stores an empty JSON object (`{}`) as the synthetic batch wrapper record's `Envelope.Payload` instead of attempting JSON serialization of `ConsumeContext<T>`. Each individual item record serializes its real `T` payload normally.
+- **`PartitionKey` FIFO Pipelining:** When `AllowPipelinedBatchDelivery` is `true`, `InMemoryEndpointQueue` skips the single-in-flight `_inFlightPartitionKeys` throttle while preserving FIFO delivery order so partitioned messages can fill a batch up to `MessageLimit` without stalling on message #0's ACK.
+
+```csharp
+var manualTime = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.ReceiveEndpoint("telemetry-ingest", ep =>
+        {
+            ep.ConfigureBatchConsumer<TelemetryBatchConsumer, TelemetryEvent>(batch =>
+            {
+                batch.MessageLimit = 4;
+                batch.TimeLimit = TimeSpan.FromSeconds(2);
+            });
+        });
+    },
+    harness =>
+    {
+        harness.TimeProvider = manualTime;
+        harness.MaxClientCreditsPerStream = 256;
+    });
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+ISendEndpoint endpoint = await harness.Bus.GetSendEndpointAsync("telemetry-ingest");
+await endpoint.SendAsync(new TelemetryEvent("k1", 10), ctx => ctx.PartitionKey = "sensor-a");
+await endpoint.SendAsync(new TelemetryEvent("k2", 20), ctx => ctx.PartitionKey = "sensor-a");
+
+// Flush partial batch deterministically by advancing virtual time
+manualTime.Advance(TimeSpan.FromSeconds(2));
+
+IReadOnlyList<ConsumedMessageRecord> batches = await harness.Consumed.SelectAsync<Batch<TelemetryEvent>>();
+Assert.AreEqual(1, batches.Count);
+Assert.AreEqual(2, (await harness.Consumed.SelectAsync<TelemetryEvent>()).Count);
+```
+
 ## Testing Temporary / Per-Instance Fan-Out Endpoints
 
 `InMemoryBrokerState` and `InMemoryBrokerGrpcTransport` model temporary endpoint registration, ownership, `UnregisterEndpointAsync`, virtual-time orphan reaping, and DLQ-less terminal failures with zero SQL or Docker:
@@ -290,6 +338,7 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<Fault>());
 | `SimulatePoisonGuard` | `true` | Quarantines deliveries to DLQ (`DeadLetterReason.PoisonMessageQuarantined`) when `SimulateDeliveryAbandonAsync` reaches the rollback threshold. |
 | `DefaultPoisonRollbackThreshold` | `3` | Fallback rollback threshold when an endpoint does not configure `PoisonRollbackThreshold`. |
 | `DeliveryLeaseDuration` | `30s` | Lease duration granted on dispatch and extended on heartbeats. |
+| `MaxClientCreditsPerStream` | `256` | Maximum initial delivery credits allowed per pipelined batch consume stream (matches the default server limit). |
 | `TimeProvider` | `null` | Optional virtual `TimeProvider` override (defaults to DI `TimeProvider` or `TimeProvider.System`). |
 
 ## Intentional Differences from Real SQL Server Service Broker

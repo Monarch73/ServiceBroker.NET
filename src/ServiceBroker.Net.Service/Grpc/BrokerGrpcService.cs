@@ -439,6 +439,18 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 return;
             }
 
+            if (session.Init.AllowPipelinedBatchDelivery)
+            {
+                if (session.Init.InitialCredits > _options.MaxClientCreditsPerStream)
+                {
+                    throw new ServiceBrokerConfigurationException(
+                        $"Endpoint '{session.Init.EndpointName}' requested {session.Init.InitialCredits} pipelined batch credits, " +
+                        $"exceeding the broker's MaxClientCreditsPerStream limit ({_options.MaxClientCreditsPerStream}).");
+                }
+
+                await context.WriteResponseHeadersAsync(new Metadata { { "sb-stream-status", "ok" } }).ConfigureAwait(false);
+            }
+
             await _receiveCoordinator
                 .RunStreamSessionAsync(session, context.CancellationToken)
                 .ConfigureAwait(false);

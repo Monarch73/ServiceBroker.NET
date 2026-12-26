@@ -47,17 +47,21 @@ internal sealed class HarnessConsumeObserverFilter : IConsumeFilter
         string endpointName = InMemoryBrokerConventions.ExtractEndpointName(context.BrokerInfo.ServiceName);
         object? message = context is ConsumeContext<object> typedContext ? typedContext.Message : null;
         Type? dispatchedMessageType = ResolveDispatchedMessageType(context.GetType());
+        bool isBatch = dispatchedMessageType is not null
+            && DefaultMessageTypeNameFormatter.IsClosedGenericBatchType(dispatchedMessageType);
         IReadOnlyList<Type> consumerTypes = ConsumerBindingResolver.ResolveConsumerTypes(
             _config,
             endpointName,
             dispatchedMessageType,
             context.MessageTypes);
-        MessageEnvelope envelope = ReconstructEnvelope(context, message);
+        // Never attempt JSON serialization of Batch<T> (it implements IReadOnlyList<ConsumeContext<T>>).
+        MessageEnvelope envelope = ReconstructEnvelope(context, isBatch ? null : message);
 
         try
         {
             await next(context, cancellationToken).ConfigureAwait(false);
 
+            DateTimeOffset timestamp = _timeProvider.GetUtcNow();
             _consumed.Add(new ConsumedMessageRecord(
                 context.BrokerInfo.DeliveryId,
                 endpointName,
@@ -69,10 +73,31 @@ internal sealed class HarnessConsumeObserverFilter : IConsumeFilter
                 consumerTypes,
                 context.BrokerInfo.RetryAttempt,
                 context.BrokerInfo.RedeliveryAttempt,
-                _timeProvider.GetUtcNow()));
+                timestamp));
+
+            if (isBatch && message is IReadOnlyList<ConsumeContext<object>> consumedItems)
+            {
+                for (int i = 0; i < consumedItems.Count; i++)
+                {
+                    ConsumeContext<object> itemContext = consumedItems[i];
+                    _consumed.Add(new ConsumedMessageRecord(
+                        itemContext.BrokerInfo.DeliveryId,
+                        endpointName,
+                        itemContext.MessageId,
+                        itemContext.MessageType,
+                        itemContext.MessageTypes,
+                        itemContext.Message,
+                        ReconstructEnvelope(itemContext, itemContext.Message),
+                        consumerTypes,
+                        itemContext.BrokerInfo.RetryAttempt,
+                        itemContext.BrokerInfo.RedeliveryAttempt,
+                        timestamp));
+                }
+            }
         }
         catch (Exception ex)
         {
+            DateTimeOffset timestamp = _timeProvider.GetUtcNow();
             _faulted.Add(new FaultedMessageRecord(
                 context.BrokerInfo.DeliveryId,
                 endpointName,
@@ -85,7 +110,28 @@ internal sealed class HarnessConsumeObserverFilter : IConsumeFilter
                 ex,
                 context.BrokerInfo.RetryAttempt,
                 context.BrokerInfo.RedeliveryAttempt,
-                _timeProvider.GetUtcNow()));
+                timestamp));
+
+            if (isBatch && message is IReadOnlyList<ConsumeContext<object>> faultedItems)
+            {
+                for (int i = 0; i < faultedItems.Count; i++)
+                {
+                    ConsumeContext<object> itemContext = faultedItems[i];
+                    _faulted.Add(new FaultedMessageRecord(
+                        itemContext.BrokerInfo.DeliveryId,
+                        endpointName,
+                        itemContext.MessageId,
+                        itemContext.MessageType,
+                        itemContext.MessageTypes,
+                        itemContext.Message,
+                        ReconstructEnvelope(itemContext, itemContext.Message),
+                        consumerTypes,
+                        ex,
+                        itemContext.BrokerInfo.RetryAttempt,
+                        itemContext.BrokerInfo.RedeliveryAttempt,
+                        timestamp));
+                }
+            }
 
             throw;
         }

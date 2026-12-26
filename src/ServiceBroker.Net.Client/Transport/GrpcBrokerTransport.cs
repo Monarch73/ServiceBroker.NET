@@ -316,6 +316,19 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
                 GrpcProtoMapper.ToConsumeStreamInitFrame(_options, endpoint),
                 initCts.Token).ConfigureAwait(false);
 
+            if (endpoint.AllowPipelinedBatchDelivery)
+            {
+                Metadata responseHeaders = await call.ResponseHeadersAsync.WaitAsync(initCts.Token).ConfigureAwait(false);
+                if (!responseHeaders.Any(static entry =>
+                    string.Equals(entry.Key, "sb-stream-status", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(entry.Value, "ok", StringComparison.Ordinal)))
+                {
+                    // Trailers-only rejections (e.g. InvalidArgument) return empty ResponseHeadersAsync;
+                    // MoveNext surfaces the server's exact RpcException synchronously during startup.
+                    _ = await call.ResponseStream.MoveNext(initCts.Token).ConfigureAwait(false);
+                }
+            }
+
             return new GrpcBrokerConsumeStream(call, _clientHostName);
         }
         catch (Exception ex) when (

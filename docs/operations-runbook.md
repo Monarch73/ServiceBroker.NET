@@ -298,3 +298,41 @@ ORDER BY [State] DESC, [ExpiresAtUtc] ASC;
 | Client | `7001` | `TemporaryEndpointUnregistered` | `Information` | Client unregistered temporary endpoint gracefully during shutdown. |
 | Client | `7002` | `TemporaryEndpointUnregisterFailed` | `Warning` | Graceful `UnregisterEndpoint` RPC failed; broker reaper will clean up after `TtlAfterDisconnect`. |
 | Client | `7003` | `TemporaryEndpointValidationRejected` | `Error` | Client failed fast on `FailedPrecondition` (`ValidateOnly`/`None` with `AllowTemporaryEndpointDdl = false`). Enable `AllowTemporaryEndpointDdl` with minimal DDL grants or switch to durable endpoints. |
+
+---
+
+## 7. Batch Consumers (`IConsumer<Batch<T>>`) — Sizing & Troubleshooting
+
+Batch consumers require **zero** SQL schema changes (`CurrentSchemaVersion` remains `3`) and **zero** Monitoring WebUI changes. Endpoints with batch consumers automatically send `allow_pipelined_batch_delivery = true` on `ConsumeStreamInit` (field `7`, leaving non-batch streams untouched).
+
+### 7.1 Credit, Worker & Connection Pool Sizing
+
+| Setting | Component | Default | Guidance |
+| :--- | :--- | :---: | :--- |
+| `MaxClientCreditsPerStream` | Service (`SqlServerTransportOptions`) | `256` | Must be `>=` every batch endpoint's `EffectiveInitialCredits` (`Math.Max(ConcurrencyLimit, sum(MessageLimit * BatchConcurrencyLimit))`). Client fails fast if `EffectiveInitialCredits > 4096` and logs `EventId 8003` when `> 256`; broker rejects violating streams with `InvalidArgument`. |
+| `DialogPoolSize` | Service (`SqlServerTransportOptions`) | `16` | Range `1..256`. Controls parallel SQL conversation groups for unpartitioned sends and feeds the pipelined worker formula below. |
+| `MaxTotalSqlReceiveWorkers` | Service (`SqlServerTransportOptions`) | `64` | Upper bound on concurrent SQL receive workers per stream (`workerCount = Math.Clamp(Math.Min(initialCredits, Math.Max(DialogPoolSize, initialCredits / effectiveBatchSize)), 1, MaxTotalSqlReceiveWorkers)`). |
+| `Max Pool Size` | SQL connection string | *(conn string)* | Keep strictly larger than `MaxTotalSqlReceiveWorkers + 3` with `>= 30%` headroom (e.g., `128` for `MaxTotalSqlReceiveWorkers = 64`). Never enable `MultipleActiveResultSets=True`. |
+
+### 7.2 `TimeLimit` vs. SQL Transaction Log Hold Time
+
+Because `ServiceBroker.Net.Service` holds the outer SQL `RECEIVE` transaction open from dispatch until all pipelined items settle:
+- **Keep `BatchOptions.TimeLimit <= 5s`** in production (the SDK allows up to `30s`, default `1s`). Long collection windows on quiet queues hold open SQL Server transactions, delay transaction log truncation, and lock the received conversation group(s) longer than necessary.
+- Keep `DeliveryLeaseTimeout` (default `30s`) and `MaxDeliveryLeaseDuration` (default `5m`) well above `TimeLimit + worst-case batch processing time`. `DeliveryLeaseHeartbeater` extends leases automatically while items wait in the buffer and during consumer execution.
+- Prefer **Tier 2 `UseDelayedRedelivery`** over long Tier 1 immediate retry delays so failed batches release SQL transaction locks promptly.
+
+### 7.3 OpenTelemetry Monitoring
+
+- **Traces (`ActivitySource` `"ServiceBroker.Net"`):** Each batch invocation emits a `process {endpoint}` (`ActivityKind.Consumer`) span linking up to `128` remote item `traceparent` headers, tagged with `messaging.batch.message_count` and bounded `servicebroker.batch.completion_mode` (`message_limit`, `time_limit`, or `shutdown`).
+- **Metrics (`Meter` `"ServiceBroker.Net"`):**
+  - `servicebroker.batch.size` (`Histogram<int>`, unit `{message}`) — watch for distributions pinned at `1` or small partial counts (signals `TimeLimit` firing too early, low `DialogPoolSize`, or insufficient upstream traffic) vs. consistently hitting `MessageLimit`.
+  - `servicebroker.batch.process.duration` (`Histogram<double>`, unit `ms`) — track p95/p99 batch handler latency against `DeliveryLeaseTimeout` and `MaxDeliveryLeaseDuration`.
+  - Both histograms use cardinality-safe `messaging.destination.name` (temporary endpoints collapse to `"tmp:*"`) plus `servicebroker.batch.completion_mode`, `servicebroker.outcome`, and `servicebroker.component = "client"`.
+
+### 7.4 Troubleshooting by Event ID (`8001`–`8003`)
+
+| EventId | Name | Level | Diagnosis / Remediation |
+| :---: | :--- | :--- | :--- |
+| `8001` | `BatchFlushed` | `Debug` | Normal batch flush event reporting `BatchSize`, `MessageTypeUrn`, `EndpointName`, and `CompletionMode`. Enable `Debug` logging temporarily to diagnose unexpected `TimeLimit` or `Shutdown` flushes. |
+| `8002` | `BatchImmediateRetryScheduled` | `Warning` | Batch consumer threw an exception; all item outgoing buffers were cleared and Tier 1 immediate retry was scheduled across the same batch items. Persistent occurrences indicate downstream bulk-write failures, transient lock contention, or a missing `Ignore<T>` rule. |
+| `8003` | `BatchCreditsExceedDefaultServerLimit` | `Warning` | The endpoint's `EffectiveInitialCredits` exceeds the default server `MaxClientCreditsPerStream` (`256`). Raise `ServiceBroker:SqlServer:MaxClientCreditsPerStream` (and check SQL `Max Pool Size` / `MaxTotalSqlReceiveWorkers`) or reduce batch `MessageLimit` / `ConcurrencyLimit` to prevent `InvalidArgument` rejections on stream open. |

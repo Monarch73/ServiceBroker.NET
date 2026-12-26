@@ -12,6 +12,7 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 - **Native Message Scheduling & Cancellation:** Schedule commands/events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on the broker with zero table polling, atomic consume-and-schedule via `DeliveryAck.downstream_schedules`, and deadlock-free cancellation.
 - **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
 - **Atomic Consume-and-Forward:** `context.SendAsync` / `context.PublishAsync` called inside a consumer commit atomically in the exact same SQL `RECEIVE` transaction on `ACK`—and discard cleanly on retry or failure.
+- **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Collect up to `MessageLimit` messages per invocation (flushed on `MessageLimit`, `TimeLimit`, or `Shutdown`) via `ConfigureBatchConsumer<TConsumer, TMessage>(...)` or automatic `IConsumer<Batch<T>>` discovery with pre-batch poison isolation, delivery lease heartbeating, outgoing buffer atomicity, and opt-in pipelined delivery (`allow_pipelined_batch_delivery = 7`).
 - **Four-Tier Reliability:** Fast in-process immediate retries (`UseImmediateRetry`), durable SQL `DialogTimer` delayed redelivery (`UseDelayedRedelivery`), automatic poison-message quarantine, and native Dead-Letter Queues (DLQs).
 - **Client Resilience & `ConsumerDefinition<T>`:** Per-endpoint `Kill Switch` (credit-flow pause/single-probe recovery), `Circuit Breaker` (`CircuitBreakerOpenException` fast-fail), zero-dependency `TimeProvider`-native `Rate Limiting` (`FixedWindow`, `SlidingWindow`, `TokenBucket`), and convention-based `ConsumerDefinition<TConsumer>` discovery with deterministic precedence.
 - **Automatic `Fault<T>` Event Publishing & Lifecycle Observers:** Opt-in `Fault<TMessage>` and catch-all `Fault` events committed atomically with terminal DLQ routing (with `urn:fault:{innerUrn}` URNs, secret scrubbing, and fault-of-fault suppression), plus five exception-isolated singleton lifecycle observers (`IBusObserver`, `IReceiveObserver`, `IConsumeObserver`, `ISendObserver`, `IPublishObserver`).
@@ -38,7 +39,7 @@ dotnet add package ServiceBroker.Net.Client
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, `ITemporaryEndpointConfigurator`, receive endpoint configurators & `IServiceBrokerClientServiceConfigurator` |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity and Kill Switch `Paused`/`Degraded` reporting |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext` (`ScheduledEnqueueTime`, `DestinationEndpoint`), `ServiceBrokerHeaders`, `[MessageType]` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
@@ -360,6 +361,91 @@ builder.Services.AddServiceBrokerClient(cfg =>
 - **Precedence:** `Global Defaults < ConsumerDefinition<T> < Explicit ReceiveEndpoint(...)` (matching explicit `ReceiveEndpoint` callbacks execute after the definition with zero duplicate filters).
 - **DI Filter Registration:** Endpoint consume filters added inside `ConsumerDefinition<T>` or `ConfigureEndpoints()` are automatically registered as `Scoped` via `TryAddScoped`.
 - **Fail-Fast Validation:** Definitions require a public parameterless constructor (they run before `IServiceProvider` is built). Duplicate distinct scanned definitions for the same consumer, invalid `EndpointName`, or `ConcurrentMessageLimit < 1` throw `ServiceBrokerConfigurationException`.
+
+## Batch Consumers (`IConsumer<Batch<T>>`)
+
+Use `IConsumer<Batch<TMessage>>` for bulk database writes, search indexing, analytics ingestion, or batched outbound HTTP calls while preserving broker-held SQL transaction durability and delivery lease safety.
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("https://broker.internal:5001"));
+
+    cfg.ReceiveEndpoint("telemetry-ingest", ep =>
+    {
+        ep.ConfigureBatchConsumer<TelemetryBatchConsumer, TelemetryEvent>(batch =>
+        {
+            batch.MessageLimit = 50;                      // Default: 100 (1..1000)
+            batch.TimeLimit = TimeSpan.FromSeconds(1);    // Default: 1s (> 0 and <= 30s)
+            batch.ConcurrencyLimit = 2;                   // Default: 1 (1..64)
+        });
+    });
+});
+
+public sealed class TelemetryBatchConsumer(ITelemetryRepository repository)
+    : IConsumer<Batch<TelemetryEvent>>
+{
+    public async Task ConsumeAsync(ConsumeContext<Batch<TelemetryEvent>> context, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TelemetryEvent> items = [.. context.Message.Select(static item => item.Message)];
+        await repository.BulkInsertAsync(items, cancellationToken);
+    }
+}
+```
+
+### Registration, Discovery & Precedence
+
+- **Explicit Fluent Registration:** `IReceiveEndpointConfigurator.ConfigureBatchConsumer<TConsumer, TMessage>(Action<BatchOptions>? configure = null)` binds `TConsumer`, registers it as `Scoped`, subscribes the endpoint to `TMessage`'s wire URN, and captures `BatchOptions`.
+- **Automatic Discovery:** `AddConsumer<T>()`, `AddConsumers(...)`, `ConfigureConsumer<T>()`, `ConsumerDefinition<TConsumer>`, and `ConfigureEndpoints()` automatically detect `IConsumer<Batch<TMessage>>` implementations using `DefaultMessageTypeNameFormatter.IsClosedGenericBatchType`.
+- **Precedence:** `BatchOptions` defaults (`MessageLimit = 100`, `TimeLimit = 1s`, `ConcurrencyLimit = 1`) `< ConsumerDefinition<TConsumer> < Explicit ReceiveEndpoint(...)`.
+- **Polymorphic & Fault Batches:** `IConsumer<Batch<Fault<T>>>` and polymorphic `IConsumer<Batch<TBase>>` are supported; nested `Batch<Batch<T>>` is rejected with `ServiceBrokerConfigurationException`.
+
+### Validation, Mixing Rules & Credit Sizing
+
+- **Bounds (`ClientConfigurationValidator`):**
+  - `MessageLimit`: `1..1000` (`ServiceBrokerClientDefaults.MaxBatchMessageLimit`).
+  - `TimeLimit`: `> TimeSpan.Zero` and `<= 30s` (`ServiceBrokerClientDefaults.MaxBatchTimeLimit`).
+  - `ConcurrencyLimit`: `1..64` (`ServiceBrokerClientDefaults.MaxBatchConcurrencyLimit`).
+  - `EffectiveInitialCredits`: `<= 4096` (`ServiceBrokerClientDefaults.MaxBatchTotalCredits`).
+- **Mixing Rules (Per Endpoint):**
+  - Mixing single `IConsumer<T>` and batch `IConsumer<Batch<T>>` for the **same** `MessageTypeUrn` throws `ServiceBrokerConfigurationException`.
+  - Binding two distinct `IConsumer<Batch<T>>` types to the **same** `MessageTypeUrn` throws `ServiceBrokerConfigurationException`.
+  - Mixing distinct message types (e.g., `IConsumer<Batch<A>>` + `IConsumer<Batch<B>>`, or `IConsumer<Batch<A>>` + `IConsumer<C>`) on one endpoint is allowed.
+- **Stream Credits & Opt-In Pipelining:**
+  - Endpoints with batch consumers automatically set `ConsumeStreamInit.allow_pipelined_batch_delivery = true` (field `7`, leaving non-batch streams unchanged).
+  - `EffectiveInitialCredits = Math.Max(ConcurrencyLimit, sum(MessageLimit * BatchConcurrencyLimit))`.
+  - `EffectiveReceiveBatchSize = Math.Clamp(Math.Max(ReceiveBatchSize, max(MessageLimit)), 1, MaxReceiveBatchSize)`.
+  - If `EffectiveInitialCredits > ServiceBrokerClientDefaults.DefaultMaxClientCreditsPerStream` (`256`), startup logs `Warning` **`EventId 8003`** (`BatchCreditsExceedDefaultServerLimit`). Configure `MaxClientCreditsPerStream` on `ServiceBroker.Net.Service` accordingly; otherwise the broker rejects the stream open with `InvalidArgument`.
+
+### Flush Triggers, Disconnects & Outgoing Buffer Semantics
+
+- **Flush Triggers (`BatchDeliveryCollector` / `StreamBatchCoordinator`):**
+  - `BatchCompletionMode.MessageLimit`: flushes immediately when `MessageLimit` items arrive, preserving arrival order.
+  - `BatchCompletionMode.TimeLimit`: flushes a partial batch after `TimeLimit` elapses via `TimeProvider.CreateTimer`.
+  - `BatchCompletionMode.Shutdown`: flushes any buffered partial batch immediately during graceful host shutdown (`StopAsync` / `DrainRequest`) or `ServerDraining` before `CompleteRequestsAsync`.
+  - **Abrupt Stream Disconnect:** Buffered items from a dropped gRPC stream are discarded immediately with timers and heartbeats cancelled; zero stale settlements are sent on the reconnected stream.
+- **Concurrency & Credits:** A per-binding `SemaphoreSlim(BatchOptions.ConcurrencyLimit)` bounds concurrent batch invocations. Credits replenish strictly **after** items settle (never on buffer enqueue).
+- **Pre-Batch Per-Item Isolation (`PrepareBatchCandidateAsync`):** Envelope/payload deserialization failures (`DeserializationFailed`), expired TTLs (`ExpiredMessagePolicy`), unhandled message types (`UnhandledMessagePolicy`), and `ExpectsResponse == true` RPC deliveries (rejected with `RequestFault` containing `NotSupportedException`) settle immediately per item and replenish 1 credit without poisoning or delaying healthy items in the batch.
+- **Outgoing Buffer Semantics (`ClientBatchConsumeContext<TMessage>`):**
+  - Downstream `SendAsync` / `PublishAsync` / `ScheduleSendAsync` / `SchedulePublishAsync` called on an individual item `ConsumeContext<TMessage>` attach to **that item's** `DeliveryAck`.
+  - Downstream calls made on the **batch** `ConsumeContext<Batch<TMessage>>` attach to the **last item's** `DeliveryAck` (settled after items `0..N-2`).
+  - `RespondAsync` on the batch context throws `NotSupportedException`.
+  - On Tier 1 retry or terminal failure, **all** item outgoing buffers are cleared before retry or NACK so zero duplicate outgoing messages escape.
+
+### Resilience, Faults & Observer Interop
+
+- **Kill Switch (`KillSwitchCoordinator.RecordBatchOutcomeAndGetCreditsToGrant`):** Records **1** logical batch outcome per invocation while accurately holding or restoring all `N` stream credits with zero credit leaks.
+- **Circuit Breaker, Rate Limiter & Filters:** Execute cleanly across each batch invocation (`AsyncServiceScope` is created fresh per batch attempt; FIFO `IConsumeFilter`s wrap `CircuitBreakerGate` -> `IConsumer<Batch<TMessage>>.ConsumeAsync`).
+- **Tier 1 / Tier 2 / Tier 4 & `Fault<T>`:** Throwing inside `IConsumer<Batch<TMessage>>` triggers Tier 1 immediate retry over the same batch items (logging `EventId 8002`). On terminal failure, each item settles individually using its own `RedeliveryAttempt` (Tier 2 `DelayedRedelivery` or Tier 4 `DeadLetter`), emitting atomic per-item `Fault<TMessage>` events when `PublishFaults == true`.
+- **Observers:** `IReceiveObserver` fires once per broker delivery; `IConsumeObserver` fires once per batch consumer attempt.
+
+### Structured Log Event IDs (`8001`–`8003`)
+
+| EventId | Name | Level | Meaning |
+| :---: | :--- | :--- | :--- |
+| `8001` | `BatchFlushed` | `Debug` | Batch flushed for consumer execution with `BatchSize`, `MessageTypeUrn`, `EndpointName`, and `CompletionMode` |
+| `8002` | `BatchImmediateRetryScheduled` | `Warning` | Batch consumer failed; all item buffers cleared and Tier 1 immediate retry scheduled across the same batch items |
+| `8003` | `BatchCreditsExceedDefaultServerLimit` | `Warning` | Batch endpoint `EffectiveInitialCredits` exceeds default server `MaxClientCreditsPerStream` (`256`) |
 
 ## Temporary / Per-Instance Fan-Out Endpoints
 

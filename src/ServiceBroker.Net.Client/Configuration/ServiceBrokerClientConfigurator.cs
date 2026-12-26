@@ -525,10 +525,27 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         var bindings = new List<ConsumerMessageBinding>();
         foreach (Type consumerType in ep.ConsumerTypes)
         {
-            foreach (Type messageType in ClientConfigurationValidator.GetConsumedMessageTypes(consumerType))
+            foreach (Type consumedType in ClientConfigurationValidator.GetConsumedMessageTypes(consumerType))
             {
-                RegisteredMessageType reg = registry.Register(messageType);
-                bindings.Add(new ConsumerMessageBinding(consumerType, messageType, reg.PrimaryUrn));
+                if (DefaultMessageTypeNameFormatter.IsClosedGenericBatchType(consumedType))
+                {
+                    Type innerType = consumedType.GetGenericArguments()[0];
+                    if (DefaultMessageTypeNameFormatter.IsClosedGenericBatchType(innerType))
+                    {
+                        throw new ServiceBrokerConfigurationException(
+                            $"Consumer '{consumerType.FullName}' cannot consume nested batch type '{consumedType.FullName}'. Batch<Batch<TMessage>> is not supported.");
+                    }
+
+                    BatchOptions batchOptions = ep.GetBatchOptions(consumerType, innerType) ?? new BatchOptions();
+                    ClientConfigurationValidator.ValidateBatchOptions(ep.EndpointName, consumerType, innerType, batchOptions);
+                    RegisteredMessageType reg = registry.Register(innerType);
+                    bindings.Add(new ConsumerMessageBinding(consumerType, innerType, reg.PrimaryUrn, batchOptions));
+                }
+                else
+                {
+                    RegisteredMessageType reg = registry.Register(consumedType);
+                    bindings.Add(new ConsumerMessageBinding(consumerType, consumedType, reg.PrimaryUrn));
+                }
             }
         }
 
@@ -536,7 +553,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         CircuitBreakerPolicyDefinition circuitBreaker = ep.CircuitBreakerPolicy ?? _globalCircuitBreaker;
         RateLimitPolicyDefinition rateLimit = ep.RateLimitPolicy ?? _globalRateLimit;
 
-        return new ClientEndpointRegistration(
+        var registration = new ClientEndpointRegistration(
             ep.EndpointName,
             ep.ConcurrencyLimit,
             ep.ReceiveBatchSize,
@@ -556,6 +573,9 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             ep.IsTemporary,
             ep.IsTemporary ? ep.TtlAfterDisconnect : null,
             ep.EnableDeadLetterQueue);
+
+        ClientConfigurationValidator.ValidateCompiledBatchBindings(registration);
+        return registration;
     }
 
     private void RegisterConsumerType(Type consumerType)

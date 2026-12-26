@@ -99,13 +99,26 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
                 .ConfigureAwait(false);
         }
 
+        if (init.AllowPipelinedBatchDelivery && init.InitialCredits > _options.MaxClientCreditsPerStream)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Endpoint '{endpoint.EndpointName}' requested {init.InitialCredits} initial credit(s) for pipelined batch delivery, " +
+                $"which exceeds MaxClientCreditsPerStream ({_options.MaxClientCreditsPerStream}). " +
+                "Increase SqlServerTransportOptions.MaxClientCreditsPerStream or reduce batch MessageLimit/ConcurrencyLimit.");
+        }
+
         int initialCredits = Math.Clamp(
             init.InitialCredits <= 0 ? 1 : init.InitialCredits,
             1,
             _options.MaxClientCreditsPerStream);
         int batchSize = Math.Clamp(init.ReceiveBatchSize <= 0 ? 1 : init.ReceiveBatchSize, 1, SqlServiceBrokerTransport.MaxReceiveBatchSize);
         int effectiveBatchSize = Math.Min(batchSize, initialCredits);
-        int workerCount = Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _options.MaxTotalSqlReceiveWorkers));
+        int workerCount = init.AllowPipelinedBatchDelivery
+            ? Math.Clamp(
+                Math.Min(initialCredits, Math.Max(_options.DialogPoolSize, initialCredits / effectiveBatchSize)),
+                1,
+                Math.Max(1, _options.MaxTotalSqlReceiveWorkers))
+            : Math.Clamp(initialCredits / effectiveBatchSize, 1, Math.Max(1, _options.MaxTotalSqlReceiveWorkers));
 
         string streamId = Guid.CreateVersion7().ToString("N");
         _pipelineState.RegisterConnectedStream(new ConnectedClientStreamDto(
@@ -186,7 +199,8 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
                 }
 
                 AbandonAllPending(pending);
-            });
+            },
+            AllowPipelinedBatchDelivery: init.AllowPipelinedBatchDelivery);
         Task[] workerTasks = Enumerable.Range(0, workerCount)
             .Select(_ => _receiveWorker.RunAsync(workerContext, stopAcceptingCts.Token, abortCts.Token))
             .ToArray();

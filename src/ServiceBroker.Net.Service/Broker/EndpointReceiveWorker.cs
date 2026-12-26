@@ -97,6 +97,7 @@ internal sealed partial class EndpointReceiveWorker
                 int acquiredCredits = await AcquireCreditsAsync(
                     workerContext.CreditWindow,
                     workerContext.MaxBatchSize,
+                    workerContext.AllowPipelinedBatchDelivery,
                     stopAcceptingToken).ConfigureAwait(false);
                 if (acquiredCredits == 0)
                 {
@@ -210,8 +211,21 @@ internal sealed partial class EndpointReceiveWorker
     private static async Task<int> AcquireCreditsAsync(
         CreditWindow creditWindow,
         int maxBatchSize,
+        bool atomicBatchAcquire,
         CancellationToken cancellationToken)
     {
+        if (atomicBatchAcquire)
+        {
+            try
+            {
+                return await creditWindow.AcquireUpToAsync(maxBatchSize, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return 0;
+            }
+        }
+
         try
         {
             await creditWindow.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -387,6 +401,17 @@ internal sealed partial class EndpointReceiveWorker
         int acquiredCredits,
         CancellationToken abortToken)
     {
+        if (workerContext.AllowPipelinedBatchDelivery)
+        {
+            await ProcessPipelinedBatchAsync(
+                workerContext,
+                transaction,
+                batch,
+                acquiredCredits,
+                abortToken).ConfigureAwait(false);
+            return;
+        }
+
         int deliveredAppMessages = 0;
         try
         {
@@ -468,6 +493,271 @@ internal sealed partial class EndpointReceiveWorker
                 workerContext.CreditWindow.ReturnUnused(unusedCredits);
             }
         }
+    }
+
+    private async Task ProcessPipelinedBatchAsync(
+        ReceiveWorkerContext workerContext,
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<ReceivedBrokerMessage> batch,
+        int acquiredCredits,
+        CancellationToken abortToken)
+    {
+        var progress = new PipelinedBatchProgress(batch.Count);
+        bool unusedCreditsReturned = false;
+
+        try
+        {
+            ServiceBrokerMetrics.RecordSqlReceiveBatchSize(workerContext.Endpoint.MetricEndpointName, batch.Count);
+
+            var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
+            var endedHandles = new HashSet<Guid>();
+
+            await PipelineOutboundDeliveriesAsync(
+                workerContext,
+                transaction,
+                batch,
+                progress,
+                committedMessageKeys,
+                endedHandles,
+                abortToken).ConfigureAwait(false);
+
+            // Immediately return unused credits once the send pipeline finishes so sibling workers pull right away.
+            int unusedCredits = acquiredCredits - progress.DeliveredAppMessages;
+            if (unusedCredits > 0)
+            {
+                workerContext.CreditWindow.ReturnUnused(unusedCredits);
+            }
+
+            unusedCreditsReturned = true;
+
+            bool shouldRollbackOuter = await SettlePipelinedDeliveriesAsync(
+                workerContext,
+                transaction,
+                progress,
+                committedMessageKeys,
+                endedHandles,
+                abortToken).ConfigureAwait(false);
+
+            await FinalizeBatchTransactionAsync(transaction, shouldRollbackOuter, committedMessageKeys).ConfigureAwait(false);
+        }
+        finally
+        {
+            for (int i = progress.NextSettlementIndex; i < progress.PendingItems.Count; i++)
+            {
+                PipelinedPendingItem remaining = progress.PendingItems[i];
+                workerContext.Pending.TryRemove(remaining.DeliveryId, out _);
+                remaining.Delivery.TrySetAbandoned();
+                remaining.ReceiveActivity?.Dispose();
+                workerContext.CreditWindow.TryReclaimOne();
+            }
+
+            if (!unusedCreditsReturned)
+            {
+                int unusedCredits = acquiredCredits - progress.DeliveredAppMessages;
+                if (unusedCredits > 0)
+                {
+                    workerContext.CreditWindow.ReturnUnused(unusedCredits);
+                }
+            }
+        }
+    }
+
+    private async Task PipelineOutboundDeliveriesAsync(
+        ReceiveWorkerContext workerContext,
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<ReceivedBrokerMessage> batch,
+        PipelinedBatchProgress progress,
+        List<(Guid Handle, long Seq)> committedMessageKeys,
+        HashSet<Guid> endedHandles,
+        CancellationToken abortToken)
+    {
+        EndpointTopologyModel endpoint = workerContext.Endpoint;
+        bool countedAppBatch = false;
+        int poisonThreshold = _pipelineState.GetPoisonRollbackThreshold(endpoint.EndpointName);
+
+        foreach (ReceivedBrokerMessage message in batch)
+        {
+            if (await TryHandleSystemMessageAsync(transaction, message, endedHandles, abortToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            if (!countedAppBatch)
+            {
+                _pipelineState.IncrementReceiveBatchCount(endpoint.EndpointName);
+                countedAppBatch = true;
+            }
+
+            MessageEnvelope? parsedEnvelope = TryPeekEnvelope(_serializer, message.MessageBody);
+            int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
+
+            if (await TryQuarantinePoisonMessageAsync(
+                    workerContext,
+                    transaction,
+                    message,
+                    parsedEnvelope,
+                    poisonThreshold,
+                    redeliveryAttempt,
+                    abortToken).ConfigureAwait(false))
+            {
+                committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
+                continue;
+            }
+
+            ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service);
+            Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
+                endpoint.EndpointName,
+                parsedEnvelope,
+                message.ConversationHandle,
+                message.MessageBody.Length);
+
+            string deliveryId = Guid.CreateVersion7().ToString("N");
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            DateTimeOffset initialLeaseExpiry = now.Add(_options.DeliveryLeaseTimeout);
+            DateTimeOffset maxLeaseExpiry = now.Add(_options.MaxDeliveryLeaseDuration);
+            var delivery = new PendingDelivery(initialLeaseExpiry, maxLeaseExpiry);
+            bool expectsResponse = ExpectsResponse(parsedEnvelope);
+
+            workerContext.Pending[deliveryId] = delivery;
+            progress.DeliveredAppMessages++;
+            workerContext.CreditWindow.MarkDelivered();
+
+            DeliveredBrokerMessage outboundDelivery = CreateOutboundDelivery(
+                deliveryId,
+                message,
+                redeliveryAttempt,
+                initialLeaseExpiry,
+                expectsResponse);
+
+            long deliveryStartedTimestamp = _timeProvider.GetTimestamp();
+            try
+            {
+                await workerContext.Session.SendDeliveryAsync(outboundDelivery, abortToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                workerContext.Pending.TryRemove(deliveryId, out _);
+                delivery.TrySetAbandoned();
+                receiveActivity?.Dispose();
+                workerContext.CreditWindow.TryReclaimOne();
+                throw;
+            }
+
+            progress.PendingItems.Add(new PipelinedPendingItem(
+                deliveryId,
+                message,
+                parsedEnvelope,
+                redeliveryAttempt,
+                expectsResponse,
+                delivery,
+                deliveryStartedTimestamp,
+                receiveActivity));
+        }
+    }
+
+    private async Task<bool> SettlePipelinedDeliveriesAsync(
+        ReceiveWorkerContext workerContext,
+        IBrokerTransactionContext transaction,
+        PipelinedBatchProgress progress,
+        List<(Guid Handle, long Seq)> committedMessageKeys,
+        HashSet<Guid> endedHandles,
+        CancellationToken abortToken)
+    {
+        EndpointTopologyModel endpoint = workerContext.Endpoint;
+        BrokerPrincipal principal = workerContext.Session.Init.Principal ?? BrokerPrincipal.Anonymous;
+
+        for (int i = 0; i < progress.PendingItems.Count; i++)
+        {
+            progress.NextSettlementIndex = i;
+            PipelinedPendingItem item = progress.PendingItems[i];
+            bool shouldReclaimItemCredit = true;
+            try
+            {
+                DeliverySettlement settlement = await item.Delivery
+                    .WaitForSettlementAsync(_timeProvider, abortToken)
+                    .ConfigureAwait(false);
+
+                LogIfSlowConsumer(endpoint, item.DeliveryId, settlement, item.DeliveryStartedTimestamp);
+
+                string savepointName = string.Create(CultureInfo.InvariantCulture, $"{SavepointNamePrefix}{i}");
+                await transaction.SavepointAsync(savepointName, abortToken).ConfigureAwait(false);
+
+                Task<SettlementOutcome> settlementTask = _settlementProcessor.ProcessSettlementAsync(
+                    endpoint,
+                    transaction,
+                    item.Message,
+                    item.ParsedEnvelope,
+                    item.RedeliveryAttempt,
+                    savepointName,
+                    item.DeliveryId,
+                    item.ExpectsResponse,
+                    settlement,
+                    workerContext.CreditWindow,
+                    endedHandles,
+                    abortToken,
+                    principal: principal,
+                    suppressPoisonRecording: workerContext.IsAuthFaulted);
+
+                // MessageSettlementProcessor.ProcessExpiredOrAbandoned synchronously reclaims one credit
+                // for LeaseExpired and Abandoned settlements.
+                bool settlementReclaimedCredit = settlement.Kind is not (SettlementKind.Ack or SettlementKind.Nack);
+                SettlementOutcome outcome = await settlementTask.ConfigureAwait(false);
+
+                shouldReclaimItemCredit = outcome.RollbackOuterTransaction && !settlementReclaimedCredit;
+
+                if (outcome.CommitMessage)
+                {
+                    committedMessageKeys.Add((item.Message.ConversationHandle, item.Message.MessageSequenceNumber));
+                }
+
+                if (outcome.RollbackOuterTransaction)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex) when (SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out _))
+            {
+                RecordPoisonFailure(item.Message, ex);
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException and not BrokerAuthorizationException)
+            {
+                RecordPoisonFailure(item.Message, ex);
+                throw;
+            }
+            finally
+            {
+                if (shouldReclaimItemCredit)
+                {
+                    workerContext.CreditWindow.TryReclaimOne();
+                }
+
+                workerContext.Pending.TryRemove(item.DeliveryId, out _);
+                item.ReceiveActivity?.Dispose();
+                progress.NextSettlementIndex = i + 1;
+            }
+        }
+
+        return false;
+    }
+
+    private void RecordPoisonFailure(ReceivedBrokerMessage message, Exception ex)
+    {
+        if (SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out int sqlErrorNumber))
+        {
+            _poisonGuard.RecordFailure(
+                message.ConversationHandle,
+                message.MessageSequenceNumber,
+                isDeadlock: SqlTransientErrorDetector.IsDeadlock(ex),
+                $"SQL error {sqlErrorNumber}: {ex.Message}");
+            return;
+        }
+
+        _poisonGuard.RecordFailure(
+            message.ConversationHandle,
+            message.MessageSequenceNumber,
+            isDeadlock: false,
+            $"{ex.GetType().Name}: {ex.Message}");
     }
 
     private async Task<bool> TryHandleSystemMessageAsync(
@@ -616,22 +906,14 @@ internal sealed partial class EndpointReceiveWorker
                 principal: workerContext.Session.Init.Principal ?? BrokerPrincipal.Anonymous,
                 suppressPoisonRecording: workerContext.IsAuthFaulted).ConfigureAwait(false);
         }
-        catch (Exception ex) when (SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out int sqlErrorNumber))
+        catch (Exception ex) when (SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out _))
         {
-            _poisonGuard.RecordFailure(
-                message.ConversationHandle,
-                message.MessageSequenceNumber,
-                isDeadlock: SqlTransientErrorDetector.IsDeadlock(ex),
-                $"SQL error {sqlErrorNumber}: {ex.Message}");
+            RecordPoisonFailure(message, ex);
             throw;
         }
         catch (Exception ex) when (deliverySent && ex is not OutOfMemoryException and not OperationCanceledException and not BrokerAuthorizationException)
         {
-            _poisonGuard.RecordFailure(
-                message.ConversationHandle,
-                message.MessageSequenceNumber,
-                isDeadlock: false,
-                $"{ex.GetType().Name}: {ex.Message}");
+            RecordPoisonFailure(message, ex);
             throw;
         }
         finally
@@ -755,4 +1037,21 @@ internal sealed partial class EndpointReceiveWorker
     private readonly record struct ReceiveIterationOutcome(
         bool ShouldBreak,
         int OutageAttempt);
+
+    private sealed class PipelinedBatchProgress(int capacity)
+    {
+        public List<PipelinedPendingItem> PendingItems { get; } = new(capacity);
+        public int DeliveredAppMessages { get; set; }
+        public int NextSettlementIndex { get; set; }
+    }
+
+    private readonly record struct PipelinedPendingItem(
+        string DeliveryId,
+        ReceivedBrokerMessage Message,
+        MessageEnvelope? ParsedEnvelope,
+        int RedeliveryAttempt,
+        bool ExpectsResponse,
+        PendingDelivery Delivery,
+        long DeliveryStartedTimestamp,
+        Activity? ReceiveActivity);
 }

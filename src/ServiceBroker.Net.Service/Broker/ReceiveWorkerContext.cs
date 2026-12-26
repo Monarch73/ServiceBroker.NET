@@ -9,7 +9,8 @@ internal sealed record ReceiveWorkerContext(
     CreditWindow CreditWindow,
     ConcurrentDictionary<string, PendingDelivery> Pending,
     int MaxBatchSize,
-    Action? OnAuthFault = null)
+    Action? OnAuthFault = null,
+    bool AllowPipelinedBatchDelivery = false)
 {
     private int _authFaulted;
 

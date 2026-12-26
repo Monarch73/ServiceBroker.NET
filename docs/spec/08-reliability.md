@@ -50,6 +50,22 @@ Because `ServiceBroker.Net.Service` holds the outer SQL `RECEIVE` transaction (a
 - Before each retry attempt, `Client` clears any buffered downstream `Send`/`Publish`/`Respond` commands from the failed attempt so partial messaging side effects never leak.
 - `Client` configuration validation emits a startup warning if the sum of immediate retry delays exceeds `30 seconds` (recommending **Tier 2 Delayed Redelivery** for longer waits to avoid holding broker SQL transactions open!).
 
+### 2.4 Batch Consumer Reliability (`IConsumer<Batch<T>>`) & Opt-In Pipelined `RECEIVE`
+When a receive endpoint binds one or more `IConsumer<Batch<TMessage>>` consumers, the client opens its stream with `ConsumeStreamInit.allow_pipelined_batch_delivery = true` (additive optional field `7`; defaults to `false`, leaving non-batch streams untouched, and requiring zero SQL schema changes — `CurrentSchemaVersion` stays `3`).
+
+1. **Opt-In Pipelined `RECEIVE` Transaction Semantics (`EndpointReceiveWorker.ProcessPipelinedBatchAsync`):**
+   - `EndpointReceiveCoordinator` validates `init.InitialCredits <= _options.MaxClientCreditsPerStream` up front (throwing `ServiceBrokerConfigurationException` -> gRPC `InvalidArgument` rather than deadlocking silently).
+   - For a `RECEIVE TOP (@N)` batch with `batch.Count > 1`, `Service` handles system messages and Tier 3 poison quarantines first, pipelines `SendDeliveryAsync` for every application message immediately without blocking on message #0's ACK, and returns unused credits (`acquiredCredits - deliveredAppMessages`) immediately to `CreditWindow`.
+   - As settlements arrive, `Service` processes items in order, creating **`SAVE TRANSACTION sb_msg_i`** right before settling item `i`.
+   - If any item returns `RollbackOuterTransaction == true` (for example, client disconnect mid-batch, stream abort, or delivery lease expiry), all remaining pending items are cleaned up and the **entire outer SQL transaction rolls back** with **zero committed message loss**.
+2. **Delivery Lease Heartbeating:** `DeliveryExecutionCoordinator` records the initial lease expiry and starts `DeliveryLeaseHeartbeater` **before** pre-batch validation and **before** entering `BatchDeliveryCollector`. Heartbeats continue extending every buffered item's lease until right before settlement or on abrupt stream abort.
+3. **Pre-Batch Per-Item Isolation (`PrepareBatchCandidateAsync`):** Envelope/payload deserialization failures (`DeserializationFailed`), expired TTLs (`ExpiredMessagePolicy`), unhandled message types (`UnhandledMessagePolicy`), and `ExpectsResponse == true` RPC deliveries (rejected with `RequestFault` / `NotSupportedException`) settle immediately per item and replenish 1 credit without poisoning or delaying healthy items in the batch.
+4. **Tier 1 Retry & Per-Item Tier 2/4 Terminal Settlement:**
+   - Throwing inside `IConsumer<Batch<TMessage>>` clears **all** item outgoing buffers (including batch-level calls attached to the last item's `DeliveryAck`), increments `retryAttempt`, logs Client `EventId 8002` (`BatchImmediateRetryScheduled`), and retries the exact same batch items in a fresh `AsyncServiceScope`.
+   - On terminal failure, every item settles individually according to its own `RedeliveryAttempt` (Tier 2 `DelayedRedelivery` or Tier 4 `DeadLetter`), emitting atomic per-item `Fault<TMessage>` events when `PublishFaults == true` (preserving all 5 layers of fault-of-fault suppression and oversized fallback).
+5. **Kill Switch Batch Credit Accounting:** `KillSwitchCoordinator.RecordBatchOutcomeAndGetCreditsToGrant(deliveryIds, outcome)` records **1** logical outcome per batch invocation while holding or restoring all `N` (`deliveryIds.Count`) stream credits accurately with zero credit leaks.
+6. **Abrupt Disconnect vs. Graceful Shutdown:** Graceful shutdown (`StopAsync` / `DrainRequest` / `ServerDraining`) flushes buffered partial batches with `BatchCompletionMode.Shutdown` and settles before `CompleteRequestsAsync`. Abrupt gRPC stream disconnect immediately cancels timers/heartbeats and discards buffered items without sending stale settlements on the reconnected stream.
+
 ---
 
 ## 3. Tier 2: Delayed Redelivery (Native `BEGIN CONVERSATION TIMER` in `ServiceBroker.Net.Service`)
@@ -213,3 +229,6 @@ Every lifecycle and error condition emits a deterministic `EventId` using compil
 | `6002` | Warning | Client | `FaultEventBuildFailed` | Failed to build/serialize `Fault<T>` (falling back to DLQ-only settlement). |
 | `6003` | Debug | Client | `FaultOfFaultSuppressed` | Suppressed `Fault<Fault<T>>` emission for a faulted fault message. |
 | `6004` | Warning | Client | `ObserverCallbackFaulted` | Lifecycle observer callback threw an isolated, secret-scrubbed exception. |
+| `8001` | Debug | Client | `BatchFlushed` | Batch flushed for consumer execution (`MessageLimit`, `TimeLimit`, or `Shutdown`). |
+| `8002` | Warning | Client | `BatchImmediateRetryScheduled` | Batch consumer failed; all item buffers cleared and Tier 1 immediate retry scheduled across the same batch items. |
+| `8003` | Warning | Client | `BatchCreditsExceedDefaultServerLimit` | Batch endpoint `EffectiveInitialCredits` exceeds default server `MaxClientCreditsPerStream` (`256`). |

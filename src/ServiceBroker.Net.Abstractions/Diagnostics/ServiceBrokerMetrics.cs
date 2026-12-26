@@ -101,6 +101,16 @@ public static class ServiceBrokerMetrics
         unit: "ms",
         description: "Client consumer message processing duration in milliseconds.");
 
+    private static readonly Histogram<int> BatchSizeHistogram = Meter.CreateHistogram<int>(
+        "servicebroker.batch.size",
+        unit: "{message}",
+        description: "Number of messages processed per client batch consumer invocation.");
+
+    private static readonly Histogram<double> BatchProcessDurationMsHistogram = Meter.CreateHistogram<double>(
+        "servicebroker.batch.process.duration",
+        unit: "ms",
+        description: "Client batch consumer processing duration in milliseconds.");
+
     private static readonly Histogram<int> SqlReceiveBatchSizeHistogram = Meter.CreateHistogram<int>(
         "servicebroker.sql.receive.batch_size",
         unit: "{message}",
@@ -223,6 +233,32 @@ public static class ServiceBrokerMetrics
         };
         MessagesConsumedCounter.Add(1, tags);
         ProcessDurationMsHistogram.Record(durationMs, tags);
+    }
+
+    /// <summary>
+    /// Records a settled client batch consumer invocation together with its completion mode, outcome, size, and processing duration.
+    /// </summary>
+    /// <param name="destinationName">The cardinality-safe destination name (use <see cref="ServiceBrokerDiagnostics.GetMetricDestinationName"/> for temporary endpoints).</param>
+    /// <param name="completionMode">The bounded batch completion mode (see <see cref="ServiceBrokerDiagnostics.BatchCompletionModes"/>).</param>
+    /// <param name="outcome">The bounded settlement outcome (see <see cref="ServiceBrokerDiagnostics.Outcomes"/>).</param>
+    /// <param name="batchSize">The number of messages included in the batch invocation.</param>
+    /// <param name="durationMs">The batch processing duration in milliseconds.</param>
+    public static void RecordBatchConsumed(
+        string destinationName,
+        string completionMode,
+        string outcome,
+        int batchSize,
+        double durationMs)
+    {
+        var tags = new TagList
+        {
+            { ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationName },
+            { ServiceBrokerDiagnostics.Tags.ServiceBrokerBatchCompletionMode, completionMode },
+            { ServiceBrokerDiagnostics.Tags.ServiceBrokerOutcome, outcome },
+            { ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, ServiceBrokerDiagnostics.Components.Client },
+        };
+        BatchSizeHistogram.Record(batchSize, tags);
+        BatchProcessDurationMsHistogram.Record(durationMs, tags);
     }
 
     /// <summary>Records an immediate or delayed retry attempt.</summary>

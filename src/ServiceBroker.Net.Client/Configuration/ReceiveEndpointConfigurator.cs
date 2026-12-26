@@ -8,6 +8,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     private readonly Action<Type> _registerConsumer = registerConsumer;
     private readonly List<Type> _consumerTypes = [];
     private readonly List<Type> _consumeFilterTypes = [];
+    private readonly Dictionary<(Type ConsumerType, Type MessageType), List<Action<BatchOptions>>> _batchConsumerOptions = [];
     private ExplicitPropertyFlags _explicitProperties;
 
     public string EndpointName { get; } = endpointName;
@@ -129,6 +130,43 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         return this;
     }
 
+    public IReceiveEndpointConfigurator ConfigureBatchConsumer<TConsumer, TMessage>(Action<BatchOptions>? configure = null)
+        where TConsumer : class, IConsumer<Batch<TMessage>>
+        where TMessage : class
+    {
+        _registerConsumer(typeof(TConsumer));
+        AddConsumerType(typeof(TConsumer));
+        (Type ConsumerType, Type MessageType) key = (typeof(TConsumer), typeof(TMessage));
+        if (!_batchConsumerOptions.TryGetValue(key, out List<Action<BatchOptions>>? configurators))
+        {
+            configurators = [];
+            _batchConsumerOptions[key] = configurators;
+        }
+
+        if (configure is not null)
+        {
+            configurators.Add(configure);
+        }
+
+        return this;
+    }
+
+    internal BatchOptions? GetBatchOptions(Type consumerType, Type messageType)
+    {
+        if (!_batchConsumerOptions.TryGetValue((consumerType, messageType), out List<Action<BatchOptions>>? configurators))
+        {
+            return null;
+        }
+
+        var options = new BatchOptions();
+        for (int i = 0; i < configurators.Count; i++)
+        {
+            configurators[i](options);
+        }
+
+        return options;
+    }
+
     public IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
@@ -223,6 +261,11 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         };
         clone._consumerTypes.AddRange(_consumerTypes);
         clone._consumeFilterTypes.AddRange(_consumeFilterTypes);
+        foreach (KeyValuePair<(Type ConsumerType, Type MessageType), List<Action<BatchOptions>>> kvp in _batchConsumerOptions)
+        {
+            clone._batchConsumerOptions[kvp.Key] = [.. kvp.Value];
+        }
+
         return clone;
     }
 
@@ -312,6 +355,17 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         foreach (Type consumerType in _consumerTypes)
         {
             target.AddConsumerType(consumerType);
+        }
+
+        foreach (KeyValuePair<(Type ConsumerType, Type MessageType), List<Action<BatchOptions>>> kvp in _batchConsumerOptions)
+        {
+            if (!target._batchConsumerOptions.TryGetValue(kvp.Key, out List<Action<BatchOptions>>? targetConfigurators))
+            {
+                targetConfigurators = [];
+                target._batchConsumerOptions[kvp.Key] = targetConfigurators;
+            }
+
+            targetConfigurators.AddRange(kvp.Value);
         }
 
         foreach (Type filterType in _consumeFilterTypes)

@@ -182,12 +182,15 @@ internal sealed class GrpcBrokerConsumeStream : IBrokerConsumeStream
             lockAcquired = true;
 
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            cancellationToken.ThrowIfCancellationRequested();
             if (_requestsCompleted)
             {
                 throw new InvalidOperationException("ConsumeStream request stream has already been completed.");
             }
 
-            await _call.RequestStream.WriteAsync(frame, linkedCts.Token).ConfigureAwait(false);
+            // Never pass a per-delivery CancellationToken (e.g. lease heartbeat cancellation) to RequestStream.WriteAsync,
+            // because Grpc.Net.Client cancels the entire duplex HTTP/2 call if that token fires mid-write.
+            await _call.RequestStream.WriteAsync(frame, _disposeCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0 && !cancellationToken.IsCancellationRequested)
         {

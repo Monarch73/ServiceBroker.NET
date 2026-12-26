@@ -3,12 +3,13 @@ using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Client.Runtime;
 
 /// <summary>
 /// Coordinates per-delivery lease tracking, optional heartbeating, message dispatch, settlement transmission,
-/// downstream metrics, and flow-control credit replenishment.
+/// downstream metrics, and flow-control credit replenishment for both single and batch consumer executions.
 /// </summary>
 internal sealed partial class DeliveryExecutionCoordinator
 {
@@ -53,12 +54,11 @@ internal sealed partial class DeliveryExecutionCoordinator
         try
         {
             DeliveryDispatchResult dispatchResult;
-            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(streamAbortToken);
-            Task? heartbeatTask = _heartbeater.StartIfEnabled(
+            CancellationTokenSource heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(streamAbortToken);
+            Task? heartbeatTask = StartLeaseHeartbeat(
                 stream,
                 delivery.DeliveryId,
                 delivery.BrokerInfo.LeaseExpiresAt,
-                _deliveryLeaseHeartbeatInterval,
                 deliveryTracker,
                 heartbeatCts.Token);
             try
@@ -69,47 +69,18 @@ internal sealed partial class DeliveryExecutionCoordinator
             }
             finally
             {
-                await heartbeatCts.CancelAsync().ConfigureAwait(false);
-                if (heartbeatTask is not null)
-                {
-                    try
-                    {
-                        await heartbeatTask.ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // Expected once consumer finishes.
-                    }
-                }
+                await StopLeaseHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
             }
 
-            await stream.SendSettlementAsync(dispatchResult.Settlement, streamAbortToken).ConfigureAwait(false);
-            RecordSettlementMetrics(endpoint, dispatchResult.Settlement);
-
-            // Only replenish flow-control credit if not shutting down, draining, half-closing, or dropped.
-            if (!stopAcceptingToken.IsCancellationRequested
-                && !deliveryTracker.IsDraining
-                && !deliveryTracker.IsRequestsClosing
-                && !streamAbortToken.IsCancellationRequested)
-            {
-                EndpointResiliencePipeline pipeline = _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName)
-                    ?? EndpointResiliencePipeline.Empty;
-
-                int creditsToGrant = pipeline.KillSwitch is { } killSwitch
-                    ? killSwitch.RecordOutcomeAndGetCreditsToGrant(delivery.DeliveryId, dispatchResult.Outcome)
-                    : 1;
-
-                if (creditsToGrant > 0)
-                {
-                    using var creditGrantCts = CancellationTokenSource.CreateLinkedTokenSource(stopAcceptingToken, streamAbortToken);
-                    if (pipeline.RateLimiter is { } rateLimiter)
-                    {
-                        await rateLimiter.WaitForCapacityAsync(creditGrantCts.Token).ConfigureAwait(false);
-                    }
-
-                    await stream.GrantCreditsAsync(creditsToGrant, creditGrantCts.Token).ConfigureAwait(false);
-                }
-            }
+            await SettleAndRecordAsync(stream, endpoint, dispatchResult.Settlement, streamAbortToken).ConfigureAwait(false);
+            await ReplenishCreditsAsync(
+                endpoint,
+                stream,
+                deliveryTracker,
+                [delivery.DeliveryId],
+                dispatchResult.Outcome,
+                stopAcceptingToken,
+                streamAbortToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || streamAbortToken.IsCancellationRequested)
         {
@@ -122,6 +93,253 @@ internal sealed partial class DeliveryExecutionCoordinator
         finally
         {
             deliveryTracker.UnregisterDelivery(delivery.DeliveryId);
+        }
+    }
+
+    public async Task ExecuteBatchCandidateAsync(
+        ClientEndpointRegistration endpoint,
+        IBrokerConsumeStream stream,
+        StreamDeliveryTracker deliveryTracker,
+        StreamBatchCoordinator batchCoordinator,
+        ReceivedClientDelivery delivery,
+        Action onCompleted,
+        CancellationToken stopAcceptingToken,
+        CancellationToken streamAbortToken)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(deliveryTracker);
+        ArgumentNullException.ThrowIfNull(batchCoordinator);
+        ArgumentNullException.ThrowIfNull(delivery);
+        ArgumentNullException.ThrowIfNull(onCompleted);
+
+        deliveryTracker.RecordLeaseExpiry(delivery.DeliveryId, delivery.BrokerInfo.LeaseExpiresAt);
+        CancellationTokenSource heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(streamAbortToken);
+        Task? heartbeatTask = StartLeaseHeartbeat(
+            stream,
+            delivery.DeliveryId,
+            delivery.BrokerInfo.LeaseExpiresAt,
+            deliveryTracker,
+            heartbeatCts.Token);
+        bool buffered = false;
+
+        try
+        {
+            BatchCandidateResult candidate = await _dispatcher
+                .PrepareBatchCandidateAsync(endpoint, delivery, onCompleted, streamAbortToken, stopAcceptingToken)
+                .ConfigureAwait(false);
+
+            if (candidate.Kind == BatchCandidateKind.ReadyToBuffer && candidate.Item is { } item)
+            {
+                item.AttachHeartbeat(heartbeatCts, heartbeatTask);
+                if (batchCoordinator.TryEnqueue(item.MessageTypeUrn, item))
+                {
+                    buffered = true;
+                    return;
+                }
+
+                await item.StopHeartbeatAsync().ConfigureAwait(false);
+                item.SignalCompleted();
+                return;
+            }
+
+            await StopLeaseHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
+
+            if (candidate.Settlement is { } settlementResult)
+            {
+                await SettleAndRecordAsync(stream, endpoint, settlementResult.Settlement, streamAbortToken).ConfigureAwait(false);
+                await ReplenishCreditsAsync(
+                    endpoint,
+                    stream,
+                    deliveryTracker,
+                    [delivery.DeliveryId],
+                    settlementResult.Outcome,
+                    stopAcceptingToken,
+                    streamAbortToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || streamAbortToken.IsCancellationRequested)
+        {
+            if (!buffered)
+            {
+                await StopLeaseHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!buffered)
+            {
+                await StopLeaseHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
+            }
+
+            LogDeliveryProcessingError(_logger, endpoint.EndpointName, delivery.DeliveryId, ex);
+        }
+        finally
+        {
+            if (!buffered)
+            {
+                deliveryTracker.UnregisterDelivery(delivery.DeliveryId);
+                onCompleted();
+            }
+        }
+    }
+
+    public async Task ExecuteBatchAsync(
+        ClientEndpointRegistration endpoint,
+        IBrokerConsumeStream stream,
+        StreamDeliveryTracker deliveryTracker,
+        Type messageType,
+        IReadOnlyList<BufferedBatchItem> items,
+        BatchCompletionMode completionMode,
+        CancellationToken stopAcceptingToken,
+        CancellationToken streamAbortToken)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(deliveryTracker);
+        ArgumentNullException.ThrowIfNull(messageType);
+        ArgumentNullException.ThrowIfNull(items);
+
+        try
+        {
+            BatchDispatchOutcome outcome = await _dispatcher
+                .DispatchBatchAsync(endpoint, messageType, items, completionMode, streamAbortToken, stopAcceptingToken)
+                .ConfigureAwait(false);
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                await items[i].StopHeartbeatAsync().ConfigureAwait(false);
+            }
+
+            // Settle in order so items 0..N-2 commit before item N-1 (which carries batch-level outgoing messages).
+            for (int i = 0; i < items.Count; i++)
+            {
+                await SettleAndRecordAsync(stream, endpoint, outcome.ItemResults[i].Settlement, streamAbortToken).ConfigureAwait(false);
+            }
+
+            var deliveryIds = new string[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                deliveryIds[i] = items[i].Delivery.DeliveryId;
+            }
+
+            await ReplenishCreditsAsync(
+                endpoint,
+                stream,
+                deliveryTracker,
+                deliveryIds,
+                outcome.ResilienceOutcome,
+                stopAcceptingToken,
+                streamAbortToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopAcceptingToken.IsCancellationRequested || streamAbortToken.IsCancellationRequested)
+        {
+            // Aborted after ShutdownTimeout, graceful stop during credit replenishment, or stream drop.
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogDeliveryProcessingError(_logger, endpoint.EndpointName, items[0].Delivery.DeliveryId, ex);
+        }
+        finally
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                await items[i].StopHeartbeatAsync().ConfigureAwait(false);
+                deliveryTracker.UnregisterDelivery(items[i].Delivery.DeliveryId);
+                items[i].SignalCompleted();
+            }
+        }
+    }
+
+    private Task? StartLeaseHeartbeat(
+        IBrokerConsumeStream stream,
+        string deliveryId,
+        DateTimeOffset leaseExpiresAt,
+        StreamDeliveryTracker deliveryTracker,
+        CancellationToken heartbeatToken) =>
+        _heartbeater.StartIfEnabled(
+            stream,
+            deliveryId,
+            leaseExpiresAt,
+            _deliveryLeaseHeartbeatInterval,
+            deliveryTracker,
+            heartbeatToken);
+
+    private static async Task StopLeaseHeartbeatAsync(CancellationTokenSource heartbeatCts, Task? heartbeatTask)
+    {
+        try
+        {
+            await heartbeatCts.CancelAsync().ConfigureAwait(false);
+            if (heartbeatTask is not null)
+            {
+                try
+                {
+                    await heartbeatTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected once consumer finishes.
+                }
+            }
+        }
+        finally
+        {
+            heartbeatCts.Dispose();
+        }
+    }
+
+    private async Task SettleAndRecordAsync(
+        IBrokerConsumeStream stream,
+        ClientEndpointRegistration endpoint,
+        DeliverySettlementRequest settlement,
+        CancellationToken streamAbortToken)
+    {
+        await stream.SendSettlementAsync(settlement, streamAbortToken).ConfigureAwait(false);
+        RecordSettlementMetrics(endpoint, settlement);
+    }
+
+    private async Task ReplenishCreditsAsync(
+        ClientEndpointRegistration endpoint,
+        IBrokerConsumeStream stream,
+        StreamDeliveryTracker deliveryTracker,
+        string[] deliveryIds,
+        ResilienceOutcome outcome,
+        CancellationToken stopAcceptingToken,
+        CancellationToken streamAbortToken)
+    {
+        // Only replenish flow-control credits if not shutting down, draining, half-closing, or dropped.
+        if (stopAcceptingToken.IsCancellationRequested
+            || deliveryTracker.IsDraining
+            || deliveryTracker.IsRequestsClosing
+            || streamAbortToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        EndpointResiliencePipeline pipeline = _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName)
+            ?? EndpointResiliencePipeline.Empty;
+
+        int creditsToGrant;
+        if (pipeline.KillSwitch is { } killSwitch)
+        {
+            creditsToGrant = deliveryIds.Length == 1
+                ? killSwitch.RecordOutcomeAndGetCreditsToGrant(deliveryIds[0], outcome)
+                : killSwitch.RecordBatchOutcomeAndGetCreditsToGrant(deliveryIds, outcome);
+        }
+        else
+        {
+            creditsToGrant = deliveryIds.Length;
+        }
+
+        if (creditsToGrant > 0)
+        {
+            using var creditGrantCts = CancellationTokenSource.CreateLinkedTokenSource(stopAcceptingToken, streamAbortToken);
+            if (pipeline.RateLimiter is { } rateLimiter)
+            {
+                await rateLimiter.WaitForCapacityAsync(creditGrantCts.Token).ConfigureAwait(false);
+            }
+
+            await stream.GrantCreditsAsync(creditsToGrant, creditGrantCts.Token).ConfigureAwait(false);
         }
     }
 

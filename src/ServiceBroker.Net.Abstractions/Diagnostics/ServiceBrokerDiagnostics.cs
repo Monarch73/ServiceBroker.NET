@@ -25,6 +25,8 @@ public static class ServiceBrokerDiagnostics
     /// <summary>The shared <see cref="System.Diagnostics.ActivitySource"/> used by Client and Service components.</summary>
     public static readonly ActivitySource ActivitySource = new(ActivitySourceName, "2.0.0");
 
+    private const int MaxBatchActivityLinks = 128;
+
     /// <summary>
     /// Returns the cardinality-safe <c>messaging.destination.name</c> value for metrics.
     /// Temporary endpoints always collapse to <see cref="TemporaryEndpointMetricLabel"/> (<c>"tmp:*"</c>).
@@ -106,6 +108,22 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Bounded teardown reason for temporary endpoint removal metrics.</summary>
         public const string ServiceBrokerTemporaryTeardownReason = "servicebroker.temporary.reason";
+
+        /// <summary>Bounded reason why a client batch consumer invocation was flushed.</summary>
+        public const string ServiceBrokerBatchCompletionMode = "servicebroker.batch.completion_mode";
+    }
+
+    /// <summary>Bounded completion mode values for <see cref="Tags.ServiceBrokerBatchCompletionMode"/>.</summary>
+    public static class BatchCompletionModes
+    {
+        /// <summary>The batch reached its configured message limit.</summary>
+        public const string MessageLimit = "message_limit";
+
+        /// <summary>The batch collection time limit elapsed.</summary>
+        public const string TimeLimit = "time_limit";
+
+        /// <summary>The host or broker stream initiated graceful shutdown or draining.</summary>
+        public const string Shutdown = "shutdown";
     }
 
     /// <summary>Bounded teardown reason values for <see cref="Tags.ServiceBrokerTemporaryTeardownReason"/>.</summary>
@@ -369,6 +387,81 @@ public static class ServiceBrokerDiagnostics
                 bodySizeBytes,
                 Components.Client);
             activity.SetTag(Tags.ServiceBrokerRedeliveryAttempt, brokerInfo.RedeliveryAttempt);
+        }
+
+        return activity;
+    }
+
+    /// <summary>
+    /// Starts a <see cref="ActivityKind.Consumer"/> span inside <c>ServiceBroker.Net.Client</c> covering a batch consumer
+    /// invocation, attaching up to 128 remote <see cref="ActivityLink"/> references parsed from item envelope trace headers.
+    /// </summary>
+    /// <param name="endpointName">The receive endpoint name.</param>
+    /// <param name="messageType">The logical URN of the batch item message contract.</param>
+    /// <param name="completionMode">The bounded batch completion mode (see <see cref="BatchCompletionModes"/>).</param>
+    /// <param name="itemEnvelopes">The envelopes of messages included in the batch.</param>
+    /// <param name="totalBodySizeBytes">The combined serialized envelope size in bytes across all items.</param>
+    /// <returns>The started <see cref="Activity"/>, or <see langword="null"/> if no listener is sampling.</returns>
+    public static Activity? StartClientBatchConsumeActivity(
+        string endpointName,
+        string messageType,
+        string completionMode,
+        IReadOnlyList<MessageEnvelope> itemEnvelopes,
+        long totalBodySizeBytes)
+    {
+        ArgumentNullException.ThrowIfNull(itemEnvelopes);
+
+        List<ActivityLink>? links = null;
+        if (ActivitySource.HasListeners())
+        {
+            for (int i = 0; i < itemEnvelopes.Count; i++)
+            {
+                if (links is { Count: >= MaxBatchActivityLinks })
+                {
+                    break;
+                }
+
+                MessageEnvelope envelope = itemEnvelopes[i];
+                if (!TryExtractTraceContext(envelope.Headers, out ActivityContext linkContext))
+                {
+                    continue;
+                }
+
+                ActivityTagsCollection? linkTags = envelope.MessageId != Guid.Empty
+                    ? new ActivityTagsCollection
+                    {
+                        { Tags.MessagingMessageId, envelope.MessageId.ToString("D") },
+                    }
+                    : null;
+
+                links ??= new List<ActivityLink>(Math.Min(itemEnvelopes.Count, 16));
+                links.Add(new ActivityLink(linkContext, linkTags));
+            }
+        }
+
+        Activity? activity = ActivitySource.StartActivity(
+            $"{Operations.Process} {endpointName}",
+            ActivityKind.Consumer,
+            parentContext: default,
+            tags: null,
+            links: links);
+
+        if (activity is null)
+        {
+            return null;
+        }
+
+        if (activity.IsAllDataRequested)
+        {
+            activity.SetTag(Tags.MessagingSystem, MessagingSystem);
+            activity.SetTag(Tags.MessagingOperationType, Operations.Process);
+            activity.SetTag(Tags.MessagingOperationName, Operations.Process);
+            activity.SetTag(Tags.MessagingDestinationName, endpointName);
+            activity.SetTag(Tags.ServiceBrokerComponent, Components.Client);
+            activity.SetTag(Tags.ServiceBrokerMessageType, messageType);
+            activity.SetTag(Tags.MessagingBatchMessageCount, itemEnvelopes.Count);
+            activity.SetTag(Tags.ServiceBrokerBatchCompletionMode, completionMode);
+            activity.SetTag(Tags.MessagingMessageBodySize, totalBodySizeBytes);
         }
 
         return activity;

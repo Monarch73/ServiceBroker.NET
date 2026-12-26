@@ -5,6 +5,7 @@ using ServiceBroker.Net.Client.Resilience;
 using ServiceBroker.Net.Client.Transport;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 
 namespace ServiceBroker.Net.Client.Runtime;
 
@@ -31,6 +32,7 @@ internal sealed partial class ConsumeStreamWorker
 
     private IBrokerConsumeStream? _currentStream;
     private StreamDeliveryTracker? _activeTracker;
+    private StreamBatchCoordinator? _activeBatchCoordinator;
     private int _lastFailureWasAuthorizationDenied;
 
     public ConsumeStreamWorker(
@@ -86,6 +88,11 @@ internal sealed partial class ConsumeStreamWorker
             LogTemporaryEndpointValidationRejected(_logger, _endpoint.EndpointName, SensitiveDataRedactor.ScrubSecrets(ex.Message));
             throw;
         }
+        catch (ServiceBrokerConfigurationException ex) when (_endpoint.HasBatchConsumers)
+        {
+            LogStreamError(_logger, _endpoint.EndpointName, ex);
+            throw;
+        }
         catch (BrokerAuthorizationException ex)
         {
             Volatile.Write(ref _lastFailureWasAuthorizationDenied, 1);
@@ -123,7 +130,14 @@ internal sealed partial class ConsumeStreamWorker
 
     public ICollection<Task> SnapshotInFlightTasks() => _inFlightTasks.Values;
 
-    public Task SendDrainAsync() => SafeSendDrainAsync(Volatile.Read(ref _currentStream));
+    public Task SendDrainAsync()
+    {
+        Task flushTask = Volatile.Read(ref _activeBatchCoordinator)?.FlushAllAsync(
+            BatchCompletionMode.Shutdown,
+            closeCollectors: false) ?? Task.CompletedTask;
+        Task drainTask = SafeSendDrainAsync(Volatile.Read(ref _currentStream));
+        return Task.WhenAll(flushTask, drainTask);
+    }
 
     public Task CompleteRequestsAsync()
     {
@@ -279,6 +293,21 @@ internal sealed partial class ConsumeStreamWorker
         Interlocked.Exchange(ref _activeTracker, deliveryTracker);
         using var streamAbortCts = CancellationTokenSource.CreateLinkedTokenSource(abortExecutionToken);
         KillSwitchCoordinator? killSwitch = _resiliencePipeline.KillSwitch;
+        StreamBatchCoordinator? batchCoordinator = _endpoint.HasBatchConsumers
+            ? new StreamBatchCoordinator(
+                _endpoint,
+                activeStream,
+                deliveryTracker,
+                _deliveryCoordinator,
+                _timeProvider,
+                _logger,
+                stopAcceptingToken,
+                streamAbortCts.Token)
+            : null;
+        if (batchCoordinator is not null)
+        {
+            Interlocked.Exchange(ref _activeBatchCoordinator, batchCoordinator);
+        }
 
         try
         {
@@ -291,7 +320,7 @@ internal sealed partial class ConsumeStreamWorker
                 ApplyKillSwitchState();
             }
 
-            await ReadStreamEventsAsync(activeStream, deliveryTracker, stopAcceptingToken, abortExecutionToken, streamAbortCts.Token)
+            await ReadStreamEventsAsync(activeStream, deliveryTracker, batchCoordinator, stopAcceptingToken, abortExecutionToken, streamAbortCts.Token)
                 .ConfigureAwait(false);
 
             // Stream ended cleanly (e.g., server draining/restarting); reconnect unless client is stopping
@@ -355,7 +384,24 @@ internal sealed partial class ConsumeStreamWorker
         {
             killSwitch?.DetachStream();
 
-            if (cancelStreamAbort)
+            if (batchCoordinator is not null)
+            {
+                Interlocked.CompareExchange(ref _activeBatchCoordinator, null, batchCoordinator);
+                if (cancelStreamAbort)
+                {
+                    await streamAbortCts.CancelAsync().ConfigureAwait(false);
+                    await batchCoordinator.AbortAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    await batchCoordinator
+                        .FlushAllAsync(BatchCompletionMode.Shutdown, closeCollectors: true, inFlightWaitToken)
+                        .ConfigureAwait(false);
+                }
+
+                await batchCoordinator.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (cancelStreamAbort)
             {
                 await streamAbortCts.CancelAsync().ConfigureAwait(false);
             }
@@ -381,6 +427,7 @@ internal sealed partial class ConsumeStreamWorker
     private async Task ReadStreamEventsAsync(
         IBrokerConsumeStream activeStream,
         StreamDeliveryTracker deliveryTracker,
+        StreamBatchCoordinator? batchCoordinator,
         CancellationToken stopAcceptingToken,
         CancellationToken abortExecutionToken,
         CancellationToken streamAbortToken)
@@ -394,6 +441,13 @@ internal sealed partial class ConsumeStreamWorker
                 case ConsumeServerEventKind.ServerDraining:
                     deliveryTracker.MarkDraining();
                     LogServerDrainingReceived(_logger, _endpoint.EndpointName, serverEvent.DrainingReason ?? string.Empty);
+                    if (batchCoordinator is not null)
+                    {
+                        await batchCoordinator
+                            .FlushAllAsync(BatchCompletionMode.Shutdown, closeCollectors: false, streamAbortToken)
+                            .ConfigureAwait(false);
+                    }
+
                     break;
 
                 case ConsumeServerEventKind.LeaseExtended when serverEvent.DeliveryId is not null && serverEvent.NewLeaseExpiresAt is { } extendedAt:
@@ -408,7 +462,7 @@ internal sealed partial class ConsumeStreamWorker
                     }
 
                     _ = _resiliencePipeline.KillSwitch?.TryClaimProbeDelivery(delivery.DeliveryId);
-                    DispatchTrackedDelivery(activeStream, deliveryTracker, delivery, stopAcceptingToken, streamAbortToken);
+                    DispatchTrackedDelivery(activeStream, deliveryTracker, batchCoordinator, delivery, stopAcceptingToken, streamAbortToken);
                     break;
             }
         }
@@ -417,6 +471,7 @@ internal sealed partial class ConsumeStreamWorker
     private void DispatchTrackedDelivery(
         IBrokerConsumeStream activeStream,
         StreamDeliveryTracker deliveryTracker,
+        StreamBatchCoordinator? batchCoordinator,
         ReceivedClientDelivery delivery,
         CancellationToken stopAcceptingToken,
         CancellationToken streamAbortToken)
@@ -424,6 +479,26 @@ internal sealed partial class ConsumeStreamWorker
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _inFlightTasks[delivery.DeliveryId] = completion.Task;
         deliveryTracker.TrackInFlight(delivery.DeliveryId, completion.Task);
+
+        if (batchCoordinator is not null)
+        {
+            _ = _deliveryCoordinator.ExecuteBatchCandidateAsync(
+                _endpoint,
+                activeStream,
+                deliveryTracker,
+                batchCoordinator,
+                delivery,
+                () =>
+                {
+                    _inFlightTasks.TryRemove(delivery.DeliveryId, out _);
+                    deliveryTracker.CompleteInFlight(delivery.DeliveryId);
+                    completion.TrySetResult();
+                },
+                stopAcceptingToken,
+                streamAbortToken);
+            return;
+        }
+
         _ = ExecuteDeliveryTrackedAsync(
             activeStream,
             deliveryTracker,

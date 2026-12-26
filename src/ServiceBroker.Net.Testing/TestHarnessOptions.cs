@@ -36,6 +36,12 @@ public sealed class TestHarnessOptions
     public TimeSpan DeliveryLeaseDuration { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// Gets or sets the maximum initial delivery credits allowed per pipelined batch consume stream
+    /// (default 256, matching the default server limit).
+    /// </summary>
+    public int MaxClientCreditsPerStream { get; set; } = 256;
+
+    /// <summary>
     /// Gets or sets an optional <see cref="System.TimeProvider"/> override used for broker timers, delayed redeliveries,
     /// request timeouts, delivery leases, and envelope timestamps. When non-<see langword="null"/>, setting this replaces
     /// any pre-existing DI <see cref="System.TimeProvider"/> singleton; when <see langword="null"/>, the harness resolves

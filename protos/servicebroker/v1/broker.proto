@@ -129,6 +129,7 @@ message ConsumeStreamInit {
   int32 initial_credits = 4;          // Matches Client ConcurrencyLimit
   int32 receive_batch_size = 5;
   bool is_temporary = 6;
+  bool allow_pipelined_batch_delivery = 7;
 }
 
 message GrantCredits { int32 additional_credits = 1; }

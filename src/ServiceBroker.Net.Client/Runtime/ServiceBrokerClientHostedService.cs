@@ -128,6 +128,16 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
                         }
                     }
 
+                    if (endpoint.HasBatchConsumers
+                        && endpoint.EffectiveInitialCredits > ServiceBrokerClientDefaults.DefaultMaxClientCreditsPerStream)
+                    {
+                        LogBatchCreditsExceedDefaultServerLimit(
+                            _logger,
+                            endpoint.EndpointName,
+                            endpoint.EffectiveInitialCredits,
+                            ServiceBrokerClientDefaults.DefaultMaxClientCreditsPerStream);
+                    }
+
                     var worker = new ConsumeStreamWorker(
                         endpoint,
                         _transport,
@@ -394,4 +404,15 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         Level = LogLevel.Warning,
         Message = "Failed to gracefully unregister temporary endpoint '{EndpointName}'; broker reaper will reclaim it after TTL expires: {Reason}")]
     private static partial void LogTemporaryEndpointUnregisterFailed(ILogger logger, string endpointName, string reason);
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.BatchCreditsExceedDefaultServerLimit,
+        EventName = "BatchCreditsExceedDefaultServerLimit",
+        Level = LogLevel.Warning,
+        Message = "Batch endpoint '{EndpointName}' requires {EffectiveInitialCredits} initial credits, exceeding the default server MaxClientCreditsPerStream ({DefaultServerLimit}). Ensure the broker service is configured with at least {EffectiveInitialCredits} credits per stream.")]
+    private static partial void LogBatchCreditsExceedDefaultServerLimit(
+        ILogger logger,
+        string endpointName,
+        int effectiveInitialCredits,
+        int defaultServerLimit);
 }

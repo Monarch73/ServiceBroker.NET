@@ -9,4 +9,5 @@ internal sealed record ConsumeSessionInit(
     string ClientInstanceId,
     string ApplicationName,
     BrokerPrincipal? Principal = null,
-    bool IsTemporary = false);
+    bool IsTemporary = false,
+    bool AllowPipelinedBatchDelivery = false);

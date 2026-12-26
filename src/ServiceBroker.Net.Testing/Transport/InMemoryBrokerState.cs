@@ -100,11 +100,17 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 
+        if (endpoint.AllowPipelinedBatchDelivery && endpoint.EffectiveInitialCredits > _options.MaxClientCreditsPerStream)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Endpoint '{endpoint.EndpointName}' requested {endpoint.EffectiveInitialCredits} initial credits for pipelined batch delivery, which exceeds TestHarnessOptions.MaxClientCreditsPerStream ({_options.MaxClientCreditsPerStream}).");
+        }
+
         InMemoryEndpointQueue queue = GetOrCreateActiveQueue(endpoint.EndpointName);
         queue.Register(endpoint, _clientInstanceId);
 
         var stream = new InMemoryConsumeStream(this, queue);
-        queue.AttachStream(stream, endpoint.ConcurrencyLimit);
+        queue.AttachStream(stream, endpoint.EffectiveInitialCredits);
         return stream;
     }
 

@@ -176,6 +176,46 @@ public static class ServiceBrokerClientDefaults
     public static readonly TimeSpan MaxTemporaryEndpointTtl = TimeSpan.FromHours(24);
 
     /// <summary>
+    /// Default maximum number of messages collected into a single batch consumer invocation.
+    /// </summary>
+    public const int DefaultBatchMessageLimit = 100;
+
+    /// <summary>
+    /// Maximum allowed <see cref="ServiceBroker.Net.Messaging.BatchOptions.MessageLimit"/> per batch consumer binding.
+    /// </summary>
+    public const int MaxBatchMessageLimit = 1_000;
+
+    /// <summary>
+    /// Default maximum collection window before flushing a partial batch (1 second).
+    /// </summary>
+    public static readonly TimeSpan DefaultBatchTimeLimit = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Maximum allowed <see cref="ServiceBroker.Net.Messaging.BatchOptions.TimeLimit"/> per batch consumer binding (30 seconds).
+    /// </summary>
+    public static readonly TimeSpan MaxBatchTimeLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Default maximum concurrent batch invocations per batch consumer binding.
+    /// </summary>
+    public const int DefaultBatchConcurrencyLimit = 1;
+
+    /// <summary>
+    /// Maximum allowed <see cref="ServiceBroker.Net.Messaging.BatchOptions.ConcurrencyLimit"/> per batch consumer binding.
+    /// </summary>
+    public const int MaxBatchConcurrencyLimit = 64;
+
+    /// <summary>
+    /// Default server-side <c>MaxClientCreditsPerStream</c> limit used for client startup advisory warnings.
+    /// </summary>
+    public const int DefaultMaxClientCreditsPerStream = 256;
+
+    /// <summary>
+    /// Maximum allowed aggregate <c>EffectiveInitialCredits</c> on a receive endpoint hosting batch consumers.
+    /// </summary>
+    public const int MaxBatchTotalCredits = 4_096;
+
+    /// <summary>
     /// Gets the default maximum serialized message payload size in bytes (4 MiB).
     /// </summary>
     public static int DefaultMaxMessageSizeBytes => 4 * 1024 * 1024;

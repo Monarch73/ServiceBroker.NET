@@ -4,6 +4,7 @@ internal sealed class CreditWindow : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _semaphore;
+    private readonly SemaphoreSlim _acquireGate = new(1, 1);
     private int _outstanding;
 
     public CreditWindow(int initialCredits)
@@ -28,6 +29,28 @@ internal sealed class CreditWindow : IDisposable
     public Task WaitAsync(CancellationToken cancellationToken) => _semaphore.WaitAsync(cancellationToken);
 
     public bool TryWaitZero() => _semaphore.Wait(0);
+
+    public async Task<int> AcquireUpToAsync(int maxBatchSize, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatchSize);
+
+        await _acquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            int acquired = 1;
+            while (acquired < maxBatchSize && _semaphore.Wait(0, CancellationToken.None))
+            {
+                acquired++;
+            }
+
+            return acquired;
+        }
+        finally
+        {
+            _acquireGate.Release();
+        }
+    }
 
     public void MarkDelivered()
     {
@@ -90,5 +113,9 @@ internal sealed class CreditWindow : IDisposable
         }
     }
 
-    public void Dispose() => _semaphore.Dispose();
+    public void Dispose()
+    {
+        _acquireGate.Dispose();
+        _semaphore.Dispose();
+    }
 }

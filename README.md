@@ -38,6 +38,7 @@ flowchart LR
 - **Temporary / Per-Instance Fan-Out Endpoints:** Declare ephemeral per-replica endpoints via `cfg.TemporaryEndpoint("cache-sync", ep => ...)` so horizontally scaled service instances each receive their own isolated copy of broadcast events (cache invalidation, config reload, live fan-out). Backed by SQL Schema v3 (`[sb].[TemporaryEndpoints]`), deterministic SHA-256 `tmp-{prefix}-{hash12}` slugs, server-driven lease renewal, zero-`WITH CLEANUP` graceful teardown and orphan reaping, `AllowTemporaryEndpointDdl` fail-closed protection in `ValidateOnly`/`None` modes, `MaxTemporaryEndpoints` capacity capping, cardinality-safe `"tmp:*"` OpenTelemetry metrics, and a visually separated **Ephemeral Fan-Out Endpoints** panel in the Monitoring WebUI.
 - **Broker-Held Transactional `RECEIVE` & Atomic Consume-and-Forward:** `ServiceBroker.Net.Service` holds the SQL `RECEIVE` transaction open while streaming a message to a connected client. Downstream `context.SendAsync`, `context.PublishAsync`, and `context.RespondAsync` calls inside `IConsumer<T>` buffer on the client and piggyback on the gRPC `ACK` frame—committing incoming `RECEIVE` + all downstream sends in **one single ACID SQL Server transaction**. If the consumer throws, crashes, or exceeds its delivery lease, buffers discard and SQL rolls back cleanly (`0%` committed message loss).
 - **High-Throughput Concurrency & Strict Partition Ordering:** Pooled recycled dialogs create independent Service Broker conversation groups for parallel consumption, while optional `PartitionKey` hashing (`XxHash32`) pins related messages (e.g., `OrderId`) to strict FIFO ordering even across multiple `Service` and `Client` replicas.
+- **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Process up to `MessageLimit` messages per invocation for bulk database writes, search indexing, and batched outbound calls with full broker-held SQL transaction durability, delivery lease heartbeating, pre-batch per-item poison isolation, OpenTelemetry batch span links, and zero-Docker `ITestHarness` parity. Uses strictly additive opt-in stream pipelining (`allow_pipelined_batch_delivery = 7` on `ConsumeStreamInit`) with zero SQL schema or WebUI changes (`CurrentSchemaVersion` stays `3`).
 - **Native Message Scheduling & Cancellation (`IMessageScheduler`):** Schedule durable point-to-point commands and multicast events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on `[sb].[q_scheduler]` and `[sb].[ScheduledMessages]` (Schema v2)—zero table polling, survives `Service` host restarts, supports deadlock-free cancellation, atomic consume-and-schedule on `DeliveryAck`, and first-class transactional EF Core Outbox & Inbox scheduling.
 - **Four-Tier Reliability:**
   1. **Tier 1 (Client):** In-process immediate retries (`Immediate`, `Interval`, `Intervals`, `Exponential` + jitter, `Handle<T>` / `Ignore<T>`) with `0` SQL rollbacks.
@@ -442,7 +443,7 @@ Install the client SDK from **NuGet.org** (`ServiceBroker.Net.Abstractions` is a
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, temporary endpoint metrics with `"tmp:*"` label, rejections & rate-limit waits), & secret redaction |
@@ -660,6 +661,39 @@ await host.RunAsync();
 When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
 
 For client-side resilience (**Kill Switch**, **Circuit Breaker**, **Rate Limiting** with `FixedWindow`/`SlidingWindow`/`TokenBucket` — zero extra NuGet packages, `TimeProvider`-native) and convention-based **`ConsumerDefinition<TConsumer>`** registration, see [`src/ServiceBroker.Net.Client/README.md`](src/ServiceBroker.Net.Client/README.md). Each resilience policy can be configured globally on `IServiceBrokerClientConfigurator` (with independent per-endpoint runtime state) or overridden/opted out via `.None()` per endpoint or consumer definition.
+
+### Batch Consumers (`IConsumer<Batch<T>>`)
+
+Implement `IConsumer<Batch<TMessage>>` to collect up to `MessageLimit` messages (or flush when `TimeLimit` elapses or during graceful shutdown) while preserving broker-held SQL transaction durability and delivery lease heartbeating:
+
+```csharp
+builder.Services.AddServiceBrokerClient(bus =>
+{
+    bus.UseBrokerService(opt => opt.ServiceAddress = new Uri("https://broker.internal:5001"));
+
+    bus.ReceiveEndpoint("telemetry-ingest", ep =>
+    {
+        ep.ConfigureBatchConsumer<TelemetryBatchConsumer, TelemetryEvent>(batch =>
+        {
+            batch.MessageLimit = 50;                      // Default: 100 (valid: 1..1000)
+            batch.TimeLimit = TimeSpan.FromSeconds(1);    // Default: 1s (valid: > 0 and <= 30s)
+            batch.ConcurrencyLimit = 2;                   // Default: 1 (valid: 1..64)
+        });
+    });
+});
+
+public sealed class TelemetryBatchConsumer(ITelemetryRepository repository)
+    : IConsumer<Batch<TelemetryEvent>>
+{
+    public async Task ConsumeAsync(ConsumeContext<Batch<TelemetryEvent>> context, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TelemetryEvent> items = [.. context.Message.Select(static item => item.Message)];
+        await repository.BulkInsertAsync(items, cancellationToken);
+    }
+}
+```
+
+Batch endpoints opt into broker pipelined delivery via the additive protobuf field `allow_pipelined_batch_delivery = 7` on `ConsumeStreamInit` (defaults to `false`, leaving non-batch streams unchanged). SQL Server schema stays at **`CurrentSchemaVersion = 3`** with zero new tables, queues, DDL grants, or Monitoring WebUI changes. See [`src/ServiceBroker.Net.Client/README.md`](src/ServiceBroker.Net.Client/README.md) for validation rules, outgoing buffer semantics, and [`docs/operations-runbook.md`](docs/operations-runbook.md) for credit/worker/transaction-log sizing.
 
 ### Temporary / Per-Instance Fan-Out Endpoints
 

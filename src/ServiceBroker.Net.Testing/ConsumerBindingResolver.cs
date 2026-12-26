@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Testing;
 
@@ -33,15 +34,16 @@ internal static class ConsumerBindingResolver
             return [];
         }
 
+        Type? innerBatchMessageType = dispatchedMessageType is not null
+            && DefaultMessageTypeNameFormatter.IsClosedGenericBatchType(dispatchedMessageType)
+                ? dispatchedMessageType.GetGenericArguments()[0]
+                : null;
+
         List<Type>? matched = null;
         for (int i = 0; i < endpoint.ConsumerBindings.Count; i++)
         {
             ConsumerMessageBinding binding = endpoint.ConsumerBindings[i];
-            bool isMatch = dispatchedMessageType is not null
-                ? binding.MessageType == dispatchedMessageType
-                : MatchesAnyUrn(binding.MessageTypeUrn, messageTypeUrns);
-
-            if (!isMatch)
+            if (!MatchesBinding(binding, dispatchedMessageType, innerBatchMessageType, messageTypeUrns))
             {
                 continue;
             }
@@ -55,6 +57,18 @@ internal static class ConsumerBindingResolver
 
         return matched is null ? [] : [.. matched];
     }
+
+    private static bool MatchesBinding(
+        ConsumerMessageBinding binding,
+        Type? dispatchedMessageType,
+        Type? innerBatchMessageType,
+        IReadOnlyList<string> messageTypeUrns) =>
+        (dispatchedMessageType, innerBatchMessageType) switch
+        {
+            (null, _) => MatchesAnyUrn(binding.MessageTypeUrn, messageTypeUrns),
+            (_, not null) => binding.BatchMessageType == innerBatchMessageType,
+            _ => binding.MessageType == dispatchedMessageType,
+        };
 
     private static bool MatchesAnyUrn(string bindingUrn, IReadOnlyList<string> messageTypeUrns)
     {

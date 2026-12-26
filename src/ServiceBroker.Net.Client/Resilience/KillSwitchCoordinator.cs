@@ -217,7 +217,27 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
     public int RecordOutcomeAndGetCreditsToGrant(string deliveryId, ResilienceOutcome outcome)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
+        return RecordOutcomeCore([deliveryId], outcome);
+    }
 
+    /// <summary>
+    /// Records one logical batch outcome across <paramref name="deliveryIds"/> while holding or restoring
+    /// all <c>deliveryIds.Count</c> stream credits accurately.
+    /// </summary>
+    public int RecordBatchOutcomeAndGetCreditsToGrant(IReadOnlyList<string> deliveryIds, ResilienceOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(deliveryIds);
+        if (deliveryIds.Count == 0)
+        {
+            return 0;
+        }
+
+        return RecordOutcomeCore(deliveryIds, outcome);
+    }
+
+    private int RecordOutcomeCore(IReadOnlyList<string> deliveryIds, ResilienceOutcome outcome)
+    {
+        int creditCount = deliveryIds.Count;
         int creditsToGrant;
         TransitionKind transition = TransitionKind.None;
         KillSwitchState targetState = KillSwitchState.Closed;
@@ -241,7 +261,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                 case KillSwitchState.Closed:
                     if (outcome == ResilienceOutcome.Ignored)
                     {
-                        return 1;
+                        return creditCount;
                     }
 
                     PruneWindowLocked(now);
@@ -262,7 +282,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                         failureRatio = ratio;
                         windowTotal = _windowTotal;
                         ClearWindowLocked();
-                        _heldCredits++;
+                        _heldCredits += creditCount;
                         _probePendingDispatch = false;
                         _activeProbeDeliveryId = null;
                         ArmRestartTimerLocked();
@@ -272,20 +292,20 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                     }
                     else
                     {
-                        return 1;
+                        return creditCount;
                     }
 
                     break;
 
                 case KillSwitchState.Open:
-                    _heldCredits++;
+                    _heldCredits += creditCount;
                     return 0;
 
                 case KillSwitchState.HalfOpen:
-                    if (!string.Equals(deliveryId, _activeProbeDeliveryId, StringComparison.Ordinal))
+                    if (!ContainsActiveProbeDeliveryLocked(deliveryIds))
                     {
-                        // Late straggler from before the kill switch tripped; do not resolve the active probe.
-                        _heldCredits++;
+                        // Late straggler(s) from before the kill switch tripped; do not resolve the active probe.
+                        _heldCredits += creditCount;
                         return 0;
                     }
 
@@ -297,7 +317,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                             _state = KillSwitchState.Closed;
                             stateVersion = ++_stateVersion;
                             targetState = KillSwitchState.Closed;
-                            creditsToGrant = 1 + _heldCredits;
+                            creditsToGrant = creditCount + _heldCredits;
                             _heldCredits = 0;
                             _probePendingDispatch = false;
                             ClearWindowLocked();
@@ -311,7 +331,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
                             _state = KillSwitchState.Open;
                             stateVersion = ++_stateVersion;
                             targetState = KillSwitchState.Open;
-                            _heldCredits++;
+                            _heldCredits += creditCount;
                             _probePendingDispatch = false;
                             ArmRestartTimerLocked();
                             onStateChanged = _onStateChangedCallback;
@@ -321,7 +341,7 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
 
                         case ResilienceOutcome.Ignored:
                             _probePendingDispatch = true;
-                            return 1;
+                            return creditCount;
 
                         default:
                             return 0;
@@ -370,6 +390,24 @@ internal sealed partial class KillSwitchCoordinator : IDisposable
         CompleteReconnectWaiters(reconnectWaiters);
         NotifyStateChanged(onStateChanged, stateVersion, targetState);
         return creditsToGrant;
+    }
+
+    private bool ContainsActiveProbeDeliveryLocked(IReadOnlyList<string> deliveryIds)
+    {
+        if (_activeProbeDeliveryId is null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < deliveryIds.Count; i++)
+        {
+            if (string.Equals(deliveryIds[i], _activeProbeDeliveryId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

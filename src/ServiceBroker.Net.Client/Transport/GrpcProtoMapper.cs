@@ -108,9 +108,10 @@ internal static class GrpcProtoMapper
                 ClientInstanceId = options.ClientInstanceId,
                 ApplicationName = options.ApplicationName,
                 EndpointName = endpoint.EndpointName,
-                InitialCredits = endpoint.ConcurrencyLimit,
-                ReceiveBatchSize = endpoint.ReceiveBatchSize,
+                InitialCredits = endpoint.EffectiveInitialCredits,
+                ReceiveBatchSize = endpoint.EffectiveReceiveBatchSize,
                 IsTemporary = endpoint.IsTemporary,
+                AllowPipelinedBatchDelivery = endpoint.AllowPipelinedBatchDelivery,
             },
         };
     }

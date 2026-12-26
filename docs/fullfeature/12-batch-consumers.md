@@ -1,7 +1,8 @@
-# 12 — Batch Consumers (`IConsumer<Batch<T>>`)
+# 12 — Batch Consumers (`IConsumer<Batch<T>>`) [DONE]
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** — Implemented and verified (`docs/fullfeature/12/README.md`). |
 | **Priority** | **#12** (`v2.3` Workflows & Advanced Routing) |
 | **Estimated Adoption Multiplier** | **7 / 10** — High-value throughput optimization for analytics ingestion, bulk DB inserts, search indexing, and outbound batch APIs. |
 | **Relative Effort** | `M` |

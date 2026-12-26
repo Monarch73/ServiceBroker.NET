@@ -278,7 +278,7 @@ internal sealed class InMemoryEndpointQueue : IDisposable
                 _pending.AddFirst(requeueDelivery);
             }
 
-            int maxCredits = Math.Max(1, _endpoint?.ConcurrencyLimit ?? 1);
+            int maxCredits = Math.Max(1, _endpoint?.EffectiveInitialCredits ?? 1);
             int availableRoom = maxCredits - _inFlight.Count;
             if (_credits < availableRoom)
             {
@@ -340,6 +340,7 @@ internal sealed class InMemoryEndpointQueue : IDisposable
                 return;
             }
 
+            bool allowPipelinedBatchDelivery = _endpoint?.AllowPipelinedBatchDelivery == true;
             DateTimeOffset now = _timeProvider.GetUtcNow();
             LinkedListNode<InMemoryQueuedDelivery>? node = _pending.First;
             while (node is not null && _credits > 0 && !stream.IsDraining)
@@ -347,7 +348,8 @@ internal sealed class InMemoryEndpointQueue : IDisposable
                 LinkedListNode<InMemoryQueuedDelivery>? next = node.Next;
                 InMemoryQueuedDelivery candidate = node.Value;
 
-                if (!string.IsNullOrEmpty(candidate.PartitionKey)
+                if (!allowPipelinedBatchDelivery
+                    && !string.IsNullOrEmpty(candidate.PartitionKey)
                     && _inFlightPartitionKeys.Contains(candidate.PartitionKey))
                 {
                     node = next;
@@ -375,18 +377,30 @@ internal sealed class InMemoryEndpointQueue : IDisposable
             return;
         }
 
-        bool needsRetry = false;
-        // Iterate in reverse when pushing failed dispatches back to the front so FIFO order is preserved.
-        for (int i = dispatched.Count - 1; i >= 0; i--)
+        // Enqueue forward to preserve strict FIFO order across pipelined batches.
+        List<(InMemoryConsumeStream Stream, InMemoryQueuedDelivery Delivery)>? failed = null;
+        for (int i = 0; i < dispatched.Count; i++)
         {
             (InMemoryConsumeStream stream, InMemoryQueuedDelivery delivery) = dispatched[i];
-            if (stream.TryEnqueueDelivery(delivery))
+            if (!stream.TryEnqueueDelivery(delivery))
             {
-                continue;
+                failed ??= [];
+                failed.Add((stream, delivery));
             }
+        }
 
-            lock (_gate)
+        if (failed is null)
+        {
+            return;
+        }
+
+        bool needsRetry = false;
+        lock (_gate)
+        {
+            // Push only failed dispatches back to the front in reverse order so FIFO order is preserved.
+            for (int i = failed.Count - 1; i >= 0; i--)
             {
+                (InMemoryConsumeStream stream, InMemoryQueuedDelivery delivery) = failed[i];
                 if (_inFlight.Remove(delivery.DeliveryId))
                 {
                     if (!string.IsNullOrEmpty(delivery.PartitionKey))

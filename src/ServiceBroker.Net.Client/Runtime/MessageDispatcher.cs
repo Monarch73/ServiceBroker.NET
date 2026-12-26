@@ -28,6 +28,19 @@ internal sealed partial class MessageDispatcher
         AttemptDispatchContext context,
         CancellationToken cancellationToken);
 
+    private delegate Task<BatchDispatchOutcome> DispatchBatchTypedDelegate(
+        MessageDispatcher dispatcher,
+        ClientEndpointRegistration endpoint,
+        IReadOnlyList<BufferedBatchItem> items,
+        BatchCompletionMode completionMode,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken);
+
+    private delegate object DeserializePayloadDelegate(
+        MessageEnvelope envelope,
+        MessageTypeRegistry registry,
+        IMessageSerializer serializer);
+
     private sealed class CapturedFaultPayload
     {
         public object? Payload { get; set; }
@@ -55,9 +68,19 @@ internal sealed partial class MessageDispatcher
         RetryPolicyDefinition DelayedPolicy);
 
     private static readonly ConcurrentDictionary<Type, DispatchTypedDelegate> DispatchDelegateCache = new();
+    private static readonly ConcurrentDictionary<Type, DispatchBatchTypedDelegate> DispatchBatchDelegateCache = new();
+    private static readonly ConcurrentDictionary<Type, DeserializePayloadDelegate> DeserializePayloadCache = new();
 
     private static readonly MethodInfo DispatchTypedMethod =
         typeof(MessageDispatcher).GetMethod(nameof(DispatchTypedAsync), BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+    private static readonly MethodInfo DispatchBatchTypedMethod =
+        typeof(MessageDispatcher)
+            .GetMethods(BindingFlags.Instance | BindingFlags.Public)
+            .Single(static m => m.Name == nameof(DispatchBatchAsync) && m.IsGenericMethodDefinition);
+
+    private static readonly MethodInfo DeserializePayloadMethod =
+        typeof(MessageDispatcher).GetMethod(nameof(DeserializePayloadBoxed), BindingFlags.Static | BindingFlags.NonPublic)!;
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ClientConfigurationSnapshot _config;
@@ -136,6 +159,425 @@ internal sealed partial class MessageDispatcher
         return DispatchCoreAsync(endpoint, delivery, receiveObserver: null, receiveContext: null, cancellationToken, stopAcceptingToken);
     }
 
+    public Task<BatchCandidateResult> PrepareBatchCandidateAsync(
+        ClientEndpointRegistration endpoint,
+        ReceivedClientDelivery delivery,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken = default) =>
+        PrepareBatchCandidateAsync(endpoint, delivery, onCompleted: null, cancellationToken, stopAcceptingToken);
+
+    public async Task<BatchCandidateResult> PrepareBatchCandidateAsync(
+        ClientEndpointRegistration endpoint,
+        ReceivedClientDelivery delivery,
+        Action? onCompleted,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(delivery);
+
+        long startTimestamp = _timeProvider.GetTimestamp();
+        ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Client);
+
+        BrokerObserverHub? receiveObserver = _observerHub is { HasReceiveObservers: true } hub ? hub : null;
+        ReceiveContext? receiveContext = receiveObserver is not null
+            ? new ReceiveContext
+            {
+                EndpointName = endpoint.EndpointName,
+                BrokerInfo = delivery.BrokerInfo,
+                Body = delivery.EnvelopeJsonUtf8,
+                Envelope = null,
+                ExpectsResponse = delivery.ExpectsResponse,
+                ReceivedAt = _timeProvider.GetUtcNow(),
+                Elapsed = TimeSpan.Zero,
+                CancellationToken = cancellationToken,
+            }
+            : null;
+
+        if (receiveObserver is not null && receiveContext is not null)
+        {
+            await receiveObserver.PreReceiveAsync(receiveContext, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!TryDeserializeEnvelope(
+                endpoint,
+                delivery,
+                startTimestamp,
+                out MessageEnvelope? envelope,
+                out DeliverySettlementRequest? deserializationFailure,
+                out Exception? deserializationException))
+        {
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                receiveContext,
+                startTimestamp,
+                deserializationException,
+                cancellationToken).ConfigureAwait(false);
+
+            return new BatchCandidateResult(
+                BatchCandidateKind.AlreadySettled,
+                Settlement: new DeliveryDispatchResult(deserializationFailure, ResilienceOutcome.Ignored));
+        }
+
+        ReceiveContext? enrichedReceiveContext = receiveContext is not null
+            ? receiveContext with { Envelope = envelope }
+            : null;
+
+        if (EvaluateExpiredMessage(endpoint, delivery, envelope, consumeActivity: null, startTimestamp) is { } expiredSettlement)
+        {
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                exception: null,
+                cancellationToken).ConfigureAwait(false);
+
+            return new BatchCandidateResult(
+                BatchCandidateKind.AlreadySettled,
+                Settlement: new DeliveryDispatchResult(expiredSettlement, ResilienceOutcome.Ignored));
+        }
+
+        if (!TryMatchBindings(
+                endpoint,
+                envelope,
+                out ConsumerMessageBinding? singleBinding,
+                out List<ConsumerMessageBinding>? multipleBindings))
+        {
+            DeliverySettlementRequest unhandledSettlement = SettleUnhandledMessage(endpoint, delivery, envelope, startTimestamp);
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                exception: null,
+                cancellationToken).ConfigureAwait(false);
+
+            return new BatchCandidateResult(
+                BatchCandidateKind.AlreadySettled,
+                Settlement: new DeliveryDispatchResult(unhandledSettlement, ResilienceOutcome.Ignored));
+        }
+
+        EnsureUnambiguousBindingMode(endpoint.EndpointName, envelope.MessageType, singleBinding, multipleBindings);
+
+        // Mixed endpoint support: non-batch message types dispatch immediately through the single-message path.
+        if (!singleBinding.IsBatch)
+        {
+            Activity? consumeActivity = ServiceBrokerDiagnostics.StartClientConsumeActivity(
+                endpoint.EndpointName,
+                envelope,
+                delivery.BrokerInfo,
+                delivery.EnvelopeJsonUtf8.Length);
+            EndpointResiliencePipeline resiliencePipeline = _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName)
+                ?? EndpointResiliencePipeline.Empty;
+
+            (DeliveryDispatchResult singleResult, Exception? terminalException) = await ExecuteAttemptWithRetriesAsync(
+                endpoint,
+                delivery,
+                envelope,
+                singleBinding,
+                multipleBindings,
+                resiliencePipeline,
+                consumeActivity,
+                startTimestamp,
+                cancellationToken,
+                stopAcceptingToken).ConfigureAwait(false);
+
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                terminalException,
+                cancellationToken).ConfigureAwait(false);
+
+            return new BatchCandidateResult(BatchCandidateKind.AlreadySettled, Settlement: singleResult);
+        }
+
+        if (delivery.ExpectsResponse)
+        {
+            var rpcNotSupported = new NotSupportedException(
+                $"Batch consumer '{singleBinding.ConsumerType.Name}' does not support Request/Response messages expecting a reply.");
+            (DeliverySettlementRequest faultSettlement, string metricOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
+                delivery.DeliveryId,
+                expectsResponse: true,
+                rpcNotSupported,
+                endpoint.ImmediateRetryPolicy,
+                endpoint.DelayedRedeliveryPolicy,
+                retryAttempt: 0,
+                currentRedeliveryAttempt: ResolveRedeliveryAttempt(envelope, delivery.BrokerInfo),
+                _config.Options);
+
+            ServiceBrokerMetrics.RecordMessageConsumed(
+                endpoint.MetricEndpointName,
+                metricOutcome,
+                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                rpcNotSupported,
+                cancellationToken).ConfigureAwait(false);
+
+            return new BatchCandidateResult(
+                BatchCandidateKind.AlreadySettled,
+                Settlement: new DeliveryDispatchResult(faultSettlement, ResilienceOutcome.Ignored));
+        }
+
+        object payload;
+        try
+        {
+            DeserializePayloadDelegate deserialize = DeserializePayloadCache.GetOrAdd(
+                singleBinding.MessageType,
+                static type => DeserializePayloadMethod.MakeGenericMethod(type).CreateDelegate<DeserializePayloadDelegate>());
+            payload = deserialize(envelope, _registry, _serializer);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            Exception unwrapped = UnwrapInvocationException(ex);
+            MessageSerializationException serializationEx = unwrapped as MessageSerializationException
+                ?? new MessageSerializationException($"Failed to deserialize batch message payload '{singleBinding.MessageType.FullName}': {unwrapped.Message}", unwrapped);
+
+            (DeliverySettlementRequest dlqSettlement, string metricOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
+                delivery.DeliveryId,
+                expectsResponse: false,
+                serializationEx,
+                endpoint.ImmediateRetryPolicy,
+                endpoint.DelayedRedeliveryPolicy,
+                retryAttempt: 0,
+                currentRedeliveryAttempt: ResolveRedeliveryAttempt(envelope, delivery.BrokerInfo),
+                _config.Options);
+
+            ServiceBrokerMetrics.RecordMessageConsumed(
+                endpoint.MetricEndpointName,
+                metricOutcome,
+                _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                serializationEx,
+                cancellationToken).ConfigureAwait(false);
+
+            return new BatchCandidateResult(
+                BatchCandidateKind.AlreadySettled,
+                Settlement: new DeliveryDispatchResult(dlqSettlement, ResilienceOutcome.Ignored));
+        }
+
+        var item = new BufferedBatchItem(
+            delivery,
+            envelope,
+            payload,
+            singleBinding.MessageType,
+            singleBinding.ConsumerType,
+            singleBinding.MessageTypeUrn,
+            new AtomicOutgoingBuffer(_config.Options.MaxBatchPayloadBytes),
+            _timeProvider.GetUtcNow(),
+            ResolveRedeliveryAttempt(envelope, delivery.BrokerInfo),
+            enrichedReceiveContext,
+            startTimestamp,
+            onCompleted);
+
+        return new BatchCandidateResult(BatchCandidateKind.ReadyToBuffer, Item: item);
+    }
+
+    public Task<BatchDispatchOutcome> DispatchBatchAsync(
+        ClientEndpointRegistration endpoint,
+        Type messageType,
+        IReadOnlyList<BufferedBatchItem> items,
+        BatchCompletionMode completionMode,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(messageType);
+        ArgumentNullException.ThrowIfNull(items);
+
+        DispatchBatchTypedDelegate dispatch = DispatchBatchDelegateCache.GetOrAdd(
+            messageType,
+            static type => DispatchBatchTypedMethod.MakeGenericMethod(type).CreateDelegate<DispatchBatchTypedDelegate>());
+
+        return dispatch(this, endpoint, items, completionMode, cancellationToken, stopAcceptingToken);
+    }
+
+    public async Task<BatchDispatchOutcome> DispatchBatchAsync<TMessage>(
+        ClientEndpointRegistration endpoint,
+        IReadOnlyList<BufferedBatchItem> items,
+        BatchCompletionMode completionMode,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken = default)
+        where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count == 0)
+        {
+            throw new ArgumentException("A batch must contain at least one buffered item.", nameof(items));
+        }
+
+        long batchStartTimestamp = _timeProvider.GetTimestamp();
+        string modeLabel = MapBatchCompletionMode(completionMode);
+        var envelopes = new MessageEnvelope[items.Count];
+        long totalBodyBytes = 0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            envelopes[i] = items[i].Envelope;
+            totalBodyBytes += items[i].Delivery.EnvelopeJsonUtf8.Length;
+        }
+
+        using Activity? batchActivity = ServiceBrokerDiagnostics.StartClientBatchConsumeActivity(
+            endpoint.EndpointName,
+            envelopes[0].MessageType,
+            modeLabel,
+            envelopes,
+            totalBodyBytes);
+
+        EndpointResiliencePipeline resiliencePipeline = _resilienceRegistry?.GetForEndpoint(endpoint.EndpointName)
+            ?? EndpointResiliencePipeline.Empty;
+        IReadOnlyList<Type> combinedFilters = CombineConsumeFilters(endpoint);
+        RetryPolicyDefinition immediatePolicy = endpoint.ImmediateRetryPolicy;
+        RetryPolicyDefinition delayedPolicy = endpoint.DelayedRedeliveryPolicy;
+        Type consumerType = items[0].ConsumerType;
+        int retryAttempt = 0;
+
+        while (true)
+        {
+            await AcquireRateLimitPermitAsync(
+                resiliencePipeline,
+                allowStopAcceptingCancel: completionMode != BatchCompletionMode.Shutdown,
+                cancellationToken,
+                stopAcceptingToken).ConfigureAwait(false);
+
+            try
+            {
+                await ExecuteSingleBatchAttemptAsync<TMessage>(
+                    endpoint,
+                    items,
+                    completionMode,
+                    consumerType,
+                    combinedFilters,
+                    resiliencePipeline.CircuitBreaker,
+                    retryAttempt,
+                    cancellationToken).ConfigureAwait(false);
+
+                TimeSpan batchElapsed = _timeProvider.GetElapsedTime(batchStartTimestamp);
+                var results = new DeliveryDispatchResult[items.Count];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    BufferedBatchItem item = items[i];
+                    results[i] = new DeliveryDispatchResult(
+                        item.OutgoingBuffer.CreateAckSettlement(item.Delivery.DeliveryId),
+                        ResilienceOutcome.Success);
+
+                    ServiceBrokerMetrics.RecordMessageConsumed(
+                        endpoint.MetricEndpointName,
+                        ServiceBrokerDiagnostics.Outcomes.Ack,
+                        _timeProvider.GetElapsedTime(item.StartTimestamp).TotalMilliseconds);
+                }
+
+                ServiceBrokerMetrics.RecordBatchConsumed(
+                    endpoint.MetricEndpointName,
+                    modeLabel,
+                    ServiceBrokerDiagnostics.Outcomes.Ack,
+                    items.Count,
+                    batchElapsed.TotalMilliseconds);
+
+                await NotifyBatchReceiveCompletedAsync(items, exception: null, cancellationToken).ConfigureAwait(false);
+                return new BatchDispatchOutcome(results, ResilienceOutcome.Success, completionMode, batchElapsed);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ClearAllBuffers(items);
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                ClearAllBuffers(items);
+                Exception unwrapped = UnwrapInvocationException(ex);
+
+                if (await TryScheduleImmediateRetryAsync(
+                        endpoint,
+                        unwrapped,
+                        immediatePolicy,
+                        batchActivity,
+                        retryAttempt,
+                        singleMessageId: null,
+                        batchMessageTypeUrn: items[0].MessageTypeUrn,
+                        batchSize: items.Count,
+                        cancellationToken).ConfigureAwait(false))
+                {
+                    retryAttempt++;
+                    continue;
+                }
+
+                ServiceBrokerDiagnostics.RecordException(batchActivity, unwrapped);
+                TimeSpan batchElapsed = _timeProvider.GetElapsedTime(batchStartTimestamp);
+                var results = new DeliveryDispatchResult[items.Count];
+                string? batchMetricOutcome = null;
+                bool dlqTagSet = false;
+
+                for (int i = 0; i < items.Count; i++)
+                {
+                    BufferedBatchItem item = items[i];
+                    (DeliverySettlementRequest settlement, string itemMetricOutcome) = DeliverySettlementFactory.CreateTerminalFailure(
+                        item.Delivery.DeliveryId,
+                        expectsResponse: false,
+                        unwrapped,
+                        immediatePolicy,
+                        delayedPolicy,
+                        retryAttempt,
+                        item.RedeliveryAttempt,
+                        _config.Options);
+
+                    settlement = await TryAttachFaultPublishesAsync(
+                        endpoint,
+                        settlement,
+                        item.Envelope,
+                        item.Payload,
+                        item.Payload.GetType(),
+                        unwrapped,
+                        expectsResponse: false,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (!dlqTagSet && settlement.NackAction == ClientNackAction.DeadLetter && settlement.DeadLetterReason is { } dlqReason)
+                    {
+                        batchActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerDlqReason, dlqReason.ToString());
+                        dlqTagSet = true;
+                    }
+
+                    batchMetricOutcome ??= itemMetricOutcome;
+                    ServiceBrokerMetrics.RecordMessageConsumed(
+                        endpoint.MetricEndpointName,
+                        itemMetricOutcome,
+                        _timeProvider.GetElapsedTime(item.StartTimestamp).TotalMilliseconds);
+
+                    ResilienceOutcome itemOutcome = unwrapped is not MessageSerializationException
+                        && resiliencePipeline.KillSwitch is { } ks
+                        && ks.ShouldTrackFailure(unwrapped)
+                            ? ResilienceOutcome.TrackedFailure
+                            : ResilienceOutcome.Ignored;
+
+                    results[i] = new DeliveryDispatchResult(settlement, itemOutcome);
+                }
+
+                ResilienceOutcome batchOutcome = unwrapped is not MessageSerializationException
+                    && resiliencePipeline.KillSwitch is { } killSwitch
+                    && killSwitch.ShouldTrackFailure(unwrapped)
+                        ? ResilienceOutcome.TrackedFailure
+                        : ResilienceOutcome.Ignored;
+
+                ServiceBrokerMetrics.RecordBatchConsumed(
+                    endpoint.MetricEndpointName,
+                    modeLabel,
+                    batchMetricOutcome ?? ServiceBrokerDiagnostics.Outcomes.DeadLetter,
+                    items.Count,
+                    batchElapsed.TotalMilliseconds);
+
+                await NotifyBatchReceiveCompletedAsync(items, unwrapped, cancellationToken).ConfigureAwait(false);
+                return new BatchDispatchOutcome(results, batchOutcome, completionMode, batchElapsed);
+            }
+        }
+    }
+
     private async Task<DeliveryDispatchResult> DispatchWithReceiveObserverAsync(
         ClientEndpointRegistration endpoint,
         ReceivedClientDelivery delivery,
@@ -179,15 +621,12 @@ internal sealed partial class MessageDispatcher
                 out DeliverySettlementRequest? deserializationFailure,
                 out Exception? deserializationException))
         {
-            if (receiveObserver is not null && receiveContext is not null)
-            {
-                ReceiveContext faultContext = receiveContext with
-                {
-                    Envelope = null,
-                    Elapsed = _timeProvider.GetElapsedTime(startTimestamp),
-                };
-                await receiveObserver.ReceiveFaultAsync(faultContext, deserializationException, cancellationToken).ConfigureAwait(false);
-            }
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                receiveContext,
+                startTimestamp,
+                deserializationException,
+                cancellationToken).ConfigureAwait(false);
 
             return new DeliveryDispatchResult(deserializationFailure, ResilienceOutcome.Ignored);
         }
@@ -207,12 +646,12 @@ internal sealed partial class MessageDispatcher
             if (EvaluateExpiredMessage(endpoint, delivery, envelope, consumeActivity, startTimestamp) is { } expiredSettlement)
             {
                 consumeActivity?.Dispose();
-                if (receiveObserver is not null && enrichedReceiveContext is not null)
-                {
-                    await receiveObserver.PostReceiveAsync(
-                        enrichedReceiveContext with { Elapsed = _timeProvider.GetElapsedTime(startTimestamp) },
-                        cancellationToken).ConfigureAwait(false);
-                }
+                await NotifyReceiveCompletedAsync(
+                    receiveObserver,
+                    enrichedReceiveContext,
+                    startTimestamp,
+                    exception: null,
+                    cancellationToken).ConfigureAwait(false);
 
                 return new DeliveryDispatchResult(expiredSettlement, ResilienceOutcome.Ignored);
             }
@@ -225,12 +664,12 @@ internal sealed partial class MessageDispatcher
             {
                 consumeActivity?.Dispose();
                 DeliverySettlementRequest unhandledSettlement = SettleUnhandledMessage(endpoint, delivery, envelope, startTimestamp);
-                if (receiveObserver is not null && enrichedReceiveContext is not null)
-                {
-                    await receiveObserver.PostReceiveAsync(
-                        enrichedReceiveContext with { Elapsed = _timeProvider.GetElapsedTime(startTimestamp) },
-                        cancellationToken).ConfigureAwait(false);
-                }
+                await NotifyReceiveCompletedAsync(
+                    receiveObserver,
+                    enrichedReceiveContext,
+                    startTimestamp,
+                    exception: null,
+                    cancellationToken).ConfigureAwait(false);
 
                 return new DeliveryDispatchResult(unhandledSettlement, ResilienceOutcome.Ignored);
             }
@@ -250,22 +689,12 @@ internal sealed partial class MessageDispatcher
                 cancellationToken,
                 stopAcceptingToken).ConfigureAwait(false);
 
-            if (receiveObserver is not null && enrichedReceiveContext is not null)
-            {
-                ReceiveContext completedContext = enrichedReceiveContext with
-                {
-                    Elapsed = _timeProvider.GetElapsedTime(startTimestamp),
-                };
-
-                if (terminalException is not null)
-                {
-                    await receiveObserver.ReceiveFaultAsync(completedContext, terminalException, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await receiveObserver.PostReceiveAsync(completedContext, cancellationToken).ConfigureAwait(false);
-                }
-            }
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                terminalException,
+                cancellationToken).ConfigureAwait(false);
 
             return result;
         }
@@ -277,13 +706,12 @@ internal sealed partial class MessageDispatcher
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             consumeActivity?.Dispose();
-            if (receiveObserver is not null && enrichedReceiveContext is not null)
-            {
-                await receiveObserver.ReceiveFaultAsync(
-                    enrichedReceiveContext with { Elapsed = _timeProvider.GetElapsedTime(startTimestamp) },
-                    ex,
-                    cancellationToken).ConfigureAwait(false);
-            }
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                enrichedReceiveContext,
+                startTimestamp,
+                ex,
+                cancellationToken).ConfigureAwait(false);
 
             throw;
         }
@@ -441,19 +869,11 @@ internal sealed partial class MessageDispatcher
             // and INSIDE Tier 1 immediate retry loop; skip when CircuitBreaker is already Open so
             // fast-failed messages do not consume permits. Cancel immediately on stopAcceptingToken
             // so deliveries not yet inside a consumer do not stall graceful shutdown.
-            if (resiliencePipeline.RateLimiter is { } rateLimiter
-                && !(resiliencePipeline.CircuitBreaker?.IsCurrentlyOpen() ?? false))
-            {
-                if (stopAcceptingToken.CanBeCanceled)
-                {
-                    using var acquireCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopAcceptingToken);
-                    await rateLimiter.AcquireAsync(acquireCts.Token).ConfigureAwait(false);
-                }
-                else
-                {
-                    await rateLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
+            await AcquireRateLimitPermitAsync(
+                resiliencePipeline,
+                allowStopAcceptingCancel: true,
+                cancellationToken,
+                stopAcceptingToken).ConfigureAwait(false);
 
             var capturedPayload = new CapturedFaultPayload();
             try
@@ -481,11 +901,13 @@ internal sealed partial class MessageDispatcher
 
                 if (await TryScheduleImmediateRetryAsync(
                         endpoint,
-                        envelope.MessageId,
                         unwrapped,
                         plan.ImmediatePolicy,
                         consumeActivity,
                         retryAttempt,
+                        envelope.MessageId,
+                        batchMessageTypeUrn: null,
+                        batchSize: 0,
                         cancellationToken).ConfigureAwait(false))
                 {
                     retryAttempt++;
@@ -674,13 +1096,37 @@ internal sealed partial class MessageDispatcher
         }
     }
 
+    private static async ValueTask AcquireRateLimitPermitAsync(
+        EndpointResiliencePipeline resiliencePipeline,
+        bool allowStopAcceptingCancel,
+        CancellationToken cancellationToken,
+        CancellationToken stopAcceptingToken)
+    {
+        if (resiliencePipeline.RateLimiter is not { } rateLimiter
+            || (resiliencePipeline.CircuitBreaker?.IsCurrentlyOpen() ?? false))
+        {
+            return;
+        }
+
+        if (allowStopAcceptingCancel && stopAcceptingToken.CanBeCanceled)
+        {
+            using var acquireCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopAcceptingToken);
+            await rateLimiter.AcquireAsync(acquireCts.Token).ConfigureAwait(false);
+            return;
+        }
+
+        await rateLimiter.AcquireAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private async ValueTask<bool> TryScheduleImmediateRetryAsync(
         ClientEndpointRegistration endpoint,
-        Guid messageId,
         Exception unwrapped,
         RetryPolicyDefinition immediatePolicy,
-        Activity? consumeActivity,
+        Activity? activity,
         int retryAttempt,
+        Guid? singleMessageId,
+        string? batchMessageTypeUrn,
+        int batchSize,
         CancellationToken cancellationToken)
     {
         // Tier 1: Immediate in-process retry within active broker delivery lease
@@ -692,15 +1138,31 @@ internal sealed partial class MessageDispatcher
         }
 
         int nextAttempt = retryAttempt + 1;
-        consumeActivity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, nextAttempt);
+        activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRetryAttempt, nextAttempt);
         ServiceBrokerMetrics.RecordMessageRetried(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.RetryTiers.Immediate);
-        LogImmediateRetryScheduled(
-            _logger,
-            endpoint.EndpointName,
-            messageId,
-            nextAttempt,
-            (long)immediateDelay.TotalMilliseconds,
-            unwrapped.GetType().Name);
+        long delayMs = (long)immediateDelay.TotalMilliseconds;
+
+        if (batchMessageTypeUrn is not null)
+        {
+            LogBatchImmediateRetryScheduled(
+                _logger,
+                endpoint.EndpointName,
+                batchMessageTypeUrn,
+                batchSize,
+                nextAttempt,
+                delayMs,
+                unwrapped.GetType().Name);
+        }
+        else
+        {
+            LogImmediateRetryScheduled(
+                _logger,
+                endpoint.EndpointName,
+                singleMessageId ?? Guid.Empty,
+                nextAttempt,
+                delayMs,
+                unwrapped.GetType().Name);
+        }
 
         if (immediateDelay > TimeSpan.Zero)
         {
@@ -708,6 +1170,41 @@ internal sealed partial class MessageDispatcher
         }
 
         return true;
+    }
+
+    private async ValueTask<DeliverySettlementRequest> TryAttachFaultPublishesAsync(
+        ClientEndpointRegistration endpoint,
+        DeliverySettlementRequest settlement,
+        MessageEnvelope envelope,
+        object? payload,
+        Type? payloadType,
+        Exception unwrapped,
+        bool expectsResponse,
+        CancellationToken cancellationToken)
+    {
+        if (!endpoint.PublishFaults
+            || settlement.NackAction != ClientNackAction.DeadLetter
+            || expectsResponse
+            || unwrapped is MessageSerializationException
+            || payload is null
+            || payloadType is null)
+        {
+            return settlement;
+        }
+
+        IReadOnlyList<OutgoingTransportMessage>? faultPublishes = await _faultEventFactory
+            .TryCreateFaultPublishesAsync(
+                endpoint.EndpointName,
+                envelope,
+                payload,
+                payloadType,
+                unwrapped,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return faultPublishes is { Count: > 0 }
+            ? settlement with { FaultPublishes = faultPublishes }
+            : settlement;
     }
 
     private async Task<DeliveryDispatchResult> SettleTerminalFailureAsync(
@@ -735,28 +1232,15 @@ internal sealed partial class MessageDispatcher
             plan.CurrentRedeliveryAttempt,
             _config.Options);
 
-        if (endpoint.PublishFaults
-            && settlement.NackAction == ClientNackAction.DeadLetter
-            && !delivery.ExpectsResponse
-            && unwrapped is not MessageSerializationException
-            && capturedPayload.Payload is not null
-            && capturedPayload.PayloadType is not null)
-        {
-            IReadOnlyList<OutgoingTransportMessage>? faultPublishes = await _faultEventFactory
-                .TryCreateFaultPublishesAsync(
-                    endpoint.EndpointName,
-                    envelope,
-                    capturedPayload.Payload,
-                    capturedPayload.PayloadType,
-                    unwrapped,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (faultPublishes is { Count: > 0 })
-            {
-                settlement = settlement with { FaultPublishes = faultPublishes };
-            }
-        }
+        settlement = await TryAttachFaultPublishesAsync(
+            endpoint,
+            settlement,
+            envelope,
+            capturedPayload.Payload,
+            capturedPayload.PayloadType,
+            unwrapped,
+            delivery.ExpectsResponse,
+            cancellationToken).ConfigureAwait(false);
 
         if (settlement.NackAction == ClientNackAction.DeadLetter && settlement.DeadLetterReason is { } dlqReason)
         {
@@ -777,7 +1261,7 @@ internal sealed partial class MessageDispatcher
         return new DeliveryDispatchResult(settlement, outcome);
     }
 
-    private async Task DispatchTypedAsync<TMessage>(
+    private Task DispatchTypedAsync<TMessage>(
         IServiceProvider scopedProvider,
         AttemptDispatchContext context,
         CancellationToken cancellationToken)
@@ -797,11 +1281,39 @@ internal sealed partial class MessageDispatcher
             context.ExpectsResponse,
             cancellationToken);
 
+        IReadOnlyList<Type> consumerTypes = context.ConsumerTypes;
+        return ExecuteWithConsumePipelineAsync(
+            scopedProvider,
+            context.EndpointName,
+            consumeContext,
+            context.FilterTypes,
+            context.CircuitBreaker,
+            async (sp, effectiveContext, innerCt) =>
+            {
+                for (int i = 0; i < consumerTypes.Count; i++)
+                {
+                    var consumer = (IConsumer<TMessage>)sp.GetRequiredService(consumerTypes[i]);
+                    await consumer.ConsumeAsync(effectiveContext, innerCt).ConfigureAwait(false);
+                }
+            },
+            cancellationToken);
+    }
+
+    private async Task ExecuteWithConsumePipelineAsync<TMessage>(
+        IServiceProvider scopedProvider,
+        string endpointName,
+        ConsumeContext<TMessage> consumeContext,
+        IReadOnlyList<Type> filterTypes,
+        CircuitBreakerGate? circuitBreaker,
+        Func<IServiceProvider, ConsumeContext<TMessage>, CancellationToken, Task> invokeConsumers,
+        CancellationToken cancellationToken)
+        where TMessage : class
+    {
         ConsumeContextAccessor accessor = scopedProvider.GetRequiredService<ConsumeContextAccessor>();
         ConsumeContext? previous = accessor.Current;
         string? previousEndpointName = accessor.CurrentEndpointName;
         accessor.Current = consumeContext;
-        accessor.CurrentEndpointName = context.EndpointName;
+        accessor.CurrentEndpointName = endpointName;
         try
         {
             if (_observerHub is { HasConsumeObservers: true } consumeObserver)
@@ -811,33 +1323,23 @@ internal sealed partial class MessageDispatcher
 
             await FilterPipelineExecutor.ExecuteConsumeFiltersAsync(
                 scopedProvider,
-                context.FilterTypes,
+                filterTypes,
                 consumeContext,
                 async (ctx, ct) =>
                 {
                     ConsumeContext<TMessage> effectiveContext = ctx as ConsumeContext<TMessage> ?? consumeContext;
                     // Layer 7: run CircuitBreakerGate inside consume filters so observers/EF Core Inbox observe CircuitBreakerOpenException
-                    if (context.CircuitBreaker is { } circuitBreaker)
+                    if (circuitBreaker is not null)
                     {
                         await circuitBreaker.ExecuteAsync(
-                            (scopedProvider, context.ConsumerTypes, effectiveContext),
-                            static async (state, innerCt) =>
-                            {
-                                foreach (Type consumerType in state.ConsumerTypes)
-                                {
-                                    var consumer = (IConsumer<TMessage>)state.scopedProvider.GetRequiredService(consumerType);
-                                    await consumer.ConsumeAsync(state.effectiveContext, innerCt).ConfigureAwait(false);
-                                }
-                            },
+                            (scopedProvider, effectiveContext, invokeConsumers),
+                            static (state, innerCt) =>
+                                state.invokeConsumers(state.scopedProvider, state.effectiveContext, innerCt),
                             ct).ConfigureAwait(false);
                     }
                     else
                     {
-                        foreach (Type consumerType in context.ConsumerTypes)
-                        {
-                            var consumer = (IConsumer<TMessage>)scopedProvider.GetRequiredService(consumerType);
-                            await consumer.ConsumeAsync(effectiveContext, ct).ConfigureAwait(false);
-                        }
+                        await invokeConsumers(scopedProvider, effectiveContext, ct).ConfigureAwait(false);
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
@@ -954,8 +1456,178 @@ internal sealed partial class MessageDispatcher
         return brokerInfo.RedeliveryAttempt;
     }
 
+    private async Task ExecuteSingleBatchAttemptAsync<TMessage>(
+        ClientEndpointRegistration endpoint,
+        IReadOnlyList<BufferedBatchItem> items,
+        BatchCompletionMode completionMode,
+        Type consumerType,
+        IReadOnlyList<Type> filterTypes,
+        CircuitBreakerGate? circuitBreaker,
+        int retryAttempt,
+        CancellationToken cancellationToken)
+        where TMessage : class
+    {
+        await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+        ConsumeContextAccessor accessor = scope.ServiceProvider.GetRequiredService<ConsumeContextAccessor>();
+        var itemContexts = new ConsumeContext<TMessage>[items.Count];
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            BufferedBatchItem item = items[i];
+            ServiceBrokerReceiveInfo attemptInfo =
+                retryAttempt == item.BrokerInfo.RetryAttempt && item.RedeliveryAttempt == item.BrokerInfo.RedeliveryAttempt
+                    ? item.BrokerInfo
+                    : item.BrokerInfo with
+                    {
+                        RetryAttempt = retryAttempt,
+                        RedeliveryAttempt = item.RedeliveryAttempt,
+                    };
+
+            itemContexts[i] = new ClientConsumeContext<TMessage>(
+                (TMessage)item.Payload,
+                item.Envelope,
+                attemptInfo,
+                scope.ServiceProvider,
+                _outgoingPipeline,
+                item.OutgoingBuffer,
+                expectsResponse: false,
+                cancellationToken,
+                accessor);
+        }
+
+        var batch = new Batch<TMessage>(itemContexts, items[0].ReceivedAt, items[^1].ReceivedAt, completionMode);
+        var batchContext = new ClientBatchConsumeContext<TMessage>(
+            batch,
+            scope.ServiceProvider,
+            _outgoingPipeline,
+            items[^1].OutgoingBuffer,
+            cancellationToken,
+            accessor);
+
+        await ExecuteWithConsumePipelineAsync(
+            scope.ServiceProvider,
+            endpoint.EndpointName,
+            batchContext,
+            filterTypes,
+            circuitBreaker,
+            async (sp, effectiveContext, innerCt) =>
+            {
+                var consumer = (IConsumer<Batch<TMessage>>)sp.GetRequiredService(consumerType);
+                await consumer.ConsumeAsync(effectiveContext, innerCt).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void EnsureUnambiguousBindingMode(
+        string endpointName,
+        string messageType,
+        ConsumerMessageBinding singleBinding,
+        List<ConsumerMessageBinding>? multipleBindings)
+    {
+        if (multipleBindings is null)
+        {
+            return;
+        }
+
+        bool isBatch = singleBinding.IsBatch;
+        for (int i = 0; i < multipleBindings.Count; i++)
+        {
+            if (multipleBindings[i].IsBatch != isBatch)
+            {
+                throw new InvalidOperationException(
+                    $"Endpoint '{endpointName}' matched ambiguous single and batch bindings for message type '{messageType}'.");
+            }
+        }
+    }
+
+    private async Task NotifyReceiveCompletedAsync(
+        BrokerObserverHub? receiveObserver,
+        ReceiveContext? receiveContext,
+        long startTimestamp,
+        Exception? exception,
+        CancellationToken cancellationToken)
+    {
+        if (receiveObserver is null || receiveContext is null)
+        {
+            return;
+        }
+
+        ReceiveContext completed = receiveContext with
+        {
+            Elapsed = _timeProvider.GetElapsedTime(startTimestamp),
+        };
+
+        if (exception is not null)
+        {
+            await receiveObserver.ReceiveFaultAsync(completed, exception, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await receiveObserver.PostReceiveAsync(completed, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task NotifyBatchReceiveCompletedAsync(
+        IReadOnlyList<BufferedBatchItem> items,
+        Exception? exception,
+        CancellationToken cancellationToken)
+    {
+        if (_observerHub is not { HasReceiveObservers: true } receiveObserver)
+        {
+            return;
+        }
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            BufferedBatchItem item = items[i];
+            await NotifyReceiveCompletedAsync(
+                receiveObserver,
+                item.ReceiveContext,
+                item.StartTimestamp,
+                exception,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static void ClearAllBuffers(IReadOnlyList<BufferedBatchItem> items)
+    {
+        for (int i = 0; i < items.Count; i++)
+        {
+            items[i].OutgoingBuffer.Clear();
+        }
+    }
+
+    private static object DeserializePayloadBoxed<TMessage>(
+        MessageEnvelope envelope,
+        MessageTypeRegistry registry,
+        IMessageSerializer serializer)
+        where TMessage : class =>
+        PolymorphicPayloadDeserializer.Deserialize<TMessage>(envelope, registry, serializer);
+
+    private static string MapBatchCompletionMode(BatchCompletionMode mode) => mode switch
+    {
+        BatchCompletionMode.MessageLimit => ServiceBrokerDiagnostics.BatchCompletionModes.MessageLimit,
+        BatchCompletionMode.TimeLimit => ServiceBrokerDiagnostics.BatchCompletionModes.TimeLimit,
+        BatchCompletionMode.Shutdown => ServiceBrokerDiagnostics.BatchCompletionModes.Shutdown,
+        _ => ServiceBrokerDiagnostics.BatchCompletionModes.TimeLimit,
+    };
+
     private static Exception UnwrapInvocationException(Exception ex) =>
         ex is TargetInvocationException { InnerException: { } inner } ? inner : ex;
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.BatchImmediateRetryScheduled,
+        EventName = "BatchImmediateRetryScheduled",
+        Level = LogLevel.Warning,
+        Message = "Batch consumer on endpoint '{EndpointName}' failed {BatchSize} '{MessageTypeUrn}' message(s) ({ExceptionType}); scheduling immediate retry attempt {Attempt} in {DelayMs} ms.")]
+    private static partial void LogBatchImmediateRetryScheduled(
+        ILogger logger,
+        string endpointName,
+        string messageTypeUrn,
+        int batchSize,
+        int attempt,
+        long delayMs,
+        string exceptionType);
 
     [LoggerMessage(
         EventId = 2001,

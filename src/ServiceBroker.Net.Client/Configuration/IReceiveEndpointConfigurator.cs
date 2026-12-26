@@ -37,6 +37,18 @@ public interface IReceiveEndpointConfigurator
     /// <summary>Binds a registered (or newly registered) consumer class to this receive endpoint.</summary>
     IReceiveEndpointConfigurator ConfigureConsumer<TConsumer>() where TConsumer : class;
 
+    /// <summary>
+    /// Binds a batch consumer implementing <see cref="IConsumer{TMessage}"/> for <see cref="Batch{TMessage}"/>
+    /// to this receive endpoint with optional batch threshold configuration.
+    /// </summary>
+    /// <typeparam name="TConsumer">The concrete batch consumer class.</typeparam>
+    /// <typeparam name="TMessage">The inner message contract type collected into each <see cref="Batch{TMessage}"/>.</typeparam>
+    /// <param name="configure">Optional callback to customize <see cref="BatchOptions"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator ConfigureBatchConsumer<TConsumer, TMessage>(Action<BatchOptions>? configure = null)
+        where TConsumer : class, IConsumer<Batch<TMessage>>
+        where TMessage : class;
+
     /// <summary>Configures an endpoint-specific Tier 1 immediate in-process retry policy overriding the global default (<c>FR-036</c>).</summary>
     IReceiveEndpointConfigurator UseImmediateRetry(Action<IRetryConfigurator> configure);
 

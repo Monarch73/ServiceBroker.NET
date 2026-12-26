@@ -47,6 +47,8 @@ public sealed class MessageTypeRegistry
             return existing;
         }
 
+        DefaultMessageTypeNameFormatter.ThrowIfBatchContractType(messageType);
+
         if (DefaultMessageTypeNameFormatter.IsClosedGenericFaultType(messageType))
         {
             return RegisterFaultOfT(messageType);
