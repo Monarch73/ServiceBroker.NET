@@ -6,7 +6,7 @@ This folder is completely isolated from the root `ServiceBroker.Net.slnx` and do
 
 ## Architecture
 
-- **`AppHost`** (`Microsoft.NET.Sdk` + `Aspire.Hosting.AppHost` / `Aspire.Hosting.Dotnet`): Orchestrates SQL Server (with `ENABLE_BROKER` creation script), the `servicebroker` container (`ghcr.io/monarch73/servicebroker.net:6.0.4`), `PublisherApi`, and `OrderWorker`.
+- **`AppHost`** (`Microsoft.NET.Sdk` + `Aspire.Hosting.AppHost` / `Aspire.Hosting.Dotnet`): Orchestrates SQL Server (with `ENABLE_BROKER` creation script), the `servicebroker` container (`ghcr.io/monarch73/servicebroker.net:6.0.5`), `PublisherApi`, and `OrderWorker`.
 - **`ServiceDefaults`**: Wires OpenTelemetry logging, metrics (`ServiceBrokerMetrics.MeterName`), tracing (`ServiceBrokerDiagnostics.ActivitySourceName`), opt-in OTLP export, service discovery, standard HTTP resilience, and `/health` + `/alive` endpoints.
 - **`Contracts`**: Shared `OrderSubmitted` event contract (`urn:message:aspire-demo:order-submitted:v1`) referencing `ServiceBroker.Net.Abstractions`.
 - **`PublisherApi`**: Minimal API exposing `POST /orders`, validating input, and publishing `OrderSubmitted` via `IPublishEndpoint` with zero SQL credentials.
@@ -60,4 +60,4 @@ Expected response: `202 Accepted` with `Location: /orders/ORD-1001` and the publ
   - **Structured Logs**: `OrderSubmittedConsumer` log entries correlated with the active trace ID.
 - **Broker WebUI** (`http://localhost:5000`): Inspect queues, active gRPC streams, subscriptions, scheduled messages, and dead-letter queues.
 
-> **Broker-container telemetry note:** Image `ghcr.io/monarch73/servicebroker.net:6.0.4` runs with full client-side OpenTelemetry tracing and metrics out of the box. Broker-container spans and metrics activate automatically when running `service/v6.0.5+` (which includes opt-in OTLP export triggered by `OTEL_EXPORTER_OTLP_ENDPOINT`, already wired via `.WithOtlpExporter()` in `AppHost/Program.cs`).
+> **Broker-container telemetry:** Image `ghcr.io/monarch73/servicebroker.net:6.0.5` includes opt-in OpenTelemetry OTLP export (`OTEL_EXPORTER_OTLP_ENDPOINT`, wired via `.WithOtlpExporter()` in `AppHost/Program.cs`), so both client and broker-container traces and metrics appear in the Aspire Dashboard out of the box.

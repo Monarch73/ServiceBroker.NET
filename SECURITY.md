@@ -44,7 +44,7 @@ Official container images pushed to GHCR by `.github/workflows/publish-service-d
 
 ```bash
 IMAGE="ghcr.io/monarch73/servicebroker.net"
-VERSION="6.0.4" # Replace with target release tag
+VERSION="6.0.5" # Replace with target release tag
 
 # 1. Resolve the immutable image digest
 DIGEST="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
@@ -65,5 +65,5 @@ Official NuGet packages (`ServiceBroker.Net.*`) are published exclusively from G
 
 ```bash
 # Verify a downloaded NuGet package attestation
-gh attestation verify ./ServiceBroker.Net.Client.6.0.4.nupkg --repo Monarch73/ServiceBroker.NET
+gh attestation verify ./ServiceBroker.Net.Client.6.0.5.nupkg --repo Monarch73/ServiceBroker.NET
 ```

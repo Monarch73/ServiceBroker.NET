@@ -45,6 +45,11 @@
     Create all 6 annotated tags locally in dependency order without pushing them to the remote,
     and print the ordered push commands afterward.
 
+.PARAMETER SyncReferencesAfterRelease
+    After all 3 release workflow tiers succeed, invoke ./scripts/Update-ReleaseReferences.ps1 to
+    update pinned Helm, Aspire sample, and SECURITY.md references to -Version and verify the
+    Aspire sample Release build. Requires -WaitForWorkflows and cannot be combined with -NoPush.
+
 .PARAMETER SkipCleanCheck
     Skip the clean-working-tree and remote-commit-reachability pre-flight checks.
 
@@ -58,6 +63,12 @@
 
     Creates and pushes tags tier by tier, waiting for each tier's GitHub Actions runs to succeed
     before pushing the next tier.
+
+.EXAMPLE
+    pwsh ./scripts/New-ReleaseTags.ps1 -Version 6.1.0 -Message "Release v6.1.0" -WaitForWorkflows -SyncReferencesAfterRelease
+
+    Creates and pushes tags tier by tier, waits for all workflows to succeed, then updates pinned
+    Helm, Aspire sample, and SECURITY.md references and builds the Aspire sample.
 
 .EXAMPLE
     pwsh ./scripts/New-ReleaseTags.ps1 -Version 6.0.0-preview.1 -Message "Preview release 6.0.0-preview.1" -NoPush
@@ -84,6 +95,8 @@ param(
     [int]$TierDelaySeconds = 0,
 
     [switch]$NoPush,
+
+    [switch]$SyncReferencesAfterRelease,
 
     [switch]$SkipCleanCheck
 )
@@ -152,6 +165,10 @@ if (-not $SkipCleanCheck) {
     }
 }
 
+if ($SyncReferencesAfterRelease -and ($NoPush -or -not $WaitForWorkflows)) {
+    throw 'Parameter -SyncReferencesAfterRelease requires -WaitForWorkflows and cannot be combined with -NoPush so NuGet and GHCR artifacts are published before syncing and verifying references.'
+}
+
 if (-not $NoPush) {
     $null = & git remote get-url $Remote 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -209,6 +226,18 @@ if (-not $NoPush) {
     }
 }
 
+if ($Version -notmatch '-' -and -not $SyncReferencesAfterRelease) {
+    $chartYamlPath = Join-Path $PSScriptRoot '..\deploy\helm\servicebroker\Chart.yaml'
+    if (Test-Path -LiteralPath $chartYamlPath -PathType Leaf) {
+        $chartContent = [System.IO.File]::ReadAllText($chartYamlPath)
+        $appVersionMatch = [System.Text.RegularExpressions.Regex]::Match($chartContent, '(?m)^appVersion:\s*"([^"]+)"$')
+        if ($appVersionMatch.Success -and $appVersionMatch.Groups[1].Value -ne $Version) {
+            Write-Host "Note: deploy/helm/servicebroker/Chart.yaml appVersion is '$($appVersionMatch.Groups[1].Value)', not '$Version'." -ForegroundColor Yellow
+            Write-Host "      You can run './scripts/Update-ReleaseReferences.ps1 -Version $Version' before committing, or pass -SyncReferencesAfterRelease with -WaitForWorkflows." -ForegroundColor Yellow
+        }
+    }
+}
+
 # --- Banner ---
 
 $mode = if ($NoPush) {
@@ -226,6 +255,9 @@ Write-Host "  Message : $Message"
 Write-Host "  Commit  : $resolvedSha ($shortSha)"
 Write-Host "  Remote  : $Remote"
 Write-Host "  Mode    : $mode"
+if ($SyncReferencesAfterRelease) {
+    Write-Host '  SyncRefs: Enabled (post-Tier-3)'
+}
 Write-Host ''
 
 # --- Helper: wait for GitHub Actions run ---
@@ -352,4 +384,14 @@ if ($NoPush) {
         }
     }
     Write-Host ''
+}
+
+if ($SyncReferencesAfterRelease -and -not $WhatIfPreference) {
+    if ($Version -match '-') {
+        Write-Host "Skipping release reference sync for prerelease version '$Version'." -ForegroundColor Yellow
+    } else {
+        $syncScriptPath = Join-Path $PSScriptRoot 'Update-ReleaseReferences.ps1'
+        & $syncScriptPath -Version $Version -VerifyAspireBuild
+        Write-Host "Review 'git diff' and commit/push the updated release references for v$Version." -ForegroundColor Yellow
+    }
 }

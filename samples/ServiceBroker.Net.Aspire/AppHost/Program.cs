@@ -17,7 +17,7 @@ IResourceBuilder<SqlServerDatabaseResource> sqlDb = sql
     .WithCreationScript(EnableBrokerScript);
 
 IResourceBuilder<ContainerResource> broker = builder
-    .AddContainer("servicebroker", "ghcr.io/monarch73/servicebroker.net", "6.0.4")
+    .AddContainer("servicebroker", "ghcr.io/monarch73/servicebroker.net", "6.0.5")
     .WithHttpEndpoint(port: 5000, targetPort: 5000, name: "http")
     .WithHttpEndpoint(port: 5001, targetPort: 5001, name: "grpc")
     .WithHttpHealthCheck("/health/ready", endpointName: "http")
