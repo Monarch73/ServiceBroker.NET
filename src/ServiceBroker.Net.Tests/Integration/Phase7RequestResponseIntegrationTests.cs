@@ -299,6 +299,7 @@ public sealed class Phase7RequestResponseIntegrationTests
             app.MapServiceBrokerGrpc();
 
             await app.StartAsync(cancellationToken).ConfigureAwait(false);
+            await app.Services.GetRequiredService<BrokerEngine>().InitializeAsync(cancellationToken).ConfigureAwait(false);
 
             IServer server = app.Services.GetRequiredService<IServer>();
             string address = server.Features.Get<IServerAddressesFeature>()!.Addresses.First();
