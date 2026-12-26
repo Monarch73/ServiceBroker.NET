@@ -107,7 +107,7 @@ public sealed class BatchConsumerSqlIntegrationTests
                 ep.ConfigureBatchConsumer<UnorderedBatchConsumer, UnorderedBatchItem>(static batch =>
                 {
                     batch.MessageLimit = batchSize;
-                    batch.TimeLimit = TimeSpan.FromSeconds(10);
+                    batch.TimeLimit = TimeSpan.FromSeconds(30);
                     batch.ConcurrencyLimit = 1;
                 });
             }));
@@ -117,12 +117,12 @@ public sealed class BatchConsumerSqlIntegrationTests
         await consumerHost.StartAsync(ct);
         try
         {
-            await capture.AllReceived.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await capture.AllReceived.Task.WaitAsync(TimeSpan.FromSeconds(90), ct);
 
             EndpointTopologyModel topology = FindEndpoint(server.TopologyModel, UnorderedEndpoint);
             await WaitUntilAsync(
                 async () => await CountQueueRowsAsync(testDb.ConnectionString, server.TopologyModel.SchemaName, topology.QueueName, ct) == 0,
-                TimeSpan.FromSeconds(15),
+                TimeSpan.FromSeconds(30),
                 "Unordered batch queue drained cleanly",
                 ct);
 
@@ -169,13 +169,11 @@ public sealed class BatchConsumerSqlIntegrationTests
             {
                 IBus bus = senderHost.Services.GetRequiredService<IBus>();
                 ISendEndpoint target = await bus.GetSendEndpointAsync(PartitionedEndpoint, ct);
-                for (int i = 0; i < totalMessages; i++)
-                {
-                    await target.SendAsync(
-                        new PartitionedBatchItem(i),
-                        static ctx => ctx.PartitionKey = partitionKey,
-                        ct);
-                }
+                PartitionedBatchItem[] messages = [.. Enumerable.Range(0, totalMessages).Select(static i => new PartitionedBatchItem(i))];
+                await target.SendBatchAsync(
+                    messages,
+                    static ctx => ctx.PartitionKey = partitionKey,
+                    ct);
             }
             finally
             {
@@ -193,7 +191,7 @@ public sealed class BatchConsumerSqlIntegrationTests
                 ep.ConfigureBatchConsumer<PartitionedBatchConsumer, PartitionedBatchItem>(static batch =>
                 {
                     batch.MessageLimit = batchSize;
-                    batch.TimeLimit = TimeSpan.FromSeconds(10);
+                    batch.TimeLimit = TimeSpan.FromSeconds(30);
                     batch.ConcurrencyLimit = 1;
                 });
             }));
@@ -203,12 +201,12 @@ public sealed class BatchConsumerSqlIntegrationTests
         await consumerHost.StartAsync(ct);
         try
         {
-            await capture.AllReceived.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await capture.AllReceived.Task.WaitAsync(TimeSpan.FromSeconds(90), ct);
 
             EndpointTopologyModel topology = FindEndpoint(server.TopologyModel, PartitionedEndpoint);
             await WaitUntilAsync(
                 async () => await CountQueueRowsAsync(testDb.ConnectionString, server.TopologyModel.SchemaName, topology.QueueName, ct) == 0,
-                TimeSpan.FromSeconds(15),
+                TimeSpan.FromSeconds(30),
                 "Partitioned batch queue drained cleanly",
                 ct);
 

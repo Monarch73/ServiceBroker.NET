@@ -546,11 +546,11 @@ public sealed partial class MessageSchedulingIntegrationTests
             await seedV1.ExecuteNonQueryAsync(ct);
         }
 
-        // 2. Run AutoCreate to upgrade v1 -> v2 idempotently.
+        // 2. Run AutoCreate to upgrade v1 -> current schema idempotently.
         SqlConnectionFactory factory = testDb.CreateConnectionFactory();
         var provisioner = new TopologyProvisioner(factory);
         TopologyProvisioningResult upgraded = await provisioner.ProvisionAsync(model, options, ct);
-        Assert.AreEqual(2, upgraded.SchemaVersion);
+        Assert.AreEqual(TopologyModel.CurrentSchemaVersion, upgraded.SchemaVersion);
         Assert.IsFalse(upgraded.BrokerGuidChanged);
 
         // Verify v2 objects exist and seed a stale ScheduledMessages row.

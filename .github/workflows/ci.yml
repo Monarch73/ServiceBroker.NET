@@ -59,4 +59,4 @@ jobs:
           global-json-file: global.json
 
       - name: Run SQL Server Integration Tests
-        run: dotnet test src/ServiceBroker.Net.Tests --configuration Release --blame-hang-timeout 180s --filter TestCategory=Integration --verbosity normal
+        run: dotnet test src/ServiceBroker.Net.Tests --configuration Release --blame-hang-timeout 180s --filter TestCategory=Integration --verbosity normal -- MSTest.Parallelize.Workers=4
