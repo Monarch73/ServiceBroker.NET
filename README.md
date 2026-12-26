@@ -929,6 +929,9 @@ dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCat
 - **[DBA & Operations Runbook](docs/operations-runbook.md)** — Least-privilege SQL setup, Kubernetes probes, WebUI security isolation, OpenTelemetry, and incident procedures.
 - **[NuGet Publishing & Release Pipeline](docs/nuget-publishing-spec.md)** — Automated MinVer tag-based releases (`client/vX.Y.Z`) and NuGet.org Trusted Publishing (OIDC).
 - **[Testing NuGet Publishing Workflow](.github/workflows/publish-testing-nuget.yml)** — Automated MinVer tag-based (`testing/vX.Y.Z`) `ServiceBroker.Net.Testing` releases to NuGet.org via Trusted Publishing (OIDC).
+- **[Sagas NuGet Publishing Workflow](.github/workflows/publish-sagas-nuget.yml)** — Automated MinVer tag-based (`sagas/vX.Y.Z`) `ServiceBroker.Net.Sagas` releases to NuGet.org via Trusted Publishing (OIDC).
+- **[Outbox Abstractions NuGet Publishing Workflow](.github/workflows/publish-outbox-nuget.yml)** — Automated MinVer tag-based (`outbox/vX.Y.Z`) `ServiceBroker.Net.Outbox.Abstractions` releases to NuGet.org via Trusted Publishing (OIDC).
+- **[EntityFrameworkCore NuGet Publishing Workflow](.github/workflows/publish-efcore-nuget.yml)** — Automated MinVer tag-based (`efcore/vX.Y.Z`) `ServiceBroker.Net.EntityFrameworkCore` releases to NuGet.org via Trusted Publishing (OIDC).
 - **[Service Docker Publishing Workflow](.github/workflows/publish-service-docker.yml)** — Automated MinVer tag-based (`service/vX.Y.Z`) `linux/amd64` container image publishing to GHCR (`ghcr.io/monarch73/servicebroker.net`).
 - **[Technical Specification (`SPEC-00`–`SPEC-12`) & ADRs (`ADR-001`–`ADR-013`)](docs/spec/README.md)** — Complete architecture, wire protocol, SQL Service Broker mechanics, and roadmap traceability.
 

@@ -1,0 +1,326 @@
+name: Publish Sagas NuGet Package
+
+on:
+  push:
+    tags:
+      - 'sagas/v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, pack, and verify without pushing to NuGet.org'
+        type: boolean
+        default: true
+      version_override:
+        description: 'Optional SemVer override for ServiceBroker.Net.Sagas (e.g. 1.0.0-preview.1)'
+        type: string
+        default: ''
+      client_version:
+        description: 'Optional published ServiceBroker.Net.Client / Abstractions version override (defaults to latest reachable client/v* tag)'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish-sagas-nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test, Pack & Verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.semver }}
+      client_version: ${{ steps.version.outputs.client_semver }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Required for MinVer tag resolution and SourceLink
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Verify Code Formatting
+        run: dotnet format --verify-no-changes --no-restore
+
+      - name: Resolve & Validate Version via MinVer
+        id: version
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_OVERRIDE: ${{ inputs.client_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:SagasMinVerVersionOverride=$OVERRIDE")
+          fi
+
+          VER="$(dotnet msbuild src/ServiceBroker.Net.Sagas/ServiceBroker.Net.Sagas.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release "${MINVER_ARGS[@]}" | tr -d '\r\n')"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved Sagas MinVer version '$VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On sagas/v* tag pushes, assert MinVer resolved the exact tag version
+          if [[ "${GITHUB_REF}" == refs/tags/sagas/* && -z "$OVERRIDE" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != sagas/v* ]]; then
+              echo "::error::Unexpected tag format '${GITHUB_REF_NAME}'; expected 'sagas/v*'."
+              exit 1
+            fi
+            TAG_VER="${GITHUB_REF_NAME#sagas/v}"
+            if [[ "$VER" != "$TAG_VER" ]]; then
+              echo "::error::MinVer resolved '$VER' but pushed tag '${GITHUB_REF_NAME}' expects '$TAG_VER'."
+              exit 1
+            fi
+          fi
+
+          IS_REAL_PUBLISH="false"
+          if [[ "${GITHUB_REF}" == refs/tags/sagas/* && ( "$EVENT_NAME" != "workflow_dispatch" || "$DRY_RUN" == "false" ) ]]; then
+            IS_REAL_PUBLISH="true"
+          fi
+
+          if [[ -n "$CLIENT_OVERRIDE" ]]; then
+            CLIENT_VER="$CLIENT_OVERRIDE"
+          elif LATEST_CLIENT_TAG="$(git describe --tags --abbrev=0 --match "client/v*" 2>/dev/null)"; then
+            CLIENT_VER="${LATEST_CLIENT_TAG#client/v}"
+          elif [[ "$IS_REAL_PUBLISH" == "true" ]]; then
+            echo "::error::No reachable 'client/v*' tag found. Publish a matching 'client/v*' release before publishing ServiceBroker.Net.Sagas."
+            exit 1
+          else
+            CLIENT_VER="$(dotnet msbuild src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release | tr -d '\r\n')"
+          fi
+
+          if [[ ! "$CLIENT_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved Client/Abstractions version '$CLIENT_VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On real sagas/v* publishes, ensure Client/Abstractions tag exists and has not diverged
+          if [[ "$IS_REAL_PUBLISH" == "true" && -z "$CLIENT_OVERRIDE" ]]; then
+            if ! git rev-parse -q --verify "refs/tags/client/v${CLIENT_VER}" >/dev/null; then
+              echo "::error::Expected tag 'client/v${CLIENT_VER}' does not exist."
+              exit 1
+            fi
+            if ! git diff --quiet "client/v${CLIENT_VER}..HEAD" -- src/ServiceBroker.Net.Abstractions src/ServiceBroker.Net.Client; then
+              echo "::error::src/ServiceBroker.Net.Abstractions or src/ServiceBroker.Net.Client changed since tag 'client/v${CLIENT_VER}'. Publish a matching 'client/v*' release before publishing ServiceBroker.Net.Sagas."
+              exit 1
+            fi
+          fi
+
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+
+          echo "semver=$VER" >> "$GITHUB_OUTPUT"
+          echo "client_semver=$CLIENT_VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Resolved ServiceBroker.Net.Sagas version: $VER (prerelease=$IS_PRE, client_dependency=$CLIENT_VER)"
+
+      - name: Build (Release)
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+        run: |
+          MINVER_ARGS=("-p:ClientMinVerVersionOverride=$CLIENT_VER")
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:SagasMinVerVersionOverride=$OVERRIDE")
+          fi
+          dotnet build --configuration Release --no-restore \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Run Unit Tests
+        run: dotnet test --configuration Release --no-build --filter TestCategory=Unit --verbosity normal
+
+      - name: Pack ServiceBroker.Net.Sagas
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+        run: |
+          MINVER_ARGS=("-p:ClientMinVerVersionOverride=$CLIENT_VER")
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:SagasMinVerVersionOverride=$OVERRIDE")
+          fi
+          mkdir -p artifacts/nupkg
+          dotnet pack src/ServiceBroker.Net.Sagas/ServiceBroker.Net.Sagas.csproj \
+            --configuration Release --no-build \
+            -o artifacts/nupkg \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Verify Package Contents, Nuspec Dependencies & Boundary
+        shell: pwsh
+        env:
+          VER: ${{ steps.version.outputs.semver }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+        run: |
+          $ver = $env:VER
+          $clientVer = $env:CLIENT_VER
+          $pkg = "artifacts/nupkg/ServiceBroker.Net.Sagas.$ver.nupkg"
+          $sym = "artifacts/nupkg/ServiceBroker.Net.Sagas.$ver.snupkg"
+
+          foreach ($f in @($pkg, $sym)) {
+            if (-not (Test-Path $f)) { throw "Expected package artifact missing: $f" }
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $pkg))
+          try {
+            $entryNames = @($zip.Entries | Select-Object -ExpandProperty FullName)
+            if ($entryNames -notcontains "README.md") {
+              throw "Missing README.md in $pkg."
+            }
+            if ($entryNames -notcontains "lib/net10.0/ServiceBroker.Net.Sagas.xml") {
+              throw "Missing XML documentation file lib/net10.0/ServiceBroker.Net.Sagas.xml in $pkg."
+            }
+
+            $entry = $zip.Entries | Where-Object { $_.FullName -like "*.nuspec" } | Select-Object -First 1
+            if ($null -eq $entry) { throw "Missing .nuspec in $pkg" }
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            try {
+              [xml]$nuspecXml = $reader.ReadToEnd()
+            } finally {
+              $reader.Dispose()
+            }
+
+            $deps = @($nuspecXml.SelectNodes("//*[local-name()='dependency']"))
+            $required = @{
+              "ServiceBroker.Net.Abstractions" = $clientVer
+              "ServiceBroker.Net.Client"       = $clientVer
+            }
+            foreach ($reqId in $required.Keys) {
+              $expectedVer = $required[$reqId]
+              $match = $deps | Where-Object { $_.id -eq $reqId -and $_.version -eq $expectedVer } | Select-Object -First 1
+              if ($null -eq $match) {
+                throw "ServiceBroker.Net.Sagas.nuspec missing dependency $reqId $expectedVer."
+              }
+            }
+
+            $forbidden = @(
+              "^Microsoft\.EntityFrameworkCore",
+              "^Microsoft\.Data\.SqlClient$",
+              "^Npgsql",
+              "^Microsoft\.Data\.Sqlite",
+              "^ServiceBroker\.Net\.Service$",
+              "^ServiceBroker\.Net\.Testing$",
+              "^ServiceBroker\.Net\.TestBench$",
+              "^MinVer$",
+              "^Roslynator"
+            )
+            foreach ($dep in $deps) {
+              foreach ($pattern in $forbidden) {
+                if ($dep.id -match $pattern) {
+                  throw "Boundary violation: ServiceBroker.Net.Sagas.nuspec contains forbidden dependency '$($dep.id)' (matched '$pattern')!"
+                }
+              }
+            }
+            Write-Host "Verified ServiceBroker.Net.Sagas.$ver.nupkg nuspec cleanly (Abstractions & Client $clientVer)."
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload NuGet Package Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-sagas-package-${{ steps.version.outputs.semver }}
+          path: artifacts/nupkg/*.*nupkg
+          retention-days: 30
+
+  publish-nuget:
+    name: Publish to NuGet.org & GitHub Release
+    needs: build-and-verify
+    if: >-
+      startsWith(github.ref, 'refs/tags/sagas/') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget-production
+      url: https://www.nuget.org/packages/ServiceBroker.Net.Sagas/${{ needs.build-and-verify.outputs.version }}
+    permissions:
+      id-token: write
+      contents: write
+      attestations: write
+
+    steps:
+      - name: Download Verified NuGet Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-sagas-package-${{ needs.build-and-verify.outputs.version }}
+          path: artifacts/nupkg
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Validate NUGET_USERNAME Variable Is Configured
+        shell: bash
+        env:
+          NUGET_USERNAME: ${{ vars.NUGET_USERNAME }}
+        run: |
+          if [[ -z "${NUGET_USERNAME}" ]]; then
+            echo "::error::Environment variable NUGET_USERNAME (your nuget.org profile username, not email) is not configured in the 'nuget-production' GitHub Environment."
+            exit 1
+          fi
+
+      - name: Authenticate with NuGet.org via Trusted Publishing (OIDC)
+        id: nuget_login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USERNAME }}
+
+      - name: Push ServiceBroker.Net.Sagas to NuGet.org
+        env:
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/nupkg/ServiceBroker.Net.Sagas.${VER}.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "${NUGET_API_KEY}" \
+            --skip-duplicate
+
+      - name: Attest Build Provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'artifacts/nupkg/*.nupkg'
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release for $TAG already exists. Uploading package artifacts..."
+            gh release upload "$TAG" \
+              artifacts/nupkg/*.nupkg \
+              artifacts/nupkg/*.snupkg \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            echo "Creating new release for $TAG..."
+            FLAGS=(--repo "$GH_REPO" --title "Sagas v${VER}" --generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              artifacts/nupkg/*.nupkg \
+              artifacts/nupkg/*.snupkg \
+              "${FLAGS[@]}"
+          fi

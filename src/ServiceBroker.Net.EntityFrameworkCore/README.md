@@ -12,7 +12,7 @@ Provider-agnostic Entity Framework Core **transactional outbox** and **consumer 
 
 ## Installation
 
-> **Upcoming NuGet package:** `ServiceBroker.Net.EntityFrameworkCore` is configured for packaging (`outbox/v*` releases) and has not yet been published to NuGet.org. Until published, add a project reference directly in your repository:
+> **Upcoming NuGet package:** `ServiceBroker.Net.EntityFrameworkCore` is configured for packaging (`efcore/v*` releases) and has not yet been published to NuGet.org. Until published, add a project reference directly in your repository:
 
 ```xml
 <ProjectReference Include="..\path\to\src\ServiceBroker.Net.EntityFrameworkCore\ServiceBroker.Net.EntityFrameworkCore.csproj" />

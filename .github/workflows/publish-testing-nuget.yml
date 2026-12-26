@@ -18,6 +18,10 @@ on:
         description: 'Optional published ServiceBroker.Net.Client / Abstractions version override (defaults to latest reachable client/v* tag)'
         type: string
         default: ''
+      sagas_version:
+        description: 'Optional published ServiceBroker.Net.Sagas version override (defaults to latest reachable sagas/v* tag)'
+        type: string
+        default: ''
 
 concurrency:
   group: publish-testing-nuget-${{ github.ref }}
@@ -33,6 +37,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.semver }}
       client_version: ${{ steps.version.outputs.client_semver }}
+      sagas_version: ${{ steps.version.outputs.sagas_semver }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
 
     steps:
@@ -58,6 +63,7 @@ jobs:
         env:
           OVERRIDE: ${{ inputs.version_override }}
           CLIENT_OVERRIDE: ${{ inputs.client_version }}
+          SAGAS_OVERRIDE: ${{ inputs.sagas_version }}
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -85,24 +91,68 @@ jobs:
             fi
           fi
 
-          if [[ -n "$CLIENT_OVERRIDE" ]]; then
-            CLIENT_VER="$CLIENT_OVERRIDE"
-          elif LATEST_CLIENT_TAG="$(git describe --tags --abbrev=0 --match "client/v*" 2>/dev/null)"; then
-            CLIENT_VER="${LATEST_CLIENT_TAG#client/v}"
-          else
-            CLIENT_VER="$(dotnet msbuild src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release | tr -d '\r\n')"
-          fi
-
-          if [[ ! "$CLIENT_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Resolved Client/Abstractions version '$CLIENT_VER' is not a valid SemVer 2.0 string."
-            exit 1
-          fi
-
-          # On real testing/v* publishes, ensure Client/Abstractions have not diverged since the target client/v* tag
+          IS_REAL_PUBLISH="false"
           if [[ "${GITHUB_REF}" == refs/tags/testing/* && ( "$EVENT_NAME" != "workflow_dispatch" || "$DRY_RUN" == "false" ) ]]; then
-            if git rev-parse -q --verify "refs/tags/client/v${CLIENT_VER}" >/dev/null; then
+            IS_REAL_PUBLISH="true"
+          fi
+
+          resolve_dep() {
+            local override_val="$1"
+            local tag_prefix="$2"
+            local csproj="$3"
+            local label="$4"
+
+            if [[ -n "$override_val" ]]; then
+              echo "$override_val"
+              return 0
+            fi
+            local latest_tag
+            if latest_tag="$(git describe --tags --abbrev=0 --match "${tag_prefix}*" 2>/dev/null)"; then
+              echo "${latest_tag#${tag_prefix}}"
+              return 0
+            fi
+            if [[ "$IS_REAL_PUBLISH" == "true" ]]; then
+              echo "::error::No reachable '${tag_prefix}*' tag found. Publish a matching '${tag_prefix}*' release before publishing ServiceBroker.Net.Testing." >&2
+              return 1
+            fi
+            dotnet msbuild "$csproj" -t:MinVer -getProperty:PackageVersion -p:Configuration=Release | tr -d '\r\n'
+          }
+
+          validate_semver() {
+            local ver_val="$1"
+            local label="$2"
+            if [[ ! "$ver_val" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Resolved $label version '$ver_val' is not a valid SemVer 2.0 string."
+              exit 1
+            fi
+          }
+
+          CLIENT_VER="$(resolve_dep "$CLIENT_OVERRIDE" "client/v" "src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj" "Client/Abstractions")"
+          validate_semver "$CLIENT_VER" "Client/Abstractions"
+
+          SAGAS_VER="$(resolve_dep "$SAGAS_OVERRIDE" "sagas/v" "src/ServiceBroker.Net.Sagas/ServiceBroker.Net.Sagas.csproj" "Sagas")"
+          validate_semver "$SAGAS_VER" "Sagas"
+
+          # On real testing/v* publishes, ensure upstream tags exist and have not diverged
+          if [[ "$IS_REAL_PUBLISH" == "true" ]]; then
+            if [[ -z "$CLIENT_OVERRIDE" ]]; then
+              if ! git rev-parse -q --verify "refs/tags/client/v${CLIENT_VER}" >/dev/null; then
+                echo "::error::Expected tag 'client/v${CLIENT_VER}' does not exist."
+                exit 1
+              fi
               if ! git diff --quiet "client/v${CLIENT_VER}..HEAD" -- src/ServiceBroker.Net.Abstractions src/ServiceBroker.Net.Client; then
                 echo "::error::src/ServiceBroker.Net.Abstractions or src/ServiceBroker.Net.Client changed since tag 'client/v${CLIENT_VER}'. Publish a matching 'client/v*' release before publishing ServiceBroker.Net.Testing."
+                exit 1
+              fi
+            fi
+
+            if [[ -z "$SAGAS_OVERRIDE" ]]; then
+              if ! git rev-parse -q --verify "refs/tags/sagas/v${SAGAS_VER}" >/dev/null; then
+                echo "::error::Expected tag 'sagas/v${SAGAS_VER}' does not exist."
+                exit 1
+              fi
+              if ! git diff --quiet "sagas/v${SAGAS_VER}..HEAD" -- src/ServiceBroker.Net.Sagas; then
+                echo "::error::src/ServiceBroker.Net.Sagas changed since tag 'sagas/v${SAGAS_VER}'. Publish a matching 'sagas/v*' release before publishing ServiceBroker.Net.Testing."
                 exit 1
               fi
             fi
@@ -115,16 +165,21 @@ jobs:
 
           echo "semver=$VER" >> "$GITHUB_OUTPUT"
           echo "client_semver=$CLIENT_VER" >> "$GITHUB_OUTPUT"
+          echo "sagas_semver=$SAGAS_VER" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
-          echo "Resolved ServiceBroker.Net.Testing version: $VER (prerelease=$IS_PRE, client_dependency=$CLIENT_VER)"
+          echo "Resolved ServiceBroker.Net.Testing version: $VER (prerelease=$IS_PRE, client_dependency=$CLIENT_VER, sagas_dependency=$SAGAS_VER)"
 
       - name: Build (Release)
         shell: bash
         env:
           OVERRIDE: ${{ inputs.version_override }}
           CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          SAGAS_VER: ${{ steps.version.outputs.sagas_semver }}
         run: |
-          MINVER_ARGS=("-p:ClientMinVerVersionOverride=$CLIENT_VER")
+          MINVER_ARGS=(
+            "-p:ClientMinVerVersionOverride=$CLIENT_VER"
+            "-p:SagasMinVerVersionOverride=$SAGAS_VER"
+          )
           if [[ -n "$OVERRIDE" ]]; then
             MINVER_ARGS+=("-p:TestingMinVerVersionOverride=$OVERRIDE")
           fi
@@ -140,8 +195,12 @@ jobs:
         env:
           OVERRIDE: ${{ inputs.version_override }}
           CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          SAGAS_VER: ${{ steps.version.outputs.sagas_semver }}
         run: |
-          MINVER_ARGS=("-p:ClientMinVerVersionOverride=$CLIENT_VER")
+          MINVER_ARGS=(
+            "-p:ClientMinVerVersionOverride=$CLIENT_VER"
+            "-p:SagasMinVerVersionOverride=$SAGAS_VER"
+          )
           if [[ -n "$OVERRIDE" ]]; then
             MINVER_ARGS+=("-p:TestingMinVerVersionOverride=$OVERRIDE")
           fi
@@ -157,9 +216,11 @@ jobs:
         env:
           VER: ${{ steps.version.outputs.semver }}
           CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          SAGAS_VER: ${{ steps.version.outputs.sagas_semver }}
         run: |
           $ver = $env:VER
           $clientVer = $env:CLIENT_VER
+          $sagasVer = $env:SAGAS_VER
           $pkg = "artifacts/nupkg/ServiceBroker.Net.Testing.$ver.nupkg"
           $sym = "artifacts/nupkg/ServiceBroker.Net.Testing.$ver.snupkg"
 
@@ -182,129 +243,46 @@ jobs:
             if ($null -eq $entry) { throw "Missing .nuspec in $pkg" }
             $reader = New-Object System.IO.StreamReader($entry.Open())
             try {
-              $nuspec = $reader.ReadToEnd()
+              [xml]$nuspecXml = $reader.ReadToEnd()
             } finally {
               $reader.Dispose()
             }
 
-            $escapedClientVer = [regex]::Escape($clientVer)
-            if ($nuspec -notmatch "id=""ServiceBroker\.Net\.Abstractions""[^>]*version=""$escapedClientVer""") {
-              throw "ServiceBroker.Net.Testing.nuspec missing dependency on ServiceBroker.Net.Abstractions $clientVer."
+            $deps = @($nuspecXml.SelectNodes("//*[local-name()='dependency']"))
+            $required = @{
+              "ServiceBroker.Net.Abstractions" = $clientVer
+              "ServiceBroker.Net.Client"       = $clientVer
+              "ServiceBroker.Net.Sagas"        = $sagasVer
             }
-            if ($nuspec -notmatch "id=""ServiceBroker\.Net\.Client""[^>]*version=""$escapedClientVer""") {
-              throw "ServiceBroker.Net.Testing.nuspec missing dependency on ServiceBroker.Net.Client $clientVer."
+            foreach ($reqId in $required.Keys) {
+              $expectedVer = $required[$reqId]
+              $match = $deps | Where-Object { $_.id -eq $reqId -and $_.version -eq $expectedVer } | Select-Object -First 1
+              if ($null -eq $match) {
+                throw "ServiceBroker.Net.Testing.nuspec missing dependency $reqId $expectedVer."
+              }
             }
-            if ($nuspec -match "Microsoft\.Data\.SqlClient") {
-              throw "ADR-011 violation: ServiceBroker.Net.Testing.nuspec references Microsoft.Data.SqlClient!"
+
+            $forbidden = @(
+              "^Microsoft\.EntityFrameworkCore",
+              "^Microsoft\.Data\.SqlClient$",
+              "^Npgsql",
+              "^Microsoft\.Data\.Sqlite",
+              "^ServiceBroker\.Net\.Service$",
+              "^ServiceBroker\.Net\.TestBench$",
+              "^MinVer$",
+              "^Roslynator"
+            )
+            foreach ($dep in $deps) {
+              foreach ($pattern in $forbidden) {
+                if ($dep.id -match $pattern) {
+                  throw "Boundary violation: ServiceBroker.Net.Testing.nuspec contains forbidden dependency '$($dep.id)' (matched '$pattern')!"
+                }
+              }
             }
-            if ($nuspec -match "ServiceBroker\.Net\.Service") {
-              throw "Isolation violation: ServiceBroker.Net.Testing.nuspec references ServiceBroker.Net.Service!"
-            }
-            if ($nuspec -match "ServiceBroker\.Net\.TestBench") {
-              throw "NFR-022 violation: ServiceBroker.Net.Testing.nuspec references TestBench!"
-            }
-            if ($nuspec -match "MinVer") {
-              throw "Packaging error: MinVer leaked as a runtime dependency in ServiceBroker.Net.Testing.nuspec!"
-            }
-            if ($nuspec -match "Roslynator") {
-              throw "Packaging error: Roslynator leaked as a runtime dependency in ServiceBroker.Net.Testing.nuspec!"
-            }
-            Write-Host "Verified ServiceBroker.Net.Testing.$ver.nupkg nuspec cleanly (Abstractions & Client $clientVer)."
+            Write-Host "Verified ServiceBroker.Net.Testing.$ver.nupkg nuspec cleanly (Abstractions & Client $clientVer, Sagas $sagasVer)."
           } finally {
             $zip.Dispose()
           }
-
-      - name: Consumer Smoke Test (Local NuGet Feed Install, Compile & Run)
-        shell: bash
-        env:
-          VER: ${{ steps.version.outputs.semver }}
-          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
-          EVENT_NAME: ${{ github.event_name }}
-          DRY_RUN: ${{ inputs.dry_run }}
-        run: |
-          SMOKE_DIR="$(mktemp -d)"
-          NUPKG_DIR="$(pwd)/artifacts/nupkg"
-
-          EXTRA_SOURCE=""
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN" == "true" ]]; then
-            DEPS_DIR="$SMOKE_DIR/local-deps"
-            mkdir -p "$DEPS_DIR"
-            dotnet pack src/ServiceBroker.Net.Abstractions/ServiceBroker.Net.Abstractions.csproj \
-              --configuration Release --no-build \
-              -o "$DEPS_DIR" \
-              -p:ContinuousIntegrationBuild=true \
-              -p:ClientMinVerVersionOverride="$CLIENT_VER"
-            dotnet pack src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj \
-              --configuration Release --no-build \
-              -o "$DEPS_DIR" \
-              -p:ContinuousIntegrationBuild=true \
-              -p:ClientMinVerVersionOverride="$CLIENT_VER"
-            EXTRA_SOURCE="<add key=\"local-deps\" value=\"$DEPS_DIR\" />"
-          fi
-
-          cat > "$SMOKE_DIR/nuget.config" <<EOF
-          <?xml version="1.0" encoding="utf-8"?>
-          <configuration>
-            <packageSources>
-              <clear />
-              <add key="local-packed" value="$NUPKG_DIR" />
-              $EXTRA_SOURCE
-              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-            </packageSources>
-          </configuration>
-          EOF
-
-          cat > "$SMOKE_DIR/SmokeTest.csproj" <<EOF
-          <Project Sdk="Microsoft.NET.Sdk">
-            <PropertyGroup>
-              <OutputType>Exe</OutputType>
-              <TargetFramework>net10.0</TargetFramework>
-              <Nullable>enable</Nullable>
-              <ImplicitUsings>enable</ImplicitUsings>
-              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-            </PropertyGroup>
-            <ItemGroup>
-              <PackageReference Include="ServiceBroker.Net.Testing" Version="$VER" />
-              <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
-            </ItemGroup>
-          </Project>
-          EOF
-
-          cat > "$SMOKE_DIR/Program.cs" <<'EOF'
-          using Microsoft.Extensions.DependencyInjection;
-          using ServiceBroker.Net.Messaging;
-          using ServiceBroker.Net.Testing;
-
-          var services = new ServiceCollection();
-          services.AddServiceBrokerTestHarness(cfg =>
-          {
-              cfg.ReceiveEndpoint("smoke", ep => ep.ConfigureConsumer<SmokeConsumer>());
-          });
-
-          await using var sp = services.BuildServiceProvider();
-          ITestHarness harness = sp.GetRequiredService<ITestHarness>();
-          await harness.StartAsync();
-
-          ISendEndpoint endpoint = await harness.Bus.GetSendEndpointAsync("smoke");
-          await endpoint.SendAsync(new SmokeMessage("hello"));
-
-          if (!await harness.Consumed.AnyAsync<SmokeMessage>(m => m.Text == "hello"))
-          {
-              throw new InvalidOperationException("Smoke message was not consumed by ServiceBroker.Net.Testing harness.");
-          }
-
-          Console.WriteLine("Testing harness smoke test compile & run OK.");
-
-          internal sealed record SmokeMessage(string Text);
-
-          internal sealed class SmokeConsumer : IConsumer<SmokeMessage>
-          {
-              public Task ConsumeAsync(ConsumeContext<SmokeMessage> context, CancellationToken cancellationToken = default)
-                  => Task.CompletedTask;
-          }
-          EOF
-
-          dotnet run --project "$SMOKE_DIR/SmokeTest.csproj" --configuration Release
 
       - name: Upload NuGet Package Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

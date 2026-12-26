@@ -1,0 +1,411 @@
+name: Publish EntityFrameworkCore NuGet Package
+
+on:
+  push:
+    tags:
+      - 'efcore/v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, pack, and verify without pushing to NuGet.org'
+        type: boolean
+        default: true
+      version_override:
+        description: 'Optional SemVer override for ServiceBroker.Net.EntityFrameworkCore (e.g. 1.0.0-preview.1)'
+        type: string
+        default: ''
+      client_version:
+        description: 'Optional published ServiceBroker.Net.Client / Abstractions version override (defaults to latest reachable client/v* tag)'
+        type: string
+        default: ''
+      outbox_version:
+        description: 'Optional published ServiceBroker.Net.Outbox.Abstractions version override (defaults to latest reachable outbox/v* tag)'
+        type: string
+        default: ''
+      sagas_version:
+        description: 'Optional published ServiceBroker.Net.Sagas version override (defaults to latest reachable sagas/v* tag)'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish-efcore-nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test, Pack & Verify
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.semver }}
+      client_version: ${{ steps.version.outputs.client_semver }}
+      outbox_version: ${{ steps.version.outputs.outbox_semver }}
+      sagas_version: ${{ steps.version.outputs.sagas_semver }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Required for MinVer tag resolution and SourceLink
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Verify Code Formatting
+        run: dotnet format --verify-no-changes --no-restore
+
+      - name: Resolve & Validate Version via MinVer
+        id: version
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_OVERRIDE: ${{ inputs.client_version }}
+          OUTBOX_OVERRIDE: ${{ inputs.outbox_version }}
+          SAGAS_OVERRIDE: ${{ inputs.sagas_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          MINVER_ARGS=()
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:EfCoreMinVerVersionOverride=$OVERRIDE")
+          fi
+
+          VER="$(dotnet msbuild src/ServiceBroker.Net.EntityFrameworkCore/ServiceBroker.Net.EntityFrameworkCore.csproj -t:MinVer -getProperty:PackageVersion -p:Configuration=Release "${MINVER_ARGS[@]}" | tr -d '\r\n')"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved EntityFrameworkCore MinVer version '$VER' is not a valid SemVer 2.0 string."
+            exit 1
+          fi
+
+          # On efcore/v* tag pushes, assert MinVer resolved the exact tag version
+          if [[ "${GITHUB_REF}" == refs/tags/efcore/* && -z "$OVERRIDE" ]]; then
+            if [[ "${GITHUB_REF_NAME}" != efcore/v* ]]; then
+              echo "::error::Unexpected tag format '${GITHUB_REF_NAME}'; expected 'efcore/v*'."
+              exit 1
+            fi
+            TAG_VER="${GITHUB_REF_NAME#efcore/v}"
+            if [[ "$VER" != "$TAG_VER" ]]; then
+              echo "::error::MinVer resolved '$VER' but pushed tag '${GITHUB_REF_NAME}' expects '$TAG_VER'."
+              exit 1
+            fi
+          fi
+
+          IS_REAL_PUBLISH="false"
+          if [[ "${GITHUB_REF}" == refs/tags/efcore/* && ( "$EVENT_NAME" != "workflow_dispatch" || "$DRY_RUN" == "false" ) ]]; then
+            IS_REAL_PUBLISH="true"
+          fi
+
+          resolve_dep() {
+            local override_val="$1"
+            local tag_prefix="$2"
+            local csproj="$3"
+            local label="$4"
+
+            if [[ -n "$override_val" ]]; then
+              echo "$override_val"
+              return 0
+            fi
+            local latest_tag
+            if latest_tag="$(git describe --tags --abbrev=0 --match "${tag_prefix}*" 2>/dev/null)"; then
+              echo "${latest_tag#${tag_prefix}}"
+              return 0
+            fi
+            if [[ "$IS_REAL_PUBLISH" == "true" ]]; then
+              echo "::error::No reachable '${tag_prefix}*' tag found. Publish a matching '${tag_prefix}*' release before publishing ServiceBroker.Net.EntityFrameworkCore." >&2
+              return 1
+            fi
+            dotnet msbuild "$csproj" -t:MinVer -getProperty:PackageVersion -p:Configuration=Release | tr -d '\r\n'
+          }
+
+          validate_semver() {
+            local ver_val="$1"
+            local label="$2"
+            if [[ ! "$ver_val" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Resolved $label version '$ver_val' is not a valid SemVer 2.0 string."
+              exit 1
+            fi
+          }
+
+          CLIENT_VER="$(resolve_dep "$CLIENT_OVERRIDE" "client/v" "src/ServiceBroker.Net.Client/ServiceBroker.Net.Client.csproj" "Client/Abstractions")"
+          validate_semver "$CLIENT_VER" "Client/Abstractions"
+
+          OUTBOX_VER="$(resolve_dep "$OUTBOX_OVERRIDE" "outbox/v" "src/ServiceBroker.Net.Outbox.Abstractions/ServiceBroker.Net.Outbox.Abstractions.csproj" "Outbox Abstractions")"
+          validate_semver "$OUTBOX_VER" "Outbox Abstractions"
+
+          SAGAS_VER="$(resolve_dep "$SAGAS_OVERRIDE" "sagas/v" "src/ServiceBroker.Net.Sagas/ServiceBroker.Net.Sagas.csproj" "Sagas")"
+          validate_semver "$SAGAS_VER" "Sagas"
+
+          # On real efcore/v* publishes, ensure upstream tags exist and have not diverged
+          if [[ "$IS_REAL_PUBLISH" == "true" ]]; then
+            if [[ -z "$CLIENT_OVERRIDE" ]]; then
+              if ! git rev-parse -q --verify "refs/tags/client/v${CLIENT_VER}" >/dev/null; then
+                echo "::error::Expected tag 'client/v${CLIENT_VER}' does not exist."
+                exit 1
+              fi
+              if ! git diff --quiet "client/v${CLIENT_VER}..HEAD" -- src/ServiceBroker.Net.Abstractions src/ServiceBroker.Net.Client; then
+                echo "::error::src/ServiceBroker.Net.Abstractions or src/ServiceBroker.Net.Client changed since tag 'client/v${CLIENT_VER}'. Publish a matching 'client/v*' release before publishing ServiceBroker.Net.EntityFrameworkCore."
+                exit 1
+              fi
+            fi
+
+            if [[ -z "$OUTBOX_OVERRIDE" ]]; then
+              if ! git rev-parse -q --verify "refs/tags/outbox/v${OUTBOX_VER}" >/dev/null; then
+                echo "::error::Expected tag 'outbox/v${OUTBOX_VER}' does not exist."
+                exit 1
+              fi
+              if ! git diff --quiet "outbox/v${OUTBOX_VER}..HEAD" -- src/ServiceBroker.Net.Outbox.Abstractions; then
+                echo "::error::src/ServiceBroker.Net.Outbox.Abstractions changed since tag 'outbox/v${OUTBOX_VER}'. Publish a matching 'outbox/v*' release before publishing ServiceBroker.Net.EntityFrameworkCore."
+                exit 1
+              fi
+            fi
+
+            if [[ -z "$SAGAS_OVERRIDE" ]]; then
+              if ! git rev-parse -q --verify "refs/tags/sagas/v${SAGAS_VER}" >/dev/null; then
+                echo "::error::Expected tag 'sagas/v${SAGAS_VER}' does not exist."
+                exit 1
+              fi
+              if ! git diff --quiet "sagas/v${SAGAS_VER}..HEAD" -- src/ServiceBroker.Net.Sagas; then
+                echo "::error::src/ServiceBroker.Net.Sagas changed since tag 'sagas/v${SAGAS_VER}'. Publish a matching 'sagas/v*' release before publishing ServiceBroker.Net.EntityFrameworkCore."
+                exit 1
+              fi
+            fi
+          fi
+
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+
+          echo "semver=$VER" >> "$GITHUB_OUTPUT"
+          echo "client_semver=$CLIENT_VER" >> "$GITHUB_OUTPUT"
+          echo "outbox_semver=$OUTBOX_VER" >> "$GITHUB_OUTPUT"
+          echo "sagas_semver=$SAGAS_VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Resolved ServiceBroker.Net.EntityFrameworkCore version: $VER (prerelease=$IS_PRE, client=$CLIENT_VER, outbox=$OUTBOX_VER, sagas=$SAGAS_VER)"
+
+      - name: Build (Release)
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          OUTBOX_VER: ${{ steps.version.outputs.outbox_semver }}
+          SAGAS_VER: ${{ steps.version.outputs.sagas_semver }}
+        run: |
+          MINVER_ARGS=(
+            "-p:ClientMinVerVersionOverride=$CLIENT_VER"
+            "-p:OutboxMinVerVersionOverride=$OUTBOX_VER"
+            "-p:SagasMinVerVersionOverride=$SAGAS_VER"
+          )
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:EfCoreMinVerVersionOverride=$OVERRIDE")
+          fi
+          dotnet build --configuration Release --no-restore \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Run Unit Tests
+        run: dotnet test --configuration Release --no-build --filter TestCategory=Unit --verbosity normal
+
+      - name: Pack ServiceBroker.Net.EntityFrameworkCore
+        shell: bash
+        env:
+          OVERRIDE: ${{ inputs.version_override }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          OUTBOX_VER: ${{ steps.version.outputs.outbox_semver }}
+          SAGAS_VER: ${{ steps.version.outputs.sagas_semver }}
+        run: |
+          MINVER_ARGS=(
+            "-p:ClientMinVerVersionOverride=$CLIENT_VER"
+            "-p:OutboxMinVerVersionOverride=$OUTBOX_VER"
+            "-p:SagasMinVerVersionOverride=$SAGAS_VER"
+          )
+          if [[ -n "$OVERRIDE" ]]; then
+            MINVER_ARGS+=("-p:EfCoreMinVerVersionOverride=$OVERRIDE")
+          fi
+          mkdir -p artifacts/nupkg
+          dotnet pack src/ServiceBroker.Net.EntityFrameworkCore/ServiceBroker.Net.EntityFrameworkCore.csproj \
+            --configuration Release --no-build \
+            -o artifacts/nupkg \
+            -p:ContinuousIntegrationBuild=true \
+            "${MINVER_ARGS[@]}"
+
+      - name: Verify Package Contents, Nuspec Dependencies & Boundary
+        shell: pwsh
+        env:
+          VER: ${{ steps.version.outputs.semver }}
+          CLIENT_VER: ${{ steps.version.outputs.client_semver }}
+          OUTBOX_VER: ${{ steps.version.outputs.outbox_semver }}
+          SAGAS_VER: ${{ steps.version.outputs.sagas_semver }}
+        run: |
+          $ver = $env:VER
+          $clientVer = $env:CLIENT_VER
+          $outboxVer = $env:OUTBOX_VER
+          $sagasVer = $env:SAGAS_VER
+          $pkg = "artifacts/nupkg/ServiceBroker.Net.EntityFrameworkCore.$ver.nupkg"
+          $sym = "artifacts/nupkg/ServiceBroker.Net.EntityFrameworkCore.$ver.snupkg"
+
+          foreach ($f in @($pkg, $sym)) {
+            if (-not (Test-Path $f)) { throw "Expected package artifact missing: $f" }
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $pkg))
+          try {
+            $entryNames = @($zip.Entries | Select-Object -ExpandProperty FullName)
+            if ($entryNames -notcontains "README.md") {
+              throw "Missing README.md in $pkg."
+            }
+            if ($entryNames -notcontains "lib/net10.0/ServiceBroker.Net.EntityFrameworkCore.xml") {
+              throw "Missing XML documentation file lib/net10.0/ServiceBroker.Net.EntityFrameworkCore.xml in $pkg."
+            }
+
+            $entry = $zip.Entries | Where-Object { $_.FullName -like "*.nuspec" } | Select-Object -First 1
+            if ($null -eq $entry) { throw "Missing .nuspec in $pkg" }
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            try {
+              [xml]$nuspecXml = $reader.ReadToEnd()
+            } finally {
+              $reader.Dispose()
+            }
+
+            $deps = @($nuspecXml.SelectNodes("//*[local-name()='dependency']"))
+            $required = @{
+              "ServiceBroker.Net.Abstractions"        = $clientVer
+              "ServiceBroker.Net.Client"              = $clientVer
+              "ServiceBroker.Net.Outbox.Abstractions" = $outboxVer
+              "ServiceBroker.Net.Sagas"               = $sagasVer
+            }
+            foreach ($reqId in $required.Keys) {
+              $expectedVer = $required[$reqId]
+              $match = $deps | Where-Object { $_.id -eq $reqId -and $_.version -eq $expectedVer } | Select-Object -First 1
+              if ($null -eq $match) {
+                throw "ServiceBroker.Net.EntityFrameworkCore.nuspec missing dependency $reqId $expectedVer."
+              }
+            }
+
+            $efRel = $deps | Where-Object { $_.id -eq "Microsoft.EntityFrameworkCore.Relational" } | Select-Object -First 1
+            if ($null -eq $efRel) {
+              throw "ServiceBroker.Net.EntityFrameworkCore.nuspec missing dependency Microsoft.EntityFrameworkCore.Relational."
+            }
+
+            $forbidden = @(
+              "^Microsoft\.EntityFrameworkCore\.SqlServer$",
+              "^Npgsql",
+              "^Microsoft\.EntityFrameworkCore\.Sqlite$",
+              "^Microsoft\.Data\.SqlClient$",
+              "^ServiceBroker\.Net\.Service$",
+              "^ServiceBroker\.Net\.Testing$",
+              "^ServiceBroker\.Net\.TestBench$",
+              "^MinVer$",
+              "^Roslynator"
+            )
+            foreach ($dep in $deps) {
+              foreach ($pattern in $forbidden) {
+                if ($dep.id -match $pattern) {
+                  throw "Boundary violation: ServiceBroker.Net.EntityFrameworkCore.nuspec contains forbidden dependency '$($dep.id)' (matched '$pattern')!"
+                }
+              }
+            }
+            Write-Host "Verified ServiceBroker.Net.EntityFrameworkCore.$ver.nupkg nuspec cleanly (Client $clientVer, Outbox $outboxVer, Sagas $sagasVer, EF.Relational)."
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload NuGet Package Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-efcore-package-${{ steps.version.outputs.semver }}
+          path: artifacts/nupkg/*.*nupkg
+          retention-days: 30
+
+  publish-nuget:
+    name: Publish to NuGet.org & GitHub Release
+    needs: build-and-verify
+    if: >-
+      startsWith(github.ref, 'refs/tags/efcore/') &&
+      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget-production
+      url: https://www.nuget.org/packages/ServiceBroker.Net.EntityFrameworkCore/${{ needs.build-and-verify.outputs.version }}
+    permissions:
+      id-token: write
+      contents: write
+      attestations: write
+
+    steps:
+      - name: Download Verified NuGet Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-efcore-package-${{ needs.build-and-verify.outputs.version }}
+          path: artifacts/nupkg
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Validate NUGET_USERNAME Variable Is Configured
+        shell: bash
+        env:
+          NUGET_USERNAME: ${{ vars.NUGET_USERNAME }}
+        run: |
+          if [[ -z "${NUGET_USERNAME}" ]]; then
+            echo "::error::Environment variable NUGET_USERNAME (your nuget.org profile username, not email) is not configured in the 'nuget-production' GitHub Environment."
+            exit 1
+          fi
+
+      - name: Authenticate with NuGet.org via Trusted Publishing (OIDC)
+        id: nuget_login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USERNAME }}
+
+      - name: Push ServiceBroker.Net.EntityFrameworkCore to NuGet.org
+        env:
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/nupkg/ServiceBroker.Net.EntityFrameworkCore.${VER}.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "${NUGET_API_KEY}" \
+            --skip-duplicate
+
+      - name: Attest Build Provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'artifacts/nupkg/*.nupkg'
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release for $TAG already exists. Uploading package artifacts..."
+            gh release upload "$TAG" \
+              artifacts/nupkg/*.nupkg \
+              artifacts/nupkg/*.snupkg \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            echo "Creating new release for $TAG..."
+            FLAGS=(--repo "$GH_REPO" --title "EntityFrameworkCore v${VER}" --generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              artifacts/nupkg/*.nupkg \
+              artifacts/nupkg/*.snupkg \
+              "${FLAGS[@]}"
+          fi

@@ -26,7 +26,8 @@
     <MinVerDefaultPreReleaseIdentifiers>alpha.0</MinVerDefaultPreReleaseIdentifiers>
     <MinVerVersionOverride Condition="'$(TestingMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Testing'">$(TestingMinVerVersionOverride)</MinVerVersionOverride>
     <MinVerVersionOverride Condition="'$(ClientMinVerVersionOverride)' != '' and ('$(MSBuildProjectName)' == 'ServiceBroker.Net.Abstractions' or '$(MSBuildProjectName)' == 'ServiceBroker.Net.Client')">$(ClientMinVerVersionOverride)</MinVerVersionOverride>
-    <MinVerVersionOverride Condition="'$(OutboxMinVerVersionOverride)' != '' and ('$(MSBuildProjectName)' == 'ServiceBroker.Net.Outbox.Abstractions' or '$(MSBuildProjectName)' == 'ServiceBroker.Net.EntityFrameworkCore')">$(OutboxMinVerVersionOverride)</MinVerVersionOverride>
+    <MinVerVersionOverride Condition="'$(OutboxMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Outbox.Abstractions'">$(OutboxMinVerVersionOverride)</MinVerVersionOverride>
+    <MinVerVersionOverride Condition="'$(EfCoreMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.EntityFrameworkCore'">$(EfCoreMinVerVersionOverride)</MinVerVersionOverride>
     <MinVerVersionOverride Condition="'$(SagasMinVerVersionOverride)' != '' and '$(MSBuildProjectName)' == 'ServiceBroker.Net.Sagas'">$(SagasMinVerVersionOverride)</MinVerVersionOverride>
   </PropertyGroup>
 

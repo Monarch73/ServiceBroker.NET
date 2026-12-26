@@ -8,7 +8,7 @@
     <EnablePackageValidation>true</EnablePackageValidation>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <MinVerTagPrefix>outbox/v</MinVerTagPrefix>
+    <MinVerTagPrefix>efcore/v</MinVerTagPrefix>
   </PropertyGroup>
 
   <ItemGroup>
