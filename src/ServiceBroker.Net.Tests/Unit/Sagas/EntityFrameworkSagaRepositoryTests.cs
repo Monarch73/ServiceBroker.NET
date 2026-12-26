@@ -176,12 +176,18 @@ public sealed class EntityFrameworkSagaRepositoryTests
 
         const string secretKey = "EXT-PARAM-9876";
         await harness.Bus.PublishAsync(new StartByExternalKeyEvent(secretKey, 42m), cancellationToken: TestContext.CancellationToken);
-        Assert.IsTrue(await WaitForSagaCountAsync<TestSagaState>(provider, 1, TestContext.CancellationToken));
+        Assert.IsTrue(await harness.Consumed.AnyAsync<StartByExternalKeyEvent>(
+            static m => m.ExternalKey == secretKey,
+            TestContext.CancellationToken));
+        Assert.AreEqual(1, await GetSagaCountAsync<TestSagaState>(provider, TestContext.CancellationToken));
 
         capturedCommands.Clear();
 
         await harness.Bus.PublishAsync(new CompleteByExternalKeyEvent(secretKey), cancellationToken: TestContext.CancellationToken);
-        Assert.IsTrue(await WaitForSagaStateAsync<TestSagaState>(provider, s => s.CurrentState == "Completed", TestContext.CancellationToken));
+        Assert.IsTrue(await harness.Consumed.AnyAsync<CompleteByExternalKeyEvent>(
+            static m => m.ExternalKey == secretKey,
+            TestContext.CancellationToken));
+        Assert.IsTrue(await HasSagaStateAsync<TestSagaState>(provider, s => s.CurrentState == "Completed", TestContext.CancellationToken));
 
         bool foundParameterizedQuery = capturedCommands.Any(cmd =>
             cmd.Sql.Contains("ExternalKey", StringComparison.Ordinal)
@@ -483,16 +489,24 @@ public sealed class EntityFrameworkSagaRepositoryTests
         // Multi-step finalize deletes existing row.
         Guid multiStepId = Guid.CreateVersion7();
         await harness.Bus.PublishAsync(new StartSagaEvent(multiStepId, 20m), cancellationToken: TestContext.CancellationToken);
-        Assert.IsTrue(await WaitForSagaStateAsync<TestSagaState>(provider, s => s.CorrelationId == multiStepId, TestContext.CancellationToken));
+        Assert.IsTrue(await harness.Consumed.AnyAsync<StartSagaEvent>(
+            m => m.Id == multiStepId,
+            TestContext.CancellationToken));
+        Assert.IsTrue(await HasSagaStateAsync<TestSagaState>(provider, s => s.CorrelationId == multiStepId, TestContext.CancellationToken));
 
         await harness.Bus.PublishAsync(new FinishSagaEvent(multiStepId), cancellationToken: TestContext.CancellationToken);
-        Assert.IsTrue(await WaitForSagaMissingAsync<TestSagaState>(provider, multiStepId, TestContext.CancellationToken));
+        Assert.IsTrue(await harness.Consumed.AnyAsync<FinishSagaEvent>(
+            m => m.Id == multiStepId,
+            TestContext.CancellationToken));
+        Assert.IsNull(await FindSagaByIdAsync<TestSagaState>(provider, multiStepId, TestContext.CancellationToken));
 
         // Initial-to-final skips INSERT completely while still committing domain side-effects.
         Guid instantId = Guid.CreateVersion7();
         await harness.Bus.PublishAsync(new InstantFinalizeEvent(instantId, 99m), cancellationToken: TestContext.CancellationToken);
-        Assert.IsTrue(await harness.Consumed.AnyAsync<InstantFinalizeEvent>(cancellationToken: TestContext.CancellationToken));
-        Assert.IsTrue(await WaitForSagaMissingAsync<TestSagaState>(provider, instantId, TestContext.CancellationToken));
+        Assert.IsTrue(await harness.Consumed.AnyAsync<InstantFinalizeEvent>(
+            m => m.Id == instantId,
+            TestContext.CancellationToken));
+        Assert.IsNull(await FindSagaByIdAsync<TestSagaState>(provider, instantId, TestContext.CancellationToken));
 
         await harness.StopAsync(TestContext.CancellationToken);
     }
@@ -530,8 +544,10 @@ public sealed class EntityFrameworkSagaRepositoryTests
 
         Guid successId = Guid.CreateVersion7();
         await harness.Bus.PublishAsync(new StartSagaEvent(successId, 55m), cancellationToken: TestContext.CancellationToken);
-        Assert.IsTrue(await harness.Consumed.AnyAsync<StartSagaEvent>(cancellationToken: TestContext.CancellationToken));
-        Assert.IsTrue(await WaitForSagaStateAsync<TestSagaState>(provider, s => s.CorrelationId == successId, TestContext.CancellationToken));
+        Assert.IsTrue(await harness.Consumed.AnyAsync<StartSagaEvent>(
+            m => m.Id == successId,
+            TestContext.CancellationToken));
+        Assert.IsTrue(await HasSagaStateAsync<TestSagaState>(provider, s => s.CorrelationId == successId, TestContext.CancellationToken));
 
         await using (AsyncServiceScope scope = provider.CreateAsyncScope())
         {
@@ -838,73 +854,38 @@ public sealed class EntityFrameworkSagaRepositoryTests
         await db.Database.EnsureCreatedAsync(cancellationToken);
     }
 
-    private static async Task<bool> WaitForSagaCountAsync<TState>(
+    private static async Task<int> GetSagaCountAsync<TState>(
         IServiceProvider provider,
-        int expectedCount,
         CancellationToken cancellationToken)
         where TState : class, ISagaState
     {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline)
-        {
-            await using AsyncServiceScope scope = provider.CreateAsyncScope();
-            var query = scope.ServiceProvider.GetRequiredService<ISagaQueryRepository<TState>>();
-            IReadOnlyList<TState> items = await query.QueryAsync(cancellationToken: cancellationToken);
-            if (items.Count == expectedCount)
-            {
-                return true;
-            }
-
-            await Task.Delay(20, cancellationToken);
-        }
-
-        return false;
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        var query = scope.ServiceProvider.GetRequiredService<ISagaQueryRepository<TState>>();
+        IReadOnlyList<TState> items = await query.QueryAsync(cancellationToken: cancellationToken);
+        return items.Count;
     }
 
-    private static async Task<bool> WaitForSagaStateAsync<TState>(
+    private static async Task<bool> HasSagaStateAsync<TState>(
         IServiceProvider provider,
         Func<TState, bool> predicate,
         CancellationToken cancellationToken)
         where TState : class, ISagaState
     {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline)
-        {
-            await using AsyncServiceScope scope = provider.CreateAsyncScope();
-            var query = scope.ServiceProvider.GetRequiredService<ISagaQueryRepository<TState>>();
-            IReadOnlyList<TState> items = await query.QueryAsync(cancellationToken: cancellationToken);
-            if (items.Any(predicate))
-            {
-                return true;
-            }
-
-            await Task.Delay(20, cancellationToken);
-        }
-
-        return false;
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        var query = scope.ServiceProvider.GetRequiredService<ISagaQueryRepository<TState>>();
+        IReadOnlyList<TState> items = await query.QueryAsync(cancellationToken: cancellationToken);
+        return items.Any(predicate);
     }
 
-    private static async Task<bool> WaitForSagaMissingAsync<TState>(
+    private static async Task<TState?> FindSagaByIdAsync<TState>(
         IServiceProvider provider,
         Guid correlationId,
         CancellationToken cancellationToken)
         where TState : class, ISagaState
     {
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline)
-        {
-            await using AsyncServiceScope scope = provider.CreateAsyncScope();
-            var query = scope.ServiceProvider.GetRequiredService<ISagaQueryRepository<TState>>();
-            TState? item = await query.FindByIdAsync(correlationId, cancellationToken);
-            if (item is null)
-            {
-                return true;
-            }
-
-            await Task.Delay(20, cancellationToken);
-        }
-
-        return false;
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        var query = scope.ServiceProvider.GetRequiredService<ISagaQueryRepository<TState>>();
+        return await query.FindByIdAsync(correlationId, cancellationToken);
     }
 
     private sealed record StartSagaEvent(Guid Id, decimal Amount);
