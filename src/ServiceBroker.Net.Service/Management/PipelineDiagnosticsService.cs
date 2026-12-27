@@ -27,6 +27,7 @@ public sealed class PipelineDiagnosticsService
     private readonly TimeProvider _timeProvider;
     private readonly EndpointRoutingResolver? _routingResolver;
     private readonly ITemporaryEndpointStore? _temporaryEndpointStore;
+    private readonly IRecurringScheduleStore? _recurringScheduleStore;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PipelineDiagnosticsService"/> class.
@@ -40,7 +41,8 @@ public sealed class PipelineDiagnosticsService
         IOptions<ManagementOptions>? options = null,
         TimeProvider? timeProvider = null,
         EndpointRoutingResolver? routingResolver = null,
-        ITemporaryEndpointStore? temporaryEndpointStore = null)
+        ITemporaryEndpointStore? temporaryEndpointStore = null,
+        IRecurringScheduleStore? recurringScheduleStore = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
@@ -57,6 +59,7 @@ public sealed class PipelineDiagnosticsService
         _timeProvider = timeProvider ?? TimeProvider.System;
         _routingResolver = routingResolver;
         _temporaryEndpointStore = temporaryEndpointStore;
+        _recurringScheduleStore = recurringScheduleStore;
     }
 
     /// <summary>
@@ -98,6 +101,8 @@ public sealed class PipelineDiagnosticsService
         long schedulerQueueDepth = GetQueueRowCount(snapshot.QueueStats, model.SchedulerQueueName);
         long pendingScheduledCount = await TryCountPendingScheduledAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
+        long activeRecurringCount = await TryCountActiveRecurringAsync(model.SchemaName, cancellationToken)
+            .ConfigureAwait(false);
         string healthStatus = DetermineHealthStatus(snapshot.IsBrokerEnabled, endpoints, snapshot);
 
         return new PipelineOverviewDto(
@@ -119,7 +124,8 @@ public sealed class PipelineDiagnosticsService
             Subscriptions: subscriptions,
             ConnectedClients: connectedClients,
             ConversationStates: snapshot.ConversationStates,
-            TransmissionQueueErrors: snapshot.TransmissionErrors);
+            TransmissionQueueErrors: snapshot.TransmissionErrors,
+            ActiveRecurringScheduleCount: activeRecurringCount);
     }
 
     private List<EndpointDiagnosticsDto> BuildEndpointDiagnostics(
@@ -313,6 +319,24 @@ public sealed class PipelineDiagnosticsService
         try
         {
             return await _scheduledMessageStore.CountPendingAsync(schemaName, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
+        {
+            return 0;
+        }
+    }
+
+    private async Task<long> TryCountActiveRecurringAsync(string schemaName, CancellationToken ct)
+    {
+        if (_recurringScheduleStore is null)
+        {
+            return 0;
+        }
+
+        try
+        {
+            RecurringScheduleCounts counts = await _recurringScheduleStore.GetCountsAsync(schemaName, ct).ConfigureAwait(false);
+            return counts.ActiveCount;
         }
         catch (Exception ex) when (SqlTransientErrorDetector.IsInvalidObjectName(ex) || SqlTransientErrorDetector.IsPermissionDenied(ex))
         {

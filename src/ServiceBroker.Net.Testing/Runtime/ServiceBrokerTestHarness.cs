@@ -33,6 +33,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
 
     public ServiceBrokerTestHarness(
         IBus bus,
+        IRecurringMessageScheduler recurringScheduler,
         InMemoryBrokerState state,
         InMemoryBrokerObserver observer,
         SentMessageList sent,
@@ -49,6 +50,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         IEndpointStreamStateProvider? streamStateProvider = null)
     {
         ArgumentNullException.ThrowIfNull(bus);
+        ArgumentNullException.ThrowIfNull(recurringScheduler);
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(observer);
         ArgumentNullException.ThrowIfNull(sent);
@@ -64,6 +66,7 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
         ArgumentNullException.ThrowIfNull(hostedServices);
 
         Bus = bus;
+        RecurringScheduler = recurringScheduler;
         _state = state;
         _observer = observer;
         _sent = sent;
@@ -81,6 +84,8 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
     }
 
     public IBus Bus { get; }
+
+    public IRecurringMessageScheduler RecurringScheduler { get; }
 
     public ISentMessageList Sent => _sent;
 
@@ -204,6 +209,9 @@ internal sealed class ServiceBrokerTestHarness : ITestHarness
 
     public int GetPendingScheduledMessageCount() =>
         _state.PendingScheduledCount;
+
+    public int GetActiveRecurringScheduleCount() =>
+        _state.ActiveRecurringScheduleCount;
 
     public bool HasRegisteredEndpoint(string endpointName) =>
         _state.HasRegisteredEndpoint(endpointName);

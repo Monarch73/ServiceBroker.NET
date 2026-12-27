@@ -200,6 +200,7 @@ internal sealed class EndpointAclEvaluator(IOptions<BrokerSecurityOptions> optio
             BrokerAclOperation.ScheduleSend => MatchesAny(rule.AllowScheduleSend, target, StringComparison.OrdinalIgnoreCase),
             BrokerAclOperation.SchedulePublish => MatchesAny(rule.AllowSchedulePublish, target, StringComparison.Ordinal),
             BrokerAclOperation.CancelSchedule => rule.AllowCancelSchedule,
+            BrokerAclOperation.ManageRecurringSchedule => MatchesAny(rule.AllowManageRecurringSchedules, target, StringComparison.OrdinalIgnoreCase),
             _ => false,
         };
 
@@ -219,6 +220,7 @@ internal sealed class EndpointAclEvaluator(IOptions<BrokerSecurityOptions> optio
             BrokerAclOperation.ScheduleSend => HasNonEmptyPattern(rule.AllowScheduleSend),
             BrokerAclOperation.SchedulePublish => HasNonEmptyPattern(rule.AllowSchedulePublish),
             BrokerAclOperation.CancelSchedule => rule.AllowCancelSchedule,
+            BrokerAclOperation.ManageRecurringSchedule => HasNonEmptyPattern(rule.AllowManageRecurringSchedules),
             _ => false,
         };
 

@@ -67,6 +67,8 @@ internal static class ServiceBrokerServiceDefaults
     public const int MaxDeadLetterPeekCount = 500;
     public const int DefaultScheduledPeekCount = 50;
     public const int MaxScheduledPeekCount = 500;
+    public const int DefaultRecurringPeekCount = 50;
+    public const int MaxRecurringPeekCount = 500;
     public const int MaxDeadLetterReplayCount = 500;
     public const int MaxDeadLetterPurgeCount = 5_000;
     public const int MaxDeadLetterScanCount = 5_000;
@@ -94,6 +96,9 @@ internal static class ServiceBrokerServiceDefaults
     public static readonly TimeSpan DefaultTemporaryEndpointReaperInterval = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan MinTemporaryEndpointReaperInterval = TimeSpan.FromSeconds(1);
     public static readonly TimeSpan DefaultMaxTemporaryEndpointTtl = TimeSpan.FromHours(1);
+    public static readonly TimeSpan DefaultRecurringMisfireGracePeriod = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan MinRecurringMisfireGracePeriod = TimeSpan.FromSeconds(1);
+    public static readonly TimeSpan MaxRecurringMisfireGracePeriod = TimeSpan.FromHours(24);
     public static readonly TimeSpan DefaultManagementCookieExpiration = TimeSpan.FromHours(8);
     public static readonly IReadOnlyList<string> DefaultJwtPrincipalClaimTypes = ["client_id", "azp", "sub"];
     public static readonly IReadOnlyList<string> DefaultOidcScopes = ["openid", "profile"];

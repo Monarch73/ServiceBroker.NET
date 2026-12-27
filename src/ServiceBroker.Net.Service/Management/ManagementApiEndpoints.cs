@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Security;
 
@@ -34,6 +35,7 @@ public static class ManagementApiEndpoints
         MapDiagnosticsAndTopologyEndpoints(group);
         MapDeadLetterEndpoints(group);
         MapScheduledMessageEndpoints(group);
+        MapRecurringScheduleEndpoints(group);
         MapSubscriptionEndpoints(group);
         MapAdminEndpoints(group);
 
@@ -124,6 +126,86 @@ public static class ManagementApiEndpoints
             .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
             .WithMetadata(new ManagementEndpointErrorMetadata("Scheduled message cancellation failed"))
             .Produces<CancelScheduledMessageResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static void MapRecurringScheduleEndpoints(RouteGroupBuilder group)
+    {
+        group.MapGet("/recurring", ListRecurringSchedulesAsync)
+            .WithName("ListRecurringSchedules")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Viewer)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule listing failed"))
+            .Produces<RecurringSchedulesResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapPost("/recurring", CreateManualRecurringScheduleAsync)
+            .WithName("CreateManualRecurringSchedule")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule creation failed"))
+            .Produces<RecurringScheduleDto>(StatusCodes.Status201Created)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapPut("/recurring/{key}", UpdateManualRecurringScheduleAsync)
+            .WithName("UpdateManualRecurringSchedule")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule update failed"))
+            .Produces<RecurringScheduleDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapPost("/recurring/{key}/pause", PauseRecurringScheduleAsync)
+            .WithName("PauseRecurringSchedule")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule pause failed"))
+            .Produces<RecurringScheduleActionResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapPost("/recurring/{key}/resume", ResumeRecurringScheduleAsync)
+            .WithName("ResumeRecurringSchedule")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule resume failed"))
+            .Produces<RecurringScheduleActionResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapPost("/recurring/{key}/trigger", TriggerRecurringScheduleAsync)
+            .WithName("TriggerRecurringSchedule")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule trigger failed"))
+            .Produces<TriggerRecurringScheduleResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
+        group.MapDelete("/recurring/{key}", DeleteRecurringScheduleAsync)
+            .WithName("DeleteRecurringSchedule")
+            .RequireAuthorization(ManagementAuthorizationPolicies.Operator)
+            .WithMetadata(new ManagementEndpointErrorMetadata("Recurring schedule deletion failed"))
+            .Produces<DeleteRecurringScheduleResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -292,6 +374,152 @@ public static class ManagementApiEndpoints
                 {
                     ["tokenId"] = result.TokenId,
                     ["cancelled"] = false,
+                });
+    }
+
+    private static async Task<IResult> ListRecurringSchedulesAsync(
+        [FromQuery] int? maxCount,
+        HttpContext httpContext,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
+        [FromServices] BrokerPrincipalResolver principalResolver,
+        [FromServices] ManagementRoleEvaluator roleEvaluator,
+        CancellationToken ct)
+    {
+        bool payloadInspectionAuthorized = IsPayloadInspectionAuthorized(
+            httpContext,
+            securityOptions,
+            principalResolver,
+            roleEvaluator);
+        RecurringSchedulesResponse result = await recurringSchedules
+            .ListRecurringSchedulesAsync(maxCount, payloadInspectionAuthorized, ct)
+            .ConfigureAwait(false);
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> CreateManualRecurringScheduleAsync(
+        [FromBody] CreateManualRecurringScheduleRequest request,
+        HttpContext httpContext,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
+        [FromServices] BrokerPrincipalResolver principalResolver,
+        [FromServices] ManagementRoleEvaluator roleEvaluator,
+        CancellationToken ct)
+    {
+        bool payloadInspectionAuthorized = IsPayloadInspectionAuthorized(
+            httpContext,
+            securityOptions,
+            principalResolver,
+            roleEvaluator);
+        RecurringScheduleDto created = await recurringSchedules
+            .CreateManualRecurringScheduleAsync(request, payloadInspectionAuthorized, ct)
+            .ConfigureAwait(false);
+        return Results.Created($"/api/v1/recurring/{Uri.EscapeDataString(created.ScheduleKey)}", created);
+    }
+
+    private static async Task<IResult> UpdateManualRecurringScheduleAsync(
+        string key,
+        [FromBody] UpdateManualRecurringScheduleRequest request,
+        HttpContext httpContext,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
+        [FromServices] BrokerPrincipalResolver principalResolver,
+        [FromServices] ManagementRoleEvaluator roleEvaluator,
+        CancellationToken ct)
+    {
+        bool payloadInspectionAuthorized = IsPayloadInspectionAuthorized(
+            httpContext,
+            securityOptions,
+            principalResolver,
+            roleEvaluator);
+        RecurringScheduleDto? updated = await recurringSchedules
+            .UpdateManualRecurringScheduleAsync(key, request, payloadInspectionAuthorized, ct)
+            .ConfigureAwait(false);
+        return updated is not null
+            ? Results.Ok(updated)
+            : Results.Problem(
+                title: "Recurring schedule not found",
+                detail: $"No recurring schedule matching key '{key}' was found.",
+                statusCode: StatusCodes.Status404NotFound);
+    }
+
+    private static async Task<IResult> PauseRecurringScheduleAsync(
+        string key,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        CancellationToken ct)
+    {
+        RecurringScheduleActionOutcome outcome = await recurringSchedules
+            .PauseRecurringScheduleAsync(key, ct)
+            .ConfigureAwait(false);
+        return outcome.Found
+            ? Results.Ok(new RecurringScheduleActionResponse(
+                outcome.ScheduleKey,
+                outcome.IsPaused,
+                outcome.NextFireTimeUtc,
+                outcome.Changed))
+            : Results.Problem(
+                title: "Recurring schedule not found",
+                detail: $"No recurring schedule matching key '{outcome.ScheduleKey}' was found.",
+                statusCode: StatusCodes.Status404NotFound);
+    }
+
+    private static async Task<IResult> ResumeRecurringScheduleAsync(
+        string key,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        CancellationToken ct)
+    {
+        RecurringScheduleActionOutcome outcome = await recurringSchedules
+            .ResumeRecurringScheduleAsync(key, ct)
+            .ConfigureAwait(false);
+        return outcome.Found
+            ? Results.Ok(new RecurringScheduleActionResponse(
+                outcome.ScheduleKey,
+                outcome.IsPaused,
+                outcome.NextFireTimeUtc,
+                outcome.Changed))
+            : Results.Problem(
+                title: "Recurring schedule not found",
+                detail: $"No recurring schedule matching key '{outcome.ScheduleKey}' was found.",
+                statusCode: StatusCodes.Status404NotFound);
+    }
+
+    private static async Task<IResult> TriggerRecurringScheduleAsync(
+        string key,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        CancellationToken ct)
+    {
+        RecurringScheduleTriggerOutcome outcome = await recurringSchedules
+            .TriggerRecurringScheduleAsync(key, ct)
+            .ConfigureAwait(false);
+        return outcome.Found
+            ? Results.Ok(new TriggerRecurringScheduleResponse(
+                outcome.ScheduleKey,
+                outcome.MessageId!.Value,
+                outcome.TriggeredAtUtc!.Value))
+            : Results.Problem(
+                title: "Recurring schedule not found",
+                detail: $"No recurring schedule matching key '{outcome.ScheduleKey}' was found.",
+                statusCode: StatusCodes.Status404NotFound);
+    }
+
+    private static async Task<IResult> DeleteRecurringScheduleAsync(
+        string key,
+        [FromServices] RecurringScheduleManagementService recurringSchedules,
+        CancellationToken ct)
+    {
+        bool deleted = await recurringSchedules
+            .DeleteRecurringScheduleAsync(key, ct)
+            .ConfigureAwait(false);
+        return deleted
+            ? Results.Ok(new DeleteRecurringScheduleResponse(key, Deleted: true))
+            : Results.Problem(
+                title: "Recurring schedule not found",
+                detail: $"No recurring schedule matching key '{key}' was found.",
+                statusCode: StatusCodes.Status404NotFound,
+                extensions: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["scheduleKey"] = key,
+                    ["deleted"] = false,
                 });
     }
 

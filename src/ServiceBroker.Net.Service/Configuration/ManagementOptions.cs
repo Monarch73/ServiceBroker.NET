@@ -60,6 +60,17 @@ public sealed class ManagementOptions
     public int MaxScheduledPeekCount { get; set; } = ServiceBrokerServiceDefaults.MaxScheduledPeekCount;
 
     /// <summary>
+    /// Gets or sets the default number of recurring schedules returned when <c>maxCount</c> is omitted on
+    /// <c>GET /api/v1/recurring</c> (default <c>50</c>).
+    /// </summary>
+    public int DefaultRecurringPeekCount { get; set; } = ServiceBrokerServiceDefaults.DefaultRecurringPeekCount;
+
+    /// <summary>
+    /// Gets or sets the upper bound for <c>maxCount</c> accepted by recurring schedule listing operations (default <c>500</c>).
+    /// </summary>
+    public int MaxRecurringPeekCount { get; set; } = ServiceBrokerServiceDefaults.MaxRecurringPeekCount;
+
+    /// <summary>
     /// Gets or sets the upper bound for <c>MaxCount</c> accepted by dead-letter replay operations (default <c>500</c>).
     /// </summary>
     public int MaxDeadLetterReplayCount { get; set; } = ServiceBrokerServiceDefaults.MaxDeadLetterReplayCount;

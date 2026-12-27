@@ -26,6 +26,7 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
     private readonly ServiceBrokerSystemMessageHandler _systemHandler;
     private readonly ILogger<ScheduledMessageWorker> _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly IRecurringScheduleService? _recurringScheduleService;
     private long _dispatchedCount;
 
     /// <summary>
@@ -40,7 +41,8 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         IOptions<SqlServerTransportOptions> options,
         ServiceBrokerSystemMessageHandler systemHandler,
         ILogger<ScheduledMessageWorker> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IRecurringScheduleService? recurringScheduleService = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -60,6 +62,7 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         _systemHandler = systemHandler;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _recurringScheduleService = recurringScheduleService;
     }
 
     /// <summary>Gets the cumulative count of scheduled messages dispatched upon <c>DialogTimer</c> expiration.</summary>
@@ -74,6 +77,22 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         if (model is null)
         {
             return;
+        }
+
+        if (_recurringScheduleService is not null)
+        {
+            try
+            {
+                await _recurringScheduleService.ReconcileOrphanedTimersAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogWorkerError(_logger, 0, ex);
+            }
         }
 
         await SqlQueueReceiveLoop.RunAsync(
@@ -108,13 +127,17 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
 
             if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.DialogTimer, StringComparison.Ordinal))
             {
-                await ProcessDialogTimerAsync(
+                bool dialogEnded = await ProcessDialogTimerAsync(
                     transaction,
                     schemaName,
                     message.ConversationHandle,
                     postCommitActions,
                     cancellationToken).ConfigureAwait(false);
-                endedHandles.Add(message.ConversationHandle);
+                if (dialogEnded)
+                {
+                    endedHandles.Add(message.ConversationHandle);
+                }
+
                 continue;
             }
 
@@ -128,7 +151,7 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         }
     }
 
-    private async Task ProcessDialogTimerAsync(
+    private async Task<bool> ProcessDialogTimerAsync(
         IBrokerTransactionContext transaction,
         string schemaName,
         Guid timerHandle,
@@ -185,10 +208,21 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
                 ServiceBrokerMetrics.RecordScheduledMessageDispatched(metricTarget);
             });
         }
+        else if (_recurringScheduleService is not null)
+        {
+            bool rearmed = await _recurringScheduleService
+                .ProcessDialogTimerAsync(transaction, schemaName, timerHandle, postCommitActions, cancellationToken)
+                .ConfigureAwait(false);
+            if (rearmed)
+            {
+                return false;
+            }
+        }
 
         await _transport
             .TryEndConversationIgnoringDialogErrorsAsync(transaction, timerHandle, cancellationToken)
             .ConfigureAwait(false);
+        return true;
     }
 
     [LoggerMessage(

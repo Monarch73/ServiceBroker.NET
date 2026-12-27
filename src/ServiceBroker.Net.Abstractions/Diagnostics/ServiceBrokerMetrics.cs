@@ -176,6 +176,36 @@ public static class ServiceBrokerMetrics
         unit: "{event}",
         description: "Total temporary endpoint drop attempts deferred due to SQL lock contention.");
 
+    private static readonly Counter<long> RecurringSchedulesUpsertedCounter = Meter.CreateCounter<long>(
+        "servicebroker.recurring.upserted",
+        unit: "{schedule}",
+        description: "Total recurring CRON schedule upsert operations.");
+
+    private static readonly Counter<long> RecurringSchedulesFiredCounter = Meter.CreateCounter<long>(
+        "servicebroker.recurring.fired",
+        unit: "{message}",
+        description: "Total recurring CRON schedule firings grouped by destination and bounded trigger kind.");
+
+    private static readonly Counter<long> RecurringSchedulesMisfiresSkippedCounter = Meter.CreateCounter<long>(
+        "servicebroker.recurring.misfires_skipped",
+        unit: "{event}",
+        description: "Total recurring CRON misfires skipped according to SkipMissed policy.");
+
+    private static readonly Counter<long> RecurringSchedulesPausedCounter = Meter.CreateCounter<long>(
+        "servicebroker.recurring.paused",
+        unit: "{schedule}",
+        description: "Total recurring CRON schedule pause operations.");
+
+    private static readonly Counter<long> RecurringSchedulesResumedCounter = Meter.CreateCounter<long>(
+        "servicebroker.recurring.resumed",
+        unit: "{schedule}",
+        description: "Total recurring CRON schedule resume operations.");
+
+    private static readonly Counter<long> RecurringSchedulesDeletedCounter = Meter.CreateCounter<long>(
+        "servicebroker.recurring.deleted",
+        unit: "{schedule}",
+        description: "Total recurring CRON schedule delete operations.");
+
     /// <summary>Records one or more point-to-point sent messages.</summary>
     public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
         MessagesSentCounter.Add(
@@ -431,4 +461,61 @@ public static class ServiceBrokerMetrics
     /// </summary>
     public static void RecordTemporaryEndpointReapDeferred() =>
         TemporaryEndpointsReapDeferredCounter.Add(1);
+
+    /// <summary>
+    /// Records a recurring CRON schedule upsert using a bounded-cardinality component tag only.
+    /// </summary>
+    /// <param name="component">The emitting component (see <see cref="ServiceBrokerDiagnostics.Components"/>).</param>
+    public static void RecordRecurringScheduleUpserted(string component) =>
+        RecurringSchedulesUpsertedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>
+    /// Records a recurring CRON schedule firing using bounded-cardinality destination and trigger kind tags only.
+    /// Never pass an unbounded schedule key as a metric tag.
+    /// </summary>
+    /// <param name="destinationOrMessageType">The target endpoint name or primary message type URN.</param>
+    /// <param name="triggerKind">The bounded trigger kind (see <see cref="ServiceBrokerDiagnostics.RecurringTriggerKinds"/>).</param>
+    public static void RecordRecurringScheduleFired(string destinationOrMessageType, string triggerKind) =>
+        RecurringSchedulesFiredCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationOrMessageType),
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerRecurringTriggerKind, triggerKind));
+
+    /// <summary>
+    /// Records a recurring CRON misfire skipped under <c>SkipMissed</c> policy using a bounded destination tag only.
+    /// </summary>
+    /// <param name="destinationOrMessageType">The target endpoint name or primary message type URN.</param>
+    public static void RecordRecurringScheduleMisfireSkipped(string destinationOrMessageType) =>
+        RecurringSchedulesMisfiresSkippedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationOrMessageType));
+
+    /// <summary>
+    /// Records a recurring CRON schedule pause operation using a bounded-cardinality component tag only.
+    /// </summary>
+    /// <param name="component">The emitting component (see <see cref="ServiceBrokerDiagnostics.Components"/>).</param>
+    public static void RecordRecurringSchedulePaused(string component) =>
+        RecurringSchedulesPausedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>
+    /// Records a recurring CRON schedule resume operation using a bounded-cardinality component tag only.
+    /// </summary>
+    /// <param name="component">The emitting component (see <see cref="ServiceBrokerDiagnostics.Components"/>).</param>
+    public static void RecordRecurringScheduleResumed(string component) =>
+        RecurringSchedulesResumedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>
+    /// Records a recurring CRON schedule delete operation using a bounded-cardinality component tag only.
+    /// </summary>
+    /// <param name="component">The emitting component (see <see cref="ServiceBrokerDiagnostics.Components"/>).</param>
+    public static void RecordRecurringScheduleDeleted(string component) =>
+        RecurringSchedulesDeletedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
 }

@@ -57,4 +57,12 @@ public sealed class EndpointAclRule
     /// Gets or sets whether principals matching this rule are permitted to call <c>CancelScheduledMessage</c> (default <see langword="false"/>).
     /// </summary>
     public bool AllowCancelSchedule { get; set; }
+
+    /// <summary>
+    /// Gets or sets schedule key glob patterns (case-insensitive) allowed for recurring CRON schedule management
+    /// (<c>UpsertRecurringSchedule</c>, <c>PauseRecurringSchedule</c>, <c>ResumeRecurringSchedule</c>,
+    /// <c>TriggerRecurringSchedule</c>, and <c>DeleteRecurringSchedule</c>).
+    /// Upserts additionally require <see cref="AllowScheduleSend"/> or <see cref="AllowSchedulePublish"/> for the target.
+    /// </summary>
+    public List<string> AllowManageRecurringSchedules { get; set; } = [];
 }

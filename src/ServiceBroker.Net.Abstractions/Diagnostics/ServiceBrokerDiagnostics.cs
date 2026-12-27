@@ -111,6 +111,25 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Bounded reason why a client batch consumer invocation was flushed.</summary>
         public const string ServiceBrokerBatchCompletionMode = "servicebroker.batch.completion_mode";
+
+        /// <summary>Unique logical identifier of a recurring CRON schedule (tracing tag only; never attach to metrics).</summary>
+        public const string ServiceBrokerRecurringScheduleKey = "servicebroker.recurring.schedule_key";
+
+        /// <summary>Bounded trigger kind classification for a recurring schedule firing.</summary>
+        public const string ServiceBrokerRecurringTriggerKind = "servicebroker.recurring.trigger_kind";
+    }
+
+    /// <summary>Bounded trigger kind values for <see cref="Tags.ServiceBrokerRecurringTriggerKind"/>.</summary>
+    public static class RecurringTriggerKinds
+    {
+        /// <summary>Fired on schedule by the native SQL conversation timer.</summary>
+        public const string Timer = "timer";
+
+        /// <summary>Fired immediately by an operator or client trigger-now request.</summary>
+        public const string Manual = "manual";
+
+        /// <summary>Fired once as a catch-up execution after exceeding the misfire grace period.</summary>
+        public const string MisfireCatchup = "misfire_catchup";
     }
 
     /// <summary>Bounded completion mode values for <see cref="Tags.ServiceBrokerBatchCompletionMode"/>.</summary>
@@ -201,6 +220,24 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Scheduled message cancellation operation.</summary>
         public const string CancelSchedule = "cancel_schedule";
+
+        /// <summary>Recurring CRON schedule upsert operation.</summary>
+        public const string UpsertRecurringSchedule = "upsert_recurring_schedule";
+
+        /// <summary>Recurring CRON schedule pause operation.</summary>
+        public const string PauseRecurringSchedule = "pause_recurring_schedule";
+
+        /// <summary>Recurring CRON schedule resume operation.</summary>
+        public const string ResumeRecurringSchedule = "resume_recurring_schedule";
+
+        /// <summary>Recurring CRON schedule manual trigger operation.</summary>
+        public const string TriggerRecurringSchedule = "trigger_recurring_schedule";
+
+        /// <summary>Recurring CRON schedule delete operation.</summary>
+        public const string DeleteRecurringSchedule = "delete_recurring_schedule";
+
+        /// <summary>Recurring CRON schedule firing operation.</summary>
+        public const string FireRecurringSchedule = "fire_recurring_schedule";
     }
 
     /// <summary>Retry tier values for <see cref="Tags.ServiceBrokerRetryTier"/>.</summary>

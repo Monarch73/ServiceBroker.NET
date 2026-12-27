@@ -264,7 +264,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         Assert.DoesNotContain("d.error ||", htmlWithoutHelper, StringComparison.Ordinal);
 
         int callCount = html.Split("formatApiError(d, res.status)", StringSplitOptions.None).Length - 1;
-        Assert.AreEqual(12, callCount, "All 12 management API error sites must call formatApiError(d, res.status).");
+        Assert.AreEqual(18, callCount, "All 18 management API error sites must call formatApiError(d, res.status).");
 
         await app.StopAsync(ct);
     }

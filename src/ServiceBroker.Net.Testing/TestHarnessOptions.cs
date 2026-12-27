@@ -42,6 +42,12 @@ public sealed class TestHarnessOptions
     public int MaxClientCreditsPerStream { get; set; } = 256;
 
     /// <summary>
+    /// Gets or sets the grace period beyond a recurring schedule's expected fire time before
+    /// <c>RecurringMisfirePolicy</c> classifies the tick as a misfire (default 60 seconds).
+    /// </summary>
+    public TimeSpan RecurringMisfireGracePeriod { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
     /// Gets or sets an optional <see cref="System.TimeProvider"/> override used for broker timers, delayed redeliveries,
     /// request timeouts, delivery leases, and envelope timestamps. When non-<see langword="null"/>, setting this replaces
     /// any pre-existing DI <see cref="System.TimeProvider"/> singleton; when <see langword="null"/>, the harness resolves

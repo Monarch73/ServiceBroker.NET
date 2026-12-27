@@ -20,6 +20,12 @@ public static class ServiceBrokerHeaders
     /// <summary>ISO-8601 UTC timestamp indicating when a scheduled message is due to be enqueued.</summary>
     public const string ScheduledEnqueueTime = "sb-scheduled-enqueue-time";
 
+    /// <summary>Unique logical identifier of the recurring CRON schedule that emitted this message.</summary>
+    public const string RecurringScheduleKey = "sb-recurring-schedule-key";
+
+    /// <summary>ISO-8601 UTC timestamp of the recurring schedule firing that emitted this message.</summary>
+    public const string RecurringFireTimeUtc = "sb-recurring-fire-time-utc";
+
     /// <summary>Integer count of delayed redeliveries attempted.</summary>
     public const string RedeliveryCount = "sb-redelivery-count";
 

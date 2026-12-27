@@ -256,6 +256,7 @@ public sealed class ServiceBrokerHostingResourceTests
         Assert.AreEqual("*", env["ServiceBroker__Security__Grpc__Policies__0__AllowScheduleSend__0"]);
         Assert.AreEqual("*", env["ServiceBroker__Security__Grpc__Policies__0__AllowSchedulePublish__0"]);
         Assert.AreEqual("true", env["ServiceBroker__Security__Grpc__Policies__0__AllowCancelSchedule"]);
+        Assert.AreEqual("*", env["ServiceBroker__Security__Grpc__Policies__0__AllowManageRecurringSchedules__0"]);
         Assert.IsFalse(env.ContainsKey("ServiceBroker__Security__Grpc__Policies__1__Principal"));
     }
 

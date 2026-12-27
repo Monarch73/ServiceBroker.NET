@@ -11,7 +11,7 @@ Complete application developer guide for **ServiceBroker.NET** across all 7 NuGe
 
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IRecurringMessageScheduler`, `CronExpression`, `RecurringScheduleOptions`, `RecurringMisfirePolicy`, `RecurringScheduleOrigin`, `RecurringScheduleHandle`, `RecurringScheduleKeyValidator`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, temporary endpoint metrics with `"tmp:*"` label, rejections & rate-limit waits), & secret redaction |
@@ -26,7 +26,7 @@ Complete application developer guide for **ServiceBroker.NET** across all 7 NuGe
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Configuration` | `AddServiceBrokerOutboxInboxEntities(...)`, `OutboxModelOptions`, `IEntityFrameworkOutboxConfigurator`, `EfCoreOutboxOptions`, `AddServiceBrokerSagaState<TState>(...)`, `SagaClassMap<TState>`, `SagaModelOptions<TState>`, and `EfCoreSagaRepositoryOptions` |
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Entities` | `OutboxMessage` and `InboxState` EF Core persistence entities |
 | `ServiceBroker.Net.EntityFrameworkCore` | `ServiceBroker.Net.EntityFrameworkCore.Locking` | `IOutboxLockStrategy`, `ISagaLockStrategy`, SQL Server, PostgreSQL, Generic, and AutoDetect lock strategies |
-| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness`, `IConsumerTestHarness<TConsumer>`, `ISagaStateMachineTestHarness<TStateMachine, TState>`, and awaitable probe lists (`Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `Created`, `Sagas`) |
+| `ServiceBroker.Net.Testing` | `ServiceBroker.Net.Testing` | `AddServiceBrokerTestHarness(...)`, `ITestHarness` (`RecurringScheduler`, `GetActiveRecurringScheduleCount()`), `IConsumerTestHarness<TConsumer>`, `ISagaStateMachineTestHarness<TStateMachine, TState>`, and awaitable probe lists (`Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `Created`, `Sagas`) |
 | `ServiceBroker.Net.Aspire.Hosting` | `Aspire.Hosting` | `ServiceBrokerResourceBuilderExtensions`: `AddServiceBroker(...)`, `WithProvisioningMode(...)`, `WithApiKeyAuth(...)`, `WithApiKeyHash(...)`, `WithManagementReadOnly(...)`, and `WithPayloadInspection(...)` |
 | `ServiceBroker.Net.Aspire.Hosting` | `Aspire.Hosting.ApplicationModel` | `ServiceBrokerResource`, `ServiceBrokerProvisioningMode`, and `ServiceBrokerContainerImageTags` |
 
@@ -341,6 +341,122 @@ public async Task ConsumeAsync(ConsumeContext<SubmitOrder> context, Cancellation
         new OrderSubmitted(context.Message.OrderId, context.Message.TotalAmount, DateTimeOffset.UtcNow),
         cancellationToken: ct);
 }
+```
+
+---
+
+## Recurring CRON Scheduling (`IRecurringMessageScheduler`)
+
+Declare durable, zero-polling recurring CRON schedules backed natively by SQL Server `BEGIN CONVERSATION TIMER` dialogs on `[sb].[q_scheduler]` (Schema v4 `[sb].[RecurringSchedules]`). Upserts are **idempotent across multi-replica deployments** (`UPDLOCK, HOLDLOCK`) and preserve any operator pause (`IsPaused = 1`).
+
+> **Origin Ownership:** Schedules registered via gRPC (`AddRecurringSend`/`AddRecurringPublish` or `IRecurringMessageScheduler`) carry `RecurringScheduleOrigin.Grpc` and remain immutable from the WebUI (`Edit` hidden; `PUT` returns `403`). Schedules created in the Monitoring WebUI or `POST /api/v1/recurring` carry `RecurringScheduleOrigin.Manual` (`UpsertRecurringSchedule` fails with `FailedPrecondition` if targeting a manual key). Operational controls (`Pause`, `Resume`, `Trigger Now`, `Delete`) work for both origins.
+
+### Startup Declarations (`AddRecurringSend` / `AddRecurringPublish`)
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("https://broker.internal:5001"));
+
+    // 5-field standard CRON (minute hour dom month dow) — idempotently upserted on host start
+    cfg.AddRecurringSend(
+        scheduleKey: "orders:nightly-reconcile",
+        endpointName: "orders",
+        cronExpression: "0 2 * * *",
+        message: new ReconcileOrders("all"),
+        configure: opt =>
+        {
+            opt.TimeZoneId = "America/New_York"; // IANA or Windows timezone ID (default: "UTC")
+            opt.MisfirePolicy = RecurringMisfirePolicy.FireOnceIfMissed;
+            opt.TimeToLive = TimeSpan.FromHours(1);
+            opt.PartitionKey = "reconcile";
+            opt.Headers["x-job-tier"] = "billing";
+        });
+
+    // 6-field CRON (leading seconds) or @ macro (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually)
+    cfg.AddRecurringPublish(
+        scheduleKey: "metrics.heartbeat",
+        cronExpression: "*/30 * * * * *",
+        message: new HeartbeatTick("scheduler"));
+});
+```
+
+Startup declarations validate `ScheduleKey` (`^[a-zA-Z0-9][a-zA-Z0-9._:\-]{0,127}$`), `CronExpression`, `TimeZoneId`, `TimeToLive`, and duplicate keys fail-fast at configuration build time, then execute during `ServiceBrokerClientHostedService.StartAsync` (including 0-endpoint producer-only hosts, logging `EventId 9001`).
+
+### Runtime Lifecycle Management (`IRecurringMessageScheduler`)
+
+`IRecurringMessageScheduler` is registered as a **`Singleton`** automatically by `AddServiceBrokerClient(...)` (separate from `IBus`):
+
+```csharp
+public sealed class BillingAdminService(IRecurringMessageScheduler scheduler)
+{
+    public async Task ManageAsync(CancellationToken ct)
+    {
+        RecurringScheduleHandle sendHandle = await scheduler.UpsertRecurringSendAsync(
+            "billing:daily-invoice",
+            endpointName: "billing",
+            cronExpression: "@daily",
+            message: new GenerateDailyInvoices(),
+            configure: opt =>
+            {
+                opt.TimeZoneId = "Europe/Copenhagen";
+                opt.MisfirePolicy = RecurringMisfirePolicy.SkipMissed;
+            },
+            cancellationToken: ct);
+
+        RecurringScheduleHandle pubHandle = await scheduler.UpsertRecurringPublishAsync(
+            "catalog:cache-warm",
+            cronExpression: "0 */15 * * * *",
+            message: new WarmCatalogCache(),
+            cancellationToken: ct);
+
+        bool paused = await scheduler.PauseRecurringAsync(sendHandle.ScheduleKey, ct);
+        Guid? triggeredMessageId = await scheduler.TriggerRecurringNowAsync(sendHandle.ScheduleKey, ct); // Works while paused too
+        bool resumed = await scheduler.ResumeRecurringAsync(sendHandle.ScheduleKey, ct);
+        bool deleted = await scheduler.DeleteRecurringAsync(pubHandle.ScheduleKey, ct);
+    }
+}
+```
+
+### CRON Syntax, Timezones, DST & Misfire Policies
+
+- **Syntax (`CronExpression`):** Zero-dependency pure C# 14 parser supporting 5-field (`min hour dom month dow`), 6-field with leading seconds (`sec min hour dom month dow`), `*`, `,`, `-`, `/`, named months (`JAN`–`DEC`), named days-of-week (`SUN`–`SAT`, `0`/`7` = Sunday), POSIX DOM/DOW OR semantics, and macros (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`).
+- **DST Safety:** Spring-forward invalid local wall times shift forward to the exact DST transition instant (coalescing in-gap ticks so a daily job is never skipped). Fall-back ambiguous local wall times fire **once** on the first chronological occurrence (never double-firing).
+- **Misfire Policies (`RecurringMisfirePolicy`):** Triggered only when `nowUtc - storedNextFireUtc > RecurringMisfireGracePeriod` (default `00:01:00`, avoiding false misfires from normal 1–2s SQL timer granularity):
+  - `SkipMissed` *(default)*: Skips dispatch, advances `NextFireTimeUtc` strictly after `nowUtc`, re-arms the timer, and increments `servicebroker.recurring.misfires_skipped`.
+  - `FireOnceIfMissed`: Dispatches exactly once now (tagged `servicebroker.recurring.trigger_kind = "misfire_catchup"`), advances `NextFireTimeUtc` strictly after `nowUtc`, and re-arms the timer.
+- **Per-Firing Headers & Metadata:** Every fired message receives a fresh UUIDv7 `MessageId`, updated `SentAt`/`ExpiresAt` (from `TimeToLive`), `sb-recurring-schedule-key`, and `sb-recurring-fire-time-utc`.
+
+### Virtual-Time Unit Testing (`ITestHarness` + `FakeTimeProvider`)
+
+```csharp
+var fakeTime = new FakeTimeProvider(DateTimeOffset.Parse("2026-03-08T06:55:00Z")); // US spring-forward morning
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.ReceiveEndpoint("reports", ep => ep.ConfigureConsumer<ReportConsumer>());
+    },
+    harness =>
+    {
+        harness.TimeProvider = fakeTime;
+        harness.RecurringMisfireGracePeriod = TimeSpan.FromSeconds(60);
+    });
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+await harness.RecurringScheduler.UpsertRecurringSendAsync(
+    "reports:daily",
+    "reports",
+    "30 2 * * *",
+    new RunDailyReport(),
+    opt => opt.TimeZoneId = "America/New_York");
+
+Assert.AreEqual(1, harness.GetActiveRecurringScheduleCount());
+fakeTime.Advance(TimeSpan.FromMinutes(10)); // Fires at the exact DST transition instant (07:00:00Z)
+Assert.IsTrue(await harness.Consumed.AnyAsync<RunDailyReport>());
 ```
 
 ---

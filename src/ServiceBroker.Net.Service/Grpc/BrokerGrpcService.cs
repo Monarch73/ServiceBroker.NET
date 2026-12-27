@@ -4,6 +4,7 @@ using Grpc.Core;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
@@ -27,6 +28,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     private readonly IRequestCoordinator _requestCoordinator;
     private readonly IEndpointReceiveCoordinator _receiveCoordinator;
     private readonly ITemporaryEndpointManager? _temporaryEndpointManager;
+    private readonly IRecurringScheduleService? _recurringScheduleService;
     private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
@@ -41,7 +43,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
         TimeProvider? timeProvider = null,
-        ITemporaryEndpointManager? temporaryEndpointManager = null)
+        ITemporaryEndpointManager? temporaryEndpointManager = null,
+        IRecurringScheduleService? recurringScheduleService = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -62,6 +65,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         _serializer = serializer;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _temporaryEndpointManager = temporaryEndpointManager;
+        _recurringScheduleService = recurringScheduleService;
     }
 
     public override async Task<RegisterEndpointResponse> RegisterEndpoint(
@@ -424,6 +428,207 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         }
     }
 
+    public override async Task<UpsertRecurringScheduleResponse> UpsertRecurringSchedule(
+        UpsertRecurringScheduleRequest request,
+        ServerCallContext context)
+    {
+        if (request.Message is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "UpsertRecurringScheduleRequest.Message is required."));
+        }
+
+        IRecurringScheduleService recurringService = RequireRecurringScheduleService();
+        try
+        {
+            ServiceBroker.Net.Management.ScheduledMessageOperationKind operationKind = request.OperationKind switch
+            {
+                ScheduledOperationKind.Send => ServiceBroker.Net.Management.ScheduledMessageOperationKind.Send,
+                ScheduledOperationKind.Publish => ServiceBroker.Net.Management.ScheduledMessageOperationKind.Publish,
+                _ => throw new ServiceBrokerConfigurationException(
+                    $"Unsupported scheduled operation kind '{request.OperationKind}' for recurring schedule '{request.ScheduleKey}'."),
+            };
+
+            RecurringMisfirePolicy misfirePolicy = request.MisfirePolicy switch
+            {
+                RecurringMisfirePolicyProto.Unspecified or RecurringMisfirePolicyProto.SkipMissed => RecurringMisfirePolicy.SkipMissed,
+                RecurringMisfirePolicyProto.FireOnceIfMissed => RecurringMisfirePolicy.FireOnceIfMissed,
+                _ => throw new ServiceBrokerConfigurationException(
+                    $"Unsupported recurring misfire policy '{request.MisfirePolicy}' for recurring schedule '{request.ScheduleKey}'."),
+            };
+
+            ReadOnlyMemory<byte> envelopeBytes = request.Message.EnvelopeJsonUtf8.Memory;
+            MessageEnvelope envelope = _serializer.DeserializeEnvelope(envelopeBytes);
+            ActivityContext? grpcParent = ExtractGrpcTraceContext(context.RequestHeaders);
+            string destination = operationKind == ServiceBroker.Net.Management.ScheduledMessageOperationKind.Send
+                ? request.Message.EndpointName
+                : envelope.MessageType;
+            using Activity? activity = ServiceBrokerDiagnostics.StartServiceIngestActivity(
+                ServiceBrokerDiagnostics.Operations.UpsertRecurringSchedule,
+                destination,
+                envelope,
+                grpcParent,
+                envelopeBytes.Length);
+            activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRecurringScheduleKey, request.ScheduleKey);
+
+            string? partitionKey = string.IsNullOrEmpty(request.Message.PartitionKey)
+                ? null
+                : request.Message.PartitionKey;
+            IReadOnlyList<string> messageTypes = request.Message.MessageTypes.Count > 0
+                ? request.Message.MessageTypes
+                : envelope.MessageTypes;
+            long? timeToLiveMs = request.TimeToLiveMs > 0
+                ? request.TimeToLiveMs
+                : request.TimeToLiveMs < 0
+                    ? throw new ServiceBrokerConfigurationException("Recurring schedule TimeToLiveMs must be non-negative.")
+                    : null;
+
+            RecurringScheduleUpsertOutcome outcome = await recurringService.UpsertAsync(
+                new UpsertRecurringScheduleCommand(
+                    ScheduleKey: request.ScheduleKey,
+                    CronExpression: request.CronExpression,
+                    TimeZoneId: request.TimeZoneId,
+                    MisfirePolicy: misfirePolicy,
+                    OperationKind: operationKind,
+                    EndpointName: operationKind == ServiceBroker.Net.Management.ScheduledMessageOperationKind.Send ? request.Message.EndpointName : null,
+                    PartitionKey: partitionKey,
+                    MessageTypes: messageTypes,
+                    EnvelopeJsonUtf8: envelopeBytes,
+                    TimeToLiveMs: timeToLiveMs,
+                    Origin: RecurringScheduleOrigin.Grpc),
+                context.CancellationToken).ConfigureAwait(false);
+
+            return new UpsertRecurringScheduleResponse
+            {
+                ScheduleKey = outcome.ScheduleKey,
+                HasNextFireTime = outcome.NextFireTimeUtc.HasValue,
+                NextFireUnixMs = outcome.NextFireTimeUtc?.ToUniversalTime().ToUnixTimeMilliseconds() ?? 0,
+                IsPaused = outcome.IsPaused,
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<RecurringScheduleActionResponse> PauseRecurringSchedule(
+        RecurringScheduleKeyRequest request,
+        ServerCallContext context)
+    {
+        IRecurringScheduleService recurringService = RequireRecurringScheduleService();
+        try
+        {
+            using Activity? activity = StartRecurringControlActivity(
+                ServiceBrokerDiagnostics.Operations.PauseRecurringSchedule,
+                request.ScheduleKey,
+                context.RequestHeaders);
+
+            RecurringScheduleActionOutcome outcome = await recurringService
+                .PauseAsync(request.ScheduleKey, context.CancellationToken)
+                .ConfigureAwait(false);
+
+            return new RecurringScheduleActionResponse
+            {
+                Found = outcome.Found,
+                IsPaused = outcome.IsPaused,
+                HasNextFireTime = outcome.NextFireTimeUtc.HasValue,
+                NextFireUnixMs = outcome.NextFireTimeUtc?.ToUniversalTime().ToUnixTimeMilliseconds() ?? 0,
+                Changed = outcome.Changed,
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<RecurringScheduleActionResponse> ResumeRecurringSchedule(
+        RecurringScheduleKeyRequest request,
+        ServerCallContext context)
+    {
+        IRecurringScheduleService recurringService = RequireRecurringScheduleService();
+        try
+        {
+            using Activity? activity = StartRecurringControlActivity(
+                ServiceBrokerDiagnostics.Operations.ResumeRecurringSchedule,
+                request.ScheduleKey,
+                context.RequestHeaders);
+
+            RecurringScheduleActionOutcome outcome = await recurringService
+                .ResumeAsync(request.ScheduleKey, context.CancellationToken)
+                .ConfigureAwait(false);
+
+            return new RecurringScheduleActionResponse
+            {
+                Found = outcome.Found,
+                IsPaused = outcome.IsPaused,
+                HasNextFireTime = outcome.NextFireTimeUtc.HasValue,
+                NextFireUnixMs = outcome.NextFireTimeUtc?.ToUniversalTime().ToUnixTimeMilliseconds() ?? 0,
+                Changed = outcome.Changed,
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<TriggerRecurringScheduleResponse> TriggerRecurringSchedule(
+        RecurringScheduleKeyRequest request,
+        ServerCallContext context)
+    {
+        IRecurringScheduleService recurringService = RequireRecurringScheduleService();
+        try
+        {
+            using Activity? activity = StartRecurringControlActivity(
+                ServiceBrokerDiagnostics.Operations.TriggerRecurringSchedule,
+                request.ScheduleKey,
+                context.RequestHeaders);
+
+            RecurringScheduleTriggerOutcome outcome = await recurringService
+                .TriggerNowAsync(request.ScheduleKey, context.CancellationToken)
+                .ConfigureAwait(false);
+
+            return new TriggerRecurringScheduleResponse
+            {
+                Found = outcome.Found,
+                MessageId = outcome.MessageId?.ToString("D") ?? string.Empty,
+                TriggeredAtUnixMs = outcome.TriggeredAtUtc?.ToUniversalTime().ToUnixTimeMilliseconds() ?? 0,
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
+    public override async Task<DeleteRecurringScheduleResponse> DeleteRecurringSchedule(
+        RecurringScheduleKeyRequest request,
+        ServerCallContext context)
+    {
+        IRecurringScheduleService recurringService = RequireRecurringScheduleService();
+        try
+        {
+            using Activity? activity = StartRecurringControlActivity(
+                ServiceBrokerDiagnostics.Operations.DeleteRecurringSchedule,
+                request.ScheduleKey,
+                context.RequestHeaders);
+
+            bool deleted = await recurringService
+                .DeleteAsync(request.ScheduleKey, context.CancellationToken)
+                .ConfigureAwait(false);
+
+            return new DeleteRecurringScheduleResponse
+            {
+                Deleted = deleted,
+            };
+        }
+        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        {
+            throw rpcEx;
+        }
+    }
+
     public override async Task ConsumeStream(
         IAsyncStreamReader<ConsumeClientFrame> requestStream,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
@@ -470,9 +675,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         TemporaryEndpointLimitExceededException =>
             new RpcException(new Status(StatusCode.ResourceExhausted, exception.Message)),
         RequestTimeoutException => new RpcException(new Status(StatusCode.DeadlineExceeded, exception.Message)),
-        ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException =>
+        ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException or FormatException or ArgumentException =>
             new RpcException(new Status(StatusCode.InvalidArgument, exception.Message)),
-        TopologyValidationException or IncompatibleSchemaVersionException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
+        RecurringScheduleOriginConflictException or TopologyValidationException or IncompatibleSchemaVersionException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
             new RpcException(new Status(StatusCode.FailedPrecondition, exception.Message)),
         Exception transientEx when SqlTransientErrorDetector.IsTransient(transientEx) =>
             new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(transientEx.Message))),
@@ -491,6 +696,23 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 faultEx.RemoteExceptionType,
                 faultEx.RemoteMessage,
                 faultEx.ErrorCode));
+
+    private IRecurringScheduleService RequireRecurringScheduleService() =>
+        _recurringScheduleService
+        ?? throw new InvalidOperationException("IRecurringScheduleService is required for recurring schedule operations.");
+
+    private static Activity? StartRecurringControlActivity(string operationType, string scheduleKey, Metadata? headers)
+    {
+        ActivityContext? parentContext = ExtractGrpcTraceContext(headers);
+        Activity? activity = parentContext is { } parent
+            ? ServiceBrokerDiagnostics.ActivitySource.StartActivity($"{operationType} {scheduleKey}", ActivityKind.Server, parent)
+            : ServiceBrokerDiagnostics.ActivitySource.StartActivity($"{operationType} {scheduleKey}", ActivityKind.Server);
+        activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingSystem, ServiceBrokerDiagnostics.MessagingSystem);
+        activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingOperationType, operationType);
+        activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, ServiceBrokerDiagnostics.Components.Service);
+        activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRecurringScheduleKey, scheduleKey);
+        return activity;
+    }
 
     private static string GetMetricDestinationName(string destination) =>
         ServiceBrokerDiagnostics.GetMetricDestinationName(

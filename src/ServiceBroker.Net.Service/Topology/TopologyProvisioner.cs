@@ -45,6 +45,7 @@ public sealed class TopologyProvisioner
     private const string MessageTypeExistsSql = "SELECT 1 FROM sys.service_message_types WHERE name = @Name;";
     private const string ContractExistsSql = "SELECT 1 FROM sys.service_contracts WHERE name = @Name;";
     private const string TableExistsSql = "SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Name;";
+    private const string IndexExistsSql = "SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Table AND i.name = @Name;";
     private const string QueueExistsSql = "SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = @Schema AND q.name = @Name;";
     private const string ServiceExistsSql = "SELECT 1 FROM sys.services WHERE name = @Name;";
 
@@ -263,9 +264,43 @@ public sealed class TopologyProvisioner
             {
                 schemaVersionsTableExists = true;
             }
+            else if (string.Equals(tableName, TopologyModel.RecurringSchedulesTableName, StringComparison.Ordinal))
+            {
+                await ValidateRecurringScheduleIndexesAsync(connection, model.SchemaName, missing, cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         return schemaVersionsTableExists;
+    }
+
+    private static async Task ValidateRecurringScheduleIndexesAsync(
+        SqlConnection connection,
+        string schemaName,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        string[] requiredIndexes =
+        [
+            TopologyModel.FormatRecurringConversationHandleIndexName(schemaName),
+            TopologyModel.FormatRecurringListingIndexName(schemaName),
+        ];
+
+        foreach (string indexName in requiredIndexes)
+        {
+            bool exists = await TableIndexExistsAsync(
+                connection,
+                null,
+                schemaName,
+                TopologyModel.RecurringSchedulesTableName,
+                indexName,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!exists)
+            {
+                missing.Add($"INDEX:[{schemaName}].[{TopologyModel.RecurringSchedulesTableName}].[{indexName}]");
+            }
+        }
     }
 
     private static async Task ValidateQueuesAsync(
@@ -427,8 +462,11 @@ public sealed class TopologyProvisioner
         string temporaryEndpointsTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
             schemaName,
             TopologyModel.TemporaryEndpointsTableName);
+        string recurringSchedulesTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            schemaName,
+            TopologyModel.RecurringSchedulesTableName);
         await using var purgeCommand = new SqlCommand(
-            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};\nDELETE FROM {temporaryEndpointsTable};",
+            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};\nDELETE FROM {temporaryEndpointsTable};\nUPDATE {recurringSchedulesTable} SET [ConversationHandle] = NULL;",
             connection,
             transaction);
         await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -567,6 +605,22 @@ public sealed class TopologyProvisioner
         await using var cmd = new SqlCommand(sql, connection, transaction);
         cmd.Parameters.Add("@Schema", SqlDbType.NVarChar, MaxIdentifierLength).Value = schemaName;
         cmd.Parameters.Add("@Name", SqlDbType.NVarChar, MaxIdentifierLength).Value = objectName;
+        object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return scalar is not null and not DBNull;
+    }
+
+    private static async Task<bool> TableIndexExistsAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        string schemaName,
+        string tableName,
+        string indexName,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new SqlCommand(IndexExistsSql, connection, transaction);
+        cmd.Parameters.Add("@Schema", SqlDbType.NVarChar, MaxIdentifierLength).Value = schemaName;
+        cmd.Parameters.Add("@Table", SqlDbType.NVarChar, MaxIdentifierLength).Value = tableName;
+        cmd.Parameters.Add("@Name", SqlDbType.NVarChar, MaxIdentifierLength).Value = indexName;
         object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return scalar is not null and not DBNull;
     }

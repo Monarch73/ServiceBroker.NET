@@ -24,11 +24,12 @@
     .badge-muted { background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid rgba(100,116,139,0.35); }
     .card-ephemeral { border-color: rgba(168,85,247,0.4); }
     .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    button, select, input { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; font-size: 0.85rem; }
+    button, select, input, textarea { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; font-size: 0.85rem; font-family: inherit; }
+    textarea { resize: vertical; width: 100%; }
     button { cursor: pointer; font-weight: 600; }
     button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
     button.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
     main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; }
@@ -69,6 +70,15 @@
     .auth-card p { margin: 0 0 14px; }
     .auth-card label { display: block; margin-bottom: 6px; font-weight: 600; }
     .auth-card input[type="password"] { width: 100%; padding: 9px 12px; }
+    .modal-card { width: 100%; max-width: 680px; max-height: 92vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px 24px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5); }
+    .modal-card h2 { margin: 0 0 8px; font-size: 1.15rem; font-weight: 700; }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .form-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+    .form-field label { font-size: 0.8rem; font-weight: 600; color: var(--muted); }
+    .form-field input, .form-field select, .form-field textarea { width: 100%; }
+    .form-hint { font-size: 0.78rem; color: var(--muted); }
+    .modal-span-2 { grid-column: 1 / -1; }
+    @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -103,6 +113,7 @@
       <div class="kpi"><div class="label">Dead-Lettered</div><div class="val" id="kpiDlq">-</div></div>
       <div class="kpi"><div class="label">Retry Queue</div><div class="val" id="kpiRetry">-</div></div>
       <div class="kpi"><div class="label">Scheduled</div><div class="val" id="kpiScheduled">-</div></div>
+      <div class="kpi"><div class="label">Recurring</div><div class="val" id="kpiRecurring">-</div></div>
       <div class="kpi"><div class="label">gRPC Clients</div><div class="val" id="kpiStreams">-</div></div>
       <div class="kpi"><div class="label">SQL Workers</div><div class="val" id="kpiWorkers">-</div></div>
     </div>
@@ -111,6 +122,7 @@
       <button id="tab-btn-overview" type="button" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Pipeline Overview</button>
       <button id="tab-btn-dlq" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-dlq" data-tab="dlq">Dead-Letter Queues</button>
       <button id="tab-btn-scheduled" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-scheduled" data-tab="scheduled">Scheduled Messages</button>
+      <button id="tab-btn-recurring" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-recurring" data-tab="recurring">Recurring Schedules</button>
       <button id="tab-btn-subscriptions" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-subscriptions" data-tab="subscriptions">Subscriptions</button>
       <button id="tab-btn-topology" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-topology" data-tab="topology">Topology &amp; T-SQL Export</button>
       <button id="tab-btn-admin" type="button" class="tab" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin">Admin Operations</button>
@@ -234,6 +246,26 @@
       </div>
     </section>
 
+    <section id="tab-recurring" class="panel" role="tabpanel" aria-labelledby="tab-btn-recurring">
+      <div class="card">
+        <div class="card-header">
+          <h2>Recurring CRON Schedules ([sb].[RecurringSchedules])</h2>
+          <div class="row-actions">
+            <button id="btnCreateRecurring" type="button" class="primary">+ Create Manual Schedule</button>
+            <button id="btnRefreshRecurring" type="button">Refresh Recurring</button>
+          </div>
+        </div>
+        <div id="recurringActionNotice" class="banner banner-info" role="status" aria-live="polite" style="display:none;margin-bottom:10px;"></div>
+        <div id="recurringStatus" class="muted" style="margin-bottom:8px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Schedule Key</th><th>Origin</th><th>CRON / Timezone</th><th>Kind / Target</th><th>Status</th><th>Next Fire (UTC)</th><th>Last Fire (UTC)</th><th>Fires</th><th>Payload</th><th>Actions</th></tr></thead>
+            <tbody id="recurringBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section id="tab-subscriptions" class="panel" role="tabpanel" aria-labelledby="tab-btn-subscriptions">
       <div class="card">
         <h2>Durable Pub/Sub Subscriptions ([sb].[Subscriptions])</h2>
@@ -301,6 +333,77 @@
     </div>
   </div>
 
+  <div id="recurringModal" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="recurringModalTitle" style="display:none">
+    <div class="modal-card">
+      <h2 id="recurringModalTitle">Create Manual Recurring Schedule</h2>
+      <p id="recurringModalDesc" class="muted" style="margin:0 0 12px;">Create a manual CRON schedule managed via the WebUI and Management API.</p>
+      <div id="recurringModalError" class="banner banner-err" role="alert" style="display:none;margin-bottom:12px;"></div>
+      <form id="recurringForm" autocomplete="off" novalidate>
+        <div class="form-grid">
+          <div class="form-field modal-span-2">
+            <label for="recScheduleKey">Schedule Key</label>
+            <input id="recScheduleKey" type="text" class="mono" placeholder="e.g. billing.nightly-close" maxlength="128" required />
+            <span class="form-hint">URL-safe identifier: starts with ASCII letter/digit; allows letters, digits, '.', '_', ':', '-' (max 128).</span>
+          </div>
+          <div class="form-field">
+            <label for="recCronExpression">CRON Expression</label>
+            <input id="recCronExpression" type="text" class="mono" placeholder="0 */5 * * *" maxlength="128" required />
+            <span class="form-hint">5-field, 6-field (leading seconds), or @daily/@hourly macro.</span>
+          </div>
+          <div class="form-field">
+            <label for="recTimeZoneId">Timezone ID</label>
+            <input id="recTimeZoneId" type="text" class="mono" value="UTC" placeholder="UTC" required />
+            <span class="form-hint">IANA or Windows timezone identifier (default UTC).</span>
+          </div>
+          <div class="form-field">
+            <label for="recMisfirePolicy">Misfire Policy</label>
+            <select id="recMisfirePolicy">
+              <option value="SkipMissed">SkipMissed</option>
+              <option value="FireOnceIfMissed">FireOnceIfMissed</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="recOperationKind">Operation Kind</label>
+            <select id="recOperationKind">
+              <option value="Send">Send</option>
+              <option value="Publish">Publish</option>
+            </select>
+          </div>
+          <div class="form-field" id="recTargetEndpointWrap">
+            <label for="recTargetEndpoint">Target Endpoint</label>
+            <input id="recTargetEndpoint" type="text" class="mono" placeholder="e.g. orders" />
+          </div>
+          <div class="form-field">
+            <label for="recMessageType">Message Type URN</label>
+            <input id="recMessageType" type="text" class="mono" placeholder="urn:message:orders:nightly-close:v1" required />
+          </div>
+          <div class="form-field">
+            <label for="recPartitionKey">Partition Key (optional)</label>
+            <input id="recPartitionKey" type="text" class="mono" placeholder="optional FIFO key" />
+          </div>
+          <div class="form-field">
+            <label for="recTimeToLiveMs">Time To Live (ms, optional)</label>
+            <input id="recTimeToLiveMs" type="number" min="1" step="1" placeholder="e.g. 60000" />
+          </div>
+          <div class="form-field modal-span-2">
+            <label for="recPayload">Payload (JSON)</label>
+            <textarea id="recPayload" rows="4" class="mono" placeholder="{&quot;job&quot;:&quot;nightly-close&quot;}"></textarea>
+            <span id="recPayloadHint" class="form-hint">Valid JSON object/value cloned onto each fired message envelope.</span>
+          </div>
+          <div class="form-field modal-span-2">
+            <label for="recHeaders">Headers (JSON object, optional)</label>
+            <textarea id="recHeaders" rows="3" class="mono" placeholder="{&quot;x-source&quot;:&quot;ops-console&quot;}"></textarea>
+            <span id="recHeadersHint" class="form-hint">Optional custom headers (keys starting with 'sb-' are reserved and rejected).</span>
+          </div>
+        </div>
+        <div class="row-actions" style="justify-content:flex-end;margin-top:14px">
+          <button id="btnCancelRecurringModal" type="button">Cancel</button>
+          <button id="btnSubmitRecurringModal" type="submit" class="primary">Create Schedule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script>
     const API_KEY_STORAGE_KEY = 'sb_mgmt_api_key';
     const BEARER_TOKEN_STORAGE_KEY = 'sb_mgmt_bearer_token';
@@ -315,6 +418,10 @@
     let lastOverview = null;
     let authState = null;
     let authRecoveryPromise = null;
+    let recurringCache = new Map();
+    let recurringEditMode = null;
+    let recurringEditPayloadRedacted = false;
+    let recurringModalTriggerEl = null;
 
     function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
     function formatReason(r) {
@@ -380,6 +487,39 @@
       el.textContent = message;
       el.style.display = 'flex';
     }
+    function setRecurringNotice(message, isError) {
+      const el = document.getElementById('recurringActionNotice');
+      if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
+      el.className = 'banner ' + (isError ? 'banner-err' : 'banner-info');
+      el.textContent = message;
+      el.style.display = 'flex';
+    }
+    function setRecurringModalError(message) {
+      const el = document.getElementById('recurringModalError');
+      if (!message) { el.style.display = 'none'; el.textContent = ''; return; }
+      el.textContent = message;
+      el.style.display = 'flex';
+    }
+    function isManualOrigin(origin) {
+      return origin === 'Manual' || origin === 1 || String(origin).toLowerCase() === 'manual';
+    }
+    function formatOriginLabel(origin) {
+      return isManualOrigin(origin) ? 'Manual' : 'gRPC';
+    }
+    function formatOperationKindLabel(kind) {
+      return (kind === 'Publish' || kind === 1 || String(kind).toLowerCase() === 'publish') ? 'Publish' : 'Send';
+    }
+    function formatMisfirePolicyLabel(policy) {
+      return (policy === 'FireOnceIfMissed' || policy === 1 || String(policy).toLowerCase() === 'fireonceifmissed')
+        ? 'FireOnceIfMissed'
+        : 'SkipMissed';
+    }
+    function operationKindToNumeric(label) {
+      return label === 'Publish' ? 1 : 0;
+    }
+    function misfirePolicyToNumeric(label) {
+      return label === 'FireOnceIfMissed' ? 1 : 0;
+    }
     function getCaps() {
       return (authState && authState.capabilities) || {
         canView: false,
@@ -390,7 +530,8 @@
         canCancelScheduled: false,
         canDeleteSubscriptions: false,
         canCleanupDialogs: false,
-        canInspectPayloads: false
+        canInspectPayloads: false,
+        canManageRecurringSchedules: false
       };
     }
     function isAnonymousMode() {
@@ -447,6 +588,11 @@
       document.querySelectorAll('button[data-action="cancel-scheduled"]').forEach(btn => {
         btn.style.display = canOperateTier ? '' : 'none';
         btn.disabled = readOnly || !caps.canCancelScheduled;
+      });
+      setButtonVisibility('btnCreateRecurring', canOperateTier, readOnly || !caps.canManageRecurringSchedules);
+      document.querySelectorAll('button[data-action="edit-recurring"], button[data-action="pause-recurring"], button[data-action="resume-recurring"], button[data-action="trigger-recurring"], button[data-action="delete-recurring"]').forEach(btn => {
+        btn.style.display = canOperateTier ? '' : 'none';
+        btn.disabled = readOnly || !caps.canManageRecurringSchedules;
       });
     }
     function renderAuthHeader() {
@@ -754,6 +900,7 @@
       if (!canPoll()) return;
       if (name === 'dlq') loadDlq(false);
       else if (name === 'scheduled') loadScheduled(false);
+      else if (name === 'recurring') loadRecurring(false);
     }
     async function refreshAll() {
       if (!canPoll()) return;
@@ -815,6 +962,7 @@
       document.getElementById('kpiDlq').textContent = totalDlq;
       document.getElementById('kpiRetry').textContent = d.retryQueueDepth;
       document.getElementById('kpiScheduled').textContent = d.pendingScheduledMessageCount;
+      document.getElementById('kpiRecurring').textContent = d.activeRecurringScheduleCount ?? 0;
       document.getElementById('kpiStreams').textContent = d.activeGrpcStreams;
       document.getElementById('kpiWorkers').textContent = d.activeSqlWorkers;
 
@@ -1202,6 +1350,340 @@
         setScheduledNotice('Cancel failed: ' + e.message, true);
       }
     }
+    function syncRecurringOperationFields() {
+      const isSend = document.getElementById('recOperationKind').value === 'Send';
+      const wrap = document.getElementById('recTargetEndpointWrap');
+      const targetInput = document.getElementById('recTargetEndpoint');
+      wrap.style.display = isSend ? '' : 'none';
+      targetInput.required = isSend;
+    }
+    function isRecurringModalVisible() {
+      return document.getElementById('recurringModal').style.display !== 'none';
+    }
+    function openCreateRecurringModal() {
+      recurringModalTriggerEl = document.activeElement;
+      recurringEditMode = null;
+      recurringEditPayloadRedacted = false;
+      setRecurringModalError('');
+      document.getElementById('recurringModalTitle').textContent = 'Create Manual Recurring Schedule';
+      document.getElementById('recurringModalDesc').textContent = 'Create a manual CRON schedule managed via the WebUI and Management API.';
+      document.getElementById('btnSubmitRecurringModal').textContent = 'Create Schedule';
+      const keyInput = document.getElementById('recScheduleKey');
+      keyInput.value = '';
+      keyInput.disabled = false;
+      document.getElementById('recCronExpression').value = '0 */5 * * *';
+      document.getElementById('recTimeZoneId').value = 'UTC';
+      document.getElementById('recMisfirePolicy').value = 'SkipMissed';
+      document.getElementById('recOperationKind').value = 'Send';
+      document.getElementById('recTargetEndpoint').value = '';
+      document.getElementById('recMessageType').value = '';
+      document.getElementById('recPartitionKey').value = '';
+      document.getElementById('recTimeToLiveMs').value = '';
+      document.getElementById('recPayload').value = '{}';
+      document.getElementById('recHeaders').value = '';
+      document.getElementById('recPayloadHint').textContent = 'Valid JSON object/value cloned onto each fired message envelope.';
+      document.getElementById('recHeadersHint').textContent = "Optional custom headers (keys starting with 'sb-' are reserved and rejected).";
+      syncRecurringOperationFields();
+      document.getElementById('recurringModal').style.display = 'flex';
+      setBackgroundInert(true);
+      keyInput.focus();
+    }
+    function openEditRecurringModal(scheduleKey) {
+      const s = recurringCache.get(scheduleKey);
+      if (!s || !isManualOrigin(s.origin)) return;
+      recurringModalTriggerEl = document.activeElement;
+      recurringEditMode = s.scheduleKey;
+      recurringEditPayloadRedacted = Boolean(s.payloadRedacted);
+      setRecurringModalError('');
+      document.getElementById('recurringModalTitle').textContent = 'Edit Manual Recurring Schedule';
+      document.getElementById('recurringModalDesc').textContent = 'Update schedule definition. Existing pause state is preserved on save.';
+      document.getElementById('btnSubmitRecurringModal').textContent = 'Save Changes';
+      const keyInput = document.getElementById('recScheduleKey');
+      keyInput.value = s.scheduleKey;
+      keyInput.disabled = true;
+      document.getElementById('recCronExpression').value = s.cronExpression || '';
+      document.getElementById('recTimeZoneId').value = s.timeZoneId || 'UTC';
+      document.getElementById('recMisfirePolicy').value = formatMisfirePolicyLabel(s.misfirePolicy);
+      document.getElementById('recOperationKind').value = formatOperationKindLabel(s.operationKind);
+      document.getElementById('recTargetEndpoint').value = s.targetEndpoint || '';
+      document.getElementById('recMessageType').value = s.primaryMessageType || (s.messageTypes && s.messageTypes[0]) || '';
+      document.getElementById('recPartitionKey').value = s.partitionKey || '';
+      document.getElementById('recTimeToLiveMs').value = s.timeToLiveMs !== null && s.timeToLiveMs !== undefined ? String(s.timeToLiveMs) : '';
+
+      const payloadArea = document.getElementById('recPayload');
+      const headersArea = document.getElementById('recHeaders');
+      if (recurringEditPayloadRedacted) {
+        payloadArea.value = '';
+        headersArea.value = '';
+        document.getElementById('recPayloadHint').textContent = 'Payload/headers are redacted; leave blank to preserve existing stored values.';
+        document.getElementById('recHeadersHint').textContent = 'Payload/headers are redacted; leave blank to preserve existing stored values.';
+      } else {
+        payloadArea.value = s.payload !== null && s.payload !== undefined ? JSON.stringify(s.payload, null, 2) : '';
+        const customHeaders = {};
+        if (s.headers && typeof s.headers === 'object') {
+          Object.keys(s.headers).forEach(k => {
+            if (!k.toLowerCase().startsWith('sb-')) {
+              customHeaders[k] = s.headers[k];
+            }
+          });
+        }
+        headersArea.value = Object.keys(customHeaders).length > 0 ? JSON.stringify(customHeaders, null, 2) : '';
+        document.getElementById('recPayloadHint').textContent = 'Valid JSON object/value cloned onto each fired message envelope.';
+        document.getElementById('recHeadersHint').textContent = "Optional custom headers (leave blank to preserve existing stored values; keys starting with 'sb-' are rejected).";
+      }
+
+      syncRecurringOperationFields();
+      document.getElementById('recurringModal').style.display = 'flex';
+      setBackgroundInert(true);
+      document.getElementById('recCronExpression').focus();
+    }
+    function closeRecurringModal() {
+      const modal = document.getElementById('recurringModal');
+      modal.style.display = 'none';
+      setRecurringModalError('');
+      recurringEditMode = null;
+      recurringEditPayloadRedacted = false;
+      if (!isAuthOverlayVisible()) {
+        setBackgroundInert(false);
+      }
+      if (recurringModalTriggerEl && typeof recurringModalTriggerEl.focus === 'function') {
+        recurringModalTriggerEl.focus();
+      }
+      recurringModalTriggerEl = null;
+    }
+    async function submitRecurringForm(ev) {
+      ev.preventDefault();
+      setRecurringModalError('');
+      const isEdit = Boolean(recurringEditMode);
+      const scheduleKey = isEdit ? recurringEditMode : document.getElementById('recScheduleKey').value.trim();
+      const cronExpression = document.getElementById('recCronExpression').value.trim();
+      const timeZoneId = document.getElementById('recTimeZoneId').value.trim() || 'UTC';
+      const misfirePolicyLabel = document.getElementById('recMisfirePolicy').value;
+      const operationKindLabel = document.getElementById('recOperationKind').value;
+      const targetEndpoint = document.getElementById('recTargetEndpoint').value.trim();
+      const messageType = document.getElementById('recMessageType').value.trim();
+      const partitionKey = document.getElementById('recPartitionKey').value.trim();
+      const ttlRaw = document.getElementById('recTimeToLiveMs').value.trim();
+      const payloadRaw = document.getElementById('recPayload').value.trim();
+      const headersRaw = document.getElementById('recHeaders').value.trim();
+
+      if (!scheduleKey) {
+        setRecurringModalError('Schedule key is required.');
+        return;
+      }
+      if (!cronExpression) {
+        setRecurringModalError('CRON expression is required.');
+        return;
+      }
+      if (operationKindLabel === 'Send' && !targetEndpoint) {
+        setRecurringModalError('Target endpoint is required for Send schedules.');
+        return;
+      }
+      if (!messageType) {
+        setRecurringModalError('Message type URN is required.');
+        return;
+      }
+
+      let timeToLiveMs = null;
+      if (ttlRaw) {
+        const parsedTtl = Number(ttlRaw);
+        if (!Number.isSafeInteger(parsedTtl) || parsedTtl <= 0) {
+          setRecurringModalError('Time To Live (ms) must be a positive integer.');
+          return;
+        }
+        timeToLiveMs = parsedTtl;
+      }
+
+      let parsedPayload = undefined;
+      if (payloadRaw) {
+        try {
+          parsedPayload = JSON.parse(payloadRaw);
+        } catch (err) {
+          setRecurringModalError('Payload must be valid JSON: ' + err.message);
+          return;
+        }
+        if (parsedPayload === null) {
+          setRecurringModalError('Payload cannot be JSON null.');
+          return;
+        }
+      } else if (!isEdit || !recurringEditPayloadRedacted) {
+        setRecurringModalError('Payload JSON is required.');
+        return;
+      }
+
+      let parsedHeaders = undefined;
+      if (headersRaw) {
+        try {
+          parsedHeaders = JSON.parse(headersRaw);
+        } catch (err) {
+          setRecurringModalError('Headers must be valid JSON: ' + err.message);
+          return;
+        }
+        if (parsedHeaders === null || typeof parsedHeaders !== 'object' || Array.isArray(parsedHeaders)) {
+          setRecurringModalError('Headers must be a JSON object mapping string keys to string values.');
+          return;
+        }
+        const headerKeys = Object.keys(parsedHeaders);
+        for (let i = 0; i < headerKeys.length; i++) {
+          const hk = headerKeys[i];
+          if (!hk.trim()) {
+            setRecurringModalError('Header keys cannot be empty.');
+            return;
+          }
+          if (hk.trim().toLowerCase().startsWith('sb-')) {
+            setRecurringModalError("Header key '" + hk + "' uses reserved prefix 'sb-'.");
+            return;
+          }
+          if (typeof parsedHeaders[hk] !== 'string') {
+            setRecurringModalError("Header value for '" + hk + "' must be a string.");
+            return;
+          }
+        }
+      }
+
+      const body = {
+        cronExpression,
+        timeZoneId,
+        misfirePolicy: misfirePolicyToNumeric(misfirePolicyLabel),
+        operationKind: operationKindToNumeric(operationKindLabel),
+        targetEndpoint: operationKindLabel === 'Send' ? targetEndpoint : null,
+        messageType,
+        messageTypes: [messageType],
+        partitionKey: partitionKey || null,
+        timeToLiveMs
+      };
+      if (!isEdit) {
+        body.scheduleKey = scheduleKey;
+      }
+      if (parsedPayload !== undefined) {
+        body.payload = parsedPayload;
+      }
+      if (parsedHeaders !== undefined) {
+        body.headers = parsedHeaders;
+      }
+
+      const submitBtn = document.getElementById('btnSubmitRecurringModal');
+      submitBtn.disabled = true;
+      try {
+        const url = isEdit ? `/api/v1/recurring/${encodeURIComponent(scheduleKey)}` : '/api/v1/recurring';
+        const method = isEdit ? 'PUT' : 'POST';
+        const res = await apiFetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const d = await readJsonSafe(res);
+        if (!res.ok) {
+          setRecurringModalError(formatApiError(d, res.status));
+          return;
+        }
+        closeRecurringModal();
+        setRecurringNotice(isEdit ? `Updated manual recurring schedule '${d.scheduleKey}'.` : `Created manual recurring schedule '${d.scheduleKey}'.`, false);
+        await refreshAll();
+        await loadRecurring(true);
+      } catch (e) {
+        setRecurringModalError('Save failed: ' + e.message);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+    async function loadRecurring(preserveActionNotice = false) {
+      if (!preserveActionNotice) setRecurringNotice('', false);
+      try {
+        const res = await apiFetch('/api/v1/recurring?maxCount=50');
+        const d = await readJsonSafe(res);
+        if (!res.ok) {
+          setRecurringNotice('Recurring listing error: ' + formatApiError(d, res.status), true);
+          return;
+        }
+        const schedules = d.schedules || [];
+        recurringCache = new Map();
+        schedules.forEach(s => { recurringCache.set(s.scheduleKey, s); });
+        document.getElementById('recurringStatus').textContent = `Showing ${d.count} of ${d.totalCount} recurring schedule(s) (${d.activeCount} active, ${d.pausedCount} paused; payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
+        document.getElementById('recurringBody').innerHTML = schedules.length === 0
+          ? '<tr><td colspan="10" class="muted">No recurring CRON schedules registered.</td></tr>'
+          : schedules.map(s => {
+              const manual = isManualOrigin(s.origin);
+              const originBadge = manual
+                ? '<span class="badge badge-ok">Manual</span>'
+                : '<span class="badge badge-info">gRPC</span>';
+              const statusBadge = s.isPaused
+                ? '<span class="badge badge-warn">Paused</span>'
+                : '<span class="badge badge-ok">Active</span>';
+              const kindLabel = formatOperationKindLabel(s.operationKind);
+              const targetLabel = s.targetEndpoint || s.primaryMessageType || (s.messageTypes && s.messageTypes[0]) || '-';
+              const payloadHtml = s.payloadRedacted
+                ? '<span class="muted">[REDACTED]</span>'
+                : esc(s.payload !== null && s.payload !== undefined ? JSON.stringify(s.payload) : '');
+              const editBtn = manual
+                ? `<button type="button" data-action="edit-recurring" data-schedule-key="${esc(s.scheduleKey)}">Edit</button>`
+                : '';
+              const toggleBtn = s.isPaused
+                ? `<button type="button" data-action="resume-recurring" data-schedule-key="${esc(s.scheduleKey)}" class="primary">Resume</button>`
+                : `<button type="button" data-action="pause-recurring" data-schedule-key="${esc(s.scheduleKey)}">Pause</button>`;
+              return `<tr>
+                <td class="mono nowrap">${esc(s.scheduleKey)}</td>
+                <td class="nowrap">${originBadge}</td>
+                <td class="nowrap"><div class="mono">${esc(s.cronExpression)}</div><div class="muted">${esc(s.timeZoneId)} | ${esc(formatMisfirePolicyLabel(s.misfirePolicy))}</div></td>
+                <td class="wrap-anywhere"><span class="badge badge-info">${esc(kindLabel)}</span> <span class="mono">${esc(targetLabel)}</span></td>
+                <td class="nowrap">${statusBadge}</td>
+                <td class="mono nowrap">${esc(s.nextFireTimeUtc || '-')}</td>
+                <td class="mono nowrap">${esc(s.lastFireTimeUtc || '-')}</td>
+                <td class="nowrap">${esc(s.totalFireCount)}</td>
+                <td class="mono wrap-anywhere">${payloadHtml}</td>
+                <td class="nowrap"><div class="row-actions">${editBtn}${toggleBtn}<button type="button" data-action="trigger-recurring" data-schedule-key="${esc(s.scheduleKey)}">Trigger Now</button><button type="button" data-action="delete-recurring" data-schedule-key="${esc(s.scheduleKey)}" class="danger">Delete</button></div></td>
+              </tr>`;
+            }).join('');
+        applyCapabilities();
+      } catch (e) {
+        setRecurringNotice('Recurring listing failed: ' + e.message, true);
+      }
+    }
+    async function pauseRecurring(scheduleKey) {
+      try {
+        const res = await apiFetch(`/api/v1/recurring/${encodeURIComponent(scheduleKey)}/pause`, { method: 'POST' });
+        const d = await readJsonSafe(res);
+        setRecurringNotice(res.ok ? `Paused recurring schedule '${d.scheduleKey}'.` : ('Pause error: ' + formatApiError(d, res.status)), !res.ok);
+        await refreshAll();
+        await loadRecurring(true);
+      } catch (e) {
+        setRecurringNotice('Pause failed: ' + e.message, true);
+      }
+    }
+    async function resumeRecurring(scheduleKey) {
+      try {
+        const res = await apiFetch(`/api/v1/recurring/${encodeURIComponent(scheduleKey)}/resume`, { method: 'POST' });
+        const d = await readJsonSafe(res);
+        setRecurringNotice(res.ok ? `Resumed recurring schedule '${d.scheduleKey}' (next: ${d.nextFireTimeUtc || '-'}).` : ('Resume error: ' + formatApiError(d, res.status)), !res.ok);
+        await refreshAll();
+        await loadRecurring(true);
+      } catch (e) {
+        setRecurringNotice('Resume failed: ' + e.message, true);
+      }
+    }
+    async function triggerRecurring(scheduleKey) {
+      try {
+        const res = await apiFetch(`/api/v1/recurring/${encodeURIComponent(scheduleKey)}/trigger`, { method: 'POST' });
+        const d = await readJsonSafe(res);
+        setRecurringNotice(res.ok ? `Triggered '${d.scheduleKey}' — dispatched message ${d.messageId}.` : ('Trigger error: ' + formatApiError(d, res.status)), !res.ok);
+        await refreshAll();
+        await loadRecurring(true);
+      } catch (e) {
+        setRecurringNotice('Trigger failed: ' + e.message, true);
+      }
+    }
+    async function deleteRecurring(scheduleKey) {
+      if (!confirm(`Delete recurring schedule '${scheduleKey}'?`)) return;
+      try {
+        const res = await apiFetch(`/api/v1/recurring/${encodeURIComponent(scheduleKey)}`, { method: 'DELETE' });
+        const d = await readJsonSafe(res);
+        setRecurringNotice(res.ok ? `Deleted recurring schedule '${d.scheduleKey}'.` : ('Delete error: ' + formatApiError(d, res.status)), !res.ok);
+        await refreshAll();
+        await loadRecurring(true);
+      } catch (e) {
+        setRecurringNotice('Delete failed: ' + e.message, true);
+      }
+    }
     async function deleteSub(mt, svc) {
       if (!confirm(`Retire subscription ${mt} -> ${svc}?`)) return;
       try {
@@ -1270,6 +1752,14 @@
     document.getElementById('btnPurgeSelected').addEventListener('click', purgeSelectedDlq);
     document.getElementById('btnPurgeDlq').addEventListener('click', purgeDlq);
     document.getElementById('btnRefreshScheduled').addEventListener('click', () => loadScheduled(false));
+    document.getElementById('btnCreateRecurring').addEventListener('click', openCreateRecurringModal);
+    document.getElementById('btnRefreshRecurring').addEventListener('click', () => loadRecurring(false));
+    document.getElementById('recOperationKind').addEventListener('change', syncRecurringOperationFields);
+    document.getElementById('recurringForm').addEventListener('submit', submitRecurringForm);
+    document.getElementById('btnCancelRecurringModal').addEventListener('click', closeRecurringModal);
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && isRecurringModalVisible()) closeRecurringModal();
+    });
     document.getElementById('btnExportScript').addEventListener('click', loadTopologyScript);
     document.getElementById('btnValidateTopology').addEventListener('click', validateTopology);
     document.getElementById('btnCleanup').addEventListener('click', runDialogCleanup);
@@ -1287,6 +1777,11 @@
       if (btn.dataset.action === 'inspect-dlq') openDlq(btn.dataset.endpoint);
       else if (btn.dataset.action === 'retire-sub') deleteSub(btn.dataset.messageType, btn.dataset.subscriberService);
       else if (btn.dataset.action === 'cancel-scheduled') cancelScheduled(btn.dataset.tokenId);
+      else if (btn.dataset.action === 'edit-recurring') openEditRecurringModal(btn.dataset.scheduleKey);
+      else if (btn.dataset.action === 'pause-recurring') pauseRecurring(btn.dataset.scheduleKey);
+      else if (btn.dataset.action === 'resume-recurring') resumeRecurring(btn.dataset.scheduleKey);
+      else if (btn.dataset.action === 'trigger-recurring') triggerRecurring(btn.dataset.scheduleKey);
+      else if (btn.dataset.action === 'delete-recurring') deleteRecurring(btn.dataset.scheduleKey);
     });
 
     bootstrapAuth();

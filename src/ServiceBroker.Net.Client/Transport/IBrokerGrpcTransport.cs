@@ -15,6 +15,21 @@ internal interface IBrokerGrpcTransport : IAsyncDisposable
     Task PublishBatchAsync(IReadOnlyList<OutgoingTransportMessage> messages, CancellationToken cancellationToken);
     Task<ScheduledTransportResult> ScheduleMessageAsync(ScheduledTransportMessage message, CancellationToken cancellationToken);
     Task<bool> CancelScheduledMessageAsync(Guid tokenId, CancellationToken cancellationToken);
+    Task<RecurringScheduleTransportHandle> UpsertRecurringScheduleAsync(
+        RecurringScheduleTransportRequest request,
+        CancellationToken cancellationToken);
+    Task<RecurringScheduleTransportActionResult> PauseRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken);
+    Task<RecurringScheduleTransportActionResult> ResumeRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken);
+    Task<RecurringScheduleTransportTriggerResult> TriggerRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken);
+    Task<bool> DeleteRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken);
     Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,

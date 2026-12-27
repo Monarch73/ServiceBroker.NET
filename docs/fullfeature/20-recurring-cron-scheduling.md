@@ -2,6 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** |
 | **Priority** | **#20** (`v6.x` Adoption & Ecosystem) |
 | **Estimated Adoption Multiplier** | **8 / 10** — Attracts `.NET` + SQL Server teams currently relying on SQL-polling background job schedulers by delivering zero-polling, ACID, MIT-licensed recurring CRON schedules with an RBAC WebUI. |
 | **Relative Effort** | `S–M` |
@@ -25,7 +26,8 @@ Reuse **native SQL Server Service Broker `BEGIN CONVERSATION TIMER`** on `[sb].[
 
 1. **Dedicated `[sb].[RecurringSchedules]` Metadata Table (Schema v4):**
    - `ScheduleKey` (`nvarchar(128) PK`) — deterministic caller-assigned identifier enabling idempotent multi-replica upserts.
-   - `ConversationHandle` (`uniqueidentifier NULL UNIQUE`) — active timer conversation handle on `[sb].[q_scheduler]`.
+   - `ConversationHandle` (`uniqueidentifier NULL`, filtered unique index `WHERE [ConversationHandle] IS NOT NULL`) — active timer conversation handle on `[sb].[q_scheduler]`.
+   - `Origin` (`tinyint NOT NULL DEFAULT 0`) — `0 = Grpc` (code-defined, immutable to WebUI edits), `1 = Manual` (created and editable via Management API / WebUI).
    - `CronExpression` (`nvarchar(128) NOT NULL`) — 5-field standard CRON (or optional 6-field with leading seconds).
    - `TimeZoneId` (`nvarchar(128) NOT NULL`) — IANA or Windows timezone identifier resolved via `TimeZoneInfo`.
    - `MisfirePolicy` (`tinyint NOT NULL`) — `0 = SkipMissed` (default), `1 = FireOnceIfMissed`.
@@ -68,6 +70,7 @@ Reuse **native SQL Server Service Broker `BEGIN CONVERSATION TIMER`** on `[sb].[
   - `Task<bool> DeleteRecurringAsync(string scheduleKey, CancellationToken ct = default)`
 - `RecurringScheduleOptions` (`TimeZoneId = "UTC"`, `MisfirePolicy = RecurringMisfirePolicy.SkipMissed`, `PartitionKey`, `Headers`, `TimeToLive`).
 - `RecurringMisfirePolicy` (`SkipMissed = 0`, `FireOnceIfMissed = 1`).
+- `RecurringScheduleOrigin` (`Grpc = 0`, `Manual = 1`).
 - `RecurringScheduleHandle(string ScheduleKey, DateTimeOffset? NextFireTimeUtc, bool IsPaused)`.
 - Header constants in `ServiceBrokerHeaders`: `sb-recurring-schedule-key`, `sb-recurring-fire-time-utc`.
 
@@ -86,12 +89,14 @@ Reuse **native SQL Server Service Broker `BEGIN CONVERSATION TIMER`** on `[sb].[
 ### `ServiceBroker.Net.Service`
 - **gRPC ACLs (`04`):** Add `AllowManageRecurringSchedules` (supports glob patterns against `ScheduleKey`) plus target validation against `AllowScheduleSend` / `AllowSchedulePublish` for the underlying endpoint or message type URN.
 - **Management REST API (`06`):**
-  - `GET /api/v1/recurring` (`Viewer`, metadata-only payloads unless `EnablePayloadInspection = true` and caller holds `PayloadReader`).
-  - `POST /api/v1/recurring/{key}/pause` (`Operator`, blocked in `ReadOnlyMode`).
-  - `POST /api/v1/recurring/{key}/resume` (`Operator`, blocked in `ReadOnlyMode`).
-  - `POST /api/v1/recurring/{key}/trigger` (`Operator`, blocked in `ReadOnlyMode`; dispatches an immediate instance with fresh `MessageId`).
-  - `DELETE /api/v1/recurring/{key}` (`Operator`, blocked in `ReadOnlyMode`).
-- **WebUI (`monitoring.html`):** Add a `Recurring Schedules` panel displaying `ScheduleKey`, CRON expression, timezone, `NextFireTimeUtc`, `LastFireTimeUtc`, `TotalFireCount`, status badge (`Active`/`Paused`), and capability-gated `Pause`/`Resume`/`Trigger Now`/`Delete` actions.
+  - `GET /api/v1/recurring` (`Viewer`, returns `origin` and metadata-only payloads unless `EnablePayloadInspection = true` and caller holds `PayloadReader`).
+  - `POST /api/v1/recurring` (`Operator`, blocked in `ReadOnlyMode`; creates a `Manual` schedule, `201 Created`, `409 Conflict` if key already exists for either origin).
+  - `PUT /api/v1/recurring/{key}` (`Operator`, blocked in `ReadOnlyMode`; edits a `Manual` schedule only, preserving `IsPaused` and preserving redacted `Payload`/`Headers` when omitted/`null`; returns `403 Forbidden` for `Grpc` schedules and `404 Not Found` for unknown keys).
+  - `POST /api/v1/recurring/{key}/pause` (`Operator`, blocked in `ReadOnlyMode`; applies to both `Grpc` and `Manual`).
+  - `POST /api/v1/recurring/{key}/resume` (`Operator`, blocked in `ReadOnlyMode`; applies to both `Grpc` and `Manual`).
+  - `POST /api/v1/recurring/{key}/trigger` (`Operator`, blocked in `ReadOnlyMode`; dispatches an immediate instance with fresh `MessageId`; applies to both `Grpc` and `Manual`).
+  - `DELETE /api/v1/recurring/{key}` (`Operator`, blocked in `ReadOnlyMode`; applies to both `Grpc` and `Manual`).
+- **WebUI (`monitoring.html`):** Add a `Recurring Schedules` panel displaying `ScheduleKey`, `Origin` badge (`gRPC`/`Manual`), CRON expression, timezone, `NextFireTimeUtc`, `LastFireTimeUtc`, `TotalFireCount`, status badge (`Active`/`Paused`), a capability-gated `+ Create Manual Schedule` button, an `Edit` action strictly on `Manual` rows (Create/Edit modal with redaction-safe blank-preserves-existing UX), and capability-gated `Pause`/`Resume`/`Trigger Now`/`Delete` actions for both origins.
 
 ### `ServiceBroker.Net.Testing`
 - Extend `ITestHarness` with in-memory recurring schedule registration and firing driven deterministically by `FakeTimeProvider`.
@@ -112,8 +117,8 @@ Reuse **native SQL Server Service Broker `BEGIN CONVERSATION TIMER`** on `[sb].[
    - Wire `AllowManageRecurringSchedules` + target send/publish authorization in gRPC interceptor/handlers.
    - Add `FakeTimeProvider`-driven recurring scheduling to `ServiceBroker.Net.Testing`.
 4. **Wave 4 — Management API & WebUI Panel:**
-   - Add REST endpoints with full RBAC, `ReadOnlyMode`, and payload redaction enforcement.
-   - Add `Recurring Schedules` view in `monitoring.html` (strict SHA-256 CSP, zero inline handlers) and run headed Chrome DevTools MCP live E2E verification.
+   - Add REST endpoints (`GET`, `POST`, `PUT`, `pause`, `resume`, `trigger`, `DELETE`) with full RBAC, `ReadOnlyMode`, `Grpc` vs `Manual` origin isolation, redaction-safe partial `PUT`, and payload redaction enforcement.
+   - Add `Recurring Schedules` view and Create/Edit Manual Schedule modal in `monitoring.html` (strict SHA-256 CSP, zero inline handlers) and run headed Chrome DevTools MCP live E2E verification.
 5. **Wave 5 — Docs, Package READMEs & Dual Review:**
    - Update `docs/configuration-and-security-reference.md`, `docs/developer-guide.md`, and affected package READMEs.
    - Run full deterministic gate + parallel read-only `dotnet-reviewer` and `dotnet-clean-reviewer` reviews.
@@ -134,6 +139,6 @@ Reuse **native SQL Server Service Broker `BEGIN CONVERSATION TIMER`** on `[sb].[
 
 | Layer | Tests |
 | :--- | :--- |
-| **Unit** | 5-field & 6-field CRON parsing, invalid expressions rejected, DST spring-forward/fall-back, `SkipMissed` vs. `FireOnceIfMissed`, fresh `MessageId` per firing, gRPC ACL deny/allow, `ITestHarness` advancing `FakeTimeProvider`. |
-| **Integration (SQL Server)** | Schema v3 → v4 upgrade, atomic fire-and-rearm commits dispatch + metadata update together, pause/resume stops/resumes firings, manual `TriggerRecurringNowAsync`, 8 concurrent replicas upserting same `ScheduleKey` produce exactly 1 row & 1 fire per tick, zero leaked dialogs. |
-| **Live Browser E2E** | Headed Chrome DevTools MCP verifies `Recurring Schedules` panel rendering, strict CSP (`0` console errors), payload redaction, RBAC button gating (`Viewer` vs `Operator` vs `ReadOnlyMode`), and live `Pause`/`Resume`/`Trigger Now` flow. |
+| **Unit** | 5-field & 6-field CRON parsing, invalid expressions rejected, DST spring-forward/fall-back, `SkipMissed` vs. `FireOnceIfMissed`, fresh `MessageId` per firing, gRPC ACL deny/allow, `Grpc` vs `Manual` origin isolation (`403`/`409`/`FailedPrecondition`), redaction-safe partial `PUT`, `ITestHarness` advancing `FakeTimeProvider`. |
+| **Integration (SQL Server)** | Schema v3 → v4 upgrade, atomic fire-and-rearm commits dispatch + metadata update together, pause/resume stops/resumes firings, manual `TriggerRecurringNowAsync`, manual create/edit preserving `IsPaused` & redacted payload while protecting against gRPC overwrites, 8 concurrent replicas upserting same `ScheduleKey` produce exactly 1 row & 1 fire per tick, zero leaked dialogs. |
+| **Live Browser E2E** | Headed Chrome DevTools MCP verifies `Recurring Schedules` panel rendering, `gRPC`/`Manual` badges, absence of `Edit` on `gRPC` rows, Create modal + `409` duplicate error + Edit modal (preserving redacted payload), strict CSP (`0` console errors), payload redaction, RBAC button gating (`Viewer` vs `Operator` vs `ReadOnlyMode`), and live `Pause`/`Resume`/`Trigger Now`/`Delete` across both origins. |

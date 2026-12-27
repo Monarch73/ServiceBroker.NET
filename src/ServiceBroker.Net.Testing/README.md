@@ -7,7 +7,7 @@ Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET
 ## Key Features
 
 - **Real Client Pipeline, Zero Mocks:** Runs `OutgoingMessagePipeline`, `MessageDispatcher`, `DeliveryExecutionCoordinator`, and `ConsumeStreamWorker` end-to-end against an in-memory broker.
-- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `HasRegisteredEndpoint(string)`, scoped `GetConsumerHarness<TConsumer>()`, and event-driven `GetSagaStateMachineHarness<TStateMachine, TState>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
+- **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `RecurringScheduler`, `GetActiveRecurringScheduleCount()`, `HasRegisteredEndpoint(string)`, scoped `GetConsumerHarness<TConsumer>()`, and event-driven `GetSagaStateMachineHarness<TStateMachine, TState>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
 - **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Test `ConfigureBatchConsumer<TConsumer, TMessage>(...)`, `ManualTimeProvider` `TimeLimit` flushes, `PartitionKey` FIFO pipelining, `MaxClientCreditsPerStream` credit validation, `harness.Consumed.SelectAsync<Batch<T>>()` and `SelectAsync<T>()`, and per-item `Fault<T>` / DLQ assertions with zero Docker.
 - **Temporary / Per-Instance Fan-Out Endpoints:** Test `TemporaryEndpoint(...)` fan-out delivery, graceful teardown on `StopAsync()`, virtual-time orphan reaping with `TimeProvider`, and `EnableDeadLetterQueue = false` with `PublishFaults = true`.
 - **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
@@ -154,6 +154,54 @@ await orders.SendAsync(
 Assert.AreEqual(1, harness.GetPendingScheduledMessageCount());
 manualTime.Advance(TimeSpan.FromMinutes(2));
 Assert.IsTrue(await harness.Consumed.AnyAsync<SubmitOrder>(m => m.OrderId == "ord-ctx"));
+```
+
+## Virtual-Time Recurring CRON Scheduling
+
+`ITestHarness` backs `IRecurringMessageScheduler` (`harness.RecurringScheduler` and `harness.GetActiveRecurringScheduleCount()`) with `InMemoryRecurringScheduler` driven deterministically by `TimeProvider.CreateTimer`, matching SQL Server DST, pause preservation, trigger-now, and misfire semantics with zero Docker:
+
+- **`harness.RecurringScheduler`:** Supports `UpsertRecurringSendAsync`, `UpsertRecurringPublishAsync`, `PauseRecurringAsync`, `ResumeRecurringAsync`, `TriggerRecurringNowAsync`, and `DeleteRecurringAsync`. Startup declarations registered via `cfg.AddRecurringSend<T>` / `cfg.AddRecurringPublish<T>` execute automatically during `harness.StartAsync()`.
+- **`harness.GetActiveRecurringScheduleCount()`:** Returns the number of currently active (unpaused) recurring schedules.
+- **`TestHarnessOptions.RecurringMisfireGracePeriod` (default `00:01:00`):** Controls when advancing virtual time past a due timestamp triggers `RecurringMisfirePolicy.SkipMissed` vs. `RecurringMisfirePolicy.FireOnceIfMissed`.
+
+```csharp
+var fakeTime = new FakeTimeProvider(DateTimeOffset.Parse("2026-03-08T06:55:00Z")); // US spring-forward DST morning
+
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.ReceiveEndpoint("reports", ep => ep.ConfigureConsumer<ReportConsumer>());
+    },
+    harness =>
+    {
+        harness.TimeProvider = fakeTime;
+        harness.RecurringMisfireGracePeriod = TimeSpan.FromSeconds(60);
+    });
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+await harness.RecurringScheduler.UpsertRecurringSendAsync(
+    "reports:daily",
+    "reports",
+    "30 2 * * *",
+    new RunDailyReport(),
+    opt =>
+    {
+        opt.TimeZoneId = "America/New_York";
+        opt.MisfirePolicy = RecurringMisfirePolicy.FireOnceIfMissed;
+    });
+
+Assert.AreEqual(1, harness.GetActiveRecurringScheduleCount());
+fakeTime.Advance(TimeSpan.FromMinutes(10)); // Spring-forward invalid 02:30 shifts to 07:00:00Z
+Assert.IsTrue(await harness.Consumed.AnyAsync<RunDailyReport>());
+
+// Pause prevents further firings; TriggerNow still dispatches without altering pause state
+Assert.IsTrue(await harness.RecurringScheduler.PauseRecurringAsync("reports:daily"));
+Assert.AreEqual(0, harness.GetActiveRecurringScheduleCount());
+Guid? triggeredId = await harness.RecurringScheduler.TriggerRecurringNowAsync("reports:daily");
+Assert.IsNotNull(triggeredId);
 ```
 
 ## Virtual-Time Resilience Testing (Kill Switch, Circuit Breaker, Rate Limit & `ConsumerDefinition<T>`)
@@ -340,6 +388,7 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<Fault>());
 | `DefaultPoisonRollbackThreshold` | `3` | Fallback rollback threshold when an endpoint does not configure `PoisonRollbackThreshold`. |
 | `DeliveryLeaseDuration` | `30s` | Lease duration granted on dispatch and extended on heartbeats. |
 | `MaxClientCreditsPerStream` | `256` | Maximum initial delivery credits allowed per pipelined batch consume stream (matches the default server limit). |
+| `RecurringMisfireGracePeriod` | `60s` | Grace window distinguishing normal timer jitter from a misfire when evaluating recurring CRON schedules. |
 | `TimeProvider` | `null` | Optional virtual `TimeProvider` override (defaults to DI `TimeProvider` or `TimeProvider.System`). |
 
 ## Intentional Differences from Real SQL Server Service Broker

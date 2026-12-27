@@ -13,7 +13,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Current framework metadata schema version stored in <c>[sb].[SchemaVersions]</c>.
     /// </summary>
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
 
     /// <summary>
     /// Default SQL Server schema owning Service Broker queues and metadata tables.
@@ -33,7 +33,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string LibraryVersion = "2.2.0";
+    public const string LibraryVersion = "2.3.0";
 
     /// <summary>
     /// Canonical initial schema version description preserved for historical reference.
@@ -43,7 +43,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical current schema version description recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.2 topology with temporary fan-out endpoints";
+    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.3 topology with recurring CRON schedules";
 
     /// <summary>
     /// Metadata table tracking applied topology schema versions and <c>service_broker_guid</c>.
@@ -74,6 +74,11 @@ public sealed class TopologyModel : ITopologyModel
     /// Metadata table tracking ephemeral per-instance fan-out endpoints and their lease state.
     /// </summary>
     public const string TemporaryEndpointsTableName = "TemporaryEndpoints";
+
+    /// <summary>
+    /// Metadata table storing durable recurring CRON schedules keyed by <c>ScheduleKey</c>.
+    /// </summary>
+    public const string RecurringSchedulesTableName = "RecurringSchedules";
 
     /// <summary>
     /// SQL Server queue name prefix for Service Broker queues.
@@ -161,6 +166,7 @@ public sealed class TopologyModel : ITopologyModel
         DelayedRetryStateTableName,
         ScheduledMessagesTableName,
         TemporaryEndpointsTableName,
+        RecurringSchedulesTableName,
     ];
 
     private TopologyModel(
@@ -440,6 +446,22 @@ public sealed class TopologyModel : ITopologyModel
             queues,
             services);
     }
+
+    /// <summary>
+    /// Formats the filtered unique index name enforcing 1:1 active conversation handle uniqueness on <c>RecurringSchedules</c>.
+    /// </summary>
+    /// <param name="schemaName">The SQL schema name owning the table.</param>
+    /// <returns>The canonical filtered unique index name.</returns>
+    public static string FormatRecurringConversationHandleIndexName(string schemaName) =>
+        $"UX_{schemaName}_{RecurringSchedulesTableName}_ConversationHandle";
+
+    /// <summary>
+    /// Formats the nonclustered listing index name for <c>RecurringSchedules</c> ordered by pause state and next fire time.
+    /// </summary>
+    /// <param name="schemaName">The SQL schema name owning the table.</param>
+    /// <returns>The canonical listing index name.</returns>
+    public static string FormatRecurringListingIndexName(string schemaName) =>
+        $"IX_{schemaName}_{RecurringSchedulesTableName}_IsPaused_NextFireTimeUtc";
 
     /// <summary>
     /// Formats and validates the primary SQL queue name for <paramref name="endpointName"/> (<c>q_{endpoint}</c>).

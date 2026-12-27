@@ -117,6 +117,13 @@ internal sealed class SqlServerTransportOptionsValidator(
                 $"MaxTemporaryEndpointTtl must be between {minTtl} and {maxTtl} (configured: {options.MaxTemporaryEndpointTtl}).");
         }
 
+        if (options.RecurringMisfireGracePeriod < ServiceBrokerServiceDefaults.MinRecurringMisfireGracePeriod
+            || options.RecurringMisfireGracePeriod > ServiceBrokerServiceDefaults.MaxRecurringMisfireGracePeriod)
+        {
+            return ValidateOptionsResult.Fail(
+                $"RecurringMisfireGracePeriod must be between {ServiceBrokerServiceDefaults.MinRecurringMisfireGracePeriod} and {ServiceBrokerServiceDefaults.MaxRecurringMisfireGracePeriod} (configured: {options.RecurringMisfireGracePeriod}).");
+        }
+
         ValidateOptionsResult deadLetterRoutingResult = DeadLetterRoutingValidator.ValidateTransportOptions(options);
         if (deadLetterRoutingResult.Failed)
         {

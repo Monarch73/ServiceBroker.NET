@@ -8,8 +8,8 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 
 - **Zero SQL Credentials in Apps:** Only `ServiceBroker.Net.Service` talks to SQL Server; clients connect over gRPC (port `5001`).
 - **Temporary / Per-Instance Fan-Out Endpoints:** Register ephemeral per-replica endpoints via `TemporaryEndpoint(...)` with deterministic SHA-256 `tmp-{prefix}-{hash12}` slugs, configurable disconnect TTL and optional DLQ, graceful shutdown unregister, `ValidateOnly` fail-fast validation, and cardinality-safe `"tmp:*"` metrics.
-- **Familiar Ergonomics:** `IBus`, `IMessageScheduler`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with scoped DI lifetimes.
-- **Native Message Scheduling & Cancellation:** Schedule commands/events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`. Backed by native SQL Server `BEGIN CONVERSATION TIMER` on the broker with zero table polling, atomic consume-and-schedule via `DeliveryAck.downstream_schedules`, and deadlock-free cancellation.
+- **Familiar Ergonomics:** `IBus`, `IMessageScheduler`, `IRecurringMessageScheduler`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with focused DI lifetimes.
+- **Native Message Scheduling & Cancellation:** Schedule one-shot commands/events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`, and declare recurring CRON schedules via `IRecurringMessageScheduler` (`AddRecurringSend` / `AddRecurringPublish`). Backed by native SQL Server `BEGIN CONVERSATION TIMER` on the broker with zero table polling, DST-safe timezones, atomic consume-and-schedule via `DeliveryAck.downstream_schedules`, and deadlock-free cancellation.
 - **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
 - **Atomic Consume-and-Forward:** `context.SendAsync` / `context.PublishAsync` called inside a consumer commit atomically in the exact same SQL `RECEIVE` transaction on `ACK`—and discard cleanly on retry or failure.
 - **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Collect up to `MessageLimit` messages per invocation (flushed on `MessageLimit`, `TimeLimit`, or `Shutdown`) via `ConfigureBatchConsumer<TConsumer, TMessage>(...)` or automatic `IConsumer<Batch<T>>` discovery with pre-batch poison isolation, delivery lease heartbeating, outgoing buffer atomicity, and opt-in pipelined delivery (`allow_pipelined_batch_delivery = 7`).
@@ -39,7 +39,7 @@ dotnet add package ServiceBroker.Net.Client
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, `ITemporaryEndpointConfigurator`, receive endpoint configurators (including `ConfigureConsumer(Type)`), and `IServiceBrokerClientServiceConfigurator` (including `AddConsumer(Type, IConsumerDefinition?)`) |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity and Kill Switch `Paused`/`Degraded` reporting |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope` with `ClearBufferedOutgoing()`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IRecurringMessageScheduler`, `CronExpression`, `RecurringScheduleOptions`, `RecurringMisfirePolicy`, `RecurringScheduleOrigin`, `RecurringScheduleHandle`, `RecurringScheduleKeyValidator`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | `MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `SendContext` (`ScheduledEnqueueTime`, `DestinationEndpoint`), `ServiceBrokerHeaders`, `[MessageType]` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | `RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException` |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`) & metrics |
@@ -601,6 +601,51 @@ using IDisposable sub = bus.ConnectConsumeObserver(new DiagnosticConsumeObserver
   - Delays exceeding `MaxScheduleDelay` (`TimeSpan.FromSeconds(int.MaxValue)`, ~68 years) throw `ArgumentOutOfRangeException`.
   - Past or zero delays (`scheduledUtc <= nowUtc` or `delay <= TimeSpan.Zero`) dispatch immediately via the normal send/publish path and return a `ScheduledMessageHandle` whose `CancelScheduledAsync(handle.TokenId)` returns `false`.
   - When `SendContext.TimeToLive` is combined with a future `ScheduledEnqueueTime`, `MessageEnvelope.ExpiresAt` is computed as `scheduledUtc + TimeToLive` so messages do not expire while waiting to enqueue.
+
+## Recurring CRON Scheduling (`IRecurringMessageScheduler`)
+
+- **Singleton DI Lifetime:** `AddServiceBrokerClient(...)` automatically registers `IRecurringMessageScheduler` as a **`Singleton`** (separate from `IBus`), safe to inject into `BackgroundService`, controllers, or minimal APIs.
+- **Startup Declarations (`AddRecurringSend<T>` / `AddRecurringPublish<T>`):** Validate `ScheduleKey`, `CronExpression`, `TimeZoneId`, `TimeToLive`, and duplicate keys fail-fast at configuration build time, then execute idempotent upserts during `ServiceBrokerClientHostedService.StartAsync` (including 0-endpoint producer-only hosts, logging **`EventId 9001`** `RecurringSchedulesDeclaredOnStartup`).
+
+```csharp
+builder.Services.AddServiceBrokerClient(cfg =>
+{
+    cfg.UseBrokerService(opt => opt.ServiceAddress = new Uri("https://broker.internal:5001"));
+
+    cfg.AddRecurringSend(
+        scheduleKey: "orders:nightly-reconcile",
+        endpointName: "orders",
+        cronExpression: "0 2 * * *",
+        message: new ReconcileOrders("all"),
+        configure: opt =>
+        {
+            opt.TimeZoneId = "America/New_York";
+            opt.MisfirePolicy = RecurringMisfirePolicy.FireOnceIfMissed;
+            opt.TimeToLive = TimeSpan.FromHours(1);
+        });
+
+    cfg.AddRecurringPublish(
+        scheduleKey: "metrics.heartbeat",
+        cronExpression: "@hourly",
+        message: new HeartbeatTick("client"));
+});
+```
+
+- **Runtime Lifecycle Methods (`IRecurringMessageScheduler`):**
+  - `UpsertRecurringSendAsync<TMessage>(scheduleKey, endpointName, cronExpression, message, configure?, ct)`
+  - `UpsertRecurringPublishAsync<TMessage>(scheduleKey, cronExpression, message, configure?, ct)`
+  - `PauseRecurringAsync(scheduleKey, ct)` — stops future firings while keeping the schedule definition (upserts preserve `IsPaused = 1`)
+  - `ResumeRecurringAsync(scheduleKey, ct)` — computes the next future occurrence and arms a fresh timer
+  - `TriggerRecurringNowAsync(scheduleKey, ct)` — dispatches one immediate instance (works even while paused) without disturbing `NextFireTimeUtc` or pause state
+  - `DeleteRecurringAsync(scheduleKey, ct)` — deletes the schedule and stops any active timer dialog
+
+> gRPC schedules carry `RecurringScheduleOrigin.Grpc`; targeting an existing `Manual` schedule created via the WebUI/Management API fails with `StatusCode.FailedPrecondition`. When gRPC ACLs are enabled, `UpsertRecurringSchedule` requires both `AllowManageRecurringSchedules` (matching `ScheduleKey`) and `AllowScheduleSend` / `AllowSchedulePublish`. See the [Developer Guide](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/developer-guide.md#recurring-cron-scheduling-irecurringmessagescheduler) for full CRON/DST/misfire details.
+
+### Structured Log Event ID (`9001`)
+
+| EventId | Name | Level | Meaning |
+| :---: | :--- | :--- | :--- |
+| `9001` | `RecurringSchedulesDeclaredOnStartup` | `Information` | Client host idempotently declared configured startup recurring CRON schedules during `StartAsync` |
 
 ## Client Authentication & mTLS
 

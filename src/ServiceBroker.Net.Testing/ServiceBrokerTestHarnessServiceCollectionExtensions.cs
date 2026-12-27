@@ -57,6 +57,7 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
         ArgumentOutOfRangeException.ThrowIfLessThan(options.TestInactivityTimeout, TimeSpan.Zero, nameof(options.TestInactivityTimeout));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.DeliveryLeaseDuration, TimeSpan.Zero, nameof(options.DeliveryLeaseDuration));
         ArgumentOutOfRangeException.ThrowIfLessThan(options.DefaultPoisonRollbackThreshold, 1, nameof(options.DefaultPoisonRollbackThreshold));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.RecurringMisfireGracePeriod, TimeSpan.Zero, nameof(options.RecurringMisfireGracePeriod));
     }
 
     private static void ConfigureClientServices(
@@ -173,6 +174,7 @@ public static class ServiceBrokerTestHarnessServiceCollectionExtensions
         services.RemoveAll<ITestHarness>();
         services.AddSingleton(static sp => new ServiceBrokerTestHarness(
             sp.GetRequiredService<IBus>(),
+            sp.GetRequiredService<IRecurringMessageScheduler>(),
             sp.GetRequiredService<InMemoryBrokerState>(),
             sp.GetRequiredService<InMemoryBrokerObserver>(),
             sp.GetRequiredService<SentMessageList>(),

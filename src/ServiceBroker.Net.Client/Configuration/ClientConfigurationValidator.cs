@@ -285,4 +285,72 @@ internal static partial class ClientConfigurationValidator
             }
         }
     }
+
+    public static (string ScheduleKey, string CronExpression, string TimeZoneId, Dictionary<string, string> Headers)
+        ValidateRecurringSchedule(
+            string scheduleKey,
+            bool isPublish,
+            string? endpointName,
+            string cronExpression,
+            RecurringScheduleOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        string validKey = RecurringScheduleKeyValidator.Validate(scheduleKey);
+        if (!isPublish)
+        {
+            ValidateEndpointName(endpointName);
+        }
+
+        if (string.IsNullOrWhiteSpace(cronExpression))
+        {
+            throw new ServiceBrokerConfigurationException("CRON expression cannot be null, empty, or whitespace.");
+        }
+
+        CronExpression parsedCron;
+        try
+        {
+            parsedCron = CronExpression.Parse(cronExpression);
+        }
+        catch (FormatException ex)
+        {
+            throw new ServiceBrokerConfigurationException($"Invalid CRON expression '{cronExpression}': {ex.Message}", ex);
+        }
+
+        string timeZoneId = string.IsNullOrWhiteSpace(options.TimeZoneId)
+            ? RecurringScheduleOptions.DefaultTimeZoneId
+            : options.TimeZoneId.Trim();
+        _ = CronExpression.ResolveTimeZone(timeZoneId);
+
+        if (!Enum.IsDefined(options.MisfirePolicy))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Unsupported RecurringMisfirePolicy value '{options.MisfirePolicy}'.");
+        }
+
+        if (options.TimeToLive is { } ttl && ttl <= TimeSpan.Zero)
+        {
+            throw new ServiceBrokerConfigurationException(
+                "RecurringScheduleOptions.TimeToLive must be greater than zero when specified.");
+        }
+
+        var copiedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string> entry in options.Headers)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Key))
+            {
+                throw new ServiceBrokerConfigurationException("Message header keys must be non-empty.");
+            }
+
+            if (entry.Key.StartsWith(ServiceBrokerHeaders.ReservedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Header '{entry.Key}' uses the reserved '{ServiceBrokerHeaders.ReservedPrefix}' prefix and cannot be set by user code (SPEC-05 Section 4).");
+            }
+
+            copiedHeaders[entry.Key] = entry.Value;
+        }
+
+        return (validKey, parsedCron.RawExpression, timeZoneId, copiedHeaders);
+    }
 }

@@ -268,6 +268,102 @@ internal sealed class GrpcBrokerTransport : IBrokerGrpcTransport, IDisposable
             cancellationToken);
     }
 
+    public Task<RecurringScheduleTransportHandle> UpsertRecurringScheduleAsync(
+        RecurringScheduleTransportRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        UpsertRecurringScheduleRequest protoRequest = GrpcProtoMapper.ToUpsertRecurringScheduleRequest(request);
+
+        return ExecuteUnaryRpcAsync(
+            (Request: protoRequest, request.ScheduleKey),
+            static async (client, state, headers, ct) =>
+            {
+                UpsertRecurringScheduleResponse response = await client
+                    .UpsertRecurringScheduleAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return GrpcProtoMapper.ToRecurringScheduleTransportHandle(response);
+            },
+            static state => $"Failed to upsert recurring schedule '{state.ScheduleKey}'.",
+            cancellationToken);
+    }
+
+    public Task<RecurringScheduleTransportActionResult> PauseRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        var request = new RecurringScheduleKeyRequest { ScheduleKey = scheduleKey };
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, ScheduleKey: scheduleKey),
+            static async (client, state, headers, ct) =>
+            {
+                RecurringScheduleActionResponse response = await client
+                    .PauseRecurringScheduleAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return GrpcProtoMapper.ToRecurringScheduleTransportActionResult(response);
+            },
+            static state => $"Failed to pause recurring schedule '{state.ScheduleKey}'.",
+            cancellationToken);
+    }
+
+    public Task<RecurringScheduleTransportActionResult> ResumeRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        var request = new RecurringScheduleKeyRequest { ScheduleKey = scheduleKey };
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, ScheduleKey: scheduleKey),
+            static async (client, state, headers, ct) =>
+            {
+                RecurringScheduleActionResponse response = await client
+                    .ResumeRecurringScheduleAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return GrpcProtoMapper.ToRecurringScheduleTransportActionResult(response);
+            },
+            static state => $"Failed to resume recurring schedule '{state.ScheduleKey}'.",
+            cancellationToken);
+    }
+
+    public Task<RecurringScheduleTransportTriggerResult> TriggerRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        var request = new RecurringScheduleKeyRequest { ScheduleKey = scheduleKey };
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, ScheduleKey: scheduleKey),
+            static async (client, state, headers, ct) =>
+            {
+                TriggerRecurringScheduleResponse response = await client
+                    .TriggerRecurringScheduleAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return GrpcProtoMapper.ToRecurringScheduleTransportTriggerResult(response);
+            },
+            static state => $"Failed to trigger recurring schedule '{state.ScheduleKey}'.",
+            cancellationToken);
+    }
+
+    public Task<bool> DeleteRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        var request = new RecurringScheduleKeyRequest { ScheduleKey = scheduleKey };
+
+        return ExecuteUnaryRpcAsync(
+            (Request: request, ScheduleKey: scheduleKey),
+            static async (client, state, headers, ct) =>
+            {
+                DeleteRecurringScheduleResponse response = await client
+                    .DeleteRecurringScheduleAsync(state.Request, headers: headers, cancellationToken: ct)
+                    .ConfigureAwait(false);
+                return response.Deleted;
+            },
+            static state => $"Failed to delete recurring schedule '{state.ScheduleKey}'.",
+            cancellationToken);
+    }
+
     public Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,

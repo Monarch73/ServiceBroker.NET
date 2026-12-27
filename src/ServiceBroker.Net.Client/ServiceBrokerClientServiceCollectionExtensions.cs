@@ -136,6 +136,7 @@ public static class ServiceBrokerClientServiceCollectionExtensions
         services.AddScoped<ISendEndpointProvider, ScopedSendEndpointProvider>();
         services.AddScoped<IPublishEndpoint, ScopedPublishEndpoint>();
         services.AddScoped<IMessageScheduler, ScopedMessageScheduler>();
+        services.TryAddSingleton<IRecurringMessageScheduler, RecurringMessageScheduler>();
         services.AddScoped(typeof(IRequestClient<>), typeof(ScopedRequestClient<>));
         services.TryAddSingleton(static sp => new EndpointResilienceRegistry(
             sp.GetRequiredService<ClientConfigurationSnapshot>(),
@@ -178,7 +179,8 @@ public static class ServiceBrokerClientServiceCollectionExtensions
             sp.GetService<TimeProvider>(),
             sp.GetService<EndpointResilienceRegistry>(),
             sp.GetService<IBus>(),
-            sp.GetService<BrokerObserverHub>()));
+            sp.GetService<BrokerObserverHub>(),
+            sp.GetRequiredService<IRecurringMessageScheduler>()));
 
         foreach (Action<IServiceCollection> callback in configurator.PostRegistrationCallbacks)
         {

@@ -96,6 +96,12 @@ public sealed class SqlServerTransportOptions
     public bool DeleteCompletedScheduledMessages { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets the grace period after a recurring CRON schedule's due time during which a delayed timer wakeup
+    /// is still treated as on-time rather than a misfire (default 60 seconds, range 1s..24h).
+    /// </summary>
+    public TimeSpan RecurringMisfireGracePeriod { get; set; } = ServiceBrokerServiceDefaults.DefaultRecurringMisfireGracePeriod;
+
+    /// <summary>
     /// Gets or sets whether dynamic DDL for temporary fan-out endpoints is permitted when
     /// <see cref="ProvisioningMode"/> is <see cref="ProvisioningMode.ValidateOnly"/> or <see cref="ProvisioningMode.None"/>
     /// (default <see langword="false"/>).

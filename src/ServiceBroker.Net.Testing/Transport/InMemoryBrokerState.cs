@@ -23,6 +23,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
     private readonly TimeProvider _timeProvider;
     private readonly InMemoryDelayedRedeliveryScheduler _delayedScheduler;
     private readonly InMemoryMessageScheduler _messageScheduler;
+    private readonly InMemoryRecurringScheduler _recurringScheduler;
     private readonly ConcurrentDictionary<string, InMemoryEndpointQueue> _queues = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<Guid, InMemoryPendingRequest> _pendingRequests = new();
 
@@ -51,11 +52,18 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         _observer = observer;
         _delayedScheduler = new InMemoryDelayedRedeliveryScheduler(timeProvider);
         _messageScheduler = new InMemoryMessageScheduler(timeProvider);
+        _recurringScheduler = new InMemoryRecurringScheduler(
+            timeProvider,
+            serializer,
+            options.RecurringMisfireGracePeriod,
+            DispatchRecurringMessage);
     }
 
     public TimeProvider TimeProvider => _timeProvider;
 
     public int PendingScheduledCount => _messageScheduler.PendingCount;
+
+    public int ActiveRecurringScheduleCount => _recurringScheduler.ActiveCount;
 
     public void RegisterEndpoint(ClientEndpointRegistration endpoint)
     {
@@ -167,6 +175,25 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
     public bool CancelScheduledMessage(Guid tokenId) =>
         _messageScheduler.TryCancel(tokenId);
+
+    public RecurringScheduleTransportHandle UpsertRecurringSchedule(RecurringScheduleTransportRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        _sizeValidator.ValidateMessageSize(request.Message.EnvelopeJsonUtf8.Length);
+        return _recurringScheduler.Upsert(request);
+    }
+
+    public RecurringScheduleTransportActionResult PauseRecurringSchedule(string scheduleKey) =>
+        _recurringScheduler.Pause(scheduleKey);
+
+    public RecurringScheduleTransportActionResult ResumeRecurringSchedule(string scheduleKey) =>
+        _recurringScheduler.Resume(scheduleKey);
+
+    public RecurringScheduleTransportTriggerResult TriggerRecurringSchedule(string scheduleKey) =>
+        _recurringScheduler.TriggerNow(scheduleKey);
+
+    public bool DeleteRecurringSchedule(string scheduleKey) =>
+        _recurringScheduler.Delete(scheduleKey);
 
     public InMemoryPendingRequest EnqueueRequest(
         string? destinationEndpoint,
@@ -379,6 +406,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             return;
         }
 
+        await _recurringScheduler.DisposeAsync().ConfigureAwait(false);
         await _messageScheduler.DisposeAsync().ConfigureAwait(false);
         await _delayedScheduler.DisposeAsync().ConfigureAwait(false);
 
@@ -729,6 +757,23 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         else
         {
             EnqueuePublishedMessage(item.Message, fromConsumerAck);
+        }
+    }
+
+    private void DispatchRecurringMessage(OutgoingTransportMessage message, ScheduledTransportOperationKind operationKind)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (operationKind == ScheduledTransportOperationKind.Send)
+        {
+            EnqueueSentMessage(message, isBatch: false, fromConsumerAck: false);
+        }
+        else
+        {
+            EnqueuePublishedMessage(message, fromConsumerAck: false);
         }
     }
 

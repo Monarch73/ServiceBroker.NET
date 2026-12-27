@@ -111,6 +111,7 @@ public static class TopologyScriptGenerator
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.DelayedRetryStateTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.ScheduledMessagesTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.TemporaryEndpointsTableName)} TO {escapedRole};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.RecurringSchedulesTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SchemaVersionsTableName)} TO {escapedRole};");
 
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -207,13 +208,14 @@ public static class TopologyScriptGenerator
                 $"IF NOT EXISTS (SELECT 1 FROM sys.service_contracts WHERE name = N'{uriLiteral}')\n    CREATE CONTRACT {escapedUri} (\n        {bindings}\n    );");
         }
 
-        // 4. Six Permitted Non-Queue Operational Metadata Tables (ADR-001)
+        // 4. Seven Permitted Non-Queue Operational Metadata Tables (ADR-001)
         statements.Add(BuildSchemaVersionsTableSql(model.SchemaName));
         statements.Add(BuildSubscriptionsTableSql(model.SchemaName));
         statements.Add(BuildDialogPoolTableSql(model.SchemaName));
         statements.Add(BuildDelayedRetryStateTableSql(model.SchemaName));
         statements.Add(BuildScheduledMessagesTableSql(model.SchemaName));
         statements.Add(BuildTemporaryEndpointsTableSql(model.SchemaName));
+        statements.Add(BuildRecurringSchedulesTableSql(model.SchemaName));
 
         // 5. Native Service Broker Queues (STATUS = ON, RETENTION = OFF, NO ACTIVATION per ADR-010)
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -389,6 +391,53 @@ public static class TopologyScriptGenerator
         }
 
         return sb.ToString();
+    }
+
+    private static string BuildRecurringSchedulesTableSql(string schemaName)
+    {
+        string schemaLiteral = EscapeSqlStringLiteral(schemaName);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.RecurringSchedulesTableName);
+        string pkName = SqlIdentifierValidator.EscapeBracketIdentifier($"PK_{schemaName}_{TopologyModel.RecurringSchedulesTableName}");
+        string uxNameRaw = TopologyModel.FormatRecurringConversationHandleIndexName(schemaName);
+        string uxNameLiteral = EscapeSqlStringLiteral(uxNameRaw);
+        string uxName = SqlIdentifierValidator.EscapeBracketIdentifier(uxNameRaw);
+        string ixNameRaw = TopologyModel.FormatRecurringListingIndexName(schemaName);
+        string ixNameLiteral = EscapeSqlStringLiteral(ixNameRaw);
+        string ixName = SqlIdentifierValidator.EscapeBracketIdentifier(ixNameRaw);
+
+        return $"""
+            IF NOT EXISTS (SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.RecurringSchedulesTableName}')
+            CREATE TABLE {tableName} (
+                [ScheduleKey]        NVARCHAR(128)    NOT NULL,
+                [ConversationHandle] UNIQUEIDENTIFIER NULL,
+                [Origin]             TINYINT          NOT NULL DEFAULT (0),
+                [CronExpression]     NVARCHAR(128)    NOT NULL,
+                [TimeZoneId]         NVARCHAR(128)    NOT NULL,
+                [MisfirePolicy]      TINYINT          NOT NULL DEFAULT (0),
+                [OperationKind]      TINYINT          NOT NULL,
+                [TargetEndpoint]     NVARCHAR(128)    NULL,
+                [PartitionKey]       NVARCHAR(256)    NULL,
+                [MessageTypesJson]   NVARCHAR(MAX)    NULL,
+                [EnvelopeJsonUtf8]   VARBINARY(MAX)   NOT NULL,
+                [TimeToLiveMs]       BIGINT           NULL,
+                [IsPaused]           BIT              NOT NULL DEFAULT (0),
+                [NextFireTimeUtc]    DATETIME2(3)     NULL,
+                [LastFireTimeUtc]    DATETIME2(3)     NULL,
+                [TotalFireCount]     BIGINT           NOT NULL DEFAULT (0),
+                [CreatedAtUtc]       DATETIME2(3)     NOT NULL,
+                [UpdatedAtUtc]       DATETIME2(3)     NOT NULL,
+                [RowVersion]         ROWVERSION       NOT NULL,
+                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([ScheduleKey])
+            );
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.RecurringSchedulesTableName}' AND i.name = N'{uxNameLiteral}')
+                CREATE UNIQUE NONCLUSTERED INDEX {uxName}
+                ON {tableName} ([ConversationHandle])
+                WHERE [ConversationHandle] IS NOT NULL;
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.RecurringSchedulesTableName}' AND i.name = N'{ixNameLiteral}')
+                CREATE NONCLUSTERED INDEX {ixName}
+                ON {tableName} ([IsPaused], [NextFireTimeUtc] ASC)
+                INCLUDE ([ScheduleKey], [Origin], [CronExpression], [TimeZoneId], [MisfirePolicy], [OperationKind], [TargetEndpoint], [PartitionKey], [TimeToLiveMs], [LastFireTimeUtc], [TotalFireCount], [CreatedAtUtc], [UpdatedAtUtc]);
+            """;
     }
 
     private static string BuildTemporaryEndpointsTableSql(string schemaName)

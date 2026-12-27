@@ -15,6 +15,11 @@ public interface ITestHarness : IAsyncDisposable
     IBus Bus { get; }
 
     /// <summary>
+    /// Gets the singleton <see cref="IRecurringMessageScheduler"/> wired to the in-memory recurring CRON scheduler.
+    /// </summary>
+    IRecurringMessageScheduler RecurringScheduler { get; }
+
+    /// <summary>
     /// Gets the awaitable probe list of sent point-to-point commands and requests.
     /// </summary>
     ISentMessageList Sent { get; }
@@ -124,6 +129,12 @@ public interface ITestHarness : IAsyncDisposable
     /// </summary>
     /// <returns>The pending scheduled message count.</returns>
     int GetPendingScheduledMessageCount();
+
+    /// <summary>
+    /// Returns the number of active (unpaused) recurring CRON schedules currently registered on the in-memory broker.
+    /// </summary>
+    /// <returns>The active recurring schedule count.</returns>
+    int GetActiveRecurringScheduleCount();
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="endpointName"/> is currently registered

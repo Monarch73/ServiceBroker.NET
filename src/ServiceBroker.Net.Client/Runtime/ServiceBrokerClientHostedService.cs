@@ -28,6 +28,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
     private readonly EndpointResilienceRegistry? _resilienceRegistry;
     private readonly IBus? _bus;
     private readonly BrokerObserverHub? _observerHub;
+    private readonly IRecurringMessageScheduler? _recurringScheduler;
 
     private readonly ConcurrentDictionary<string, ConsumeStreamWorker> _workers = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _stopAcceptingCts;
@@ -42,7 +43,8 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         TimeProvider? timeProvider = null,
         EndpointResilienceRegistry? resilienceRegistry = null,
         IBus? bus = null,
-        BrokerObserverHub? observerHub = null)
+        BrokerObserverHub? observerHub = null,
+        IRecurringMessageScheduler? recurringScheduler = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(transport);
@@ -60,6 +62,7 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         _resilienceRegistry = resilienceRegistry;
         _bus = bus;
         _observerHub = observerHub;
+        _recurringScheduler = recurringScheduler;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -85,6 +88,9 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
                     _config.Options.ApplicationName,
                     SensitiveDataRedactor.SanitizeUri(_config.Options.ServiceAddress));
             }
+
+            // Declare startup recurring schedules BEFORE the 0-endpoint early return so producer-only hosts work.
+            await DeclareStartupRecurringSchedulesAsync(cancellationToken).ConfigureAwait(false);
 
             if (_config.Endpoints.Count == 0)
             {
@@ -255,6 +261,28 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         _abortExecutionCts = null;
     }
 
+    private async Task DeclareStartupRecurringSchedulesAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<StartupRecurringScheduleDefinition> declarations = _config.RecurringSchedules;
+        if (declarations.Count == 0)
+        {
+            return;
+        }
+
+        if (_recurringScheduler is not RecurringMessageScheduler scheduler)
+        {
+            throw new InvalidOperationException(
+                "Startup recurring schedule declarations require the default RecurringMessageScheduler registration.");
+        }
+
+        for (int i = 0; i < declarations.Count; i++)
+        {
+            await scheduler.UpsertStartupDefinitionAsync(declarations[i], cancellationToken).ConfigureAwait(false);
+        }
+
+        LogRecurringSchedulesDeclaredOnStartup(_logger, _config.Options.ApplicationName, declarations.Count);
+    }
+
     private async Task DrainInFlightTasksAsync(ConsumeStreamWorker[] workers, CancellationToken drainToken)
     {
         try
@@ -415,4 +443,14 @@ internal sealed partial class ServiceBrokerClientHostedService : IServiceBrokerH
         string endpointName,
         int effectiveInitialCredits,
         int defaultServerLimit);
+
+    [LoggerMessage(
+        EventId = ClientLogEventIds.RecurringSchedulesDeclaredOnStartup,
+        EventName = "RecurringSchedulesDeclaredOnStartup",
+        Level = LogLevel.Information,
+        Message = "ServiceBroker.Net.Client '{ApplicationName}' idempotently declared {ScheduleCount} recurring CRON schedule(s) on startup.")]
+    private static partial void LogRecurringSchedulesDeclaredOnStartup(
+        ILogger logger,
+        string applicationName,
+        int scheduleCount);
 }

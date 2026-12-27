@@ -757,7 +757,7 @@ public sealed partial class ManagementSecurityKestrelE2ETests
             Assert.IsNull(me.LoginUrl);
             Assert.IsNull(me.LogoutUrl);
             Assert.AreEqual(
-                new ManagementCapabilitiesDto(true, true, true, true, true, true, true, true, true),
+                new ManagementCapabilitiesDto(true, true, true, true, true, true, true, true, true, true),
                 me.Capabilities);
         }
 
@@ -822,7 +822,8 @@ public sealed partial class ManagementSecurityKestrelE2ETests
                 CanCancelScheduled: canOperate,
                 CanDeleteSubscriptions: canOperate,
                 CanCleanupDialogs: canAdmin,
-                CanInspectPayloads: canInspectPayloads);
+                CanInspectPayloads: canInspectPayloads,
+                CanManageRecurringSchedules: canOperate);
             Assert.AreEqual(expectedCapabilities, me.Capabilities, $"Capability mismatch for mode={mode}, role={role}");
         }
 
@@ -1798,6 +1799,7 @@ public sealed partial class ManagementSecurityKestrelE2ETests
             builder.Services.Replace(ServiceDescriptor.Singleton<IDeadLetterQueueStore, FakeDeadLetterQueueStore>());
             builder.Services.Replace(ServiceDescriptor.Singleton<IScheduledMessageStore, FakeScheduledMessageStore>());
             builder.Services.Replace(ServiceDescriptor.Singleton<ITemporaryEndpointStore, FakeTemporaryEndpointStore>());
+            builder.Services.Replace(ServiceDescriptor.Singleton<IRecurringScheduleStore, FakeRecurringScheduleStore>());
 
             builder.Services.AddHealthChecks().AddServiceBrokerHealthCheck();
 
@@ -2180,5 +2182,41 @@ public sealed partial class ManagementSecurityKestrelE2ETests
 
         public Task<bool> TryDropObjectsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);
+    }
+
+    private sealed class FakeRecurringScheduleStore : IRecurringScheduleStore
+    {
+        public Task<RecurringScheduleLockedRow?> GetForUpsertLockedAsync(IBrokerTransactionContext transaction, string schemaName, string scheduleKey, CancellationToken cancellationToken = default) =>
+            Task.FromResult<RecurringScheduleLockedRow?>(null);
+
+        public Task InsertAsync(IBrokerTransactionContext transaction, string schemaName, RecurringScheduleWriteModel model, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task UpdateDefinitionAsync(IBrokerTransactionContext transaction, string schemaName, RecurringScheduleWriteModel model, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<RecurringScheduleLockedRow?> TryLockByConversationHandleAsync(IBrokerTransactionContext transaction, string schemaName, Guid conversationHandle, CancellationToken cancellationToken = default) =>
+            Task.FromResult<RecurringScheduleLockedRow?>(null);
+
+        public Task<RecurringScheduleLockedRow?> TryLockByKeyAsync(IBrokerTransactionContext transaction, string schemaName, string scheduleKey, CancellationToken cancellationToken = default) =>
+            Task.FromResult<RecurringScheduleLockedRow?>(null);
+
+        public Task RecordFireAndRearmAsync(IBrokerTransactionContext transaction, string schemaName, string scheduleKey, Guid? conversationHandle, DateTime? nextFireTimeUtc, DateTime? lastFireTimeUtc, bool incrementFireCount, DateTime updatedAtUtc, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SetPausedStateAsync(IBrokerTransactionContext transaction, string schemaName, string scheduleKey, bool isPaused, Guid? conversationHandle, DateTime? nextFireTimeUtc, DateTime updatedAtUtc, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<(bool Deleted, Guid? OldConversationHandle)> DeleteAsync(IBrokerTransactionContext transaction, string schemaName, string scheduleKey, CancellationToken cancellationToken = default) =>
+            Task.FromResult<(bool, Guid?)>((false, null));
+
+        public Task<IReadOnlyList<string>> ListActiveKeysWithNullHandleAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
+
+        public Task<IReadOnlyList<RecurringScheduleRecord>> ListAsync(string schemaName, int maxCount, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<RecurringScheduleRecord>>([]);
+
+        public Task<RecurringScheduleCounts> GetCountsAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new RecurringScheduleCounts(0, 0, 0));
     }
 }

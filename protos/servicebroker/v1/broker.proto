@@ -26,6 +26,13 @@ service BrokerService {
   rpc ScheduleMessage (ScheduleMessageRequest) returns (ScheduleMessageResponse);
   rpc CancelScheduledMessage (CancelScheduledMessageRequest) returns (CancelScheduledMessageResponse);
 
+  // Recurring CRON schedule management (native SQL Server BEGIN CONVERSATION TIMER)
+  rpc UpsertRecurringSchedule (UpsertRecurringScheduleRequest) returns (UpsertRecurringScheduleResponse);
+  rpc PauseRecurringSchedule (RecurringScheduleKeyRequest) returns (RecurringScheduleActionResponse);
+  rpc ResumeRecurringSchedule (RecurringScheduleKeyRequest) returns (RecurringScheduleActionResponse);
+  rpc TriggerRecurringSchedule (RecurringScheduleKeyRequest) returns (TriggerRecurringScheduleResponse);
+  rpc DeleteRecurringSchedule (RecurringScheduleKeyRequest) returns (DeleteRecurringScheduleResponse);
+
   // Bidirectional streaming consumer channel with flow-control credits & explicit ACK/NACK
   rpc ConsumeStream (stream ConsumeClientFrame) returns (stream ConsumeServerFrame);
 }
@@ -190,3 +197,48 @@ message DeliveredMessage {
 
 message ServerDraining { string reason = 1; }
 message LeaseExtended { string delivery_id = 1; int64 new_lease_expires_unix_ms = 2; }
+
+enum RecurringMisfirePolicyProto {
+  RECURRING_MISFIRE_POLICY_PROTO_UNSPECIFIED = 0;
+  RECURRING_MISFIRE_POLICY_PROTO_SKIP_MISSED = 1;
+  RECURRING_MISFIRE_POLICY_PROTO_FIRE_ONCE_IF_MISSED = 2;
+}
+
+message UpsertRecurringScheduleRequest {
+  string schedule_key = 1;
+  string cron_expression = 2;
+  string time_zone_id = 3;
+  RecurringMisfirePolicyProto misfire_policy = 4;
+  ScheduledOperationKind operation_kind = 5;
+  OutgoingMessage message = 6;
+  int64 time_to_live_ms = 7;
+}
+
+message UpsertRecurringScheduleResponse {
+  string schedule_key = 1;
+  int64 next_fire_unix_ms = 2;
+  bool has_next_fire_time = 3;
+  bool is_paused = 4;
+}
+
+message RecurringScheduleKeyRequest {
+  string schedule_key = 1;
+}
+
+message RecurringScheduleActionResponse {
+  bool found = 1;
+  bool is_paused = 2;
+  int64 next_fire_unix_ms = 3;
+  bool has_next_fire_time = 4;
+  bool changed = 5;
+}
+
+message TriggerRecurringScheduleResponse {
+  bool found = 1;
+  string message_id = 2;
+  int64 triggered_at_unix_ms = 3;
+}
+
+message DeleteRecurringScheduleResponse {
+  bool deleted = 1;
+}

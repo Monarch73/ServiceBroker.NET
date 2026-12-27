@@ -1,6 +1,6 @@
 # ServiceBroker.NET — DBA & Operations Runbook
 
-This runbook covers production deployment, least-privilege SQL Server administration, network security boundaries for the unauthenticated Monitoring WebUI, observability, and incident response for **ServiceBroker.NET v2.0**.
+This runbook covers production deployment, least-privilege SQL Server administration, network security boundaries for the unauthenticated Monitoring WebUI, observability, and incident response for **ServiceBroker.NET v2.3** (Schema v4).
 
 ---
 
@@ -203,7 +203,7 @@ Dead-letter scans are bounded by `ServiceBroker__Management__MaxDeadLetterScanCo
    - **Scan limit reached (`hasMore: true`):** If matching messages sit behind more than `MaxDeadLetterScanCount` entries or `MaxDeadLetterScanBytes`, tighten filters, purge/replay older head entries in batches, or temporarily raise the scan limits.
 
 ### 5.3 Database Restore with `NEW_BROKER`
-When restoring a production database into staging using `ALTER DATABASE [<Db>] SET NEW_BROKER WITH ROLLBACK IMMEDIATE`, `ServiceBroker.Net.Service` automatically detects the changed `service_broker_guid`, purges stale rows from `[sb].[DialogPool]`, and opens fresh pooled dialogs without manual intervention.
+When restoring a production database into staging using `ALTER DATABASE [<Db>] SET NEW_BROKER WITH ROLLBACK IMMEDIATE`, `ServiceBroker.Net.Service` automatically detects the changed `service_broker_guid`, purges stale rows from `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, and `[sb].[TemporaryEndpoints]`, **preserves** `[sb].[RecurringSchedules]` definitions while resetting `[ConversationHandle] = NULL`, and opens fresh pooled dialogs without manual intervention. On broker startup, `ScheduledMessageWorker` automatically reconciles and re-arms active (`IsPaused = 0`) recurring schedules whose `ConversationHandle IS NULL` (`EventId 2016`).
 
 ### 5.4 Orphaned Dialog Cleanup (Rare Emergency Only, `ADR-003`, `ADR-012`)
 Automated runtime code **never** executes `END CONVERSATION WITH CLEANUP`. For rare emergency cleanup of leaked dialogs from decommissioned remote services:
@@ -336,3 +336,67 @@ Because `ServiceBroker.Net.Service` holds the outer SQL `RECEIVE` transaction op
 | `8001` | `BatchFlushed` | `Debug` | Normal batch flush event reporting `BatchSize`, `MessageTypeUrn`, `EndpointName`, and `CompletionMode`. Enable `Debug` logging temporarily to diagnose unexpected `TimeLimit` or `Shutdown` flushes. |
 | `8002` | `BatchImmediateRetryScheduled` | `Warning` | Batch consumer threw an exception; all item outgoing buffers were cleared and Tier 1 immediate retry was scheduled across the same batch items. Persistent occurrences indicate downstream bulk-write failures, transient lock contention, or a missing `Ignore<T>` rule. |
 | `8003` | `BatchCreditsExceedDefaultServerLimit` | `Warning` | The endpoint's `EffectiveInitialCredits` exceeds the default server `MaxClientCreditsPerStream` (`256`). Raise `ServiceBroker:SqlServer:MaxClientCreditsPerStream` (and check SQL `Max Pool Size` / `MaxTotalSqlReceiveWorkers`) or reduce batch `MessageLimit` / `ConcurrencyLimit` to prevent `InvalidArgument` rejections on stream open. |
+
+---
+
+## 8. Recurring CRON Scheduling (Schema v4)
+
+Recurring CRON schedules run natively on SQL Server Service Broker's `BEGIN CONVERSATION TIMER` engine (`[sb].[q_scheduler]` + `ScheduledMessageWorker`) with zero table polling and zero `WITH CLEANUP`.
+
+### 8.1 Schema v4 Objects & Least-Privilege Grants
+
+Schema v4 (`TopologyModel.CurrentSchemaVersion = 4`, `LibraryVersion = "2.3.0"`) adds `[sb].[RecurringSchedules]` and two indexes:
+
+- **Primary Key:** `PK_{schema}_RecurringSchedules` clustered on `([ScheduleKey])` (`NVARCHAR(128)` URL-safe allowlist).
+- **Origin Column:** `[Origin] TINYINT NOT NULL DEFAULT (0)` (`0 = Grpc`, `1 = Manual`).
+- **Filtered Unique Index:** `UX_{schema}_RecurringSchedules_ConversationHandle` on `([ConversationHandle]) WHERE [ConversationHandle] IS NOT NULL` — enforces 1:1 active timer uniqueness while allowing unlimited paused rows (`ConversationHandle = NULL`).
+- **Listing Index:** `IX_{schema}_RecurringSchedules_IsPaused_NextFireTimeUtc` on `([IsPaused], [NextFireTimeUtc] ASC)` including `[ScheduleKey]`, `[Origin]`, `[CronExpression]`, `[TimeZoneId]`, `[MisfirePolicy]`, `[OperationKind]`, `[TargetEndpoint]`, `[PartitionKey]`, `[TimeToLiveMs]`, `[LastFireTimeUtc]`, `[TotalFireCount]`, `[CreatedAtUtc]`, `[UpdatedAtUtc]`.
+- **Runtime DML Grant (`sb_service_runtime`):** `GRANT SELECT, INSERT, UPDATE, DELETE ON [{schema}].[RecurringSchedules] TO [sb_service_runtime];` (**zero DDL permissions**).
+
+### 8.2 Zero-DDL Production Upgrade (Schema v3 -> v4)
+
+1. **Export the idempotent Schema v4 script from staging or CI:**
+   ```bash
+   curl -s "http://servicebroker-service:5000/api/v1/topology/script?grantRole=sb_service_runtime" | jq -r .script > deploy-topology-v4.sql
+   ```
+2. **Apply `deploy-topology-v4.sql` via your DBA / CI pipeline** (idempotent — creates `[sb].[RecurringSchedules]`, both indexes, `sb_service_runtime` DML grants, and records Schema v4 in `[sb].[SchemaVersions]`).
+3. **Run `ServiceBroker.Net.Service` with `ProvisioningMode=ValidateOnly`:** startup verifies the table, both indexes, and Schema v4 read-only without executing any DDL.
+
+### 8.3 Operational Ownership, Pause Preservation & `SET NEW_BROKER`
+
+- **Rolling Deployments Preserve Operator Pauses:** Multi-replica `UpsertRecurringSchedule` calls serialize via `UPDLOCK, HOLDLOCK` on `[ScheduleKey]`; updating an existing paused schedule (`IsPaused = 1`) updates its definition while keeping `IsPaused = 1` until explicitly resumed.
+- **`Grpc` vs. `Manual` Origin Ownership:**
+  - `Grpc` (`Origin = 0`) definitions are owned by versioned application code (`IRecurringMessageScheduler` / `AddRecurringSend` / `AddRecurringPublish`). WebUI omits `Edit`, and `PUT /api/v1/recurring/{key}` returns `403 Forbidden`.
+  - `Manual` (`Origin = 1`) definitions are created/edited via `POST`/`PUT /api/v1/recurring` and the WebUI modal. gRPC `UpsertRecurringSchedule` targeting an existing `Manual` key fails closed with `StatusCode.FailedPrecondition` (`RecurringScheduleOriginConflictException`), preventing silent overwrite conflicts.
+  - Partial `PUT /api/v1/recurring/{key}` requests preserve stored `Payload`/`Headers` verbatim whenever omitted (`null`), allowing operators without `PayloadReader` (or with `EnablePayloadInspection = false`) to safely edit CRON/timezone/misfire/TTL settings without clobbering redacted payloads.
+  - Operational controls (`Inspect`, `Pause`, `Resume`, `Trigger Now`, `Delete`) work identically on both origins.
+- **`SET NEW_BROKER` Recovery:** Database restores with `SET NEW_BROKER` preserve all schedule definitions in `[sb].[RecurringSchedules]` and clear `[ConversationHandle] = NULL`. On startup, `ScheduledMessageWorker` automatically re-arms all active (`IsPaused = 0`) schedules (`EventId 2016`).
+- **Misfire Grace Period:** Tune `ServiceBroker:RecurringMisfireGracePeriod` (default `00:01:00`, valid `1s..24h`) so normal 1–2s SQL timer granularity never triggers `SkipMissed`.
+
+### 8.4 OpenTelemetry Metrics (`servicebroker.recurring.*`)
+
+All 6 recurring counters use **bounded-cardinality tags only** — `servicebroker.recurring.schedule_key` is attached strictly to tracing `Activity` spans, never to metric series:
+
+| Metric Name | Instrument | Unit | Tags |
+| :--- | :--- | :---: | :--- |
+| `servicebroker.recurring.upserted` | `Counter<long>` | `{schedule}` | `servicebroker.component` |
+| `servicebroker.recurring.fired` | `Counter<long>` | `{message}` | `messaging.destination.name`, `servicebroker.recurring.trigger_kind` (`timer`, `manual`, `misfire_catchup`) |
+| `servicebroker.recurring.misfires_skipped` | `Counter<long>` | `{event}` | `messaging.destination.name` |
+| `servicebroker.recurring.paused` | `Counter<long>` | `{schedule}` | `servicebroker.component` |
+| `servicebroker.recurring.resumed` | `Counter<long>` | `{schedule}` | `servicebroker.component` |
+| `servicebroker.recurring.deleted` | `Counter<long>` | `{schedule}` | `servicebroker.component` |
+
+### 8.5 Structured Log Event IDs (`2008`–`2016`, Client `9001`)
+
+| Component | EventId | Name | Level | Meaning / Action |
+| :--- | :---: | :--- | :--- | :--- |
+| Service | `2008` | `RecurringScheduleUpserted` | `Information` | Schedule created or updated (includes `Origin`, `Target`, `IsPaused`, `NextFireTimeUtc`). |
+| Service | `2009` | `RecurringScheduleFired` | `Information` | Schedule fired a message (`MessageId`, `Target`, `TriggerKind`, `NextFireTimeUtc`). |
+| Service | `2010` | `RecurringScheduleMisfireSkipped` | `Warning` | Missed firing exceeded `RecurringMisfireGracePeriod` and was skipped under `SkipMissed`; advanced to next future occurrence. |
+| Service | `2011` | `RecurringSchedulePaused` | `Information` | Recurring schedule paused and timer dialog scheduled for close. |
+| Service | `2012` | `RecurringScheduleResumed` | `Information` | Recurring schedule resumed and fresh timer armed. |
+| Service | `2013` | `RecurringScheduleTriggered` | `Information` | Immediate manual `Trigger Now` dispatch executed without altering pause state or `NextFireTimeUtc`. |
+| Service | `2014` | `RecurringScheduleDeleted` | `Information` | Recurring schedule removed and active timer dialog scheduled for close. |
+| Service | `2015` | `RecurringScheduleDialogCloseFailed` | `Warning` | Best-effort autonomous Transaction 2 dialog close failed; `ScheduledMessageWorker` cleans up the orphaned handle when its timer wakes. |
+| Service | `2016` | `RecurringScheduleOrphanTimersReconciled` | `Information` | Startup reconciliation re-armed active schedules with `ConversationHandle IS NULL` (e.g., after `SET NEW_BROKER`). |
+| Client | `9001` | `RecurringSchedulesDeclaredOnStartup` | `Information` | Client host idempotently declared configured startup recurring schedules during `StartAsync`. |

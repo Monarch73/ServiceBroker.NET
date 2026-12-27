@@ -82,6 +82,48 @@ internal sealed class InMemoryBrokerGrpcTransport : IBrokerGrpcTransport
         return Task.FromResult(_state.CancelScheduledMessage(tokenId));
     }
 
+    public Task<RecurringScheduleTransportHandle> UpsertRecurringScheduleAsync(
+        RecurringScheduleTransportRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return Task.FromResult(_state.UpsertRecurringSchedule(request));
+    }
+
+    public Task<RecurringScheduleTransportActionResult> PauseRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_state.PauseRecurringSchedule(scheduleKey));
+    }
+
+    public Task<RecurringScheduleTransportActionResult> ResumeRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_state.ResumeRecurringSchedule(scheduleKey));
+    }
+
+    public Task<RecurringScheduleTransportTriggerResult> TriggerRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_state.TriggerRecurringSchedule(scheduleKey));
+    }
+
+    public Task<bool> DeleteRecurringScheduleAsync(
+        string scheduleKey,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_state.DeleteRecurringSchedule(scheduleKey));
+    }
+
     public async Task<BrokerRequestTransportResponse> RequestAsync(
         string? destinationEndpoint,
         Guid requestMessageId,

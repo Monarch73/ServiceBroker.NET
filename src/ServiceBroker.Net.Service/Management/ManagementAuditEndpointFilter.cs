@@ -98,11 +98,19 @@ internal sealed partial class ManagementAuditEndpointFilter(
             return SanitizeTarget($"token:{tokenId}");
         }
 
+        if (routeValues.TryGetValue("key", out object? keyVal) && keyVal is string scheduleKey && !string.IsNullOrWhiteSpace(scheduleKey))
+        {
+            return SanitizeTarget($"recurring:{scheduleKey}");
+        }
+
         for (int i = 0; i < context.Arguments.Count; i++)
         {
-            if (context.Arguments[i] is DeleteSubscriptionRequest subReq)
+            switch (context.Arguments[i])
             {
-                return SanitizeTarget($"subscription:{subReq.MessageType}");
+                case DeleteSubscriptionRequest subReq:
+                    return SanitizeTarget($"subscription:{subReq.MessageType}");
+                case CreateManualRecurringScheduleRequest createReq:
+                    return SanitizeTarget($"recurring:{createReq.ScheduleKey}");
             }
         }
 

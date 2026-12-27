@@ -13,4 +13,5 @@ internal enum BrokerAclOperation
     ScheduleSend,
     SchedulePublish,
     CancelSchedule,
+    ManageRecurringSchedule,
 }

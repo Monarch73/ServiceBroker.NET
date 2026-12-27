@@ -102,7 +102,8 @@ internal sealed class ManagementRoleEvaluator
             CanCancelScheduled: canOperate && canMutate,
             CanDeleteSubscriptions: canOperate && canMutate,
             CanCleanupDialogs: canAdmin && canMutate && managementOptions.AllowAdministrativeDialogCleanup,
-            CanInspectPayloads: canInspectPayloads);
+            CanInspectPayloads: canInspectPayloads,
+            CanManageRecurringSchedules: canOperate && canMutate);
     }
 
     private static HashSet<string> BuildRoleSet(List<string>? configuredRoles)

@@ -160,4 +160,38 @@ public interface IServiceBrokerClientConfigurator
     IServiceBrokerClientConfigurator AddRequestClient<TRequest>(
         string? destinationEndpoint = null,
         TimeSpan? timeout = null) where TRequest : class;
+
+    /// <summary>
+    /// Declares a recurring point-to-point send CRON schedule that is idempotently upserted when the client host starts
+    /// (including producer-only hosts with zero receive endpoints).
+    /// </summary>
+    /// <typeparam name="TMessage">The command message contract type.</typeparam>
+    /// <param name="scheduleKey">Unique, URL-safe logical identifier of the recurring schedule.</param>
+    /// <param name="endpointName">Target receive endpoint name.</param>
+    /// <param name="cronExpression">A 5-field, 6-field (leading seconds), or standard <c>@</c> macro CRON expression.</param>
+    /// <param name="message">The command message payload template cloned on each firing.</param>
+    /// <param name="configure">Optional callback to customize timezone, misfire policy, TTL, partition key, or headers.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddRecurringSend<TMessage>(
+        string scheduleKey,
+        string endpointName,
+        string cronExpression,
+        TMessage message,
+        Action<RecurringScheduleOptions>? configure = null) where TMessage : class;
+
+    /// <summary>
+    /// Declares a recurring multicast publish CRON schedule that is idempotently upserted when the client host starts
+    /// (including producer-only hosts with zero receive endpoints).
+    /// </summary>
+    /// <typeparam name="TMessage">The event message contract type.</typeparam>
+    /// <param name="scheduleKey">Unique, URL-safe logical identifier of the recurring schedule.</param>
+    /// <param name="cronExpression">A 5-field, 6-field (leading seconds), or standard <c>@</c> macro CRON expression.</param>
+    /// <param name="message">The event message payload template cloned on each firing.</param>
+    /// <param name="configure">Optional callback to customize timezone, misfire policy, TTL, partition key, or headers.</param>
+    /// <returns>The updated configurator.</returns>
+    IServiceBrokerClientConfigurator AddRecurringPublish<TMessage>(
+        string scheduleKey,
+        string cronExpression,
+        TMessage message,
+        Action<RecurringScheduleOptions>? configure = null) where TMessage : class;
 }

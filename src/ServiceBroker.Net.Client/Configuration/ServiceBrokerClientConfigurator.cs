@@ -29,6 +29,8 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
     private readonly Dictionary<Type, IConsumerDefinition> _explicitDefinitions = [];
     private readonly Dictionary<Type, IConsumerDefinition> _scannedDefinitions = [];
     private readonly Dictionary<Type, RequestClientRegistration> _requestClients = [];
+    private readonly List<StartupRecurringScheduleDefinition> _recurringSchedules = [];
+    private readonly HashSet<string> _recurringScheduleKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _configureEndpointsInvoked;
     private RetryPolicyDefinition _globalImmediateRetry = RetryPolicyDefinition.Disabled;
     private RetryPolicyDefinition _globalDelayedRedelivery = RetryPolicyDefinition.Disabled;
@@ -341,6 +343,45 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         return this;
     }
 
+    public IServiceBrokerClientConfigurator AddRecurringSend<TMessage>(
+        string scheduleKey,
+        string endpointName,
+        string cronExpression,
+        TMessage message,
+        Action<RecurringScheduleOptions>? configure = null) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        RegisterStartupRecurringSchedule(
+            scheduleKey,
+            isPublish: false,
+            endpointName,
+            cronExpression,
+            message,
+            message.GetType(),
+            configure);
+        AddMessageType<TMessage>();
+        return this;
+    }
+
+    public IServiceBrokerClientConfigurator AddRecurringPublish<TMessage>(
+        string scheduleKey,
+        string cronExpression,
+        TMessage message,
+        Action<RecurringScheduleOptions>? configure = null) where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        RegisterStartupRecurringSchedule(
+            scheduleKey,
+            isPublish: true,
+            endpointName: null,
+            cronExpression,
+            message,
+            message.GetType(),
+            configure);
+        AddMessageType<TMessage>();
+        return this;
+    }
+
     public ClientConfigurationSnapshot BuildSnapshot(
         MessageTypeRegistry registry,
         IEndpointNameFormatter endpointNameFormatter)
@@ -364,7 +405,8 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             [.. _globalConsumeFilters],
             [.. _globalSendFilters],
             [.. _globalPublishFilters],
-            new Dictionary<Type, RequestClientRegistration>(_requestClients));
+            new Dictionary<Type, RequestClientRegistration>(_requestClients),
+            [.. _recurringSchedules]);
     }
 
     private ServiceBrokerClientOptions BuildAndValidateOptions()
@@ -587,6 +629,46 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
 
         ClientConfigurationValidator.ValidateCompiledBatchBindings(registration);
         return registration;
+    }
+
+    private void RegisterStartupRecurringSchedule(
+        string scheduleKey,
+        bool isPublish,
+        string? endpointName,
+        string cronExpression,
+        object message,
+        Type messageClrType,
+        Action<RecurringScheduleOptions>? configure)
+    {
+        var options = new RecurringScheduleOptions();
+        configure?.Invoke(options);
+
+        (string validKey, string normalizedCron, string timeZoneId, Dictionary<string, string> headers) =
+            ClientConfigurationValidator.ValidateRecurringSchedule(
+                scheduleKey,
+                isPublish,
+                endpointName,
+                cronExpression,
+                options);
+
+        if (!_recurringScheduleKeys.Add(validKey))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Duplicate recurring schedule key '{validKey}' configured on ServiceBroker.Net.Client.");
+        }
+
+        _recurringSchedules.Add(new StartupRecurringScheduleDefinition(
+            ScheduleKey: validKey,
+            IsPublish: isPublish,
+            EndpointName: isPublish ? null : endpointName,
+            CronExpression: normalizedCron,
+            TimeZoneId: timeZoneId,
+            MisfirePolicy: options.MisfirePolicy,
+            PartitionKey: string.IsNullOrWhiteSpace(options.PartitionKey) ? null : options.PartitionKey,
+            TimeToLive: options.TimeToLive,
+            Headers: headers,
+            Message: message,
+            MessageClrType: messageClrType));
     }
 
     private void RegisterConsumerType(Type consumerType)

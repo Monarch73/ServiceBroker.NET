@@ -53,6 +53,22 @@ internal sealed partial class ManagementOptionsValidator(
                 "ManagementOptions.DefaultScheduledPeekCount must be less than or equal to MaxScheduledPeekCount.");
         }
 
+        if (options.DefaultRecurringPeekCount < MinPositiveCount)
+        {
+            return ValidateOptionsResult.Fail("ManagementOptions.DefaultRecurringPeekCount must be at least 1.");
+        }
+
+        if (options.MaxRecurringPeekCount < MinPositiveCount)
+        {
+            return ValidateOptionsResult.Fail("ManagementOptions.MaxRecurringPeekCount must be at least 1.");
+        }
+
+        if (options.DefaultRecurringPeekCount > options.MaxRecurringPeekCount)
+        {
+            return ValidateOptionsResult.Fail(
+                "ManagementOptions.DefaultRecurringPeekCount must be less than or equal to MaxRecurringPeekCount.");
+        }
+
         if (options.MaxDeadLetterReplayCount < MinPositiveCount)
         {
             return ValidateOptionsResult.Fail("ManagementOptions.MaxDeadLetterReplayCount must be at least 1.");

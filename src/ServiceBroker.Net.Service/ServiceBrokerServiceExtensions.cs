@@ -96,6 +96,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<ITemporaryEndpointStore, SqlTemporaryEndpointStore>();
         services.AddSingleton<IDelayedRetryStore, SqlDelayedRetryStore>();
         services.AddSingleton<IScheduledMessageStore, SqlScheduledMessageStore>();
+        services.AddSingleton<IRecurringScheduleStore, SqlRecurringScheduleStore>();
         services.AddSingleton<IDynamicReplyTopologyStore, SqlDynamicReplyTopologyStore>();
         services.AddSingleton<IDeadLetterQueueStore, SqlDeadLetterQueueStore>();
         services.AddSingleton<IDialogMaintenanceStore, SqlDialogMaintenanceStore>();
@@ -114,6 +115,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<DeadLetterRouter>();
         services.AddSingleton<DelayedRetryScheduler>();
         services.AddSingleton<IScheduledMessageService, ScheduledMessageService>();
+        services.AddSingleton<IRecurringScheduleService, RecurringScheduleService>();
         services.AddSingleton<PoisonMessageGuard>();
         services.AddSingleton<ReceivePipelineState>();
         services.AddSingleton<IReceiveEndpointDiagnostics>(sp => sp.GetRequiredService<ReceivePipelineState>());
@@ -140,6 +142,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<TopologyManagementService>();
         services.AddSingleton<DeadLetterManagementService>();
         services.AddSingleton<ScheduledMessageManagementService>();
+        services.AddSingleton<RecurringScheduleManagementService>();
         services.AddSingleton<SubscriptionManagementService>();
         services.AddSingleton<DialogMaintenanceService>();
         services.AddHostedService<InitiatorBusCleanerWorker>();

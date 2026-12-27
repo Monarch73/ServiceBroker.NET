@@ -3,7 +3,7 @@ namespace ServiceBroker.Net.Client.Resilience;
 /// <summary>
 /// Structured logging event IDs emitted by client-side resilience (<c>5001</c>–<c>5009</c>),
 /// fault/observer lifecycle pipelines (<c>6001</c>–<c>6004</c>), temporary endpoints (<c>7001</c>–<c>7003</c>),
-/// and batch consumers (<c>8001</c>–<c>8003</c>).
+/// batch consumers (<c>8001</c>–<c>8003</c>), and recurring scheduling (<c>9001</c>).
 /// </summary>
 internal static class ClientLogEventIds
 {
@@ -26,4 +26,5 @@ internal static class ClientLogEventIds
     public const int BatchFlushed = 8001;
     public const int BatchImmediateRetryScheduled = 8002;
     public const int BatchCreditsExceedDefaultServerLimit = 8003;
+    public const int RecurringSchedulesDeclaredOnStartup = 9001;
 }

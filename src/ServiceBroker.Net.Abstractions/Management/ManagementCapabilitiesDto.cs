@@ -13,6 +13,7 @@ namespace ServiceBroker.Net.Management;
 /// <param name="CanDeleteSubscriptions">Whether the principal can delete event subscriptions.</param>
 /// <param name="CanCleanupDialogs">Whether the principal can execute administrative stale dialog cleanup.</param>
 /// <param name="CanInspectPayloads">Whether the principal can view unredacted message payloads and sensitive headers.</param>
+/// <param name="CanManageRecurringSchedules">Whether the principal can create, edit manual, pause, resume, trigger, and delete recurring schedules.</param>
 public sealed record ManagementCapabilitiesDto(
     bool CanView,
     bool CanExportTopologyScript,
@@ -22,4 +23,5 @@ public sealed record ManagementCapabilitiesDto(
     bool CanCancelScheduled,
     bool CanDeleteSubscriptions,
     bool CanCleanupDialogs,
-    bool CanInspectPayloads);
+    bool CanInspectPayloads,
+    bool CanManageRecurringSchedules = false);

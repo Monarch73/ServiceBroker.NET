@@ -223,6 +223,14 @@ internal sealed partial class BrokerAuthorizationInterceptor(
             case CancelScheduledMessageRequest:
                 _authorizer.Authorize(principal, BrokerAclOperation.CancelSchedule, target: null);
                 break;
+
+            case UpsertRecurringScheduleRequest upsertRequest:
+                AuthorizeUpsertRecurringScheduleRpc(principal, upsertRequest);
+                break;
+
+            case RecurringScheduleKeyRequest keyRequest:
+                _authorizer.Authorize(principal, BrokerAclOperation.ManageRecurringSchedule, keyRequest.ScheduleKey);
+                break;
         }
     }
 
@@ -296,6 +304,30 @@ internal sealed partial class BrokerAuthorizationInterceptor(
         else if (scheduled.OperationKind == ScheduledOperationKind.Publish)
         {
             AuthorizePublishMessage(principal, BrokerAclOperation.SchedulePublish, scheduled.Message);
+        }
+    }
+
+    private void AuthorizeUpsertRecurringScheduleRpc(BrokerPrincipal principal, UpsertRecurringScheduleRequest upsertRequest)
+    {
+        _authorizer.Authorize(principal, BrokerAclOperation.ManageRecurringSchedule, upsertRequest.ScheduleKey);
+
+        if (upsertRequest.OperationKind == ScheduledOperationKind.Send && upsertRequest.Message is not null)
+        {
+            _authorizer.Authorize(principal, BrokerAclOperation.ScheduleSend, upsertRequest.Message.EndpointName);
+            return;
+        }
+
+        if (upsertRequest.OperationKind == ScheduledOperationKind.Publish && upsertRequest.Message is not null)
+        {
+            AuthorizePublishMessage(principal, BrokerAclOperation.SchedulePublish, upsertRequest.Message);
+            return;
+        }
+
+        // Fail closed on malformed/missing operation kind or message payload before reaching handler validation.
+        if (!_authorizer.HasAnyAllowRule(principal, BrokerAclOperation.ScheduleSend)
+            && !_authorizer.HasAnyAllowRule(principal, BrokerAclOperation.SchedulePublish))
+        {
+            _authorizer.Authorize(principal, BrokerAclOperation.ScheduleSend, target: null);
         }
     }
 

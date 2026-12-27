@@ -44,10 +44,10 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("q_reply_pod_0", model.StaticReplyQueueName);
         Assert.AreEqual("//servicebroker.net/services/broker/reply/pod-0", model.StaticReplyServiceUri);
 
-        Assert.AreEqual(3, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual(4, TopologyModel.CurrentSchemaVersion);
         Assert.AreEqual(3, model.MessageTypes.Count);
         Assert.AreEqual(4, model.Contracts.Count);
-        Assert.AreEqual(6, model.MetadataTables.Count);
+        Assert.AreEqual(7, model.MetadataTables.Count);
         Assert.AreEqual(2, model.Endpoints.Count);
 
         // Sorted deterministically: analytics before order-billing
@@ -109,7 +109,12 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(script1, "IX_sb_ScheduledMessages_Status_ScheduledEnqueueTimeUtc", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE TABLE [sb].[TemporaryEndpoints]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "IX_sb_TemporaryEndpoints_State_ExpiresAtUtc", StringComparison.Ordinal);
-        StringAssert.Contains(script1, "Schema v3", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE TABLE [sb].[RecurringSchedules]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "[Origin]             TINYINT          NOT NULL DEFAULT (0)", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "UX_sb_RecurringSchedules_ConversationHandle", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "WHERE [ConversationHandle] IS NOT NULL", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "IX_sb_RecurringSchedules_IsPaused_NextFireTimeUtc", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "Schema v4", StringComparison.Ordinal);
     }
 
     [TestMethod]
@@ -128,6 +133,7 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(grantsWithoutDlq, "GRANT SEND ON SERVICE::[//servicebroker.net/services/orders/dlq] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT VIEW DEFINITION ON SCHEMA::[sb] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[ScheduledMessages] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantsWithoutDlq, "GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[RecurringSchedules] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT RECEIVE ON [sb].[q_scheduler] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT SEND ON SERVICE::[//servicebroker.net/services/system/scheduler] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantsWithoutDlq, "GRANT VIEW DEFINITION ON CONTRACT::[//servicebroker.net/v1/contracts/scheduler] TO [sb_service_runtime];", StringComparison.Ordinal);

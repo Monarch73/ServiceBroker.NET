@@ -391,6 +391,7 @@ internal sealed class BrokerSecurityOptionsValidator : IValidateOptions<BrokerSe
             ValidatePatternList(rule.AllowRegisterEndpoint, i, nameof(EndpointAclRule.AllowRegisterEndpoint), errors);
             ValidatePatternList(rule.AllowScheduleSend, i, nameof(EndpointAclRule.AllowScheduleSend), errors);
             ValidatePatternList(rule.AllowSchedulePublish, i, nameof(EndpointAclRule.AllowSchedulePublish), errors);
+            ValidatePatternList(rule.AllowManageRecurringSchedules, i, nameof(EndpointAclRule.AllowManageRecurringSchedules), errors);
         }
     }
 

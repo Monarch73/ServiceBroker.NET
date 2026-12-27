@@ -305,6 +305,7 @@ public static class ServiceBrokerResourceBuilderExtensions
             .WithEnvironment($"{prefix}AllowRegisterEndpoint__0", "*")
             .WithEnvironment($"{prefix}AllowScheduleSend__0", "*")
             .WithEnvironment($"{prefix}AllowSchedulePublish__0", "*")
-            .WithEnvironment($"{prefix}AllowCancelSchedule", "true");
+            .WithEnvironment($"{prefix}AllowCancelSchedule", "true")
+            .WithEnvironment($"{prefix}AllowManageRecurringSchedules__0", "*");
     }
 }

@@ -58,6 +58,59 @@ internal static class GrpcProtoMapper
             DateTimeOffset.FromUnixTimeMilliseconds(response.ScheduledEnqueueUnixMs));
     }
 
+    internal static UpsertRecurringScheduleRequest ToUpsertRecurringScheduleRequest(
+        RecurringScheduleTransportRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        return new UpsertRecurringScheduleRequest
+        {
+            ScheduleKey = request.ScheduleKey,
+            CronExpression = request.CronExpression,
+            TimeZoneId = request.TimeZoneId,
+            MisfirePolicy = MapRecurringMisfirePolicy(request.MisfirePolicy),
+            OperationKind = MapScheduledOperationKind(request.OperationKind),
+            Message = ToProtoOutgoing(request.Message),
+            TimeToLiveMs = request.TimeToLiveMs ?? 0,
+        };
+    }
+
+    internal static RecurringScheduleTransportHandle ToRecurringScheduleTransportHandle(
+        UpsertRecurringScheduleResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        DateTimeOffset? nextFireUtc = response.HasNextFireTime
+            ? DateTimeOffset.FromUnixTimeMilliseconds(response.NextFireUnixMs)
+            : null;
+        return new RecurringScheduleTransportHandle(response.ScheduleKey, nextFireUtc, response.IsPaused);
+    }
+
+    internal static RecurringScheduleTransportActionResult ToRecurringScheduleTransportActionResult(
+        RecurringScheduleActionResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        DateTimeOffset? nextFireUtc = response.HasNextFireTime
+            ? DateTimeOffset.FromUnixTimeMilliseconds(response.NextFireUnixMs)
+            : null;
+        return new RecurringScheduleTransportActionResult(response.Found, response.IsPaused, nextFireUtc, response.Changed);
+    }
+
+    internal static RecurringScheduleTransportTriggerResult ToRecurringScheduleTransportTriggerResult(
+        TriggerRecurringScheduleResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        Guid? messageId = Guid.TryParse(response.MessageId, out Guid parsed) && parsed != Guid.Empty
+            ? parsed
+            : null;
+        DateTimeOffset? triggeredAtUtc = response.Found && response.TriggeredAtUnixMs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(response.TriggeredAtUnixMs)
+            : null;
+        return new RecurringScheduleTransportTriggerResult(response.Found, messageId, triggeredAtUtc);
+    }
+
     internal static RegisterEndpointRequest ToRegisterEndpointRequest(
         ServiceBrokerClientOptions options,
         ClientEndpointRegistration endpoint,
@@ -273,6 +326,14 @@ internal static class GrpcProtoMapper
             ScheduledTransportOperationKind.Send => ScheduledOperationKind.Send,
             ScheduledTransportOperationKind.Publish => ScheduledOperationKind.Publish,
             _ => ScheduledOperationKind.Unspecified,
+        };
+
+    private static RecurringMisfirePolicyProto MapRecurringMisfirePolicy(RecurringMisfirePolicy policy) =>
+        policy switch
+        {
+            RecurringMisfirePolicy.SkipMissed => RecurringMisfirePolicyProto.SkipMissed,
+            RecurringMisfirePolicy.FireOnceIfMissed => RecurringMisfirePolicyProto.FireOnceIfMissed,
+            _ => RecurringMisfirePolicyProto.Unspecified,
         };
 
     private static NackAction MapNackAction(ClientNackAction action) =>

@@ -23,6 +23,15 @@ internal static class ServiceBrokerLogEventIds
     public const int MessageScheduled = 2005;
     public const int ScheduledMessageCancelled = 2006;
     public const int ScheduledMessageCancelDialogCloseFailed = 2007;
+    public const int RecurringScheduleUpserted = 2008;
+    public const int RecurringScheduleFired = 2009;
+    public const int RecurringScheduleMisfireSkipped = 2010;
+    public const int RecurringSchedulePaused = 2011;
+    public const int RecurringScheduleResumed = 2012;
+    public const int RecurringScheduleTriggered = 2013;
+    public const int RecurringScheduleDeleted = 2014;
+    public const int RecurringScheduleDialogCloseFailed = 2015;
+    public const int RecurringScheduleOrphanTimersReconciled = 2016;
 
     public const int MessageDeadLettered = 3001;
     public const int ServiceBrokerDialogError = 3002;

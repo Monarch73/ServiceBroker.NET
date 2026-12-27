@@ -10,6 +10,7 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
     private const string ForbiddenTitle = "Operation forbidden";
     private const string ValidationFailedTitle = "Validation failed";
     private const string ResourceNotFoundTitle = "Resource not found";
+    private const string ResourceConflictTitle = "Resource conflict";
 
     public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {
@@ -38,6 +39,13 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
                 title: ResourceNotFoundTitle,
                 detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
                 statusCode: StatusCodes.Status404NotFound);
+        }
+        catch (ManagementOperationConflictException ex)
+        {
+            return Results.Problem(
+                title: ResourceConflictTitle,
+                detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
+                statusCode: StatusCodes.Status409Conflict);
         }
         catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException)
         {
