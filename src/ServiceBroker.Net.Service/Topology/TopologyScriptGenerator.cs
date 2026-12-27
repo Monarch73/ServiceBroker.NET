@@ -11,7 +11,7 @@ namespace ServiceBroker.Net.Service.Topology;
 /// </summary>
 public static class TopologyScriptGenerator
 {
-    private const int ProvisioningScriptInitialCapacity = 4096;
+    private const int ProvisioningScriptInitialCapacity = 8192;
     private const int GrantScriptInitialCapacity = 1024;
     private const string PoisonStatusOn = "ON";
     private const string PoisonStatusOff = "OFF";
@@ -22,11 +22,13 @@ public static class TopologyScriptGenerator
     /// <param name="model">The validated topology model.</param>
     /// <param name="grantRoleName">Optional SQL database role or user name to receive least-privilege runtime grants.</param>
     /// <param name="includeDlqReceiveGrant">Whether to include <c>GRANT RECEIVE</c> on DLQ queues when <paramref name="grantRoleName"/> is specified.</param>
+    /// <param name="sqlProducerRoleName">Optional SQL database role or user name to receive <c>EXECUTE</c>-only grants on <c>sp_Send</c> and <c>sp_Publish</c>.</param>
     /// <returns>A deterministic, credential-free T-SQL script.</returns>
     public static string GenerateProvisioningScript(
         ITopologyModel model,
         string? grantRoleName = null,
-        bool includeDlqReceiveGrant = true)
+        bool includeDlqReceiveGrant = true,
+        string? sqlProducerRoleName = null)
     {
         ArgumentNullException.ThrowIfNull(model);
 
@@ -34,26 +36,44 @@ public static class TopologyScriptGenerator
         sb.AppendLine("-- =============================================================================");
         sb.AppendLine(CultureInfo.InvariantCulture, $"-- ServiceBroker.NET Idempotent Topology Provisioning Script (Schema v{TopologyModel.CurrentSchemaVersion})");
         sb.AppendLine("-- Safe to execute repeatedly; contains zero environment credentials.");
+        sb.AppendLine("-- Target platform: SQL Server 2022+ / Azure SQL MI (COMPATIBILITY_LEVEL >= 160).");
         sb.AppendLine("-- Prerequisite: ALTER DATABASE [<DatabaseName>] SET ENABLE_BROKER;");
         sb.AppendLine("-- =============================================================================");
         sb.AppendLine("SET NOCOUNT ON;");
         sb.AppendLine();
 
-        IReadOnlyList<string> statements = GenerateProvisioningStatements(model);
+        IReadOnlyList<SqlBatchStatement> statements = BuildProvisioningBatchStatements(model);
+        bool lastEndedWithGo = false;
         for (int i = 0; i < statements.Count; i++)
         {
-            sb.AppendLine(statements[i]);
-            if (i == 0)
+            SqlBatchStatement statement = statements[i];
+
+            if (i > 0 && statement.RequiresOwnBatch && !lastEndedWithGo)
             {
-                // Separate CREATE SCHEMA into its own batch so subsequent statements resolve the schema cleanly.
                 sb.AppendLine("GO");
+                sb.AppendLine();
+            }
+
+            sb.AppendLine(statement.Sql);
+            if (statement.RequiresOwnBatch)
+            {
+                // Separate CREATE SCHEMA and CREATE OR ALTER PROCEDURE statements into dedicated batches.
+                sb.AppendLine("GO");
+                lastEndedWithGo = true;
+            }
+            else
+            {
+                lastEndedWithGo = false;
             }
 
             sb.AppendLine();
         }
 
-        sb.AppendLine("GO");
-        sb.AppendLine();
+        if (!lastEndedWithGo)
+        {
+            sb.AppendLine("GO");
+            sb.AppendLine();
+        }
 
         string escapedSchema = SqlIdentifierValidator.EscapeBracketIdentifier(model.SchemaName);
         string versionsTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SchemaVersionsTableName);
@@ -79,6 +99,12 @@ public static class TopologyScriptGenerator
         else
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"-- Topology schema: {escapedSchema}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(sqlProducerRoleName))
+        {
+            sb.AppendLine();
+            sb.AppendLine(GenerateSqlProducerGrantScript(model, sqlProducerRoleName));
         }
 
         return sb.ToString();
@@ -112,6 +138,7 @@ public static class TopologyScriptGenerator
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.ScheduledMessagesTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.TemporaryEndpointsTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.RecurringSchedulesTableName)} TO {escapedRole};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT, INSERT, UPDATE, DELETE ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.TSqlDialogPoolTableName)} TO {escapedRole};");
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT SELECT ON {SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SchemaVersionsTableName)} TO {escapedRole};");
 
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -167,6 +194,31 @@ public static class TopologyScriptGenerator
     }
 
     /// <summary>
+    /// Generates least-privilege <c>EXECUTE</c>-only grants for a T-SQL producer database role or principal.
+    /// Grants strictly <c>EXECUTE</c> on <c>sp_Send</c> and <c>sp_Publish</c> with zero <c>RECEIVE</c>,
+    /// zero DDL, and zero direct table or service grants.
+    /// </summary>
+    /// <param name="model">The validated topology model.</param>
+    /// <param name="producerRoleName">The SQL database role or user identifier (default <c>sb_sql_producer</c>).</param>
+    /// <returns>Deterministic T-SQL <c>GRANT EXECUTE</c> statements.</returns>
+    public static string GenerateSqlProducerGrantScript(
+        ITopologyModel model,
+        string producerRoleName = TopologyModel.DefaultSqlProducerRoleName)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        string validRole = SqlIdentifierValidator.ValidateSqlObjectName(producerRoleName);
+        string escapedRole = SqlIdentifierValidator.EscapeBracketIdentifier(validRole);
+        string sendProc = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SendStoredProcedureName);
+        string publishProc = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.PublishStoredProcedureName);
+
+        var sb = new StringBuilder(256);
+        sb.AppendLine(CultureInfo.InvariantCulture, $"-- Least-Privilege T-SQL Producer Grants for {escapedRole} (EXECUTE Only)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT EXECUTE ON {sendProc} TO {escapedRole};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT EXECUTE ON {publishProc} TO {escapedRole};");
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// Returns the ordered sequence of idempotent DDL statements shared by both
     /// <see cref="GenerateProvisioningScript"/> and <see cref="TopologyProvisioner"/> (<c>ADR-006</c>).
     /// </summary>
@@ -176,13 +228,21 @@ public static class TopologyScriptGenerator
     {
         ArgumentNullException.ThrowIfNull(model);
 
-        var statements = new List<string>();
+        return BuildProvisioningBatchStatements(model)
+            .Select(static s => s.Sql)
+            .ToArray();
+    }
+
+    private static List<SqlBatchStatement> BuildProvisioningBatchStatements(ITopologyModel model)
+    {
+        var statements = new List<SqlBatchStatement>();
         string schemaLiteral = EscapeSqlStringLiteral(model.SchemaName);
         string escapedSchema = SqlIdentifierValidator.EscapeBracketIdentifier(model.SchemaName);
 
         // 1. Schema (CREATE SCHEMA must run as its own batch via EXEC inside conditional block)
-        statements.Add(
-            $"IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = N'{schemaLiteral}')\n    EXEC(N'CREATE SCHEMA {EscapeSqlStringLiteral(escapedSchema)};');");
+        statements.Add(new SqlBatchStatement(
+            $"IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = N'{schemaLiteral}')\n    EXEC(N'CREATE SCHEMA {EscapeSqlStringLiteral(escapedSchema)};');",
+            RequiresOwnBatch: true));
 
         // 2. Message Types (VALIDATION = NONE per ADR-002)
         foreach (ServiceBrokerMessageTypeDefinition messageType in model.MessageTypes)
@@ -190,8 +250,9 @@ public static class TopologyScriptGenerator
             string uriLiteral = EscapeSqlStringLiteral(messageType.Uri);
             string escapedUri = SqlIdentifierValidator.EscapeBracketIdentifier(messageType.Uri);
             string validation = ValidateMessageTypeValidation(messageType.Validation);
-            statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_message_types WHERE name = N'{uriLiteral}')\n    CREATE MESSAGE TYPE {escapedUri} VALIDATION = {validation};");
+            statements.Add(new SqlBatchStatement(
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_message_types WHERE name = N'{uriLiteral}')\n    CREATE MESSAGE TYPE {escapedUri} VALIDATION = {validation};",
+                RequiresOwnBatch: false));
         }
 
         // 3. Immutable v1 Contracts (ADR-002)
@@ -204,18 +265,20 @@ public static class TopologyScriptGenerator
                 contract.MessageBindings.Select(static b =>
                     $"{SqlIdentifierValidator.EscapeBracketIdentifier(b.MessageTypeUri)} SENT BY {ValidateContractSentBy(b.SentBy)}"));
 
-            statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_contracts WHERE name = N'{uriLiteral}')\n    CREATE CONTRACT {escapedUri} (\n        {bindings}\n    );");
+            statements.Add(new SqlBatchStatement(
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_contracts WHERE name = N'{uriLiteral}')\n    CREATE CONTRACT {escapedUri} (\n        {bindings}\n    );",
+                RequiresOwnBatch: false));
         }
 
-        // 4. Seven Permitted Non-Queue Operational Metadata Tables (ADR-001)
-        statements.Add(BuildSchemaVersionsTableSql(model.SchemaName));
-        statements.Add(BuildSubscriptionsTableSql(model.SchemaName));
-        statements.Add(BuildDialogPoolTableSql(model.SchemaName));
-        statements.Add(BuildDelayedRetryStateTableSql(model.SchemaName));
-        statements.Add(BuildScheduledMessagesTableSql(model.SchemaName));
-        statements.Add(BuildTemporaryEndpointsTableSql(model.SchemaName));
-        statements.Add(BuildRecurringSchedulesTableSql(model.SchemaName));
+        // 4. Eight Permitted Non-Queue Operational Metadata Tables (ADR-001)
+        statements.Add(new SqlBatchStatement(BuildSchemaVersionsTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildSubscriptionsTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildDialogPoolTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildDelayedRetryStateTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildScheduledMessagesTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildTemporaryEndpointsTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildRecurringSchedulesTableSql(model.SchemaName), RequiresOwnBatch: false));
+        statements.Add(new SqlBatchStatement(BuildTSqlDialogPoolTableSql(model.SchemaName), RequiresOwnBatch: false));
 
         // 5. Native Service Broker Queues (STATUS = ON, RETENTION = OFF, NO ACTIVATION per ADR-010)
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
@@ -225,8 +288,9 @@ public static class TopologyScriptGenerator
             string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(queue.SchemaName, queue.QueueName);
             string poisonStatus = queue.EnableNativePoisonMessageHandling ? PoisonStatusOn : PoisonStatusOff;
 
-            statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});");
+            statements.Add(new SqlBatchStatement(
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});",
+                RequiresOwnBatch: false));
         }
 
         // 6. Native Service Broker Services
@@ -239,9 +303,14 @@ public static class TopologyScriptGenerator
                 ", ",
                 service.ContractUris.Select(SqlIdentifierValidator.EscapeBracketIdentifier));
 
-            statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'{serviceUriLiteral}')\n    CREATE SERVICE {escapedServiceUri} ON QUEUE {qualifiedQueue} ({contractList});");
+            statements.Add(new SqlBatchStatement(
+                $"IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'{serviceUriLiteral}')\n    CREATE SERVICE {escapedServiceUri} ON QUEUE {qualifiedQueue} ({contractList});",
+                RequiresOwnBatch: false));
         }
+
+        // 7. Native T-SQL Enqueue Bridge Stored Procedures (CREATE OR ALTER preserves existing grants)
+        statements.Add(new SqlBatchStatement(TSqlBridgeProcedureScriptBuilder.BuildSendStoredProcedureSql(model), RequiresOwnBatch: true));
+        statements.Add(new SqlBatchStatement(TSqlBridgeProcedureScriptBuilder.BuildPublishStoredProcedureSql(model), RequiresOwnBatch: true));
 
         return statements;
     }
@@ -391,6 +460,25 @@ public static class TopologyScriptGenerator
         }
 
         return sb.ToString();
+    }
+
+    private static string BuildTSqlDialogPoolTableSql(string schemaName)
+    {
+        string schemaLiteral = EscapeSqlStringLiteral(schemaName);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.TSqlDialogPoolTableName);
+        string pkName = SqlIdentifierValidator.EscapeBracketIdentifier($"PK_{schemaName}_{TopologyModel.TSqlDialogPoolTableName}");
+
+        return $"""
+            IF NOT EXISTS (SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.TSqlDialogPoolTableName}')
+            CREATE TABLE {tableName} (
+                [TargetService]      NVARCHAR(256)    NOT NULL,
+                [SlotIndex]          INT              NOT NULL,
+                [ConversationHandle] UNIQUEIDENTIFIER NOT NULL,
+                [CreatedAtUtc]       DATETIME2(3)     NOT NULL,
+                [ExpiresAtUtc]       DATETIME2(3)     NOT NULL,
+                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([TargetService], [SlotIndex])
+            );
+            """;
     }
 
     private static string BuildRecurringSchedulesTableSql(string schemaName)
@@ -619,6 +707,8 @@ public static class TopologyScriptGenerator
         };
     }
 
-    private static string EscapeSqlStringLiteral(string value) =>
+    internal static string EscapeSqlStringLiteral(string value) =>
         value.Replace("'", "''", StringComparison.Ordinal);
+
+    private sealed record SqlBatchStatement(string Sql, bool RequiresOwnBatch);
 }

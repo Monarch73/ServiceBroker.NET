@@ -42,7 +42,7 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 | **19** | [GitHub Discoverability, DevOps Adoption & Legal-Safe Positioning](./19-github-and-devops-adoption.md) | **Done** | **8.5 / 10** | `S–M` | `v2.2+` Adoption & DevOps | `README.md`, `deploy/`, `.github/workflows/`, `docs/` | None (recommended after `06`, `08`, `09`) |
 | **20** | [Recurring CRON Scheduling & WebUI Management](./20-recurring-cron-scheduling.md) | **Done** | **8 / 10** | `S–M` | `v6.x` Adoption & Ecosystem | `Abstractions`, `Client`, `Service`, `Testing`, `protos` | `03`, `04`, `06` |
 | **21** | [Official .NET Aspire Hosting Integration (`ServiceBroker.Net.Aspire.Hosting`)](./21-aspire-hosting-integration.md) | **Done** | **8.5 / 10** | `S` | `v6.x` Adoption & Ecosystem | New `ServiceBroker.Net.Aspire.Hosting`, `samples/`, `.github/workflows/` | `19` |
-| **22** | [T-SQL Native Publish & Send Bridge (`[sb].[sp_Send]` / `[sb].[sp_Publish]`)](./22-tsql-native-enqueue-procedures.md) | Planned | **8 / 10** | `S` | `v6.x` Adoption & Ecosystem | `Service` (`Topology`, `Persistence`, `Management`), `docs/` | None |
+| **22** | [T-SQL Native Publish & Send Bridge (`[sb].[sp_Send]` / `[sb].[sp_Publish]`)](./22-tsql-native-enqueue-procedures.md) | **Done** | **8 / 10** | `S` | `v6.x` Adoption & Ecosystem | `Service` (`Topology`, `Persistence`, `Management`, `Configuration`), `docs/` | None |
 
 ---
 

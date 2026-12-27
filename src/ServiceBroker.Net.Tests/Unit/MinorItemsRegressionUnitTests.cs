@@ -306,11 +306,15 @@ public sealed class MinorItemsRegressionUnitTests
         public string RetryServiceUri => inner.RetryServiceUri;
         public string SchedulerQueueName => inner.SchedulerQueueName;
         public string SchedulerServiceUri => inner.SchedulerServiceUri;
+        public string TSqlInitiatorQueueName => inner.TSqlInitiatorQueueName;
+        public string TSqlInitiatorServiceUri => inner.TSqlInitiatorServiceUri;
+        public int MaxMessageSizeBytes => inner.MaxMessageSizeBytes;
         public string? StaticReplyQueueName => inner.StaticReplyQueueName;
         public string? StaticReplyServiceUri => inner.StaticReplyServiceUri;
         public IReadOnlyList<ServiceBrokerMessageTypeDefinition> MessageTypes { get; init; } = inner.MessageTypes;
         public IReadOnlyList<ServiceBrokerContractDefinition> Contracts { get; init; } = inner.Contracts;
         public IReadOnlyList<string> MetadataTables => inner.MetadataTables;
+        public IReadOnlyList<string> StoredProcedures => inner.StoredProcedures;
         public IReadOnlyList<EndpointTopologyModel> Endpoints => inner.Endpoints;
         public IReadOnlyList<ServiceBrokerQueueDefinition> Queues { get; init; } = inner.Queues;
         public IReadOnlyList<ServiceBrokerServiceDefinition> Services => inner.Services;

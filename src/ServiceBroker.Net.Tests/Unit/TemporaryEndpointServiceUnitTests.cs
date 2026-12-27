@@ -43,14 +43,14 @@ public sealed class TemporaryEndpointServiceUnitTests
         topologyOptions.Endpoints.Add(new EndpointTopologyDefinition(DurableSlug));
         TopologyModel model = TopologyModel.Build(topologyOptions);
 
-        Assert.AreEqual(4, TopologyModel.CurrentSchemaVersion);
-        Assert.AreEqual("2.3.0", TopologyModel.LibraryVersion);
+        Assert.AreEqual(5, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual("2.4.0", TopologyModel.LibraryVersion);
         Assert.IsTrue(model.MetadataTables.Contains(TopologyModel.TemporaryEndpointsTableName, StringComparer.Ordinal));
 
         string script = TopologyScriptGenerator.GenerateProvisioningScript(model);
         StringAssert.Contains(script, "CREATE TABLE [sb].[TemporaryEndpoints]", StringComparison.Ordinal);
         StringAssert.Contains(script, "IX_sb_TemporaryEndpoints_State_ExpiresAtUtc", StringComparison.Ordinal);
-        StringAssert.Contains(script, "Schema v4", StringComparison.Ordinal);
+        StringAssert.Contains(script, "Schema v5", StringComparison.Ordinal);
         Assert.IsFalse(script.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase));
 
         string defaultGrants = TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, "sb_runtime");

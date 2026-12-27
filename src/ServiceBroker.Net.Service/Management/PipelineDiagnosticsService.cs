@@ -99,6 +99,7 @@ public sealed class PipelineDiagnosticsService
         long retryDepth = GetQueueRowCount(snapshot.QueueStats, model.RetryQueueName);
         long busDepth = GetQueueRowCount(snapshot.QueueStats, model.BusInitiatorQueueName);
         long schedulerQueueDepth = GetQueueRowCount(snapshot.QueueStats, model.SchedulerQueueName);
+        long tsqlInitiatorQueueDepth = GetQueueRowCount(snapshot.QueueStats, model.TSqlInitiatorQueueName);
         long pendingScheduledCount = await TryCountPendingScheduledAsync(model.SchemaName, cancellationToken)
             .ConfigureAwait(false);
         long activeRecurringCount = await TryCountActiveRecurringAsync(model.SchemaName, cancellationToken)
@@ -125,7 +126,8 @@ public sealed class PipelineDiagnosticsService
             ConnectedClients: connectedClients,
             ConversationStates: snapshot.ConversationStates,
             TransmissionQueueErrors: snapshot.TransmissionErrors,
-            ActiveRecurringScheduleCount: activeRecurringCount);
+            ActiveRecurringScheduleCount: activeRecurringCount,
+            TSqlInitiatorQueueDepth: tsqlInitiatorQueueDepth);
     }
 
     private List<EndpointDiagnosticsDto> BuildEndpointDiagnostics(
@@ -228,6 +230,7 @@ public sealed class PipelineDiagnosticsService
         && !string.Equals(queueName, model.RetryQueueName, StringComparison.OrdinalIgnoreCase)
         && !string.Equals(queueName, model.BusInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
         && !string.Equals(queueName, model.SchedulerQueueName, StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(queueName, model.TSqlInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
         && !TopologyModel.IsReplyQueueName(queueName)
         && !TopologyModel.IsDeadLetterQueueName(queueName)
         && queueName.StartsWith(TopologyModel.QueuePrefix, StringComparison.OrdinalIgnoreCase);

@@ -26,7 +26,9 @@ public sealed class TopologyProvisioner
             CAST(SERVERPROPERTY('EngineEdition') AS INT) AS EngineEdition,
             d.is_broker_enabled,
             d.service_broker_guid,
-            d.name AS DatabaseName
+            d.name AS DatabaseName,
+            CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) AS ProductMajorVersion,
+            CAST(d.compatibility_level AS INT) AS CompatibilityLevel
         FROM sys.databases AS d
         WHERE d.database_id = DB_ID();
         """;
@@ -48,6 +50,7 @@ public sealed class TopologyProvisioner
     private const string IndexExistsSql = "SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Table AND i.name = @Name;";
     private const string QueueExistsSql = "SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = @Schema AND q.name = @Name;";
     private const string ServiceExistsSql = "SELECT 1 FROM sys.services WHERE name = @Name;";
+    private const string ProcedureExistsSql = "SELECT 1 FROM sys.procedures AS p INNER JOIN sys.schemas AS s ON p.schema_id = s.schema_id WHERE s.name = @Schema AND p.name = @Name;";
 
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly ILogger<TopologyProvisioner>? _logger;
@@ -97,7 +100,12 @@ public sealed class TopologyProvisioner
             .ConfigureAwait(false);
 
         BrokerReadinessInfo readiness = await ProbeReadinessAsync(connection, cancellationToken).ConfigureAwait(false);
-        EngineEditionValidator.Validate(readiness.EngineEdition, readiness.DatabaseName, _logger);
+        EngineEditionValidator.Validate(
+            readiness.EngineEdition,
+            readiness.DatabaseName,
+            readiness.ProductMajorVersion,
+            readiness.CompatibilityLevel,
+            _logger);
 
         if (!readiness.IsBrokerEnabled)
         {
@@ -145,7 +153,9 @@ public sealed class TopologyProvisioner
             EngineEdition: reader.GetInt32(0),
             IsBrokerEnabled: reader.GetBoolean(1),
             ServiceBrokerGuid: reader.GetGuid(2),
-            DatabaseName: reader.GetString(3));
+            DatabaseName: reader.GetString(3),
+            ProductMajorVersion: reader.IsDBNull(4) ? null : reader.GetInt32(4),
+            CompatibilityLevel: reader.IsDBNull(5) ? null : reader.GetInt32(5));
     }
 
     private static async Task<TopologyProvisioningResult> ValidateOnlyAsync(
@@ -218,6 +228,20 @@ public sealed class TopologyProvisioner
             "SERVICE",
             missing,
             cancellationToken).ConfigureAwait(false);
+
+        foreach (string procName in model.StoredProcedures)
+        {
+            if (!await SchemaObjectExistsAsync(
+                    connection,
+                    null,
+                    ProcedureExistsSql,
+                    model.SchemaName,
+                    procName,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                missing.Add($"PROCEDURE:[{model.SchemaName}].[{procName}]");
+            }
+        }
 
         return schemaVersionsTableExists;
     }
@@ -465,8 +489,11 @@ public sealed class TopologyProvisioner
         string recurringSchedulesTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
             schemaName,
             TopologyModel.RecurringSchedulesTableName);
+        string tSqlDialogPoolTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(
+            schemaName,
+            TopologyModel.TSqlDialogPoolTableName);
         await using var purgeCommand = new SqlCommand(
-            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};\nDELETE FROM {temporaryEndpointsTable};\nUPDATE {recurringSchedulesTable} SET [ConversationHandle] = NULL;",
+            $"DELETE FROM {dialogPoolTable};\nDELETE FROM {delayedRetryTable};\nDELETE FROM {scheduledMessagesTable};\nDELETE FROM {temporaryEndpointsTable};\nDELETE FROM {tSqlDialogPoolTable};\nUPDATE {recurringSchedulesTable} SET [ConversationHandle] = NULL;",
             connection,
             transaction);
         await purgeCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -629,5 +656,7 @@ public sealed class TopologyProvisioner
         int EngineEdition,
         bool IsBrokerEnabled,
         Guid ServiceBrokerGuid,
-        string DatabaseName);
+        string DatabaseName,
+        int? ProductMajorVersion,
+        int? CompatibilityLevel);
 }

@@ -24,6 +24,7 @@ namespace ServiceBroker.Net.Management;
 /// <param name="ConversationStates">Grouped SQL Service Broker conversation state counts.</param>
 /// <param name="TransmissionQueueErrors">Active transmission queue error entries.</param>
 /// <param name="ActiveRecurringScheduleCount">Total active (unpaused) recurring CRON schedules.</param>
+/// <param name="TSqlInitiatorQueueDepth">Current message depth of the T-SQL native bridge initiator queue.</param>
 public sealed record PipelineOverviewDto(
     string ServiceInstanceId,
     string SqlTarget,
@@ -44,4 +45,5 @@ public sealed record PipelineOverviewDto(
     IReadOnlyList<ConnectedClientStreamDto> ConnectedClients,
     IReadOnlyList<ConversationStateCountDto> ConversationStates,
     IReadOnlyList<TransmissionQueueErrorDto> TransmissionQueueErrors,
-    long ActiveRecurringScheduleCount = 0);
+    long ActiveRecurringScheduleCount = 0,
+    long TSqlInitiatorQueueDepth = 0);

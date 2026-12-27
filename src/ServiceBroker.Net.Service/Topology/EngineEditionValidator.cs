@@ -34,6 +34,15 @@ public static partial class EngineEditionValidator
     /// <summary>Microsoft Fabric SQL Database (unsupported).</summary>
     public const int MicrosoftFabricEdition = 11;
 
+    /// <summary>Minimum supported SQL Server product major version for on-prem/IaaS editions (SQL Server 2022).</summary>
+    public const int MinimumProductMajorVersion = 16;
+
+    /// <summary>Minimum supported database compatibility level across all supported editions (SQL Server 2022).</summary>
+    public const int MinimumDatabaseCompatibilityLevel = 160;
+
+    private const string SupportedBaselineMessage =
+        "ServiceBroker.NET requires SQL Server 2022/2025 (Windows/Linux) or Azure SQL Managed Instance (EngineEdition 2, 3, 4, or 8; COMPATIBILITY_LEVEL >= 160).";
+
     /// <summary>
     /// Determines whether the specified SQL Server <c>EngineEdition</c> supports native SQL Server Service Broker.
     /// </summary>
@@ -53,36 +62,70 @@ public static partial class EngineEditionValidator
     /// <param name="databaseName">The target database name for diagnostic messages.</param>
     /// <param name="logger">An optional logger for Express/LocalDB diagnostics.</param>
     /// <exception cref="ServiceBrokerUnsupportedEngineException">Thrown when <paramref name="engineEdition"/> is unsupported.</exception>
-    public static void Validate(int engineEdition, string databaseName, ILogger? logger = null)
+    public static void Validate(int engineEdition, string databaseName, ILogger? logger = null) =>
+        Validate(engineEdition, databaseName, productMajorVersion: null, compatibilityLevel: null, logger);
+
+    /// <summary>
+    /// Validates the reported SQL Server <c>EngineEdition</c>, <c>ProductMajorVersion</c>, and database
+    /// <c>compatibility_level</c>, failing fast on unsupported engines or pre-SQL Server 2022 baselines (<c>FR-006</c>).
+    /// Azure SQL Managed Instance (<c>EngineEdition = 8</c>) is exempt from the <c>ProductMajorVersion &gt;= 16</c> check
+    /// because its cloud engine reports <c>ProductMajorVersion = 12</c>, while <c>compatibility_level &gt;= 160</c> is enforced
+    /// across all supported editions.
+    /// </summary>
+    /// <param name="engineEdition">The integer returned by <c>SERVERPROPERTY('EngineEdition')</c>.</param>
+    /// <param name="databaseName">The target database name for diagnostic messages.</param>
+    /// <param name="productMajorVersion">Optional integer returned by <c>SERVERPROPERTY('ProductMajorVersion')</c>.</param>
+    /// <param name="compatibilityLevel">Optional integer returned by <c>sys.databases.compatibility_level</c>.</param>
+    /// <param name="logger">An optional logger for Express/LocalDB diagnostics.</param>
+    /// <exception cref="ServiceBrokerUnsupportedEngineException">
+    /// Thrown when <paramref name="engineEdition"/>, <paramref name="productMajorVersion"/>, or <paramref name="compatibilityLevel"/> is unsupported.
+    /// </exception>
+    public static void Validate(
+        int engineEdition,
+        string databaseName,
+        int? productMajorVersion,
+        int? compatibilityLevel,
+        ILogger? logger = null)
     {
-        if (engineEdition == ExpressOrLocalDbEdition)
+        if (!IsSupported(engineEdition))
         {
-            if (logger is not null)
+            string engineLabel = engineEdition switch
             {
-                LogExpressEditionWarning(logger, databaseName);
-            }
+                AzureSqlDatabaseEdition => "Azure SQL Database (Single DB / Elastic Pool, EngineEdition = 5)",
+                AzureSynapseEdition => "Azure Synapse Analytics (EngineEdition = 6)",
+                AzureSqlEdgeEdition => "Azure SQL Edge (EngineEdition = 9)",
+                MicrosoftFabricEdition => "Microsoft Fabric SQL Database (EngineEdition = 11)",
+                _ => $"Unsupported SQL engine (EngineEdition = {engineEdition})",
+            };
 
-            return;
+            throw new ServiceBrokerUnsupportedEngineException(
+                engineEdition,
+                $"{engineLabel} on database '{databaseName}' does not support native SQL Server Service Broker. " +
+                SupportedBaselineMessage);
         }
 
-        if (IsSupported(engineEdition))
+        if (engineEdition != AzureSqlManagedInstanceEdition && productMajorVersion is < MinimumProductMajorVersion)
         {
-            return;
+            throw new ServiceBrokerUnsupportedEngineException(
+                engineEdition,
+                $"SQL Server major version {productMajorVersion.Value} on database '{databaseName}' is no longer supported. " +
+                SupportedBaselineMessage);
         }
 
-        string engineLabel = engineEdition switch
+        if (compatibilityLevel is < MinimumDatabaseCompatibilityLevel)
         {
-            AzureSqlDatabaseEdition => "Azure SQL Database (Single DB / Elastic Pool, EngineEdition = 5)",
-            AzureSynapseEdition => "Azure Synapse Analytics (EngineEdition = 6)",
-            AzureSqlEdgeEdition => "Azure SQL Edge (EngineEdition = 9)",
-            MicrosoftFabricEdition => "Microsoft Fabric SQL Database (EngineEdition = 11)",
-            _ => $"Unsupported SQL engine (EngineEdition = {engineEdition})",
-        };
+            string escapedDatabase = SqlIdentifierValidator.EscapeBracketIdentifier(databaseName);
+            throw new ServiceBrokerUnsupportedEngineException(
+                engineEdition,
+                $"Database '{databaseName}' has COMPATIBILITY_LEVEL = {compatibilityLevel.Value}, which is below the minimum required level {MinimumDatabaseCompatibilityLevel}. " +
+                $"{SupportedBaselineMessage} " +
+                $"Run: ALTER DATABASE {escapedDatabase} SET COMPATIBILITY_LEVEL = {MinimumDatabaseCompatibilityLevel};");
+        }
 
-        throw new ServiceBrokerUnsupportedEngineException(
-            engineEdition,
-            $"{engineLabel} on database '{databaseName}' does not support native SQL Server Service Broker. " +
-            "ServiceBroker.NET requires SQL Server 2019/2022/2025 (Windows/Linux) or Azure SQL Managed Instance (EngineEdition 2, 3, 4, or 8).");
+        if (engineEdition == ExpressOrLocalDbEdition && logger is not null)
+        {
+            LogExpressEditionWarning(logger, databaseName);
+        }
     }
 
     [LoggerMessage(

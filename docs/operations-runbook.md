@@ -1,17 +1,20 @@
 # ServiceBroker.NET — DBA & Operations Runbook
 
-This runbook covers production deployment, least-privilege SQL Server administration, network security boundaries for the unauthenticated Monitoring WebUI, observability, and incident response for **ServiceBroker.NET v2.3** (Schema v4).
+This runbook covers production deployment, least-privilege SQL Server administration, network security boundaries for the unauthenticated Monitoring WebUI, observability, and incident response for **ServiceBroker.NET v2.4** (Schema v5).
 
 ---
 
 ## 1. Supported SQL Server Platforms (`NFR-016`)
 
-| Platform | `EngineEdition` | Supported |
-| :--- | :---: | :--- |
-| SQL Server 2019 / 2022 / 2025 Standard & Developer | `2` / `3` | **Yes** (Windows & Linux) |
-| SQL Server Express | `4` | **Yes** (dev/small workloads) |
-| Azure SQL Managed Instance | `8` | **Yes** |
-| Azure SQL Database (Single DB / Elastic Pool) | `5` | **No** (rejected at startup — lacks Service Broker) |
+| Platform | `EngineEdition` | Version / Compatibility Requirement | Supported |
+| :--- | :---: | :--- | :--- |
+| SQL Server 2022 / 2025 Standard & Developer | `2` / `3` | `ProductMajorVersion >= 16`, `COMPATIBILITY_LEVEL >= 160` | **Yes** (Windows & Linux) |
+| SQL Server 2022 / 2025 Express | `4` | `ProductMajorVersion >= 16`, `COMPATIBILITY_LEVEL >= 160` | **Yes** (dev/small workloads) |
+| Azure SQL Managed Instance | `8` | `COMPATIBILITY_LEVEL >= 160` *(exempt from `ProductMajorVersion >= 16` check — reports cloud V12 `12`)* | **Yes** |
+| Pre-SQL Server 2022 releases | `2` / `3` / `4` | `ProductMajorVersion < 16` | **No** (dropped in v2.4 — rejected at startup) |
+| Azure SQL Database (Single DB / Elastic Pool) | `5` | N/A | **No** (rejected at startup — lacks Service Broker) |
+
+> **Compatibility Level Gate:** Databases running on SQL Server 2022+, 2025, or Azure SQL Managed Instance with `COMPATIBILITY_LEVEL < 160` fail fast at startup with `ServiceBrokerUnsupportedEngineException`. Remediate via `ALTER DATABASE [<YourDatabase>] SET COMPATIBILITY_LEVEL = 160;`.
 
 ### One-Time Database Prerequisite
 ```sql
@@ -203,7 +206,7 @@ Dead-letter scans are bounded by `ServiceBroker__Management__MaxDeadLetterScanCo
    - **Scan limit reached (`hasMore: true`):** If matching messages sit behind more than `MaxDeadLetterScanCount` entries or `MaxDeadLetterScanBytes`, tighten filters, purge/replay older head entries in batches, or temporarily raise the scan limits.
 
 ### 5.3 Database Restore with `NEW_BROKER`
-When restoring a production database into staging using `ALTER DATABASE [<Db>] SET NEW_BROKER WITH ROLLBACK IMMEDIATE`, `ServiceBroker.Net.Service` automatically detects the changed `service_broker_guid`, purges stale rows from `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, and `[sb].[TemporaryEndpoints]`, **preserves** `[sb].[RecurringSchedules]` definitions while resetting `[ConversationHandle] = NULL`, and opens fresh pooled dialogs without manual intervention. On broker startup, `ScheduledMessageWorker` automatically reconciles and re-arms active (`IsPaused = 0`) recurring schedules whose `ConversationHandle IS NULL` (`EventId 2016`).
+When restoring a production database into staging using `ALTER DATABASE [<Db>] SET NEW_BROKER WITH ROLLBACK IMMEDIATE`, `ServiceBroker.Net.Service` automatically detects the changed `service_broker_guid`, purges stale rows from `[sb].[DialogPool]`, `[sb].[TSqlDialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, and `[sb].[TemporaryEndpoints]`, **preserves** `[sb].[RecurringSchedules]` definitions while resetting `[ConversationHandle] = NULL`, and opens fresh pooled dialogs without manual intervention. On broker startup, `ScheduledMessageWorker` automatically reconciles and re-arms active (`IsPaused = 0`) recurring schedules whose `ConversationHandle IS NULL` (`EventId 2016`).
 
 ### 5.4 Orphaned Dialog Cleanup (Rare Emergency Only, `ADR-003`, `ADR-012`)
 Automated runtime code **never** executes `END CONVERSATION WITH CLEANUP`. For rare emergency cleanup of leaked dialogs from decommissioned remote services:
@@ -400,3 +403,57 @@ All 6 recurring counters use **bounded-cardinality tags only** — `servicebroke
 | Service | `2015` | `RecurringScheduleDialogCloseFailed` | `Warning` | Best-effort autonomous Transaction 2 dialog close failed; `ScheduledMessageWorker` cleans up the orphaned handle when its timer wakes. |
 | Service | `2016` | `RecurringScheduleOrphanTimersReconciled` | `Information` | Startup reconciliation re-armed active schedules with `ConversationHandle IS NULL` (e.g., after `SET NEW_BROKER`). |
 | Client | `9001` | `RecurringSchedulesDeclaredOnStartup` | `Information` | Client host idempotently declared configured startup recurring schedules during `StartAsync`. |
+
+---
+
+## 9. T-SQL Native Producer Onboarding (`sb_sql_producer`, Schema v5)
+
+Schema v5 (`TopologyModel.CurrentSchemaVersion = 5`, `LibraryVersion = "2.4.0"`) adds the zero-polling native T-SQL enqueue bridge: queue `[sb].[q_tsql_initiator]`, service `//servicebroker.net/services/system/tsql-initiator`, table `[sb].[TSqlDialogPool]`, and stored procedures `[sb].[sp_Send]` and `[sb].[sp_Publish]`.
+
+### 9.1 Least-Privilege Provisioning & Role Creation
+
+1. **Export the idempotent Schema v5 script with both runtime and T-SQL producer grants:**
+   ```bash
+   curl -s "http://servicebroker-service:5000/api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer" | jq -r .script > deploy-topology-v5.sql
+   ```
+2. **Create the `[sb_sql_producer]` role (if absent), apply `deploy-topology-v5.sql`, and add ERP/ETL logins:**
+   ```sql
+   IF DATABASE_PRINCIPAL_ID(N'sb_sql_producer') IS NULL
+       CREATE ROLE [sb_sql_producer];
+   GO
+   -- Execute deploy-topology-v5.sql here (grants strictly EXECUTE on [sb].[sp_Send] and [sb].[sp_Publish])
+   ALTER ROLE [sb_sql_producer] ADD MEMBER [erp_app_login];
+   ALTER ROLE [sb_sql_producer] ADD MEMBER [etl_batch_login];
+   GO
+   ```
+   Members of `[sb_sql_producer]` receive **zero** `RECEIVE` grants, **zero** DDL permissions, **zero** direct table access (`[sb].[Subscriptions]`, `[sb].[TSqlDialogPool]`), and **zero** direct `SEND ON SERVICE` grants.
+
+### 9.2 Security Rationale (`WITH EXECUTE AS OWNER` + `TRUSTWORTHY = OFF`)
+
+- SQL Server ownership chaining does not bypass `SEND ON SERVICE` or `sys.services` `VIEW DEFINITION` checks.
+- Both `[sb].[sp_Send]` and `[sb].[sp_Publish]` run `WITH EXECUTE AS OWNER` inside the current database sandbox (**compatible with `TRUSTWORTHY = OFF`**) and contain **strictly zero dynamic SQL** (`EXEC`/`sp_executesql`).
+- Strict allowlist validation on `@TargetEndpoint` (`^[a-z0-9][a-z0-9_-]{0,63}$` verified under `{servicePrefix}/services/{endpoint}` in `sys.services`) prevents targeting system queues, DLQs, or arbitrary objects.
+- Schema upgrades use `CREATE OR ALTER PROCEDURE`, preserving existing `GRANT EXECUTE` permissions automatically.
+
+### 9.3 Trigger Batching & Operational Best Practices
+
+- Keep `AFTER INSERT`/`AFTER UPDATE` triggers lightweight: avoid external calls inside triggers, set `SET NOCOUNT ON;`, and process `inserted` rows in deterministic ascending key order to minimize lock contention and deadlocks.
+- Warm pooled slots in `[sb].[TSqlDialogPool]` perform plain `SELECT` reads only (zero per-message updates, zero `UPDLOCK`, zero `END CONVERSATION`), keeping concurrent ERP transactions unblocked.
+- `TSqlInitiatorCleanerWorker` drains `EndDialog`/`Error` system messages on `[sb].[q_tsql_initiator]` and rotates expired dialogs asynchronously using a deadlock-free two-transaction handoff (zero `WITH CLEANUP`).
+- `NEW_BROKER` detection purges `[sb].[TSqlDialogPool]` automatically alongside `[sb].[DialogPool]`, so fresh pooled dialogs open seamlessly on the next enqueue.
+- Validate Schema v5 upgrades in `ProvisioningMode=ValidateOnly`: startup verifies `[sb].[TSqlDialogPool]`, `[sb].[q_tsql_initiator]`, `//servicebroker.net/services/system/tsql-initiator`, `[sb].[sp_Send]`, and `[sb].[sp_Publish]` read-only without executing DDL.
+
+### 9.4 Observability: Metrics (`servicebroker.tsql.*`) & Event IDs (`4013`–`4016`)
+
+| Metric Name | Instrument | Unit | Tags |
+| :--- | :--- | :---: | :--- |
+| `servicebroker.tsql.messages.received` | `Counter<long>` | `{message}` | `messaging.destination.name` (cardinality-safe) |
+| `servicebroker.tsql.dialogs.rotated` | `Counter<long>` | `{dialog}` | *(none)* |
+| `servicebroker.tsql.dialogs.cleaned` | `Counter<long>` | `{dialog}` | *(none)* |
+
+| Component | EventId | Name | Level | Meaning / Action |
+| :--- | :---: | :--- | :--- | :--- |
+| Service | `4013` | `TSqlInitiatorCleanerTransientOutage` | `Warning` | T-SQL initiator cleaner or rotation loop encountered a transient SQL outage; retrying after backoff. |
+| Service | `4014` | `TSqlInitiatorCleanerConnectivityRecovered` | `Information` | T-SQL initiator cleaner loop recovered SQL connectivity cleanly. |
+| Service | `4015` | `TSqlDialogPoolRotated` | `Information` | Expired `[sb].[TSqlDialogPool]` slot rotated cleanly via two-transaction handoff. |
+| Service | `4016` | `TSqlDialogOldHandleCloseFailed` | `Warning` | Closing the superseded `[sb].[TSqlDialogPool]` dialog handle failed post-swap (non-fatal; Tx 1 swap already committed). |

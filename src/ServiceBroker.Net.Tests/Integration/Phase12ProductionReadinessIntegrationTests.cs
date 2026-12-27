@@ -13,15 +13,16 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Health;
+using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Tests.Fixtures;
-using Testcontainers.MsSql;
 
 namespace ServiceBroker.Net.Tests.Integration;
 
@@ -29,7 +30,7 @@ namespace ServiceBroker.Net.Tests.Integration;
 /// Phase 12 real SQL Server integration tests covering:
 /// <c>IT-SEC-01</c> (least-privilege runtime SQL user with ZERO DDL rights running Send, Publish, Request/Response via static reply endpoint, Delayed Retry, DLQ &amp; HealthCheck, <c>NFR-009</c>),
 /// <c>FR-044</c> (real SQL TTL expiration &amp; <c>EndpointRoutingOptions</c> <c>RelatedConversationGroupId</c> verification), and
-/// <c>IT-COMP-02</c> (SQL Server 2019 full compatibility matrix alongside SQL Server 2022, <c>NFR-016</c>).
+/// <c>COMPATIBILITY_LEVEL &lt; 160</c> startup fail-fast validation on SQL Server 2022+.
 /// </summary>
 [TestClass]
 [TestCategory(TestCategories.Integration)]
@@ -342,114 +343,62 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
     }
 
     [TestMethod]
-    public async Task CoreMessagingLifecycleSucceedsOnSqlServer2019CompatibilityMatrix()
+    public async Task StartupFailsFastWhenDatabaseCompatibilityLevelIsBelow160()
     {
-        // IT-COMP-02: NFR-016 (SQL Server 2019 Linux container compatibility matrix alongside 2022)
-        string? external2019 = Environment.GetEnvironmentVariable("SERVICEBROKER_TEST_SQL2019_CONNECTION");
-        MsSqlContainer? sql2019Container = null;
-        string? masterConnStr = null;
-        string? dbConnStr = null;
-        string dbName = $"sb_test_sql2019_{Guid.NewGuid():N}"[..28];
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var options = new TopologyOptions { ProvisioningMode = ProvisioningMode.AutoCreate };
+        options.Endpoints.Add(new EndpointTopologyDefinition("compat-orders"));
+        TopologyModel model = TopologyModel.Build(options);
+        var provisioner = new TopologyProvisioner(testDb.CreateConnectionFactory());
+
+        string escapedDb = SqlIdentifierValidator.EscapeBracketIdentifier(testDb.DatabaseName);
+        bool restored = false;
         try
         {
-            if (!string.IsNullOrWhiteSpace(external2019))
-            {
-                masterConnStr = new SqlConnectionStringBuilder(external2019) { InitialCatalog = "master" }.ConnectionString;
-            }
-            else
-            {
-                sql2019Container = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2019-latest").Build();
-                await sql2019Container.StartAsync(TestContext.CancellationToken);
-                masterConnStr = new SqlConnectionStringBuilder(sql2019Container.GetConnectionString()) { InitialCatalog = "master" }.ConnectionString;
-            }
+            await SetDatabaseCompatibilityLevelAsync(testDb.ConnectionString, escapedDb, 150, ct);
 
-            await using (var master = new SqlConnection(masterConnStr))
-            {
-                await master.OpenAsync(TestContext.CancellationToken);
-                await using var createDb = new SqlCommand(
-                    $"CREATE DATABASE [{dbName}]; ALTER DATABASE [{dbName}] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;",
-                    master);
-                await createDb.ExecuteNonQueryAsync(TestContext.CancellationToken);
+            ServiceBrokerUnsupportedEngineException ex = await Assert.ThrowsExactlyAsync<ServiceBrokerUnsupportedEngineException>(
+                () => provisioner.ProvisionAsync(model, options, ct));
 
-                await using var verCmd = new SqlCommand("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT);", master);
-                int majorVersion = Convert.ToInt32(await verCmd.ExecuteScalarAsync(TestContext.CancellationToken), CultureInfo.InvariantCulture);
-                Assert.AreEqual(15, majorVersion, "Expected SQL Server 2019 (ProductMajorVersion == 15) for IT-COMP-02.");
-            }
+            StringAssert.Contains(ex.Message, "150", StringComparison.Ordinal);
+            StringAssert.Contains(ex.Message, "COMPATIBILITY_LEVEL = 160", StringComparison.Ordinal);
 
-            dbConnStr = new SqlConnectionStringBuilder(masterConnStr) { InitialCatalog = dbName }.ConnectionString;
-            await using DualPortHost server = await DualPortHost.StartAsync(dbConnStr, opt => opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1), TestContext.CancellationToken);
+            await SetDatabaseCompatibilityLevelAsync(testDb.ConnectionString, escapedDb, 160, ct);
+            restored = true;
 
-            var state = new LeastPrivState();
-            HostApplicationBuilder clientBuilder = Host.CreateApplicationBuilder();
-            clientBuilder.Logging.SetMinimumLevel(LogLevel.Warning);
-            clientBuilder.Services.AddSingleton(state);
-            clientBuilder.Services.AddServiceBrokerClient(cfg =>
-            {
-                cfg.UseBrokerService(opt =>
-                {
-                    opt.ServiceAddress = server.GrpcAddress;
-                    opt.ApplicationName = "it-comp-02-sql2019";
-                    opt.ShutdownTimeout = TimeSpan.FromSeconds(3);
-                });
-                cfg.ReceiveEndpoint("sql19-orders", ep =>
-                {
-                    ep.ConfigureConsumer<SecOrderAndRequestConsumer>();
-                    ep.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromSeconds(1)));
-                });
-                cfg.ReceiveEndpoint("sql19-events", ep => ep.ConfigureConsumer<SecEventConsumer>());
-            });
-
-            using IHost clientHost = clientBuilder.Build();
-            await clientHost.StartAsync(TestContext.CancellationToken);
-            try
-            {
-                IBus bus = clientHost.Services.GetRequiredService<IBus>();
-                ISendEndpoint orders = await bus.GetSendEndpointAsync("sql19-orders", TestContext.CancellationToken);
-                await orders.SendAsync(new SecOrderCommand("SQL19-1", FailOnce: true), TestContext.CancellationToken);
-                await bus.PublishAsync(new SecOrderEvent("SQL19-EVT"), TestContext.CancellationToken);
-
-                IRequestClient<SecStatusRequest> req = bus.CreateRequestClient<SecStatusRequest>("sql19-orders", TimeSpan.FromSeconds(10));
-                Response<SecStatusReply> reply = await req.GetResponseAsync<SecStatusReply>(new SecStatusRequest("SQL19-REQ"), TestContext.CancellationToken);
-                Assert.AreEqual("OK:SQL19-REQ", reply.Message.Status);
-
-                await Task.WhenAll(
-                    state.OrderRedelivered.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.CancellationToken),
-                    state.EventReceived.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.CancellationToken));
-            }
-            finally
-            {
-                await clientHost.StopAsync(CancellationToken.None);
-            }
+            TopologyProvisioningResult result = await provisioner.ProvisionAsync(model, options, ct);
+            Assert.AreEqual(TopologyModel.CurrentSchemaVersion, result.SchemaVersion);
+            Assert.AreEqual(testDb.DatabaseName, result.DatabaseName);
         }
         finally
         {
-            if (dbConnStr is not null)
+            if (!restored)
             {
-                using var dbPool = new SqlConnection(dbConnStr);
-                SqlConnection.ClearPool(dbPool);
-            }
-
-            if (sql2019Container is not null)
-            {
-                await sql2019Container.DisposeAsync();
-            }
-            else if (masterConnStr is not null)
-            {
-                await using var dropConn = new SqlConnection(masterConnStr);
-                await dropConn.OpenAsync(CancellationToken.None);
-                await using var dropDbCmd = new SqlCommand(
-                    $"""
-                    IF DB_ID(@dbName) IS NOT NULL
-                    BEGIN
-                        ALTER DATABASE [{dbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-                        DROP DATABASE [{dbName}];
-                    END
-                    """,
-                    dropConn);
-                dropDbCmd.Parameters.Add("@dbName", System.Data.SqlDbType.NVarChar, 128).Value = dbName;
-                await dropDbCmd.ExecuteNonQueryAsync(CancellationToken.None);
+                await SetDatabaseCompatibilityLevelAsync(testDb.ConnectionString, escapedDb, 160, CancellationToken.None);
             }
         }
+    }
+
+    private static async Task SetDatabaseCompatibilityLevelAsync(
+        string dbConnectionString,
+        string escapedDatabaseName,
+        int compatibilityLevel,
+        CancellationToken ct)
+    {
+        using (var dbPool = new SqlConnection(dbConnectionString))
+        {
+            SqlConnection.ClearPool(dbPool);
+        }
+
+        var masterBuilder = new SqlConnectionStringBuilder(dbConnectionString) { InitialCatalog = "master" };
+        await using var masterConn = new SqlConnection(masterBuilder.ConnectionString);
+        await masterConn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(
+            $"ALTER DATABASE {escapedDatabaseName} SET COMPATIBILITY_LEVEL = {compatibilityLevel};",
+            masterConn);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task ExecuteBatchedScriptAsync(string connectionString, string script, CancellationToken ct)

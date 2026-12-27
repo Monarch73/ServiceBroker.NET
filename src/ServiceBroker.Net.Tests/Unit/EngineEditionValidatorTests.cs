@@ -50,6 +50,90 @@ public sealed class EngineEditionValidatorTests
         Assert.AreEqual(engineEdition, ex.EngineEdition);
         StringAssert.Contains(ex.Message, expectedSnippet, StringComparison.Ordinal);
         StringAssert.Contains(ex.Message, "CloudDb", StringComparison.Ordinal);
+        StringAssert.Contains(ex.Message, "2022/2025", StringComparison.Ordinal);
+        Assert.IsFalse(ex.Message.Contains("2019", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(EngineEditionValidator.StandardEdition)]
+    [DataRow(EngineEditionValidator.EnterpriseOrDeveloperEdition)]
+    [DataRow(EngineEditionValidator.ExpressOrLocalDbEdition)]
+    public void SqlServer2019ProductMajorVersion15IsRejectedOnOnPremEditions(int engineEdition)
+    {
+        ServiceBrokerUnsupportedEngineException ex = Assert.ThrowsExactly<ServiceBrokerUnsupportedEngineException>(
+            () => EngineEditionValidator.Validate(
+                engineEdition,
+                "LegacyDb",
+                productMajorVersion: 15,
+                compatibilityLevel: 160));
+
+        Assert.AreEqual(engineEdition, ex.EngineEdition);
+        StringAssert.Contains(ex.Message, "15", StringComparison.Ordinal);
+        StringAssert.Contains(ex.Message, "LegacyDb", StringComparison.Ordinal);
+        StringAssert.Contains(ex.Message, "2022/2025", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow(EngineEditionValidator.StandardEdition, 16, 160)]
+    [DataRow(EngineEditionValidator.EnterpriseOrDeveloperEdition, 16, 160)]
+    [DataRow(EngineEditionValidator.ExpressOrLocalDbEdition, 16, 160)]
+    [DataRow(EngineEditionValidator.StandardEdition, 17, 170)]
+    [DataRow(EngineEditionValidator.EnterpriseOrDeveloperEdition, 17, 170)]
+    [DataRow(EngineEditionValidator.ExpressOrLocalDbEdition, 17, 160)]
+    public void SqlServer2022And2025WithCompat160AreAccepted(
+        int engineEdition,
+        int productMajorVersion,
+        int compatibilityLevel)
+    {
+        EngineEditionValidator.Validate(
+            engineEdition,
+            "ModernDb",
+            productMajorVersion,
+            compatibilityLevel);
+    }
+
+    [TestMethod]
+    public void AzureSqlManagedInstanceWithProductMajorVersion12AndCompat160IsAccepted()
+    {
+        EngineEditionValidator.Validate(
+            EngineEditionValidator.AzureSqlManagedInstanceEdition,
+            "ManagedInstanceDb",
+            productMajorVersion: 12,
+            compatibilityLevel: 160);
+    }
+
+    [TestMethod]
+    [DataRow(EngineEditionValidator.StandardEdition, 16)]
+    [DataRow(EngineEditionValidator.EnterpriseOrDeveloperEdition, 16)]
+    [DataRow(EngineEditionValidator.ExpressOrLocalDbEdition, 16)]
+    [DataRow(EngineEditionValidator.AzureSqlManagedInstanceEdition, 12)]
+    public void DatabaseCompatibilityLevelBelow160IsRejectedAcrossAllSupportedEditions(
+        int engineEdition,
+        int productMajorVersion)
+    {
+        ServiceBrokerUnsupportedEngineException ex = Assert.ThrowsExactly<ServiceBrokerUnsupportedEngineException>(
+            () => EngineEditionValidator.Validate(
+                engineEdition,
+                "CompatDb",
+                productMajorVersion,
+                compatibilityLevel: 150));
+
+        Assert.AreEqual(engineEdition, ex.EngineEdition);
+        StringAssert.Contains(ex.Message, "150", StringComparison.Ordinal);
+        StringAssert.Contains(ex.Message, "ALTER DATABASE [CompatDb] SET COMPATIBILITY_LEVEL = 160;", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void DatabaseCompatibilityLevelBelow160EscapesClosingBracketInDatabaseName()
+    {
+        ServiceBrokerUnsupportedEngineException ex = Assert.ThrowsExactly<ServiceBrokerUnsupportedEngineException>(
+            () => EngineEditionValidator.Validate(
+                EngineEditionValidator.StandardEdition,
+                "Compat]Db",
+                productMajorVersion: 16,
+                compatibilityLevel: 150));
+
+        StringAssert.Contains(ex.Message, "ALTER DATABASE [Compat]]Db] SET COMPATIBILITY_LEVEL = 160;", StringComparison.Ordinal);
     }
 
     private sealed class CapturingLogger : ILogger

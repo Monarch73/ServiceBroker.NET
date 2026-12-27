@@ -183,6 +183,11 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
             topologyProvider,
             subscriptions,
             mutableOptions));
+        builder.Services.AddSingleton(new TopologyManagementService(
+            topologyProvider,
+            new StubSqlConnectionFactory(),
+            new TopologyProvisioner(new StubSqlConnectionFactory()),
+            Options.Create(new SqlServerTransportOptions { ConnectionString = ValidConnectionString })));
 
         builder.Services.AddOptions<BrokerSecurityOptions>();
         builder.Services.AddServiceBrokerManagementSecurity(ManagementAuthMode.Anonymous);
@@ -238,6 +243,19 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         JsonElement badProblem = await badResp.Content.ReadFromJsonAsync<JsonElement>(ct);
         Assert.AreEqual("Validation failed", badProblem.GetProperty("title").GetString());
 
+        // 5. Topology script endpoint binds both grantRole and sqlProducerRole query parameters
+        using HttpResponseMessage scriptResp = await http.GetAsync(
+            "/api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer",
+            ct);
+        Assert.AreEqual(HttpStatusCode.OK, scriptResp.StatusCode);
+        TopologyScriptResponse? scriptBody = await scriptResp.Content.ReadFromJsonAsync<TopologyScriptResponse>(ct);
+        Assert.IsNotNull(scriptBody);
+        Assert.AreEqual("sb_service_runtime", scriptBody.GrantRole);
+        Assert.AreEqual("sb_sql_producer", scriptBody.SqlProducerRole);
+        Assert.Contains("[sb_service_runtime]", scriptBody.Script, StringComparison.Ordinal);
+        Assert.Contains("GRANT EXECUTE ON [sb].[sp_Send] TO [sb_sql_producer];", scriptBody.Script, StringComparison.Ordinal);
+        Assert.Contains("GRANT EXECUTE ON [sb].[sp_Publish] TO [sb_sql_producer];", scriptBody.Script, StringComparison.Ordinal);
+
         await app.StopAsync(ct);
     }
 
@@ -290,6 +308,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
                 ["q_alpha"] = (true, 3),
                 ["q_retry"] = (true, 9),
                 [model.BusInitiatorQueueName] = (true, 5),
+                [model.TSqlInitiatorQueueName] = (true, 17),
                 ["q_reply_12345"] = (true, 11),
                 ["q_orphan_dlq"] = (true, 12),
                 ["external_queue"] = (true, 13),
@@ -316,6 +335,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         Assert.AreEqual(FixedNow, overview.GeneratedAtUtc);
         Assert.AreEqual(9, overview.RetryQueueDepth);
         Assert.AreEqual(5, overview.BusQueueDepth);
+        Assert.AreEqual(17, overview.TSqlInitiatorQueueDepth);
 
         Assert.HasCount(3, overview.Endpoints);
         Assert.AreEqual("orders", overview.Endpoints[0].EndpointName);
@@ -1150,6 +1170,14 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
         public string ResolveTargetServiceUri(string endpointName) => throw new NotSupportedException();
         public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) =>
             TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
+    }
+
+    private sealed class StubSqlConnectionFactory : ISqlConnectionFactory
+    {
+        public ValueTask<Microsoft.Data.SqlClient.SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public string DescribeTarget() => "sql-test/db-test";
     }
 
     private sealed class FakeBrokerCatalogStore : IBrokerCatalogStore

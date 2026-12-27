@@ -250,6 +250,18 @@ internal sealed partial class EndpointReceiveWorker
         string.Equals(messageTypeName, ServiceBrokerSystemMessageTypes.EndDialog, StringComparison.Ordinal)
         || string.Equals(messageTypeName, ServiceBrokerSystemMessageTypes.Error, StringComparison.Ordinal);
 
+    private static void RecordApplicationMessageReceived(
+        EndpointTopologyModel endpoint,
+        MessageEnvelope? parsedEnvelope)
+    {
+        ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service);
+        if (parsedEnvelope?.Headers.TryGetValue(ServiceBrokerHeaders.Source, out string? src) == true
+            && string.Equals(src, ServiceBrokerHeaders.Sources.TSql, StringComparison.OrdinalIgnoreCase))
+        {
+            ServiceBrokerMetrics.RecordTSqlMessageReceived(endpoint.MetricEndpointName);
+        }
+    }
+
     private static bool ExpectsResponse(MessageEnvelope? parsedEnvelope) =>
         parsedEnvelope is not null
         && (!string.IsNullOrWhiteSpace(parsedEnvelope.ResponseService)
@@ -604,7 +616,7 @@ internal sealed partial class EndpointReceiveWorker
                 continue;
             }
 
-            ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service);
+            RecordApplicationMessageReceived(endpoint, parsedEnvelope);
             Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
                 endpoint.EndpointName,
                 parsedEnvelope,
@@ -845,7 +857,7 @@ internal sealed partial class EndpointReceiveWorker
         CancellationToken abortToken)
     {
         EndpointTopologyModel endpoint = workerContext.Endpoint;
-        ServiceBrokerMetrics.RecordMessageReceived(endpoint.MetricEndpointName, ServiceBrokerDiagnostics.Components.Service);
+        RecordApplicationMessageReceived(endpoint, parsedEnvelope);
         using Activity? receiveActivity = ServiceBrokerDiagnostics.StartServiceReceiveActivity(
             endpoint.EndpointName,
             parsedEnvelope,

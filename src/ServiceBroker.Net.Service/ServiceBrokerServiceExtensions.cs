@@ -92,6 +92,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IServiceBrokerTransport, SqlServiceBrokerTransport>();
         services.AddSingleton<IBrokerTransactionFactory, SqlBrokerTransactionFactory>();
         services.AddSingleton<IDialogPoolStore, SqlDialogPoolStore>();
+        services.AddSingleton<ITSqlDialogPoolStore, SqlTSqlDialogPoolStore>();
         services.AddSingleton<ISubscriptionStore, SqlSubscriptionStore>();
         services.AddSingleton<ITemporaryEndpointStore, SqlTemporaryEndpointStore>();
         services.AddSingleton<IDelayedRetryStore, SqlDelayedRetryStore>();
@@ -146,6 +147,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<SubscriptionManagementService>();
         services.AddSingleton<DialogMaintenanceService>();
         services.AddHostedService<InitiatorBusCleanerWorker>();
+        services.AddHostedService<TSqlInitiatorCleanerWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ScheduledMessageWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<TemporaryEndpointReaperWorker>());

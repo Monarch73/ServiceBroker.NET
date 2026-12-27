@@ -44,16 +44,22 @@ public sealed class TopologyManagementService
     /// Generates a deterministic, idempotent, credential-free T-SQL provisioning script (with optional least-privilege grants)
     /// (<c>FR-049</c>, <c>NFR-020</c>).
     /// </summary>
-    public TopologyScriptResponse GenerateTopologyScript(string? grantRole = null)
+    public TopologyScriptResponse GenerateTopologyScript(string? grantRole = null, string? sqlProducerRole = null)
     {
         ITopologyModel model = _topologyStateProvider.CurrentModel;
         string? normalizedRole = string.IsNullOrWhiteSpace(grantRole) ? null : grantRole.Trim();
-        string script = TopologyScriptGenerator.GenerateProvisioningScript(model, normalizedRole);
+        string? normalizedSqlProducerRole = string.IsNullOrWhiteSpace(sqlProducerRole) ? null : sqlProducerRole.Trim();
+        string script = TopologyScriptGenerator.GenerateProvisioningScript(
+            model,
+            normalizedRole,
+            includeDlqReceiveGrant: true,
+            sqlProducerRoleName: normalizedSqlProducerRole);
         return new TopologyScriptResponse(
             SchemaName: model.SchemaName,
             SchemaVersion: TopologyModel.CurrentSchemaVersion,
             GrantRole: normalizedRole,
-            Script: script);
+            Script: script,
+            SqlProducerRole: normalizedSqlProducerRole);
     }
 
     /// <summary>

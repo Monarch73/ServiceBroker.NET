@@ -87,6 +87,21 @@ public interface ITopologyModel
     string SchedulerServiceUri { get; }
 
     /// <summary>
+    /// Gets the T-SQL native enqueue bridge initiator queue name.
+    /// </summary>
+    string TSqlInitiatorQueueName { get; }
+
+    /// <summary>
+    /// Gets the T-SQL native enqueue bridge initiator service URI.
+    /// </summary>
+    string TSqlInitiatorServiceUri { get; }
+
+    /// <summary>
+    /// Gets the maximum allowed encoded UTF-8 message size in bytes enforced by native T-SQL enqueue procedures.
+    /// </summary>
+    int MaxMessageSizeBytes { get; }
+
+    /// <summary>
     /// Gets the optional pre-provisioned static reply queue name, or <see langword="null"/> if not configured.
     /// </summary>
     string? StaticReplyQueueName { get; }
@@ -110,6 +125,11 @@ public interface ITopologyModel
     /// Gets all framework metadata table names in <see cref="SchemaName"/> in deterministic order.
     /// </summary>
     IReadOnlyList<string> MetadataTables { get; }
+
+    /// <summary>
+    /// Gets all framework stored procedure names in <see cref="SchemaName"/> in deterministic order.
+    /// </summary>
+    IReadOnlyList<string> StoredProcedures { get; }
 
     /// <summary>
     /// Gets all configured receive endpoint topology entries.

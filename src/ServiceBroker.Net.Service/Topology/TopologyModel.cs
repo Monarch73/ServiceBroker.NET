@@ -13,7 +13,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Current framework metadata schema version stored in <c>[sb].[SchemaVersions]</c>.
     /// </summary>
-    public const int CurrentSchemaVersion = 4;
+    public const int CurrentSchemaVersion = 5;
 
     /// <summary>
     /// Default SQL Server schema owning Service Broker queues and metadata tables.
@@ -33,7 +33,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string LibraryVersion = "2.3.0";
+    public const string LibraryVersion = "2.4.0";
 
     /// <summary>
     /// Canonical initial schema version description preserved for historical reference.
@@ -43,7 +43,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical current schema version description recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.3 topology with recurring CRON schedules";
+    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.4 topology with T-SQL native publish/send bridge";
 
     /// <summary>
     /// Metadata table tracking applied topology schema versions and <c>service_broker_guid</c>.
@@ -79,6 +79,46 @@ public sealed class TopologyModel : ITopologyModel
     /// Metadata table storing durable recurring CRON schedules keyed by <c>ScheduleKey</c>.
     /// </summary>
     public const string RecurringSchedulesTableName = "RecurringSchedules";
+
+    /// <summary>
+    /// Metadata table storing pooled initiator dialog handles for the T-SQL native enqueue bridge.
+    /// </summary>
+    public const string TSqlDialogPoolTableName = "TSqlDialogPool";
+
+    /// <summary>
+    /// Default SQL Server queue name for the T-SQL native enqueue bridge initiator.
+    /// </summary>
+    public const string DefaultTSqlInitiatorQueueName = "q_tsql_initiator";
+
+    /// <summary>
+    /// Stored procedure name for point-to-point T-SQL native command sends.
+    /// </summary>
+    public const string SendStoredProcedureName = "sp_Send";
+
+    /// <summary>
+    /// Stored procedure name for multicast T-SQL native event publishes.
+    /// </summary>
+    public const string PublishStoredProcedureName = "sp_Publish";
+
+    /// <summary>
+    /// Default least-privilege SQL database role granted <c>EXECUTE</c>-only access to T-SQL enqueue procedures.
+    /// </summary>
+    public const string DefaultSqlProducerRoleName = "sb_sql_producer";
+
+    /// <summary>
+    /// Default number of pooled dialog slots per target service for the T-SQL native enqueue bridge.
+    /// </summary>
+    public const int DefaultTSqlDialogPoolSize = 16;
+
+    /// <summary>
+    /// Default lifetime in seconds before a pooled T-SQL initiator dialog becomes eligible for asynchronous rotation.
+    /// </summary>
+    public const int DefaultTSqlDialogLifetimeSeconds = 3600;
+
+    /// <summary>
+    /// Canonical Service Broker URI path for the T-SQL native enqueue bridge initiator service.
+    /// </summary>
+    public const string TSqlInitiatorServicePath = "/services/system/tsql-initiator";
 
     /// <summary>
     /// SQL Server queue name prefix for Service Broker queues.
@@ -167,6 +207,13 @@ public sealed class TopologyModel : ITopologyModel
         ScheduledMessagesTableName,
         TemporaryEndpointsTableName,
         RecurringSchedulesTableName,
+        TSqlDialogPoolTableName,
+    ];
+
+    private static readonly IReadOnlyList<string> FixedStoredProcedures =
+    [
+        SendStoredProcedureName,
+        PublishStoredProcedureName,
     ];
 
     private TopologyModel(
@@ -186,6 +233,9 @@ public sealed class TopologyModel : ITopologyModel
         string retryServiceUri,
         string schedulerQueueName,
         string schedulerServiceUri,
+        string tSqlInitiatorQueueName,
+        string tSqlInitiatorServiceUri,
+        int maxMessageSizeBytes,
         string? staticReplyQueueName,
         string? staticReplyServiceUri,
         IReadOnlyList<ServiceBrokerMessageTypeDefinition> messageTypes,
@@ -210,6 +260,9 @@ public sealed class TopologyModel : ITopologyModel
         RetryServiceUri = retryServiceUri;
         SchedulerQueueName = schedulerQueueName;
         SchedulerServiceUri = schedulerServiceUri;
+        TSqlInitiatorQueueName = tSqlInitiatorQueueName;
+        TSqlInitiatorServiceUri = tSqlInitiatorServiceUri;
+        MaxMessageSizeBytes = maxMessageSizeBytes;
         StaticReplyQueueName = staticReplyQueueName;
         StaticReplyServiceUri = staticReplyServiceUri;
         MessageTypes = messageTypes;
@@ -268,6 +321,15 @@ public sealed class TopologyModel : ITopologyModel
     public string SchedulerServiceUri { get; }
 
     /// <inheritdoc />
+    public string TSqlInitiatorQueueName { get; }
+
+    /// <inheritdoc />
+    public string TSqlInitiatorServiceUri { get; }
+
+    /// <inheritdoc />
+    public int MaxMessageSizeBytes { get; }
+
+    /// <inheritdoc />
     public string? StaticReplyQueueName { get; }
 
     /// <inheritdoc />
@@ -281,6 +343,9 @@ public sealed class TopologyModel : ITopologyModel
 
     /// <inheritdoc />
     public IReadOnlyList<string> MetadataTables => FixedMetadataTables;
+
+    /// <inheritdoc />
+    public IReadOnlyList<string> StoredProcedures => FixedStoredProcedures;
 
     /// <inheritdoc />
     public IReadOnlyList<EndpointTopologyModel> Endpoints { get; }
@@ -300,6 +365,11 @@ public sealed class TopologyModel : ITopologyModel
     public static TopologyModel Build(TopologyOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+
+        if (options.MaxMessageSizeBytes <= 0)
+        {
+            throw new ServiceBrokerConfigurationException("MaxMessageSizeBytes must be greater than zero.");
+        }
 
         string schemaName = SqlIdentifierValidator.ValidateSchemaName(options.SchemaName);
         string servicePrefix = SqlIdentifierValidator.ValidateServicePrefix(options.ServicePrefix);
@@ -365,7 +435,12 @@ public sealed class TopologyModel : ITopologyModel
         queues.Add(new ServiceBrokerQueueDefinition(schemaName, DefaultSchedulerQueueName, EnableNativePoisonMessageHandling: true));
         services.Add(new ServiceBrokerServiceDefinition(schedulerServiceUri, schemaName, DefaultSchedulerQueueName, [schedulerContractUri]));
 
-        // 4. Optional pre-provisioned static reply queue & service (OQ-03)
+        // 4. T-SQL native enqueue bridge initiator queue & service (q_tsql_initiator)
+        string tSqlInitiatorServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri($"{servicePrefix}{TSqlInitiatorServicePath}");
+        queues.Add(new ServiceBrokerQueueDefinition(schemaName, DefaultTSqlInitiatorQueueName, EnableNativePoisonMessageHandling: true));
+        services.Add(new ServiceBrokerServiceDefinition(tSqlInitiatorServiceUri, schemaName, DefaultTSqlInitiatorQueueName, [messagingContractUri]));
+
+        // 5. Optional pre-provisioned static reply queue & service (OQ-03)
         string? staticReplyQueueName = null;
         string? staticReplyServiceUri = null;
         if (!string.IsNullOrWhiteSpace(options.ReplyEndpointName))
@@ -377,7 +452,7 @@ public sealed class TopologyModel : ITopologyModel
             services.Add(new ServiceBrokerServiceDefinition(staticReplyServiceUri, schemaName, staticReplyQueueName, [messagingContractUri]));
         }
 
-        // 5. Configured receive endpoints (sorted deterministically by EndpointName)
+        // 6. Configured receive endpoints (sorted deterministically by EndpointName)
         var seenEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenQueueNames = new HashSet<string>(
             queues.Select(static q => q.QueueName),
@@ -438,6 +513,9 @@ public sealed class TopologyModel : ITopologyModel
             retryServiceUri,
             DefaultSchedulerQueueName,
             schedulerServiceUri,
+            DefaultTSqlInitiatorQueueName,
+            tSqlInitiatorServiceUri,
+            options.MaxMessageSizeBytes,
             staticReplyQueueName,
             staticReplyServiceUri,
             messageTypes,

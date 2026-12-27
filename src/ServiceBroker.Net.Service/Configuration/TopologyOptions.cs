@@ -1,3 +1,5 @@
+using ServiceBroker.Net.Protocol;
+
 namespace ServiceBroker.Net.Service.Configuration;
 
 /// <summary>
@@ -39,6 +41,11 @@ public sealed class TopologyOptions
     /// Gets or sets the timeout in milliseconds to acquire <c>sp_getapplock</c> during <see cref="ProvisioningMode.AutoCreate"/> (default 30,000 ms).
     /// </summary>
     public int ProvisioningLockTimeoutMs { get; set; } = ServiceBrokerServiceDefaults.DefaultProvisioningLockTimeoutMs;
+
+    /// <summary>
+    /// Gets or sets the maximum allowed encoded UTF-8 message size in bytes enforced by native T-SQL enqueue procedures (default 4 MiB).
+    /// </summary>
+    public int MaxMessageSizeBytes { get; set; } = SystemTextJsonMessageSerializer.DefaultMaxMessageSizeBytes;
 
     /// <summary>
     /// Gets the configured receive endpoints managed by this service instance.

@@ -25,6 +25,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     private readonly EndpointRoutingResolver _routingResolver;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DialogPoolManager>? _logger;
+    private readonly ITSqlDialogPoolStore? _tsqlDialogPoolStore;
 
     private readonly ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> _slots = new();
     private readonly ConcurrentDictionary<DialogSlotKey, SemaphoreSlim> _slotLocks = new();
@@ -46,7 +47,8 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         IOptions<SqlServerTransportOptions> options,
         EndpointRoutingResolver? routingResolver = null,
         ILogger<DialogPoolManager>? logger = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ITSqlDialogPoolStore? tsqlDialogPoolStore = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(transactionFactory);
@@ -60,6 +62,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         _routingResolver = routingResolver ?? new EndpointRoutingResolver(options);
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _tsqlDialogPoolStore = tsqlDialogPoolStore;
     }
 
     /// <summary>Gets the cumulative count of graceful dialog rotations performed by this manager.</summary>
@@ -298,6 +301,21 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
             }
         }
 
+        if (_tsqlDialogPoolStore is not null)
+        {
+            IReadOnlyList<Guid> tsqlHandles = await _tsqlDialogPoolStore
+                .DeleteByTargetAndReturnHandlesAsync(schemaName, targetServiceUri, cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (Guid handle in tsqlHandles)
+            {
+                if (handle != Guid.Empty)
+                {
+                    handlesToClose.Add(handle);
+                }
+            }
+        }
+
         if (handlesToClose.Count == 0)
         {
             return 0;
@@ -440,6 +458,12 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
 
             await _store.DeleteByInitiatorAsync(model.SchemaName, model.BusInitiatorServiceUri, cancellationToken)
                 .ConfigureAwait(false);
+
+            if (_tsqlDialogPoolStore is not null)
+            {
+                await _tsqlDialogPoolStore.DeleteAllAsync(model.SchemaName, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             _slots.Clear();
             SetKnownBrokerGuid(currentGuid);

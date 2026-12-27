@@ -206,6 +206,21 @@ public static class ServiceBrokerMetrics
         unit: "{schedule}",
         description: "Total recurring CRON schedule delete operations.");
 
+    private static readonly Counter<long> TSqlMessagesReceivedCounter = Meter.CreateCounter<long>(
+        "servicebroker.tsql.messages.received",
+        unit: "{message}",
+        description: "Total messages received from the native T-SQL enqueue bridge.");
+
+    private static readonly Counter<long> TSqlDialogsRotatedCounter = Meter.CreateCounter<long>(
+        "servicebroker.tsql.dialogs.rotated",
+        unit: "{dialog}",
+        description: "Total expired T-SQL initiator dialog pool entries rotated asynchronously.");
+
+    private static readonly Counter<long> TSqlDialogsCleanedCounter = Meter.CreateCounter<long>(
+        "servicebroker.tsql.dialogs.cleaned",
+        unit: "{dialog}",
+        description: "Total EndDialog and Error system messages drained from the T-SQL initiator queue.");
+
     /// <summary>Records one or more point-to-point sent messages.</summary>
     public static void RecordMessageSent(string destinationEndpoint, string component, long count = 1) =>
         MessagesSentCounter.Add(
@@ -518,4 +533,28 @@ public static class ServiceBrokerMetrics
         RecurringSchedulesDeletedCounter.Add(
             1,
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerComponent, component));
+
+    /// <summary>
+    /// Records one or more messages received from the native T-SQL enqueue bridge.
+    /// </summary>
+    /// <param name="destinationEndpoint">The cardinality-safe destination endpoint name (use <see cref="ServiceBrokerDiagnostics.GetMetricDestinationName"/> for temporary endpoints).</param>
+    /// <param name="count">Number of T-SQL-originated messages received (default 1).</param>
+    public static void RecordTSqlMessageReceived(string destinationEndpoint, long count = 1) =>
+        TSqlMessagesReceivedCounter.Add(
+            count,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, destinationEndpoint));
+
+    /// <summary>
+    /// Records one or more expired T-SQL initiator dialog pool entries rotated asynchronously.
+    /// </summary>
+    /// <param name="count">Number of dialogs rotated (default 1).</param>
+    public static void RecordTSqlDialogRotated(long count = 1) =>
+        TSqlDialogsRotatedCounter.Add(count);
+
+    /// <summary>
+    /// Records one or more <c>EndDialog</c> or <c>Error</c> system messages drained from the T-SQL initiator queue.
+    /// </summary>
+    /// <param name="count">Number of dialogs cleaned (default 1).</param>
+    public static void RecordTSqlDialogCleaned(long count = 1) =>
+        TSqlDialogsCleanedCounter.Add(count);
 }

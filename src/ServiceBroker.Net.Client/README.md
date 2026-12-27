@@ -29,7 +29,7 @@ dotnet add package ServiceBroker.Net.Client
 ### Prerequisites
 
 - **`.NET 10`** (`net10.0`)
-- A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/configuration-and-security-reference.md#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2019 / 2022 / 2025 or Azure SQL Managed Instance.
+- A running [**`ServiceBroker.Net.Service`**](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/configuration-and-security-reference.md#devops-quickstart-running-servicebrokernetservice) broker connected to SQL Server 2022 / 2025 or Azure SQL Managed Instance (`COMPATIBILITY_LEVEL >= 160`).
 
 ### Namespace Quick Reference
 

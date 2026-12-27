@@ -41,13 +41,19 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("//servicebroker.net/services/system/retry", model.RetryServiceUri);
         Assert.AreEqual("q_scheduler", model.SchedulerQueueName);
         Assert.AreEqual("//servicebroker.net/services/system/scheduler", model.SchedulerServiceUri);
+        Assert.AreEqual("q_tsql_initiator", model.TSqlInitiatorQueueName);
+        Assert.AreEqual("//servicebroker.net/services/system/tsql-initiator", model.TSqlInitiatorServiceUri);
         Assert.AreEqual("q_reply_pod_0", model.StaticReplyQueueName);
         Assert.AreEqual("//servicebroker.net/services/broker/reply/pod-0", model.StaticReplyServiceUri);
 
-        Assert.AreEqual(4, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual(5, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual("2.4.0", TopologyModel.LibraryVersion);
         Assert.AreEqual(3, model.MessageTypes.Count);
         Assert.AreEqual(4, model.Contracts.Count);
-        Assert.AreEqual(7, model.MetadataTables.Count);
+        Assert.AreEqual(8, model.MetadataTables.Count);
+        Assert.AreEqual(2, model.StoredProcedures.Count);
+        Assert.AreEqual("sp_Send", model.StoredProcedures[0]);
+        Assert.AreEqual("sp_Publish", model.StoredProcedures[1]);
         Assert.AreEqual(2, model.Endpoints.Count);
 
         // Sorted deterministically: analytics before order-billing
@@ -58,9 +64,9 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("q_order_billing", model.Endpoints[1].QueueName);
         Assert.IsFalse(model.Endpoints[1].EnableNativePoisonMessageHandling);
 
-        // Queues: bus + retry + scheduler + static reply + 2 * (primary + dlq) = 8
-        Assert.AreEqual(8, model.Queues.Count);
-        Assert.AreEqual(8, model.Services.Count);
+        // Queues: bus + retry + scheduler + tsql initiator + static reply + 2 * (primary + dlq) = 9
+        Assert.AreEqual(9, model.Queues.Count);
+        Assert.AreEqual(9, model.Services.Count);
     }
 
     [TestMethod]
@@ -114,7 +120,12 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(script1, "UX_sb_RecurringSchedules_ConversationHandle", StringComparison.Ordinal);
         StringAssert.Contains(script1, "WHERE [ConversationHandle] IS NOT NULL", StringComparison.Ordinal);
         StringAssert.Contains(script1, "IX_sb_RecurringSchedules_IsPaused_NextFireTimeUtc", StringComparison.Ordinal);
-        StringAssert.Contains(script1, "Schema v4", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE TABLE [sb].[TSqlDialogPool]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_tsql_initiator]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE SERVICE [//servicebroker.net/services/system/tsql-initiator]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE OR ALTER PROCEDURE [sb].[sp_Send]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "CREATE OR ALTER PROCEDURE [sb].[sp_Publish]", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "Schema v5", StringComparison.Ordinal);
     }
 
     [TestMethod]

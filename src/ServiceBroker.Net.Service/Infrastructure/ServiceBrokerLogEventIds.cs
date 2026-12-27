@@ -51,6 +51,10 @@ internal static class ServiceBrokerLogEventIds
     public const int NewBrokerDetected = 4010;
     public const int ScheduledMessageWorkerTransientOutage = 4011;
     public const int ScheduledMessageWorkerConnectivityRecovered = 4012;
+    public const int TSqlInitiatorCleanerTransientOutage = 4013;
+    public const int TSqlInitiatorCleanerConnectivityRecovered = 4014;
+    public const int TSqlDialogPoolRotated = 4015;
+    public const int TSqlDialogOldHandleCloseFailed = 4016;
 
     public const int QueueDisabledDetected = 5001;
     public const int PoisonMessageQuarantined = 5002;

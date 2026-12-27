@@ -623,6 +623,12 @@ public sealed partial class ArchitectureGuardTests
         Assert.IsTrue(
             File.Exists(Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Broker", "RecurringScheduleService.cs")),
             "Expected RecurringScheduleService.cs to exist and be covered by the WITH CLEANUP guard.");
+        Assert.IsTrue(
+            File.Exists(Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Persistence", "SqlTSqlDialogPoolStore.cs")),
+            "Expected SqlTSqlDialogPoolStore.cs to exist and be covered by the WITH CLEANUP guard.");
+        Assert.IsTrue(
+            File.Exists(Path.Combine(repoRoot, "src", "ServiceBroker.Net.Service", "Broker", "TSqlInitiatorCleanerWorker.cs")),
+            "Expected TSqlInitiatorCleanerWorker.cs to exist and be covered by the WITH CLEANUP guard.");
     }
 
     [TestMethod]

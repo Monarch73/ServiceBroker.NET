@@ -12,7 +12,7 @@ Complete deployment, environment-variable, Management API, Dead-Letter Queue (DL
 ### Prerequisites
 
 - Docker (with Docker Compose v2)
-- An existing SQL Server 2019+ / Azure SQL Managed Instance **or** use the optional bundled SQL Server 2022 container for local evaluation.
+- An existing SQL Server 2022+ / Azure SQL Managed Instance (`COMPATIBILITY_LEVEL >= 160`) **or** use the optional bundled SQL Server 2022 container for local evaluation.
 
 ### Option A: Connect to an External SQL Server (Production Default)
 
@@ -117,7 +117,7 @@ Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Standard OpenTelemetry SDK transport protocol (`grpc` or `http/protobuf`) used when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured. |
 | `OTEL_SERVICE_NAME` | `servicebroker-service` | OpenTelemetry resource `service.name` emitted for traces (`ActivitySource("ServiceBroker.Net")`) and metrics (`Meter("ServiceBroker.Net")`) when OTLP export is enabled. |
 
-> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. Schema v4 (`LibraryVersion = "2.3.0"`) includes `[sb].[ScheduledMessages]`, `[sb].[TemporaryEndpoints]`, `[sb].[RecurringSchedules]`, `[sb].[q_scheduler]`, and the dedicated scheduler contract/service (`//servicebroker.net/v1/contracts/scheduler`). Temporary fan-out endpoints fail closed in `ValidateOnly`/`None` unless `AllowTemporaryEndpointDdl=true` and minimal temporary DDL grants are applied. See the [DBA & Operations Runbook](./operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, and incident procedures.
+> **Zero-DDL Production Rollouts:** Export deterministic, credential-free T-SQL + least-privilege runtime grants (`sb_service_runtime`, zero DDL permissions) and optional T-SQL producer `EXECUTE`-only grants (`sb_sql_producer`) via `GET http://<service>:5000/api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer`, apply it via your DBA/CI pipeline, and run `ServiceBroker.Net.Service` with `ServiceBroker__ProvisioningMode=ValidateOnly`. Schema v5 (`LibraryVersion = "2.4.0"`) includes 8 metadata tables (`[sb].[SchemaVersions]`, `[sb].[Subscriptions]`, `[sb].[DialogPool]`, `[sb].[DelayedRetryState]`, `[sb].[ScheduledMessages]`, `[sb].[TemporaryEndpoints]`, `[sb].[RecurringSchedules]`, and `[sb].[TSqlDialogPool]`), `[sb].[q_scheduler]`, `[sb].[q_tsql_initiator]`, `//servicebroker.net/services/system/tsql-initiator`, the dedicated scheduler contract/service (`//servicebroker.net/v1/contracts/scheduler`), and native enqueue stored procedures `[sb].[sp_Send]` and `[sb].[sp_Publish]`. Temporary fan-out endpoints fail closed in `ValidateOnly`/`None` unless `AllowTemporaryEndpointDdl=true` and minimal temporary DDL grants are applied. See the [DBA & Operations Runbook](./operations-runbook.md) for Kubernetes probes, OpenTelemetry setup, T-SQL producer onboarding, and incident procedures.
 
 ---
 
@@ -125,7 +125,7 @@ Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**
 
 | Endpoint | Purpose |
 | :--- | :--- |
-| `GET /api/v1/diagnostics/overview` | Live pipeline snapshot (`PipelineOverviewDto`, including `SchedulerQueueDepth`, `PendingScheduledMessageCount`, and `ActiveRecurringScheduleCount`). |
+| `GET /api/v1/diagnostics/overview` | Live pipeline snapshot (`PipelineOverviewDto`, including `SchedulerQueueDepth`, `PendingScheduledMessageCount`, `ActiveRecurringScheduleCount`, and `TSqlInitiatorQueueDepth`). |
 | `GET /api/v1/scheduled?maxCount=50` | Lists pending scheduled messages ordered by `ScheduledEnqueueTimeUtc ASC` (payloads/headers redacted unless `EnablePayloadInspection=true`). |
 | `DELETE /api/v1/scheduled/{tokenId}` | Cancels a pending scheduled message (`403` in `ReadOnlyMode`, `400` on invalid GUID, `404` if not pending/unknown). |
 | `GET /api/v1/recurring?maxCount=50` | Lists recurring CRON schedules ordered by `(IsPaused, NextFireTimeUtc)` including `origin` (`Grpc` vs `Manual`); payloads/headers redacted unless `EnablePayloadInspection=true` and caller holds `PayloadReader`. |
@@ -139,7 +139,7 @@ Check `http://localhost:5000/health/ready` and open **`http://localhost:5000/`**
 | `POST /api/v1/endpoints/{name}/dlq/replay` | Replays matching dead-lettered messages atomically back to their resolved target (optional filters, `messageIds`, and `targetEndpoint` override; increments `sb-dlq-replay-count`). |
 | `DELETE /api/v1/endpoints/{name}/dlq` | Purges matching dead-lettered messages atomically from the endpoint DLQ (requires `confirm: true`; supports filters, `messageIds`, and `queueEntryKeys` including corrupt/unparseable rows). |
 | `GET /api/v1/subscriptions` / `DELETE /api/v1/subscriptions` | Lists or removes durable Pub/Sub subscriptions. |
-| `GET /api/v1/topology/script` / `POST /api/v1/topology/validate` | Generates idempotent Schema v4 T-SQL + least-privilege grants, or validates database topology. |
+| `GET /api/v1/topology/script?grantRole=...&sqlProducerRole=...` / `POST /api/v1/topology/validate` | Generates idempotent Schema v5 T-SQL + least-privilege runtime grants (and optional `EXECUTE`-only `sb_sql_producer` grants for `sp_Send`/`sp_Publish`), or validates database topology. |
 | `GET /api/v1/auth/me` | Returns `ManagementAuthMeDto` (`Cache-Control: no-store`) with resolved roles, effective `ManagementCapabilitiesDto`, and optional OIDC `LoginUrl`/`LogoutUrl`. |
 | `GET /api/v1/auth/login` / `POST /api/v1/auth/logout` | Initiates OIDC Authorization Code + PKCE sign-in (open-redirect guarded) or signs out the cookie session (`OpenIdConnect` mode only; logout is CSRF-protected). |
 | `POST /api/v1/admin/cleanup-dialogs` | Administrative orphaned dialog cleanup (requires `Admin` role and `AllowAdministrativeDialogCleanup=true`). |

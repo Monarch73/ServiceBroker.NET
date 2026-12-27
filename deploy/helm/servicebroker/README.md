@@ -6,7 +6,7 @@ Production Helm v3 chart for deploying **ServiceBroker.Net.Service** on Kubernet
 
 - Kubernetes `>= 1.25`
 - Helm `>= 3.12`
-- An existing SQL Server 2019+ / 2022 / Azure SQL Managed Instance database with Service Broker enabled (`ENABLE_BROKER`) and topology provisioned for `ValidateOnly` mode (or use `AutoCreate` for disposable dev environments).
+- An existing SQL Server 2022 / 2025 / Azure SQL Managed Instance database (`COMPATIBILITY_LEVEL >= 160`) with Service Broker enabled (`ENABLE_BROKER`) and topology provisioned for `ValidateOnly` mode (or use `AutoCreate` for disposable dev environments).
 
 ## Quick Install
 

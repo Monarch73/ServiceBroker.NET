@@ -67,8 +67,8 @@ A neutral, factual architecture and pattern mapping guide for `.NET` teams movin
 Adopt ServiceBroker.NET service by service without a big-bang cutover:
 
 1. **Provision Broker Infrastructure**
-   - [ ] Confirm target SQL Server version is 2019, 2022, 2025, or Azure SQL Managed Instance (not Azure SQL Single DB `EngineEdition=5`).
-   - [ ] Export and review Schema v3 T-SQL (`GET /api/v1/topology/script?grantRole=sb_service_runtime`) and deploy `ServiceBroker.Net.Service` in `ValidateOnly` mode.
+   - [ ] Confirm target SQL Server version is 2022, 2025, or Azure SQL Managed Instance with `COMPATIBILITY_LEVEL >= 160` (not pre-2022 releases or Azure SQL Single DB `EngineEdition=5`).
+   - [ ] Export and review Schema v5 T-SQL (`GET /api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer`) and deploy `ServiceBroker.Net.Service` in `ValidateOnly` mode.
    - [ ] Configure `:5000` (Management/WebUI/RBAC) and `:5001` (gRPC auth/TLS/ACLs) network boundaries and opt-in `OTEL_EXPORTER_OTLP_ENDPOINT`.
 
 2. **Contract Preparation (Dual-Compatible)**

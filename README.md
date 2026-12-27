@@ -11,7 +11,7 @@
 [![NuGet - ServiceBroker.Net.Aspire.Hosting](https://img.shields.io/nuget/v/ServiceBroker.Net.Aspire.Hosting?label=NuGet%20Aspire.Hosting&logo=nuget)](https://www.nuget.org/packages/ServiceBroker.Net.Aspire.Hosting)
 [![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)](docs/developer-guide.md#building--running-tests-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![SQL Server](https://img.shields.io/badge/SQL%20Server-2019%20%7C%202022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#when-to-choose--when-not-to-choose)
+[![SQL Server](https://img.shields.io/badge/SQL%20Server-2022%20%7C%202025%20%7C%20Azure%20SQL%20MI-CC2927)](#when-to-choose--when-not-to-choose)
 
 **100% MIT-licensed `.NET 10` Client–Server message broker** built natively on **Microsoft SQL Server Service Broker**—zero separate stateful broker cluster to operate or back up.
 Microservices talk exclusively over **HTTP/2 gRPC (`:5001`) with zero SQL credentials**, while `ServiceBroker.Net.Service` holds transactional `RECEIVE` locks, multicast fan-out, and `BEGIN CONVERSATION TIMER` scheduling in SQL Server.
@@ -31,7 +31,7 @@ flowchart LR
         Web["Monitoring WebUI &amp; REST API (:5000)<br/>(/, /api/v1/*, /health/*)"]
     end
 
-    Svc -->|"Sole SqlClient Owner<br/>Native QUEUE / WAITFOR RECEIVE /<br/>Multicast SEND / DialogTimer"| SQL[("Microsoft SQL Server<br/>2019 / 2022 / 2025 / Azure SQL MI")]
+    Svc -->|"Sole SqlClient Owner<br/>Native QUEUE / WAITFOR RECEIVE /<br/>Multicast SEND / DialogTimer"| SQL[("Microsoft SQL Server<br/>2022 / 2025 / Azure SQL MI")]
     Ops["DevOps / Engineers"] -->|"HTTP :5000 (Anonymous / Auth + RBAC)"| Web
 ```
 
@@ -58,7 +58,8 @@ flowchart LR
 | **Client SQL credentials** | **Zero** — clients connect over HTTP/2 gRPC (`:5001`) with no `SqlClient` dependency or port `1433` access | No SQL credentials on clients (broker credentials/certs required per client) |
 | **Per-endpoint ACLs** | Built-in deny-by-default linear-time glob ACLs (`Send`, `Publish`, `Request`, `Consume`, `Schedule*`, `Cancel`) over `ApiKey` / `JwtBearer` / `MutualTls` | Native vhost/exchange/queue permissions (varies by broker edition & auth plugin) |
 | **DBA zero-DDL provisioning** | `GET /api/v1/topology/script?grantRole=sb_service_runtime` + `ProvisioningMode=ValidateOnly` | Managed via broker CLI/API definitions rather than SQL Server DBA change pipelines |
-| **OpenTelemetry observability** | Opt-in OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) with W3C `traceparent` + 52 `servicebroker.*` metrics + Grafana/Prometheus pack | Native or plugin-based Prometheus/OTel exporters depending on broker |
+| **OpenTelemetry observability** | Opt-in OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) with W3C `traceparent` + 55 `servicebroker.*` metrics + Grafana/Prometheus pack | Native or plugin-based Prometheus/OTel exporters depending on broker |
+| **Native T-SQL Bridge (`[sb].[sp_Send]` / `[sb].[sp_Publish]`)** | **Zero-polling transactional T-SQL enqueue** directly from stored procedures, triggers, ERP, and ETL jobs inside the caller's SQL transaction (`WITH EXECUTE AS OWNER`, `sb_sql_producer` `EXECUTE`-only role) | Requires an external outbox table + polling relay or separate ingestion pipeline |
 | **Recurring CRON scheduling** | **Zero-polling native SQL `BEGIN CONVERSATION TIMER`** (`IRecurringMessageScheduler`, DST-safe timezones, misfire policies, idempotent multi-replica upserts, `Grpc` vs `Manual` origin isolation) | Typically requires a separate external scheduler process or polling job table |
 | **Built-in RBAC WebUI** | Embedded dark-mode SPA (`:5000`) with strict CSP, redacted payloads, topology/DLQ/scheduled/recurring ops (including Create/Edit for manual schedules), & `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC | Separate management UI plugin/console; payload redaction and RBAC vary by platform |
 | **Licensing** | **100% MIT License** (all 7 NuGet packages + container image) | Open-source core or commercial enterprise tiers depending on distribution |
@@ -68,7 +69,7 @@ flowchart LR
 ## When to Choose / When Not to Choose
 
 **Choose ServiceBroker.NET when:**
-- You already operate **SQL Server 2019, 2022, 2025, or Azure SQL Managed Instance** (`EngineEdition` `2`, `3`, `4`, `8`).
+- You already operate **SQL Server 2022, 2025, or Azure SQL Managed Instance** (`EngineEdition` `2`, `3`, `4`, `8`, database `COMPATIBILITY_LEVEL >= 160`).
 - You want ACID transactional messaging, **consume-and-forward atomicity**, transactional **Outbox/Inbox**, **Sagas**, one-shot delayed delivery, and zero-polling **recurring CRON scheduling** (`IRecurringMessageScheduler`) without operating a second stateful broker cluster.
 - Security and DBA governance require **zero SQL credentials on microservices**, strict gRPC ACLs, and **`ValidateOnly` zero-DDL rollouts**.
 

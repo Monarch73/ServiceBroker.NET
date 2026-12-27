@@ -150,6 +150,7 @@ public sealed class SqlServerTransportOptions
             ReplyEndpointName = ReplyEndpointName,
             ProvisioningMode = ProvisioningMode,
             SkipBrokerReadinessCheck = SkipBrokerReadinessCheck,
+            MaxMessageSizeBytes = MaxMessageSizeBytes,
         };
 
         var routeDeadLetterBySlug = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

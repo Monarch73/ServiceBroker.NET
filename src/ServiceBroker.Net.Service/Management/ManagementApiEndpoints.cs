@@ -271,9 +271,10 @@ public static class ManagementApiEndpoints
 
     private static IResult GetTopologyScript(
         [FromQuery] string? grantRole,
+        [FromQuery] string? sqlProducerRole,
         [FromServices] TopologyManagementService topology)
     {
-        TopologyScriptResponse response = topology.GenerateTopologyScript(grantRole);
+        TopologyScriptResponse response = topology.GenerateTopologyScript(grantRole, sqlProducerRole);
         return Results.Ok(response);
     }
 

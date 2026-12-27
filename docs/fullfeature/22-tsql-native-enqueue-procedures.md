@@ -2,12 +2,13 @@
 
 | Field | Value |
 | :--- | :--- |
+| **Status** | **Done** (see [`./22/README.md`](./22/README.md)) |
 | **Priority** | **#22** (`v6.x` Adoption & Ecosystem) |
 | **Estimated Adoption Multiplier** | **8 / 10** — A unique capability no external broker can match natively: lets legacy SQL Server monoliths, ERP stored procedures, triggers, and ETL jobs emit ACID events directly into `.NET 10` gRPC consumers and Sagas with zero polling tables and zero separate CDC infrastructure. |
 | **Relative Effort** | `S` |
 | **Target Projects / Packages** | `ServiceBroker.Net.Service` (`Topology`, `Persistence`, `Management`, `Configuration`), `docs/`. |
 | **Dependencies** | None (uses canonical v1.0 `MessageEnvelope` JSON and `[sb].[Subscriptions]`; forward-compatible with [`11-routing-keys-topic-and-header-routing.md`](./11-routing-keys-topic-and-header-routing.md) via optional `@RoutingKey`). |
-| **Breaking-Change Risk** | Low (additive stored procedures, dedicated initiator cleanup queue/service, Schema v4 DDL + least-privilege `sb_sql_producer` role grants in `TopologyScriptGenerator`; zero C# client or proto changes). |
+| **Breaking-Change Risk** | Platform Baseline Change (drops SQL Server 2019; requires SQL Server 2022+ / Azure SQL MI with `COMPATIBILITY_LEVEL >= 160`). Additive on `.NET` packages (Schema v5 DDL, dedicated initiator queue/service, stored procedures, least-privilege `sb_sql_producer` grants; zero C# client or proto changes). |
 
 ---
 
@@ -25,23 +26,23 @@ Because **ServiceBroker.NET** already transports canonical UTF-8 JSON `MessageEn
 
 ### 2.1 Stored Procedures
 - **`[sb].[sp_Send]`** — Point-to-point send to a provisioned endpoint:
-  - Parameters: `@TargetEndpoint nvarchar(128)`, `@MessageType nvarchar(256)`, `@PayloadJson nvarchar(max)`, `@MessageId uniqueidentifier = NULL OUTPUT`, `@CorrelationId uniqueidentifier = NULL`, `@PartitionKey nvarchar(256) = NULL`, `@HeadersJson nvarchar(max) = NULL`, `@TimeToLiveSeconds int = NULL`, `@SourceEndpoint nvarchar(128) = N'tsql'`, `@RoutingKey nvarchar(256) = NULL`.
+  - Parameters: `@TargetEndpoint nvarchar(128)`, `@MessageType nvarchar(256)`, `@PayloadJson nvarchar(max)`, `@MessageId uniqueidentifier = NULL OUTPUT`, `@CorrelationId uniqueidentifier = NULL`, `@PartitionKey nvarchar(256) = NULL`, `@HeadersJson nvarchar(max) = NULL`, `@TimeToLiveSeconds int = NULL`, `@SourceEndpoint nvarchar(128) = N'tsql'`, `@RoutingKey nvarchar(256) = NULL`, `@CausationId uniqueidentifier = NULL`, `@ConversationId uniqueidentifier = NULL`.
 - **`[sb].[sp_Publish]`** — Fan-out publish resolving active matching subscribers from `[sb].[Subscriptions]`:
-  - Parameters: `@MessageType nvarchar(256)`, `@PayloadJson nvarchar(max)`, `@MessageId uniqueidentifier = NULL OUTPUT`, `@CorrelationId uniqueidentifier = NULL`, `@PartitionKey nvarchar(256) = NULL`, `@HeadersJson nvarchar(max) = NULL`, `@TimeToLiveSeconds int = NULL`, `@SourceEndpoint nvarchar(128) = N'tsql'`, `@RoutingKey nvarchar(256) = NULL`, `@MatchedSubscribers int = NULL OUTPUT`.
+  - Parameters: `@MessageType nvarchar(256)`, `@PayloadJson nvarchar(max)`, `@MessageId uniqueidentifier = NULL OUTPUT`, `@CorrelationId uniqueidentifier = NULL`, `@PartitionKey nvarchar(256) = NULL`, `@HeadersJson nvarchar(max) = NULL`, `@TimeToLiveSeconds int = NULL`, `@SourceEndpoint nvarchar(128) = N'tsql'`, `@RoutingKey nvarchar(256) = NULL`, `@MatchedSubscribers int = NULL OUTPUT`, `@CausationId uniqueidentifier = NULL`, `@ConversationId uniqueidentifier = NULL`.
 
 ### 2.2 Canonical `MessageEnvelope` v1.0 Construction (SQL Server 2022+)
 - Strict input validation (raises explicit `THROW 51xxx` errors on violation):
   - `@MessageType` must be non-empty and begin with `urn:`.
   - `ISJSON(@PayloadJson) = 1` (reject malformed or scalar non-JSON inputs).
-  - Optional `@HeadersJson` validated with `ISJSON(@HeadersJson) = 1` and object shape check (`LEFT(LTRIM(@HeadersJson), 1) = '{'`).
+  - Optional `@HeadersJson` validated with `ISJSON(@HeadersJson, OBJECT) = 1`, `OPENJSON` string/length (`DATALENGTH / 2`) guards, and reserved `sb-*` header rejection.
   - Serialized UTF-8 envelope byte length validated against configured maximum message size.
-- Uses SQL Server 2022+ native **`JSON_OBJECT`** and **`JSON_QUERY`** (eliminating string concatenation and JSON-injection bugs) and converts to UTF-8 `varbinary(max)` (`COLLATE Latin1_General_100_UTF8`) matching `MessageEnvelope` v1.0 byte-for-byte:
-  - `version: "1.0"`, `messageId`, `correlationId`, `messageType`, `messageTypes`, `sentAt`, `expiresAt` (optional), `sourceEndpoint`, `destinationEndpoint`, `partitionKey` (optional), `routingKey` (optional, forward-compatible with Feature `11`), `headers` (merging caller headers with `sb-source = "tsql"`), and `payload`.
+- Uses SQL Server 2022+ native **`JSON_OBJECT(... ABSENT ON NULL)`**, **`JSON_ARRAY`**, **`JSON_QUERY`**, and **`JSON_MODIFY`** (eliminating string concatenation and JSON-injection bugs) and converts via a `VARCHAR(MAX) COLLATE Latin1_General_100_CI_AS_SC_UTF8` table variable to UTF-8 `VARBINARY(MAX)` matching `MessageEnvelope` v1.0 byte-for-byte:
+  - `envelopeVersion: "1.0"`, `messageId`, `messageType`, `messageTypes`, `schemaVersion`, `correlationId`, optional `causationId`, optional `conversationId`, `sentAt`, optional `expiresAt`, `sourceService`, optional `destinationService` (`sp_Send` only), `contentType`, `headers` (merging caller headers with `sb-source = "tsql"`, `sb-message-kind`, optional `sb-partition-key`, and optional `sb-routing-key`), and `payload`.
 
 ### 2.3 Safe Dialog Lifecycle (Zero Fire-and-Forget Anti-Pattern)
 - **Strictly forbids** `BEGIN DIALOG ...; SEND ...; END CONVERSATION ...;` fire-and-forget (which suppresses target errors and silently drops messages).
-- Uses a dedicated initiator service `//servicebroker.net/v1/services/tsql-initiator` backed by `[sb].[q_tsql_initiator]` and a lightweight pooled dialog table `[sb].[TSqlDialogPool]` (keyed by target service URI and slot index, or ordered partition slot).
-- `ServiceBroker.Net.Service` drains `EndDialog` / `Error` system messages from `[sb].[q_tsql_initiator]` and executes clean `END CONVERSATION @handle` (never `WITH CLEANUP`), preventing `sys.conversation_endpoints` leaks across millions of calls.
+- Uses a dedicated initiator service `//servicebroker.net/services/system/tsql-initiator` backed by `[sb].[q_tsql_initiator]` and a read-only hot-path pooled dialog table `[sb].[TSqlDialogPool]` (keyed by `([TargetService], [SlotIndex])`, 16 slots, no per-message `MessageCount` updates).
+- `TSqlInitiatorCleanerWorker` drains `EndDialog` / `Error` system messages from `[sb].[q_tsql_initiator]`, rotates expired slots via two-transaction handoff (`EventId 4015`/`4016`), and executes clean `END CONVERSATION @handle` (never `WITH CLEANUP`), preventing `sys.conversation_endpoints` leaks across millions of calls.
 
 ### 2.4 Caller Transaction Atomicity
 - Both stored procedures execute `SEND ON CONVERSATION` directly inside the caller's ambient SQL transaction (without issuing `BEGIN TRAN` / `COMMIT` / `ROLLBACK`).

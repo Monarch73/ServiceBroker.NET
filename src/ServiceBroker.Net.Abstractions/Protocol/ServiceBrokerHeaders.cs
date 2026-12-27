@@ -17,6 +17,12 @@ public static class ServiceBrokerHeaders
     /// <summary>Partition key used for deterministic dialog-slot FIFO ordering.</summary>
     public const string PartitionKey = "sb-partition-key";
 
+    /// <summary>Originating enqueue bridge identifier (for example <c>tsql</c>).</summary>
+    public const string Source = "sb-source";
+
+    /// <summary>Optional routing key metadata propagated with point-to-point or published messages.</summary>
+    public const string RoutingKey = "sb-routing-key";
+
     /// <summary>ISO-8601 UTC timestamp indicating when a scheduled message is due to be enqueued.</summary>
     public const string ScheduledEnqueueTime = "sb-scheduled-enqueue-time";
 
@@ -79,5 +85,12 @@ public static class ServiceBrokerHeaders
 
         /// <summary>Request-response terminal fault message kind.</summary>
         public const string Fault = "fault";
+    }
+
+    /// <summary>Canonical values for the <see cref="Source"/> header.</summary>
+    public static class Sources
+    {
+        /// <summary>Message enqueued from the native T-SQL stored procedure bridge.</summary>
+        public const string TSql = "tsql";
     }
 }

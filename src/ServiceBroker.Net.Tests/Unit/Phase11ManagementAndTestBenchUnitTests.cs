@@ -142,6 +142,15 @@ public sealed class Phase11ManagementAndTestBenchUnitTests
         TopologyScriptResponse script = harness.Topology.GenerateTopologyScript("sb_service_runtime");
         Assert.Contains("CREATE SCHEMA", script.Script, StringComparison.Ordinal);
         Assert.Contains("[sb_service_runtime]", script.Script, StringComparison.Ordinal);
+        Assert.IsNull(script.SqlProducerRole);
+
+        // Dual grant script export returns both grant sections and sets SqlProducerRole
+        TopologyScriptResponse dualRoleScript = harness.Topology.GenerateTopologyScript("sb_service_runtime", "sb_sql_producer");
+        Assert.AreEqual("sb_service_runtime", dualRoleScript.GrantRole);
+        Assert.AreEqual("sb_sql_producer", dualRoleScript.SqlProducerRole);
+        Assert.Contains("[sb_service_runtime]", dualRoleScript.Script, StringComparison.Ordinal);
+        Assert.Contains("GRANT EXECUTE ON [sb].[sp_Send] TO [sb_sql_producer];", dualRoleScript.Script, StringComparison.Ordinal);
+        Assert.Contains("GRANT EXECUTE ON [sb].[sp_Publish] TO [sb_sql_producer];", dualRoleScript.Script, StringComparison.Ordinal);
     }
 
     [TestMethod]

@@ -496,6 +496,154 @@ See [`src/ServiceBroker.Net.Client/README.md`](../src/ServiceBroker.Net.Client/R
 
 ---
 
+## T-SQL Native Publish & Send Bridge (`[sb].[sp_Send]` & `[sb].[sp_Publish]`)
+
+SQL Server 2022+, 2025, and Azure SQL Managed Instance (`COMPATIBILITY_LEVEL >= 160`) workloads—including stored procedures, triggers, ERP systems, and ETL batches—can enqueue canonical `MessageEnvelope` v1.0 UTF-8 JSON messages directly into `.NET 10` gRPC consumers inside the caller's ambient SQL transaction with zero polling tables.
+
+- Both procedures run `WITH EXECUTE AS OWNER` with zero dynamic SQL and require only `GRANT EXECUTE` via the least-privilege `[sb_sql_producer]` role (see [DBA & Operations Runbook](./operations-runbook.md#9-t-sql-native-producer-onboarding-sb_sql_producer-schema-v5)).
+- Multi-byte Unicode payloads (CJK, currency symbols, emojis) are encoded safely to UTF-8 without BOM regardless of the database's default collation.
+- **Validation Error Catalog (`THROW 51001`–`51011`, State `1`):**
+  - `51001` / `51002`: Invalid `@TargetEndpoint` format (`^[a-z0-9][a-z0-9_-]{0,63}$`) or unknown target service URI in `sys.services`.
+  - `51003`: Invalid `@MessageType` (must be a lowercase `urn:` identifier, max 256 chars, no CLR markers).
+  - `51004` / `51005` / `51006`: Invalid `@PayloadJson`, non-object `@HeadersJson`, or non-string/oversized header entry (key `<= 256`, value `<= 4096`).
+  - `51007` / `51008`: Reserved `sb-*` header spoofing or total headers (caller + system) exceeding `64`.
+  - `51009` / `51010` / `51011`: `@TimeToLiveSeconds <= 0`, blank `@SourceEndpoint`, or UTF-8 encoded envelope exceeding `MaxMessageSizeBytes`.
+
+### 1. ERP Stored Procedure — Point-to-Point `[sb].[sp_Send]`
+
+Full signature: `@TargetEndpoint`, `@MessageType`, `@PayloadJson`, `@MessageId OUTPUT`, `@CorrelationId`, `@PartitionKey`, `@HeadersJson`, `@TimeToLiveSeconds`, `@SourceEndpoint`, `@RoutingKey`, `@CausationId`, `@ConversationId`.
+
+```sql
+CREATE OR ALTER PROCEDURE [erp].[sp_SubmitOrderFromErp]
+    @OrderId NVARCHAR(64),
+    @TotalAmount DECIMAL(18, 2),
+    @CorrelationId UNIQUEIDENTIFIER = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @payload NVARCHAR(MAX) = JSON_OBJECT(
+        'orderId': @OrderId,
+        'totalAmount': @TotalAmount
+    );
+    DECLARE @messageId UNIQUEIDENTIFIER;
+
+    EXEC [sb].[sp_Send]
+        @TargetEndpoint = N'orders',
+        @MessageType = N'urn:message:orders:submit-order:v1',
+        @PayloadJson = @payload,
+        @MessageId = @messageId OUTPUT,
+        @CorrelationId = @CorrelationId,
+        @PartitionKey = @OrderId,
+        @SourceEndpoint = N'erp-orders';
+
+    SELECT @messageId AS [MessageId];
+END;
+GO
+```
+
+### 2. Transactional `AFTER INSERT` Trigger — Multicast `[sb].[sp_Publish]` (`COMMIT` vs `ROLLBACK`)
+
+Full signature: `@MessageType`, `@PayloadJson`, `@MessageId OUTPUT`, `@CorrelationId`, `@PartitionKey`, `@HeadersJson`, `@TimeToLiveSeconds`, `@SourceEndpoint`, `@RoutingKey`, `@MatchedSubscribers OUTPUT`, `@CausationId`, `@ConversationId`.
+
+Because `[sb].[sp_Publish]` enlists in the caller's ambient transaction (and never writes to `[sb].[TSqlDialogPool]` on warm slots or calls `END CONVERSATION`), events deliver atomically on `COMMIT` and disappear cleanly with zero leaked dialogs on `ROLLBACK`:
+
+```sql
+CREATE OR ALTER TRIGGER [erp].[tr_Orders_AfterInsert_Publish]
+ON [erp].[Orders]
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @OrderId NVARCHAR(64), @TotalAmount DECIMAL(18, 2);
+    DECLARE @payload NVARCHAR(MAX), @messageId UNIQUEIDENTIFIER, @matched INT;
+
+    DECLARE cur CURSOR LOCAL FAST_FORWARD FOR
+        SELECT [OrderId], [TotalAmount]
+        FROM inserted
+        ORDER BY [OrderId] ASC;
+
+    OPEN cur;
+    FETCH NEXT FROM cur INTO @OrderId, @TotalAmount;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @payload = JSON_OBJECT(
+            'orderId': @OrderId,
+            'totalAmount': @TotalAmount
+        );
+        SET @messageId = NULL;
+
+        EXEC [sb].[sp_Publish]
+            @MessageType = N'urn:message:orders:order-submitted:v1',
+            @PayloadJson = @payload,
+            @MessageId = @messageId OUTPUT,
+            @PartitionKey = @OrderId,
+            @SourceEndpoint = N'erp-orders-trigger',
+            @MatchedSubscribers = @matched OUTPUT;
+
+        FETCH NEXT FROM cur INTO @OrderId, @TotalAmount;
+    END;
+
+    CLOSE cur;
+    DEALLOCATE cur;
+END;
+GO
+```
+
+### 3. ETL Batch — `@PartitionKey`, `@TimeToLiveSeconds`, `@HeadersJson`, `@RoutingKey`, `@CausationId` & `@ConversationId`
+
+```sql
+DECLARE @messageId UNIQUEIDENTIFIER;
+DECLARE @causationId UNIQUEIDENTIFIER = NEWID();
+DECLARE @conversationId UNIQUEIDENTIFIER = NEWID();
+
+EXEC [sb].[sp_Send]
+    @TargetEndpoint = N'orders',
+    @MessageType = N'urn:message:orders:submit-order:v1',
+    @PayloadJson = JSON_OBJECT('orderId': N'ORD-ETL-42', 'totalAmount': 129.95),
+    @MessageId = @messageId OUTPUT,
+    @PartitionKey = N'tenant-eu',
+    @HeadersJson = JSON_OBJECT('x-batch-id': N'etl-20261227', 'x-region': N'eu-west'),
+    @TimeToLiveSeconds = 3600,
+    @SourceEndpoint = N'nightly-etl',
+    @RoutingKey = N'orders.eu.bulk',
+    @CausationId = @causationId,
+    @ConversationId = @conversationId;
+```
+
+### 4. `.NET 10` Consumer Inspecting `ServiceBrokerHeaders.Source`
+
+```csharp
+using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
+
+public sealed class OrderCommandConsumer(ILogger<OrderCommandConsumer> logger) : IConsumer<SubmitOrder>
+{
+    public Task ConsumeAsync(ConsumeContext<SubmitOrder> context, CancellationToken cancellationToken = default)
+    {
+        bool fromTSql = context.Headers.TryGetValue(ServiceBrokerHeaders.Source, out string? source)
+            && string.Equals(source, ServiceBrokerHeaders.Sources.TSql, StringComparison.Ordinal);
+
+        if (fromTSql)
+        {
+            context.Headers.TryGetValue(ServiceBrokerHeaders.RoutingKey, out string? routingKey);
+            logger.LogInformation(
+                "Received T-SQL originated order {OrderId} (RoutingKey={RoutingKey}, PartitionKey={PartitionKey})",
+                context.Message.OrderId,
+                routingKey,
+                context.PartitionKey);
+        }
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+---
+
 ## Step 4: Fast In-Memory Unit Testing (`ServiceBroker.Net.Testing`)
 
 Test consumers, publishers, filters, retries, upcasters, and request clients through the real `ServiceBroker.Net.Client` pipeline with zero Docker or SQL Server dependencies:
@@ -678,7 +826,7 @@ dotnet build ServiceBroker.Net.slnx --configuration Release
 # Fast zero-dependency Unit tests (< 15s)
 dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=Unit
 
-# Real SQL Server 2019 & 2022 Integration tests (Testcontainers.MsSql)
+# Real SQL Server 2022 Integration tests (Testcontainers.MsSql)
 dotnet test src/ServiceBroker.Net.Tests --configuration Release --filter TestCategory=Integration
 
 # Full Containerized Docker E2E tests (Service + TestBench + MSSQL + MCP)

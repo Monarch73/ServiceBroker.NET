@@ -79,8 +79,9 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         Assert.AreSame(engine, provider.GetRequiredService<IBrokerMessageDispatcher>());
 
         IHostedService[] hostedServices = provider.GetServices<IHostedService>().ToArray();
-        Assert.AreEqual(8, hostedServices.Length, "Expected exactly 8 IHostedService registrations with zero duplicates.");
+        Assert.AreEqual(9, hostedServices.Length, "Expected exactly 9 IHostedService registrations with zero duplicates.");
         Assert.AreEqual(1, hostedServices.OfType<InitiatorBusCleanerWorker>().Count());
+        Assert.AreEqual(1, hostedServices.OfType<TSqlInitiatorCleanerWorker>().Count());
         Assert.AreEqual(1, hostedServices.OfType<GrpcSecurityStartupHostedService>().Count());
         Assert.AreEqual(1, hostedServices.OfType<ManagementSecurityStartupHostedService>().Count());
 

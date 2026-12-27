@@ -59,13 +59,18 @@ public sealed partial class RecurringSchedulingIntegrationTests
         topoOptions.Endpoints.Add(new EndpointTopologyDefinition(TargetEndpoint));
         TopologyModel model = TopologyModel.Build(topoOptions);
 
-        // 1. Seed Schema v3 database manually (omitting RecurringSchedules table & indexes).
+        // 1. Seed Schema v3 database manually (omitting RecurringSchedules table/indexes and Schema v5 T-SQL bridge objects).
         await using (var conn = new SqlConnection(testDb.ConnectionString))
         {
             await conn.OpenAsync(ct);
             foreach (string statement in TopologyScriptGenerator.GenerateProvisioningStatements(model))
             {
-                if (statement.Contains(TopologyModel.RecurringSchedulesTableName, StringComparison.OrdinalIgnoreCase))
+                if (statement.Contains(TopologyModel.RecurringSchedulesTableName, StringComparison.OrdinalIgnoreCase)
+                    || statement.Contains(TopologyModel.TSqlDialogPoolTableName, StringComparison.OrdinalIgnoreCase)
+                    || statement.Contains(TopologyModel.DefaultTSqlInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
+                    || statement.Contains(TopologyModel.TSqlInitiatorServicePath, StringComparison.OrdinalIgnoreCase)
+                    || statement.Contains(TopologyModel.SendStoredProcedureName, StringComparison.OrdinalIgnoreCase)
+                    || statement.Contains(TopologyModel.PublishStoredProcedureName, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -84,11 +89,11 @@ public sealed partial class RecurringSchedulingIntegrationTests
             await seedV3.ExecuteNonQueryAsync(ct);
         }
 
-        // 2. AutoCreate upgrades cleanly to Schema v4 with table and both indexes.
+        // 2. AutoCreate upgrades cleanly to Schema v5 with recurring table/indexes and T-SQL bridge objects.
         SqlConnectionFactory factory = testDb.CreateConnectionFactory();
         var provisioner = new TopologyProvisioner(factory);
         TopologyProvisioningResult upgraded = await provisioner.ProvisionAsync(model, topoOptions, ct);
-        Assert.AreEqual(4, upgraded.SchemaVersion);
+        Assert.AreEqual(5, upgraded.SchemaVersion);
         Assert.AreEqual(TopologyModel.CurrentSchemaVersion, upgraded.SchemaVersion);
         Assert.IsFalse(upgraded.BrokerGuidChanged);
 
