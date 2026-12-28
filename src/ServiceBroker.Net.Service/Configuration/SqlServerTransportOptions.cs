@@ -91,7 +91,8 @@ public sealed class SqlServerTransportOptions
     /// <summary>
     /// Gets or sets whether completed (dispatched or cancelled) scheduled message rows are deleted atomically
     /// upon completion (default <see langword="true"/>). Set to <see langword="false"/> to retain completed rows
-    /// for audit inspection by updating <c>Status</c> and <c>DispatchedAtUtc</c>.
+    /// for audit inspection by updating <c>Status</c> and <c>DispatchedAtUtc</c>. Permanently failed scheduled
+    /// messages are always retained with <c>Status = Failed</c> even when this option is <see langword="true"/>.
     /// </summary>
     public bool DeleteCompletedScheduledMessages { get; set; } = true;
 
@@ -134,6 +135,48 @@ public sealed class SqlServerTransportOptions
     /// </summary>
     public IDictionary<string, EndpointRoutingOptions> EndpointRoutes { get; } =
         new Dictionary<string, EndpointRoutingOptions>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets the optional durable endpoint that receives publishes without a matching subscriber.
+    /// </summary>
+    public string? AlternateEndpoint { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of alternate-endpoint routings allowed for a single message chain
+    /// (default <see cref="AlternateRoutingHops.DefaultMaxHops"/>, range <c>1..100</c>).
+    /// </summary>
+    public int MaxAlternateRoutingHops { get; set; } = AlternateRoutingHops.DefaultMaxHops;
+
+    /// <summary>
+    /// Gets alternate endpoints per message type URN, which take precedence over <see cref="AlternateEndpoint"/>.
+    /// </summary>
+    /// <remarks>
+    /// URNs contain <c>:</c>, the configuration path separator, so <c>IConfiguration.Bind</c> silently skips these entries.
+    /// Call <see cref="BindFrom(IConfiguration)"/> to bind standard properties and URN-keyed entries together.
+    /// </remarks>
+    public IDictionary<string, string> AlternateEndpointsByMessageType { get; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Binds standard transport settings and URN-keyed <see cref="AlternateEndpointsByMessageType"/> entries from
+    /// <paramref name="section"/>.
+    /// </summary>
+    /// <param name="section">The configuration section containing transport settings.</param>
+    public void BindFrom(IConfiguration section)
+    {
+        ArgumentNullException.ThrowIfNull(section);
+
+        section.Bind(this);
+
+        IConfigurationSection alternateSection = section.GetSection(nameof(AlternateEndpointsByMessageType));
+        foreach ((string messageTypeUrn, string? endpointName) in alternateSection.AsEnumerable(makePathsRelative: true))
+        {
+            if (endpointName is not null && messageTypeUrn.Length > 0)
+            {
+                AlternateEndpointsByMessageType[messageTypeUrn] = endpointName;
+            }
+        }
+    }
 
     /// <summary>
     /// Converts these transport options into a <see cref="TopologyOptions"/> instance.
@@ -185,6 +228,15 @@ public sealed class SqlServerTransportOptions
                 {
                     topology.Endpoints.Add(MergeDeadLetterEndpoint(endpoint, routeDeadLetterBySlug));
                 }
+            }
+        }
+
+        // Alternate endpoints are ordinary durable endpoints, so every provisioning mode must know them.
+        foreach (string? alternate in AlternateEndpointsByMessageType.Values.Order(StringComparer.Ordinal).Prepend(AlternateEndpoint))
+        {
+            if (!string.IsNullOrWhiteSpace(alternate) && seen.Add(alternate))
+            {
+                topology.Endpoints.Add(MergeDeadLetterEndpoint(new EndpointTopologyDefinition(alternate), routeDeadLetterBySlug));
             }
         }
 

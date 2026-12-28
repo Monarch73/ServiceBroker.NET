@@ -13,7 +13,7 @@ internal static class RecurringEnvelopeBuilder
     /// <summary>
     /// Clones <paramref name="template"/> for a single recurring firing and serializes it to UTF-8 JSON bytes.
     /// </summary>
-    public static (Guid MessageId, ReadOnlyMemory<byte> EnvelopeJsonUtf8) Build(
+    public static (Guid MessageId, MessageEnvelope Envelope, ReadOnlyMemory<byte> EnvelopeJsonUtf8) Build(
         MessageEnvelope template,
         string scheduleKey,
         ScheduledMessageOperationKind operationKind,
@@ -72,6 +72,12 @@ internal static class RecurringEnvelopeBuilder
             Headers = headers,
         };
 
-        return (newMessageId, serializer.SerializeEnvelope(envelope));
+        // Updating a schedule can replace its headers, which must not hide the template's routing key from consumers.
+        if (!string.IsNullOrEmpty(template.RoutingKey))
+        {
+            envelope = EnvelopeRoutingKeyReconciler.ApplyRoutingKey(envelope, template.RoutingKey);
+        }
+
+        return (newMessageId, envelope, serializer.SerializeEnvelope(envelope));
     }
 }

@@ -16,7 +16,8 @@ internal static class EnvelopeFactory
         SendContext context,
         TimeProvider timeProvider,
         string? messageKind = null,
-        RegisteredMessageType? resolvedMessageType = null) where TMessage : class
+        RegisteredMessageType? resolvedMessageType = null,
+        string? alternateHops = null) where TMessage : class
     {
         RegisteredMessageType reg = resolvedMessageType ?? registry.Register(message.GetType());
         DateTimeOffset now = timeProvider.GetUtcNow();
@@ -37,6 +38,17 @@ internal static class EnvelopeFactory
             }
 
             headers[kvp.Key] = kvp.Value;
+        }
+
+        string? routingKey = RoutingKeyValidator.ValidateOptionalRoutingKey(context.RoutingKey);
+        if (routingKey is not null)
+        {
+            headers[ServiceBrokerHeaders.RoutingKey] = routingKey;
+        }
+
+        if (!string.IsNullOrWhiteSpace(alternateHops))
+        {
+            headers[ServiceBrokerHeaders.AlternateHops] = alternateHops;
         }
 
         if (!string.IsNullOrWhiteSpace(messageKind))
@@ -77,6 +89,7 @@ internal static class EnvelopeFactory
             ExpiresAt = context.TimeToLive is { } ttl ? effectiveEnqueueTime.Add(ttl) : null,
             SourceService = sourceService,
             DestinationService = destinationService,
+            RoutingKey = routingKey,
             ContentType = serializer.ContentType,
             Headers = headers,
             Payload = serializer.SerializePayload(message, message.GetType()),

@@ -1295,32 +1295,35 @@ public sealed class FaultEventsAndObserversSqlIntegrationTests
             CancellationToken cancellationToken = default) =>
             inner.SendOnTransactionAsync(transaction, targetServiceUri, envelopeUtf8Bytes, partitionKey, cancellationToken);
 
-        public Task<int> PublishAsync(
+        public Task<PublishDispatchResult> PublishAsync(
             IReadOnlyList<string> messageTypes,
             ReadOnlyMemory<byte> envelopeUtf8Bytes,
             string? partitionKey = null,
+            MessageEnvelope? parsedEnvelope = null,
             CancellationToken cancellationToken = default) =>
-            inner.PublishAsync(messageTypes, envelopeUtf8Bytes, partitionKey, cancellationToken);
+            inner.PublishAsync(messageTypes, envelopeUtf8Bytes, partitionKey, parsedEnvelope, cancellationToken);
 
         public Task PublishBatchAsync(
-            IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+            IReadOnlyList<PublishBatchItem> messages,
             CancellationToken cancellationToken = default) =>
             inner.PublishBatchAsync(messages, cancellationToken);
 
-        public async Task<int> PublishOnTransactionAsync(
+        public async Task<PublishDispatchResult> PublishOnTransactionAsync(
             IBrokerTransactionContext transaction,
             IReadOnlyList<string> messageTypes,
             ReadOnlyMemory<byte> envelopeUtf8Bytes,
             string? partitionKey = null,
+            MessageEnvelope? parsedEnvelope = null,
             CancellationToken cancellationToken = default)
         {
             // Execute the real Service Broker multicast SEND on the active SQL transaction first,
             // then throw before commit so both DLQ and Fault<T> writes are proven to roll back together.
-            int delivered = await inner.PublishOnTransactionAsync(
+            PublishDispatchResult result = await inner.PublishOnTransactionAsync(
                 transaction,
                 messageTypes,
                 envelopeUtf8Bytes,
                 partitionKey,
+                parsedEnvelope,
                 cancellationToken).ConfigureAwait(false);
 
             if (gate.ShouldFail && messageTypes.Contains(SubmitOrderFaultUrn, StringComparer.Ordinal))
@@ -1329,7 +1332,7 @@ public sealed class FaultEventsAndObserversSqlIntegrationTests
                 throw new InvalidOperationException("Simulated transactional failure after DLQ and Fault<T> publish.");
             }
 
-            return delivered;
+            return result;
         }
     }
 

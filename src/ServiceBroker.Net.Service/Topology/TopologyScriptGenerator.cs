@@ -38,6 +38,7 @@ public static class TopologyScriptGenerator
         sb.AppendLine("-- Safe to execute repeatedly; contains zero environment credentials.");
         sb.AppendLine("-- Target platform: SQL Server 2022+ / Azure SQL MI (COMPATIBILITY_LEVEL >= 160).");
         sb.AppendLine("-- Prerequisite: ALTER DATABASE [<DatabaseName>] SET ENABLE_BROKER;");
+        sb.AppendLine("-- Run with: sqlcmd -b -i <script> (-b stops at the first error; without it later batches still run after a failure).");
         sb.AppendLine("-- =============================================================================");
         sb.AppendLine("SET NOCOUNT ON;");
         sb.AppendLine();
@@ -81,6 +82,7 @@ public static class TopologyScriptGenerator
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
             $"IF NOT EXISTS (SELECT 1 FROM {versionsTable} WHERE [Version] = {TopologyModel.CurrentSchemaVersion})"));
+        sb.AppendLine(CultureInfo.InvariantCulture, $"    AND {BuildBindingKeyInPrimaryKeyPredicate(model.SchemaName)}");
         sb.AppendLine("BEGIN");
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
@@ -164,6 +166,7 @@ public static class TopologyScriptGenerator
         }
 
         sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT VIEW DEFINITION ON SCHEMA::{escapedSchema} TO {escapedRole};");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT VIEW DEFINITION ON OBJECT::{SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.MatchRoutingKeyFunctionName)} TO {escapedRole};");
         foreach (ServiceBrokerMessageTypeDefinition messageType in model.MessageTypes)
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"GRANT VIEW DEFINITION ON MESSAGE TYPE::{SqlIdentifierValidator.EscapeBracketIdentifier(messageType.Uri)} TO {escapedRole};");
@@ -308,7 +311,8 @@ public static class TopologyScriptGenerator
                 RequiresOwnBatch: false));
         }
 
-        // 7. Native T-SQL Enqueue Bridge Stored Procedures (CREATE OR ALTER preserves existing grants)
+        // 7. Native T-SQL Enqueue Bridge (CREATE OR ALTER preserves existing grants); sp_Publish calls the function
+        statements.Add(new SqlBatchStatement(TSqlBridgeProcedureScriptBuilder.BuildMatchRoutingKeyFunctionSql(model), RequiresOwnBatch: true));
         statements.Add(new SqlBatchStatement(TSqlBridgeProcedureScriptBuilder.BuildSendStoredProcedureSql(model), RequiresOwnBatch: true));
         statements.Add(new SqlBatchStatement(TSqlBridgeProcedureScriptBuilder.BuildPublishStoredProcedureSql(model), RequiresOwnBatch: true));
 
@@ -580,11 +584,36 @@ public static class TopologyScriptGenerator
             """;
     }
 
+    /// <summary>
+    /// Builds the predicate that proves that the schema v6 primary key swap succeeded.
+    /// </summary>
+    private static string BuildBindingKeyInPrimaryKeyPredicate(string schemaName) =>
+        $"""
+        EXISTS (
+                SELECT 1
+                FROM sys.indexes AS i
+                INNER JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                INNER JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                WHERE i.object_id = OBJECT_ID(N'{EscapeSqlStringLiteral(SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.SubscriptionsTableName))}') AND i.is_primary_key = 1 AND c.name = N'BindingKey')
+        """;
+
     private static string BuildSubscriptionsTableSql(string schemaName)
     {
         string schemaLiteral = EscapeSqlStringLiteral(schemaName);
         string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.SubscriptionsTableName);
         string pkName = SqlIdentifierValidator.EscapeBracketIdentifier($"PK_{schemaName}_{TopologyModel.SubscriptionsTableName}");
+        string tableLiteral = EscapeSqlStringLiteral(tableName);
+
+        // XACT_ABORT and the nested transaction keep the table from ending up without a primary key when the swap fails,
+        // also when the generated script runs outside a transaction. EXEC limits the SET option to the swap.
+        string swapPrimaryKeyLiteral = EscapeSqlStringLiteral($"""
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+            IF OBJECT_ID(N'{EscapeSqlStringLiteral($"{SqlIdentifierValidator.EscapeBracketIdentifier(schemaName)}.{pkName}")}', N'PK') IS NOT NULL
+                ALTER TABLE {tableName} DROP CONSTRAINT {pkName};
+            ALTER TABLE {tableName} ADD CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([MessageType], [SubscriberService], [BindingKey]);
+            COMMIT TRANSACTION;
+            """);
 
         return $"""
             IF NOT EXISTS (SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND t.name = N'{TopologyModel.SubscriptionsTableName}')
@@ -594,8 +623,25 @@ public static class TopologyScriptGenerator
                 [EndpointName]      NVARCHAR(128) NOT NULL,
                 [RegisteredAtUtc]   DATETIME2(3)  NOT NULL,
                 [LastSeenAtUtc]     DATETIME2(3)  NOT NULL,
-                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([MessageType], [SubscriberService])
+                [BindingKey]        NVARCHAR(64)  NOT NULL DEFAULT (N''),
+                [RoutingKeyPattern] NVARCHAR(256) NULL,
+                [HeaderFiltersJson] NVARCHAR(MAX) NULL,
+                [MatchAllHeaders]   BIT           NOT NULL DEFAULT (1),
+                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED ([MessageType], [SubscriberService], [BindingKey])
             );
+
+            -- In-place upgrade from schema v5; existing rows become unfiltered bindings.
+            IF COL_LENGTH(N'{tableLiteral}', N'BindingKey') IS NULL
+                ALTER TABLE {tableName} ADD [BindingKey] NVARCHAR(64) NOT NULL DEFAULT (N'');
+            IF COL_LENGTH(N'{tableLiteral}', N'RoutingKeyPattern') IS NULL
+                ALTER TABLE {tableName} ADD [RoutingKeyPattern] NVARCHAR(256) NULL;
+            IF COL_LENGTH(N'{tableLiteral}', N'HeaderFiltersJson') IS NULL
+                ALTER TABLE {tableName} ADD [HeaderFiltersJson] NVARCHAR(MAX) NULL;
+            IF COL_LENGTH(N'{tableLiteral}', N'MatchAllHeaders') IS NULL
+                ALTER TABLE {tableName} ADD [MatchAllHeaders] BIT NOT NULL DEFAULT (1);
+
+            IF NOT {BuildBindingKeyInPrimaryKeyPredicate(schemaName)}
+                EXEC(N'{swapPrimaryKeyLiteral}');
             """;
     }
 

@@ -98,6 +98,7 @@ public sealed class ServiceFaultPublishSettlementUnitTests
         Assert.AreEqual(1, harness.DialogPool.SentMessages.Count); // DLQ message
         Assert.HasCount(1, harness.Dispatcher.PublishedItems);
         Assert.AreSame(tx, harness.Dispatcher.PublishedItems[0].Transaction);
+        Assert.IsNotNull(harness.Dispatcher.PublishedItems[0].Envelope, "The envelope parsed at ingress must be handed on.");
         Assert.IsTrue(logger.Entries.Any(e => e.EventId.Id == ServiceBrokerLogEventIds.FaultEventPublished));
         Assert.AreEqual(1, Interlocked.Read(ref observedFaults));
     }
@@ -164,7 +165,7 @@ public sealed class ServiceFaultPublishSettlementUnitTests
                 "unparseable fault envelope JSON",
                 false,
                 false,
-                (_, _) => new DownstreamPublishItem([OrderFaultUrn], null, Encoding.UTF8.GetBytes("{bad-json")),
+                (_, _) => new DownstreamPublishItem([OrderFaultUrn], null, Encoding.UTF8.GetBytes("{bad-json"), Envelope: null),
                 null,
                 null),
         };
@@ -296,7 +297,7 @@ public sealed class ServiceFaultPublishSettlementUnitTests
         };
 
         var reader = new StubAsyncStreamReader<ServiceProto.ConsumeClientFrame>([initFrame, frame]);
-        using GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession.AcceptAsync(reader, new StubServerStreamWriter<ServiceProto.ConsumeServerFrame>(), TestContext.CancellationToken);
+        using GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession.AcceptAsync(reader, new StubServerStreamWriter<ServiceProto.ConsumeServerFrame>(), new SystemTextJsonMessageSerializer(), TestContext.CancellationToken);
         Assert.IsNotNull(session);
 
         ConsumeClientEvent? nackEvent = null;
@@ -424,7 +425,7 @@ public sealed class ServiceFaultPublishSettlementUnitTests
             Payload = serializer.SerializePayload(new { FaultId = Guid.CreateVersion7(), Message = new { OrderId = "o-1" } }, typeof(object)),
         };
 
-        return new DownstreamPublishItem(messageTypes, null, serializer.SerializeEnvelope(faultEnv));
+        return new DownstreamPublishItem(messageTypes, null, serializer.SerializeEnvelope(faultEnv), faultEnv);
     }
 
     private sealed record ProcessorHarness(
@@ -505,17 +506,18 @@ public sealed class ServiceFaultPublishSettlementUnitTests
 
     private sealed class FakeMessageDispatcher : IBrokerMessageDispatcher
     {
-        public List<(IBrokerTransactionContext Transaction, IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> Payload)> PublishedItems { get; } = [];
+        public List<(IBrokerTransactionContext Transaction, IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> Payload, MessageEnvelope? Envelope)> PublishedItems { get; } = [];
 
         public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task SendBatchAsync(IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.FromResult(0);
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) => Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
-            PublishedItems.Add((transaction, messageTypes, envelopeUtf8Bytes));
-            return Task.FromResult(1);
+            PublishedItems.Add((transaction, messageTypes, envelopeUtf8Bytes, parsedEnvelope));
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
     }
 
@@ -537,6 +539,8 @@ public sealed class ServiceFaultPublishSettlementUnitTests
         }
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) => Task.FromResult(0);
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) => AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) => RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
     }
 
     private sealed class FakeDelayedRetryStore : IDelayedRetryStore

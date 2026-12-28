@@ -230,8 +230,13 @@
     <section id="tab-scheduled" class="panel" role="tabpanel" aria-labelledby="tab-btn-scheduled">
       <div class="card">
         <div class="card-header">
-          <h2>Pending Scheduled Messages ([sb].[ScheduledMessages])</h2>
+          <h2>Scheduled Messages ([sb].[ScheduledMessages])</h2>
           <div class="row-actions">
+            <select id="scheduledStatusFilter" aria-label="Filter scheduled messages by status">
+              <option value="all">All (Pending &amp; Failed)</option>
+              <option value="pending">Pending only</option>
+              <option value="failed">Failed only</option>
+            </select>
             <button id="btnRefreshScheduled" type="button" class="primary">Refresh Scheduled</button>
           </div>
         </div>
@@ -271,7 +276,7 @@
         <h2>Durable Pub/Sub Subscriptions ([sb].[Subscriptions])</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Message Type URN</th><th>Endpoint</th><th>Subscriber Service</th><th>Last Seen (UTC)</th><th>Action</th></tr></thead>
+            <thead><tr><th>Message Type URN</th><th>Endpoint</th><th>Routing Key Pattern</th><th>Header Filters</th><th>Subscriber Service</th><th>Last Seen (UTC)</th><th>Action</th></tr></thead>
             <tbody id="subsBody"></tbody>
           </table>
         </div>
@@ -384,6 +389,11 @@
           <div class="form-field">
             <label for="recTimeToLiveMs">Time To Live (ms, optional)</label>
             <input id="recTimeToLiveMs" type="number" min="1" step="1" placeholder="e.g. 60000" />
+          </div>
+          <div class="form-field modal-span-2">
+            <label for="recRoutingKey">Routing Key (optional)</label>
+            <input id="recRoutingKey" type="text" class="mono" placeholder="e.g. orders.eu.nightly" maxlength="255" />
+            <span class="form-hint">Optional dot-delimited topic routing key (no wildcards; leave blank to clear on edit).</span>
           </div>
           <div class="form-field modal-span-2">
             <label for="recPayload">Payload (JSON)</label>
@@ -508,6 +518,12 @@
     }
     function formatOperationKindLabel(kind) {
       return (kind === 'Publish' || kind === 1 || String(kind).toLowerCase() === 'publish') ? 'Publish' : 'Send';
+    }
+    function formatScheduledStatusLabel(status) {
+      if (status === 3 || String(status).toLowerCase() === 'failed') return 'Failed';
+      if (status === 1 || String(status).toLowerCase() === 'dispatched') return 'Dispatched';
+      if (status === 2 || String(status).toLowerCase() === 'cancelled') return 'Cancelled';
+      return 'Pending';
     }
     function formatMisfirePolicyLabel(policy) {
       return (policy === 'FireOnceIfMissed' || policy === 1 || String(policy).toLowerCase() === 'fireonceifmissed')
@@ -970,7 +986,7 @@
       epBody.innerHTML = durableEndpoints.length === 0
         ? '<tr><td colspan="8" class="muted">No receive endpoints provisioned yet.</td></tr>'
         : durableEndpoints.map(e => `<tr>
-            <td class="mono nowrap">${esc(e.endpointName)}</td>
+            <td class="mono nowrap">${esc(e.endpointName)}${d.alternateEndpoint && d.alternateEndpoint.toLowerCase() === e.endpointName.toLowerCase() ? ' <span class="badge badge-info" title="Global alternate fallback endpoint">Alternate</span>' : ''}</td>
             <td class="nowrap"><span class="badge ${e.isReceiveEnabled && !e.isFlaggedDisabled ? 'badge-ok' : 'badge-err'}">${e.isReceiveEnabled && !e.isFlaggedDisabled ? 'Enabled' : 'DISABLED'}</span></td>
             <td class="mono nowrap">${esc(e.queueName)}</td>
             <td class="nowrap">${e.queueDepth}</td>
@@ -1038,14 +1054,27 @@
         : d.transmissionQueueErrors.map(t => `<tr><td class="mono nowrap">${esc(t.toServiceName)}</td><td class="mono nowrap">${esc(t.messageTypeName)}</td><td class="mono nowrap">${esc(t.enqueueTimeUtc)}</td><td class="wrap-anywhere">${esc(t.transmissionStatus)}</td></tr>`).join('');
 
       document.getElementById('subsBody').innerHTML = (d.subscriptions || []).length === 0
-        ? '<tr><td colspan="5" class="muted">No durable subscriptions registered.</td></tr>'
-        : d.subscriptions.map(s => `<tr>
-            <td class="mono nowrap">${esc(s.messageType)}</td>
-            <td class="mono nowrap">${esc(s.endpointName)}</td>
-            <td class="mono nowrap">${esc(s.subscriberService)}</td>
-            <td class="mono nowrap">${esc(s.lastSeenAtUtc)}</td>
-            <td class="nowrap"><button type="button" data-action="retire-sub" data-message-type="${esc(s.messageType)}" data-subscriber-service="${esc(s.subscriberService)}" class="danger">Retire</button></td>
-          </tr>`).join('');
+        ? '<tr><td colspan="7" class="muted">No durable subscriptions registered.</td></tr>'
+        : d.subscriptions.map(s => {
+            const patternHtml = s.routingKeyPattern
+              ? `<span class="badge badge-info mono">${esc(s.routingKeyPattern)}</span>`
+              : '<span class="badge badge-muted">Any key</span>';
+            const headerEntries = s.headerFilters && typeof s.headerFilters === 'object'
+              ? Object.entries(s.headerFilters)
+              : [];
+            const headerFiltersHtml = headerEntries.length > 0
+              ? `<div class="row-actions"><span class="badge ${s.matchAllHeaders !== false ? 'badge-ok' : 'badge-warn'}">${s.matchAllHeaders !== false ? 'ALL' : 'ANY'}</span>${headerEntries.map(([k, v]) => `<span class="badge badge-muted mono">${esc(k)}=${esc(v)}</span>`).join('')}</div>`
+              : '<span class="muted">None</span>';
+            return `<tr>
+              <td class="mono nowrap">${esc(s.messageType)}</td>
+              <td class="mono nowrap">${esc(s.endpointName)}</td>
+              <td class="nowrap">${patternHtml}</td>
+              <td class="wrap-anywhere">${headerFiltersHtml}</td>
+              <td class="mono nowrap">${esc(s.subscriberService)}</td>
+              <td class="mono nowrap">${esc(s.lastSeenAtUtc)}</td>
+              <td class="nowrap"><button type="button" data-action="retire-sub" data-message-type="${esc(s.messageType)}" data-subscriber-service="${esc(s.subscriberService)}" data-binding-key="${esc(s.bindingKey ?? '')}" class="danger">Retire</button></td>
+            </tr>`;
+          }).join('');
 
       applyCapabilities();
       renderPipelineSvg(d);
@@ -1315,39 +1344,55 @@
     async function loadScheduled(preserveActionNotice = false) {
       if (!preserveActionNotice) setScheduledNotice('', false);
       try {
-        const res = await apiFetch('/api/v1/scheduled?maxCount=50');
+        const statusFilter = document.getElementById('scheduledStatusFilter')?.value || 'all';
+        const query = statusFilter !== 'all'
+          ? `/api/v1/scheduled?maxCount=50&status=${encodeURIComponent(statusFilter)}`
+          : '/api/v1/scheduled?maxCount=50';
+        const res = await apiFetch(query);
         const d = await readJsonSafe(res);
         if (!res.ok) {
           setScheduledNotice('Scheduled listing error: ' + formatApiError(d, res.status), true);
           return;
         }
-        document.getElementById('scheduledStatus').textContent = `Showing ${d.count} of ${d.totalPendingCount} pending scheduled message(s) (payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
+        document.getElementById('scheduledStatus').textContent = `Showing ${d.count} scheduled message(s) (${d.totalPendingCount} pending, ${d.totalFailedCount || 0} failed; payload inspection: ${d.payloadInspectionEnabled ? 'ON' : 'REDACTED'}).`;
         document.getElementById('scheduledBody').innerHTML = (d.messages || []).length === 0
-          ? '<tr><td colspan="7" class="muted">No pending scheduled messages.</td></tr>'
-          : d.messages.map(m => `<tr>
+          ? '<tr><td colspan="7" class="muted">No pending or failed scheduled messages.</td></tr>'
+          : d.messages.map(m => {
+              const statusLabel = formatScheduledStatusLabel(m.status);
+              const kindLabel = formatOperationKindLabel(m.operationKind);
+              const isFailed = statusLabel === 'Failed';
+              const statusBadge = isFailed
+                ? `<span class="badge badge-danger">${esc(statusLabel)}</span>`
+                : `<span class="badge badge-info">${esc(statusLabel)}</span>`;
+              const actionLabel = isFailed ? 'Delete' : 'Cancel';
+              return `<tr>
               <td class="mono nowrap">${esc(m.tokenId)}</td>
-              <td class="nowrap"><span class="badge badge-info">${esc(m.operationKind)}</span></td>
+              <td class="nowrap"><span class="badge badge-info">${esc(kindLabel)}</span></td>
               <td class="mono wrap-anywhere">${esc(m.targetEndpoint || m.primaryMessageType || '-')}</td>
               <td class="mono nowrap">${esc(m.scheduledEnqueueTimeUtc)}</td>
-              <td class="nowrap">${esc(m.status)}</td>
+              <td class="nowrap">${statusBadge}</td>
               <td class="mono wrap-anywhere">${m.payloadRedacted ? '<span class="muted">[REDACTED]</span>' : esc(m.payload ? JSON.stringify(m.payload) : '')}</td>
-              <td class="nowrap"><button type="button" data-action="cancel-scheduled" data-token-id="${esc(m.tokenId)}" class="danger">Cancel</button></td>
-            </tr>`).join('');
+              <td class="nowrap"><button type="button" data-action="cancel-scheduled" data-token-id="${esc(m.tokenId)}" data-status="${esc(statusLabel)}" class="danger">${actionLabel}</button></td>
+            </tr>`;
+            }).join('');
         applyCapabilities();
       } catch (e) {
         setScheduledNotice('Scheduled listing failed: ' + e.message, true);
       }
     }
-    async function cancelScheduled(tokenId) {
-      if (!confirm(`Cancel scheduled message '${tokenId}'?`)) return;
+    async function cancelScheduled(tokenId, status) {
+      const isFailed = formatScheduledStatusLabel(status) === 'Failed';
+      const verb = isFailed ? 'Delete failed' : 'Cancel';
+      const pastVerb = isFailed ? 'Deleted failed' : 'Cancelled';
+      if (!confirm(`${verb} scheduled message '${tokenId}'?`)) return;
       try {
         const res = await apiFetch(`/api/v1/scheduled/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
         const d = await readJsonSafe(res);
-        setScheduledNotice(res.ok ? `Cancelled scheduled message ${d.tokenId}.` : ('Cancel error: ' + formatApiError(d, res.status)), !res.ok);
+        setScheduledNotice(res.ok ? `${pastVerb} scheduled message ${d.tokenId}.` : (`${verb} error: ` + formatApiError(d, res.status)), !res.ok);
         await refreshAll();
         await loadScheduled(true);
       } catch (e) {
-        setScheduledNotice('Cancel failed: ' + e.message, true);
+        setScheduledNotice(`${verb} failed: ` + e.message, true);
       }
     }
     function syncRecurringOperationFields() {
@@ -1379,6 +1424,7 @@
       document.getElementById('recMessageType').value = '';
       document.getElementById('recPartitionKey').value = '';
       document.getElementById('recTimeToLiveMs').value = '';
+      document.getElementById('recRoutingKey').value = '';
       document.getElementById('recPayload').value = '{}';
       document.getElementById('recHeaders').value = '';
       document.getElementById('recPayloadHint').textContent = 'Valid JSON object/value cloned onto each fired message envelope.';
@@ -1409,6 +1455,7 @@
       document.getElementById('recMessageType').value = s.primaryMessageType || (s.messageTypes && s.messageTypes[0]) || '';
       document.getElementById('recPartitionKey').value = s.partitionKey || '';
       document.getElementById('recTimeToLiveMs').value = s.timeToLiveMs !== null && s.timeToLiveMs !== undefined ? String(s.timeToLiveMs) : '';
+      document.getElementById('recRoutingKey').value = s.routingKey || '';
 
       const payloadArea = document.getElementById('recPayload');
       const headersArea = document.getElementById('recHeaders');
@@ -1464,6 +1511,7 @@
       const messageType = document.getElementById('recMessageType').value.trim();
       const partitionKey = document.getElementById('recPartitionKey').value.trim();
       const ttlRaw = document.getElementById('recTimeToLiveMs').value.trim();
+      const routingKey = document.getElementById('recRoutingKey').value.trim();
       const payloadRaw = document.getElementById('recPayload').value.trim();
       const headersRaw = document.getElementById('recHeaders').value.trim();
 
@@ -1550,7 +1598,8 @@
         messageType,
         messageTypes: [messageType],
         partitionKey: partitionKey || null,
-        timeToLiveMs
+        timeToLiveMs,
+        routingKey: isEdit ? routingKey : (routingKey || null)
       };
       if (!isEdit) {
         body.scheduleKey = scheduleKey;
@@ -1684,10 +1733,27 @@
         setRecurringNotice('Delete failed: ' + e.message, true);
       }
     }
-    async function deleteSub(mt, svc) {
-      if (!confirm(`Retire subscription ${mt} -> ${svc}?`)) return;
+    async function deleteSub(mt, svc, bindingKey) {
+      const sub = (lastOverview && lastOverview.subscriptions || []).find(s =>
+        s.messageType === mt && s.subscriberService === svc && (s.bindingKey ?? '') === (bindingKey ?? ''));
+      const headerEntries = sub && sub.headerFilters && typeof sub.headerFilters === 'object'
+        ? Object.entries(sub.headerFilters)
+        : [];
+      const summaryParts = [];
+      if (sub && sub.routingKeyPattern) summaryParts.push(sub.routingKeyPattern);
+      if (headerEntries.length > 0) {
+        const mode = sub.matchAllHeaders !== false ? 'ALL' : 'ANY';
+        summaryParts.push(`${mode} ${headerEntries.map(([k, v]) => `${k}=${v}`).join(', ')}`);
+      }
+      const bindingSuffix = summaryParts.length > 0
+        ? ` [binding: ${summaryParts.join(' | ')}]`
+        : (typeof bindingKey === 'string' && bindingKey === '' ? ' [binding: unfiltered]' : '');
+      if (!confirm(`Retire subscription ${mt} -> ${svc}${bindingSuffix}?`)) return;
+      const body = typeof bindingKey === 'string'
+        ? { messageType: mt, subscriberService: svc, bindingKey }
+        : { messageType: mt, subscriberService: svc };
       try {
-        const res = await apiFetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ messageType: mt, subscriberService: svc }) });
+        const res = await apiFetch('/api/v1/subscriptions', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
         if (!res.ok) {
           const d = await readJsonSafe(res);
           setGlobalNotice('Retire subscription failed: ' + formatApiError(d, res.status), true);
@@ -1751,6 +1817,7 @@
     document.getElementById('btnReplayAll').addEventListener('click', replayDlq);
     document.getElementById('btnPurgeSelected').addEventListener('click', purgeSelectedDlq);
     document.getElementById('btnPurgeDlq').addEventListener('click', purgeDlq);
+    document.getElementById('scheduledStatusFilter').addEventListener('change', () => loadScheduled(false));
     document.getElementById('btnRefreshScheduled').addEventListener('click', () => loadScheduled(false));
     document.getElementById('btnCreateRecurring').addEventListener('click', openCreateRecurringModal);
     document.getElementById('btnRefreshRecurring').addEventListener('click', () => loadRecurring(false));
@@ -1775,8 +1842,8 @@
       const btn = ev.target.closest('button[data-action]');
       if (!btn) return;
       if (btn.dataset.action === 'inspect-dlq') openDlq(btn.dataset.endpoint);
-      else if (btn.dataset.action === 'retire-sub') deleteSub(btn.dataset.messageType, btn.dataset.subscriberService);
-      else if (btn.dataset.action === 'cancel-scheduled') cancelScheduled(btn.dataset.tokenId);
+      else if (btn.dataset.action === 'retire-sub') deleteSub(btn.dataset.messageType, btn.dataset.subscriberService, btn.dataset.bindingKey ?? null);
+      else if (btn.dataset.action === 'cancel-scheduled') cancelScheduled(btn.dataset.tokenId, btn.dataset.status);
       else if (btn.dataset.action === 'edit-recurring') openEditRecurringModal(btn.dataset.scheduleKey);
       else if (btn.dataset.action === 'pause-recurring') pauseRecurring(btn.dataset.scheduleKey);
       else if (btn.dataset.action === 'resume-recurring') resumeRecurring(btn.dataset.scheduleKey);

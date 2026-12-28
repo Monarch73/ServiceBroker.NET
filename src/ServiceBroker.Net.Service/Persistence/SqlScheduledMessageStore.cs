@@ -89,7 +89,7 @@ internal sealed class SqlScheduledMessageStore : IScheduledMessageStore
                DELETE FROM {tableName}
                OUTPUT DELETED.[TokenId], DELETED.[OperationKind], DELETED.[TargetEndpoint],
                       DELETED.[PartitionKey], DELETED.[MessageTypesJson], DELETED.[EnvelopeJsonUtf8],
-                      DELETED.[ScheduledEnqueueTimeUtc]
+                      DELETED.[ScheduledEnqueueTimeUtc], DELETED.[ConversationHandle], DELETED.[CreatedAtUtc]
                WHERE [TokenId] = @tokenId AND [Status] = @pendingStatus;
                """
             : $"""
@@ -97,7 +97,7 @@ internal sealed class SqlScheduledMessageStore : IScheduledMessageStore
                SET [Status] = @dispatchedStatus, [DispatchedAtUtc] = @dispatchedAtUtc
                OUTPUT INSERTED.[TokenId], INSERTED.[OperationKind], INSERTED.[TargetEndpoint],
                       INSERTED.[PartitionKey], INSERTED.[MessageTypesJson], INSERTED.[EnvelopeJsonUtf8],
-                      INSERTED.[ScheduledEnqueueTimeUtc]
+                      INSERTED.[ScheduledEnqueueTimeUtc], INSERTED.[ConversationHandle], INSERTED.[CreatedAtUtc]
                WHERE [TokenId] = @tokenId AND [Status] = @pendingStatus;
                """;
 
@@ -235,6 +235,152 @@ internal sealed class SqlScheduledMessageStore : IScheduledMessageStore
             cancellationToken);
     }
 
+    public Task<IReadOnlyList<ScheduledMessageRecord>> ListFailedAsync(
+        string schemaName,
+        int maxCount,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCount);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.ScheduledMessagesTableName);
+
+        return _transactionFactory.ExecuteAutonomousAsync<IReadOnlyList<ScheduledMessageRecord>>(
+            async (tx, ct) =>
+            {
+                SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(tx);
+                var records = new List<ScheduledMessageRecord>();
+
+                await using var cmd = new SqlCommand(
+                    $"""
+                     SELECT TOP (@maxCount)
+                         [TokenId], [ConversationHandle], [OperationKind], [TargetEndpoint], [PartitionKey],
+                         [MessageTypesJson], [EnvelopeJsonUtf8], [ScheduledEnqueueTimeUtc], [Status],
+                         [CreatedAtUtc], [DispatchedAtUtc]
+                     FROM {tableName}
+                     WHERE [Status] = @failedStatus
+                     ORDER BY [ScheduledEnqueueTimeUtc] ASC, [TokenId] ASC;
+                     """,
+                    sqlTx.Connection,
+                    sqlTx.Transaction);
+
+                cmd.Parameters.Add(new SqlParameter("@maxCount", SqlDbType.Int) { Value = maxCount });
+                cmd.Parameters.Add(new SqlParameter("@failedStatus", SqlDbType.TinyInt) { Value = (byte)ScheduledMessageStatus.Failed });
+
+                await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    records.Add(await ReadRecordAsync(reader, ct).ConfigureAwait(false));
+                }
+
+                return records;
+            },
+            cancellationToken);
+    }
+
+    public Task<long> CountFailedAsync(
+        string schemaName,
+        CancellationToken cancellationToken = default)
+    {
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.ScheduledMessagesTableName);
+
+        return _transactionFactory.ExecuteAutonomousAsync(
+            async (tx, ct) =>
+            {
+                SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(tx);
+                await using var cmd = new SqlCommand(
+                    $"""
+                     SELECT COUNT_BIG(*)
+                     FROM {tableName}
+                     WHERE [Status] = @failedStatus;
+                     """,
+                    sqlTx.Connection,
+                    sqlTx.Transaction);
+
+                cmd.Parameters.Add(new SqlParameter("@failedStatus", SqlDbType.TinyInt) { Value = (byte)ScheduledMessageStatus.Failed });
+                object? scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, System.Globalization.CultureInfo.InvariantCulture);
+            },
+            cancellationToken);
+    }
+
+    public Task<bool> DeleteFailedAsync(
+        string schemaName,
+        Guid tokenId,
+        CancellationToken cancellationToken = default)
+    {
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.ScheduledMessagesTableName);
+
+        return _transactionFactory.ExecuteAutonomousAsync(
+            async (tx, ct) =>
+            {
+                SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(tx);
+                await using var cmd = new SqlCommand(
+                    $"""
+                     DELETE FROM {tableName}
+                     WHERE [TokenId] = @tokenId AND [Status] = @failedStatus;
+                     """,
+                    sqlTx.Connection,
+                    sqlTx.Transaction);
+
+                cmd.Parameters.Add(new SqlParameter("@tokenId", SqlDbType.UniqueIdentifier) { Value = tokenId });
+                cmd.Parameters.Add(new SqlParameter("@failedStatus", SqlDbType.TinyInt) { Value = (byte)ScheduledMessageStatus.Failed });
+                return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
+            },
+            cancellationToken);
+    }
+
+    public async Task MarkFailedAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        ScheduledMessageEntry entry,
+        DateTime failedAtUtc,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+
+        SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(transaction);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.ScheduledMessagesTableName);
+        DateTime normalizedFailedAtUtc = DateTime.SpecifyKind(failedAtUtc, DateTimeKind.Utc);
+        DateTime createdAtUtc = entry.CreatedAtUtc == default
+            ? normalizedFailedAtUtc
+            : DateTime.SpecifyKind(entry.CreatedAtUtc.UtcDateTime, DateTimeKind.Utc);
+        string? messageTypesJson = entry.MessageTypes is { Count: > 0 }
+            ? JsonSerializer.Serialize(entry.MessageTypes)
+            : null;
+
+        await using var cmd = new SqlCommand(
+            $"""
+             UPDATE {tableName}
+             SET [Status] = @failedStatus, [DispatchedAtUtc] = @failedAtUtc
+             WHERE [TokenId] = @tokenId;
+
+             IF @@ROWCOUNT = 0
+             BEGIN
+                 INSERT INTO {tableName}
+                     ([TokenId], [ConversationHandle], [OperationKind], [TargetEndpoint], [PartitionKey],
+                      [MessageTypesJson], [EnvelopeJsonUtf8], [ScheduledEnqueueTimeUtc], [Status], [CreatedAtUtc], [DispatchedAtUtc])
+                 VALUES
+                     (@tokenId, @conversationHandle, @operationKind, @targetEndpoint, @partitionKey,
+                      @messageTypesJson, @envelopeJsonUtf8, @scheduledEnqueueTimeUtc, @failedStatus, @createdAtUtc, @failedAtUtc);
+             END;
+             """,
+            sqlTx.Connection,
+            sqlTx.Transaction);
+
+        cmd.Parameters.Add(new SqlParameter("@failedStatus", SqlDbType.TinyInt) { Value = (byte)ScheduledMessageStatus.Failed });
+        cmd.Parameters.Add(new SqlParameter("@failedAtUtc", SqlDbType.DateTime2, 3) { Value = normalizedFailedAtUtc });
+        cmd.Parameters.Add(new SqlParameter("@tokenId", SqlDbType.UniqueIdentifier) { Value = entry.TokenId });
+        cmd.Parameters.Add(new SqlParameter("@conversationHandle", SqlDbType.UniqueIdentifier) { Value = entry.ConversationHandle });
+        cmd.Parameters.Add(new SqlParameter("@operationKind", SqlDbType.TinyInt) { Value = (byte)entry.OperationKind });
+        cmd.Parameters.Add(new SqlParameter("@targetEndpoint", SqlDbType.NVarChar, EndpointColumnLength) { Value = (object?)entry.TargetEndpoint ?? DBNull.Value });
+        cmd.Parameters.Add(new SqlParameter("@partitionKey", SqlDbType.NVarChar, PartitionKeyColumnLength) { Value = (object?)entry.PartitionKey ?? DBNull.Value });
+        cmd.Parameters.Add(new SqlParameter("@messageTypesJson", SqlDbType.NVarChar, -1) { Value = (object?)messageTypesJson ?? DBNull.Value });
+        cmd.Parameters.Add(new SqlParameter("@envelopeJsonUtf8", SqlDbType.VarBinary, -1) { Value = entry.EnvelopeJsonUtf8.ToArray() });
+        cmd.Parameters.Add(new SqlParameter("@scheduledEnqueueTimeUtc", SqlDbType.DateTime2, 3) { Value = DateTime.SpecifyKind(entry.ScheduledEnqueueTimeUtc.UtcDateTime, DateTimeKind.Utc) });
+        cmd.Parameters.Add(new SqlParameter("@createdAtUtc", SqlDbType.DateTime2, 3) { Value = createdAtUtc });
+
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private static async Task<ScheduledMessageEntry> ReadEntryAsync(SqlDataReader reader, CancellationToken cancellationToken)
     {
         Guid tokenId = reader.GetGuid(0);
@@ -244,6 +390,8 @@ internal sealed class SqlScheduledMessageStore : IScheduledMessageStore
         string? messageTypesJson = await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(4);
         byte[] envelopeBytes = reader.GetFieldValue<byte[]>(5);
         DateTime scheduledUtc = reader.GetDateTime(6);
+        Guid conversationHandle = reader.GetGuid(7);
+        DateTime createdUtc = reader.GetDateTime(8);
 
         return new ScheduledMessageEntry(
             tokenId,
@@ -252,7 +400,9 @@ internal sealed class SqlScheduledMessageStore : IScheduledMessageStore
             partitionKey,
             DeserializeMessageTypes(messageTypesJson),
             envelopeBytes,
-            ToUtcOffset(scheduledUtc));
+            ToUtcOffset(scheduledUtc),
+            conversationHandle,
+            ToUtcOffset(createdUtc));
     }
 
     private static async Task<ScheduledMessageRecord> ReadRecordAsync(SqlDataReader reader, CancellationToken cancellationToken)

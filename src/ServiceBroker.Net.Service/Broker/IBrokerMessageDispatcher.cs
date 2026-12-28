@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Broker;
@@ -52,21 +53,23 @@ public interface IBrokerMessageDispatcher
     /// <param name="messageTypes">The polymorphic logical message type URNs for the event.</param>
     /// <param name="envelopeUtf8Bytes">The serialized canonical JSON envelope bytes.</param>
     /// <param name="partitionKey">Optional ordering/partition key.</param>
+    /// <param name="parsedEnvelope">Optional already deserialized form of <paramref name="envelopeUtf8Bytes"/>, which avoids parsing it again.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
-    /// <returns>The number of unique subscriber endpoints delivered to.</returns>
-    Task<int> PublishAsync(
+    /// <returns>The dispatch outcome.</returns>
+    Task<PublishDispatchResult> PublishAsync(
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
+        MessageEnvelope? parsedEnvelope = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Atomically publishes a batch of serialized canonical JSON event envelopes inside a single ACID SQL Server transaction.
     /// </summary>
-    /// <param name="messages">The batch of message type lists, serialized envelopes, and optional partition keys.</param>
+    /// <param name="messages">The batch of event items to publish.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     Task PublishBatchAsync(
-        IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+        IReadOnlyList<PublishBatchItem> messages,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -76,12 +79,14 @@ public interface IBrokerMessageDispatcher
     /// <param name="messageTypes">The polymorphic logical message type URNs for the event.</param>
     /// <param name="envelopeUtf8Bytes">The serialized canonical JSON envelope bytes.</param>
     /// <param name="partitionKey">Optional ordering/partition key.</param>
+    /// <param name="parsedEnvelope">Optional already deserialized form of <paramref name="envelopeUtf8Bytes"/>, which avoids parsing it again.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
-    /// <returns>The number of unique subscriber endpoints delivered to.</returns>
-    Task<int> PublishOnTransactionAsync(
+    /// <returns>The dispatch outcome.</returns>
+    Task<PublishDispatchResult> PublishOnTransactionAsync(
         IBrokerTransactionContext transaction,
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
+        MessageEnvelope? parsedEnvelope = null,
         CancellationToken cancellationToken = default);
 }

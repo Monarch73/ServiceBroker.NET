@@ -31,7 +31,7 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
     /// </summary>
     public const int DefaultMaxHeaderValueLength = 4_096;
 
-    private const int MaxHeaderKeyLength = 256;
+    internal const int MaxHeaderKeyLength = 256;
 
     private readonly JsonSerializerOptions _options;
     private readonly int _maxMessageSizeBytes;
@@ -210,7 +210,7 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
     /// <param name="registry">The message type registry resolving URN identifiers.</param>
     /// <param name="sourceService">The originating application or service name.</param>
     /// <param name="destinationService">Optional target Service Broker service URI.</param>
-    /// <param name="context">Optional outgoing <see cref="SendContext"/> carrying headers, correlation, TTL, and partition key.</param>
+    /// <param name="context">Optional outgoing <see cref="SendContext"/> carrying headers, correlation, TTL, partition key, and routing key.</param>
     /// <param name="timeProvider">Optional <see cref="TimeProvider"/> (defaults to <see cref="TimeProvider.System"/>).</param>
     /// <returns>The constructed <see cref="MessageEnvelope"/>.</returns>
     public MessageEnvelope CreateEnvelope<TMessage>(
@@ -229,6 +229,8 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
         RegisteredMessageType reg = registry.Register(message.GetType());
         DateTimeOffset now = (timeProvider ?? TimeProvider.System).GetUtcNow();
         Guid messageId = context?.MessageId is { } id && id != Guid.Empty ? id : Guid.CreateVersion7();
+
+        string? routingKey = RoutingKeyValidator.ValidateOptionalRoutingKey(context?.RoutingKey);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (context is not null)
@@ -253,6 +255,11 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
             {
                 headers[ServiceBrokerHeaders.PartitionKey] = context.PartitionKey;
             }
+
+            if (routingKey is not null)
+            {
+                headers[ServiceBrokerHeaders.RoutingKey] = routingKey;
+            }
         }
 
         DateTimeOffset? expiresAt = context?.TimeToLive is { } ttl ? now.Add(ttl) : null;
@@ -271,6 +278,7 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
             ExpiresAt = expiresAt,
             SourceService = sourceService,
             DestinationService = destinationService,
+            RoutingKey = routingKey,
             ContentType = ContentType,
             Headers = headers,
             Payload = SerializePayload(message, message.GetType()),
@@ -300,6 +308,7 @@ public sealed class SystemTextJsonMessageSerializer : IMessageSerializer
         try
         {
             DefaultMessageTypeNameFormatter.ValidateUrn(envelope.MessageType, requireCanonicalMessageFormat: false);
+            _ = RoutingKeyValidator.ValidateOptionalRoutingKey(envelope.RoutingKey);
         }
         catch (ServiceBrokerConfigurationException ex)
         {

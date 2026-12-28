@@ -13,4 +13,7 @@ public enum ScheduledMessageStatus
 
     /// <summary>The scheduled message was cancelled prior to dispatch.</summary>
     Cancelled = 2,
+
+    /// <summary>The timer fired, but dispatch failed permanently and the message was set aside.</summary>
+    Failed = 3,
 }

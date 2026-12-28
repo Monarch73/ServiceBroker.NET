@@ -76,6 +76,7 @@ internal static class ServiceBrokerServiceDefaults
     public const int MaxDialogCleanupCount = 500;
     public const int MaxTransmissionQueueErrorsCount = 50;
 
+    public const string TemporaryEndpointPrefix = "tmp-";
     public const int MinMaxTemporaryEndpoints = 1;
     public const int DefaultMaxTemporaryEndpoints = 256;
     public const int MaxAllowedTemporaryEndpoints = 4_096;

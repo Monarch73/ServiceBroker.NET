@@ -83,6 +83,11 @@ public sealed record MessageEnvelope
     public string? ResponseService { get; init; }
 
     /// <summary>
+    /// Gets the optional dot-delimited routing key, mirrored in the <see cref="ServiceBrokerHeaders.RoutingKey"/> header.
+    /// </summary>
+    public string? RoutingKey { get; init; }
+
+    /// <summary>
     /// Gets the payload MIME media type (default <c>"application/json; charset=utf-8"</c>).
     /// </summary>
     public string ContentType { get; init; } = "application/json; charset=utf-8";

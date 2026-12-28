@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
@@ -9,13 +10,14 @@ namespace ServiceBroker.Net.Service.Broker;
 
 /// <summary>
 /// Manages the durable <c>[sb].[Subscriptions]</c> registry with TTL-cached polymorphic subscriber lookup,
-/// per-service deduplication, and idempotent startup upserts (<c>FR-026</c>, <c>FR-028</c>, <c>ADR-007</c>).
+/// topic and header routing, per-service deduplication, and idempotent startup upserts (<c>FR-026</c>, <c>FR-028</c>, <c>ADR-007</c>).
 /// </summary>
-public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
+public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
 {
     private readonly ISubscriptionStore _store;
     private readonly SqlServerTransportOptions _options;
     private readonly TimeProvider _timeProvider;
+    private readonly ILogger? _logger;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
 
     private volatile CachedSnapshot? _snapshot;
@@ -26,7 +28,8 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
     public SubscriptionRegistry(
         ISubscriptionStore store,
         IOptions<SqlServerTransportOptions> options,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ILogger<SubscriptionRegistry>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(options);
@@ -34,66 +37,78 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
         _store = store;
         _options = options.Value;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public void ValidateBindingsForService(
+        string subscriberServiceUri,
+        IReadOnlyList<SubscriptionBinding> bindings)
+    {
+        ArgumentNullException.ThrowIfNull(bindings);
+        string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberServiceUri);
+        SubscriptionKeySize.EnsureWithinLimit(bindings, validServiceUri);
     }
 
     /// <summary>
-    /// Idempotently upserts all logical message type URNs subscribed by <paramref name="endpointName"/> into
-    /// <c>[sb].[Subscriptions]</c> and invalidates the local cache immediately (<c>FR-026</c>).
-    /// Existing subscriptions for other endpoints or previously registered types are never automatically deleted (<c>ADR-007</c>).
+    /// Replaces the bindings of <paramref name="endpointName"/> for every message type in <paramref name="bindings"/> and
+    /// invalidates the local cache immediately (<c>FR-026</c>). Subscriptions of other endpoints and of message types that
+    /// are not listed are never deleted automatically (<c>ADR-007</c>).
     /// </summary>
-    public async Task UpsertSubscriptionsAsync(
+    public async Task UpsertSubscriptionBindingsAsync(
         string schemaName,
         string subscriberServiceUri,
         string endpointName,
-        IEnumerable<string> subscribedMessageTypes,
+        IReadOnlyList<SubscriptionBinding> bindings,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(subscribedMessageTypes);
+        ArgumentNullException.ThrowIfNull(bindings);
         string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
         string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberServiceUri);
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
 
-        List<string> distinctUrns = [];
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string rawUrn in subscribedMessageTypes)
-        {
-            DefaultMessageTypeNameFormatter.ValidateUrn(rawUrn, requireCanonicalMessageFormat: false);
-            if (seen.Add(rawUrn))
-            {
-                distinctUrns.Add(rawUrn);
-            }
-        }
-
-        if (distinctUrns.Count == 0)
+        SubscriptionBinding[] distinctBindings = [.. bindings.Distinct()];
+        if (distinctBindings.Length == 0)
         {
             return;
         }
 
         DateTime utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-        await _store
-            .UpsertSubscriptionsAsync(validSchema, validEndpoint, validServiceUri, distinctUrns, utcNow, cancellationToken)
+        IReadOnlyList<ReplacedBindingCount> replaced = await _store
+            .UpsertSubscriptionBindingsAsync(validSchema, validEndpoint, validServiceUri, distinctBindings, utcNow, cancellationToken)
             .ConfigureAwait(false);
+
+        if (_logger is not null)
+        {
+            foreach (ReplacedBindingCount entry in replaced)
+            {
+                LogFilteredBindingsReplaced(_logger, validEndpoint, entry.MessageType, entry.RemovedCount);
+            }
+        }
 
         InvalidateCache();
     }
 
     /// <summary>
-    /// Resolves all unique subscribed Service Broker service URIs matching any logical URN in <paramref name="messageTypes"/>,
+    /// Resolves all unique subscriber service URIs with a matching binding for any URN in <paramref name="messageTypes"/>,
     /// deduplicated per subscriber service so polymorphic hierarchies never double-deliver to the same endpoint (<c>FR-028</c>, <c>ADR-007</c>).
     /// </summary>
+    /// <exception cref="CorruptSubscriptionException">Thrown when a stored binding of one of the message types is unusable.</exception>
     public async Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
         string schemaName,
         IReadOnlyList<string> messageTypes,
+        Func<MessageRoutingContext> getRoutingContext,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(messageTypes);
+        ArgumentNullException.ThrowIfNull(getRoutingContext);
         if (messageTypes.Count == 0)
         {
             return [];
         }
 
         CachedSnapshot snapshot = await GetOrRefreshSnapshotAsync(schemaName, cancellationToken).ConfigureAwait(false);
-        return ResolveFromIndex(snapshot.ByMessageType, messageTypes);
+        return snapshot.Index.Resolve(messageTypes, getRoutingContext);
     }
 
     /// <summary>
@@ -113,13 +128,15 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
     }
 
     /// <summary>
-    /// Permanently removes a subscription row from <c>[sb].[Subscriptions]</c> and invalidates the local cache (<c>FR-049</c>).
+    /// Permanently removes one binding, or all bindings of a subscriber for a message type, from <c>[sb].[Subscriptions]</c>
+    /// and invalidates the local cache (<c>FR-049</c>).
     /// </summary>
-    /// <returns><see langword="true"/> if a matching row was deleted; otherwise <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> if at least one row was deleted; otherwise <see langword="false"/>.</returns>
     public async Task<bool> DeleteSubscriptionAsync(
         string schemaName,
         string messageType,
         string subscriberService,
+        string? bindingKey = null,
         CancellationToken cancellationToken = default)
     {
         string validSchema = SqlIdentifierValidator.ValidateSchemaName(schemaName);
@@ -127,7 +144,7 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
         string validServiceUri = SqlIdentifierValidator.ValidateServiceBrokerUri(subscriberService);
 
         bool deleted = await _store
-            .DeleteSubscriptionAsync(validSchema, messageType, validServiceUri, cancellationToken)
+            .DeleteSubscriptionAsync(validSchema, messageType, validServiceUri, bindingKey, cancellationToken)
             .ConfigureAwait(false);
 
         if (deleted)
@@ -159,40 +176,6 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
         return deletedCount;
     }
 
-    /// <summary>
-    /// Pure helper resolving and deduplicating subscriber service URIs across a polymorphic <paramref name="messageTypes"/> list.
-    /// </summary>
-    internal static IReadOnlyList<string> ResolveFromIndex(
-        IReadOnlyDictionary<string, IReadOnlyList<string>> index,
-        IReadOnlyList<string> messageTypes)
-    {
-        if (messageTypes.Count == 0 || index.Count == 0)
-        {
-            return [];
-        }
-
-        var uniqueServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string urn in messageTypes)
-        {
-            if (index.TryGetValue(urn, out IReadOnlyList<string>? subscribers))
-            {
-                foreach (string subscriber in subscribers)
-                {
-                    uniqueServices.Add(subscriber);
-                }
-            }
-        }
-
-        if (uniqueServices.Count == 0)
-        {
-            return [];
-        }
-
-        string[] result = [.. uniqueServices];
-        Array.Sort(result, StringComparer.OrdinalIgnoreCase);
-        return result;
-    }
-
     private async Task<CachedSnapshot> GetOrRefreshSnapshotAsync(string schemaName, CancellationToken cancellationToken)
     {
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -212,29 +195,11 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
                 return current;
             }
 
-            IReadOnlyList<(string MessageType, string SubscriberService)> pairs = await _store
+            IReadOnlyList<SubscriptionIndexEntry> entries = await _store
                 .LoadSubscriptionIndexAsync(schemaName, cancellationToken)
                 .ConfigureAwait(false);
 
-            var map = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-            foreach ((string messageType, string subscriberService) in pairs)
-            {
-                if (!map.TryGetValue(messageType, out List<string>? list))
-                {
-                    list = [];
-                    map[messageType] = list;
-                }
-
-                list.Add(subscriberService);
-            }
-
-            var frozen = new Dictionary<string, IReadOnlyList<string>>(map.Count, StringComparer.Ordinal);
-            foreach (KeyValuePair<string, List<string>> kvp in map)
-            {
-                frozen[kvp.Key] = kvp.Value;
-            }
-
-            var refreshed = new CachedSnapshot(frozen, now.Add(_options.SubscriptionCacheTtl));
+            var refreshed = new CachedSnapshot(SubscriptionIndex.Build(entries, ReportCorruptRow), now.Add(_options.SubscriptionCacheTtl));
             _snapshot = refreshed;
             return refreshed;
         }
@@ -250,7 +215,27 @@ public sealed class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
         _cacheGate.Dispose();
     }
 
-    private sealed record CachedSnapshot(
-        IReadOnlyDictionary<string, IReadOnlyList<string>> ByMessageType,
-        DateTimeOffset ExpiresAtUtc);
+    private void ReportCorruptRow(SubscriptionIndexEntry entry, Exception exception)
+    {
+        if (_logger is not null)
+        {
+            LogCorruptSubscriptionRow(_logger, entry.MessageType, entry.SubscriberService, entry.BindingKey, exception);
+        }
+    }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.CorruptSubscriptionRow,
+        EventName = "CorruptSubscriptionRow",
+        Level = LogLevel.Error,
+        Message = "Subscription row (MessageType='{MessageType}', SubscriberService='{SubscriberService}', BindingKey='{BindingKey}') has unusable filter columns. Publishing this message type fails until the subscriber registers again or the row is deleted.")]
+    private static partial void LogCorruptSubscriptionRow(ILogger logger, string messageType, string subscriberService, string bindingKey, Exception exception);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.FilteredBindingsReplacedByUnfiltered,
+        EventName = "FilteredBindingsReplacedByUnfiltered",
+        Level = LogLevel.Warning,
+        Message = "Endpoint '{EndpointName}' registered '{MessageType}' without filters, which removed {RemovedCount} filtered binding(s); it now receives every event of this type. An instance with an older client may be running.")]
+    private static partial void LogFilteredBindingsReplaced(ILogger logger, string endpointName, string messageType, int removedCount);
+
+    private sealed record CachedSnapshot(SubscriptionIndex Index, DateTimeOffset ExpiresAtUtc);
 }

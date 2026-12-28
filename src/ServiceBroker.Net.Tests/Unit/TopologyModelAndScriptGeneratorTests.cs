@@ -46,8 +46,8 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("q_reply_pod_0", model.StaticReplyQueueName);
         Assert.AreEqual("//servicebroker.net/services/broker/reply/pod-0", model.StaticReplyServiceUri);
 
-        Assert.AreEqual(5, TopologyModel.CurrentSchemaVersion);
-        Assert.AreEqual("2.4.0", TopologyModel.LibraryVersion);
+        Assert.AreEqual(6, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual("2.5.0", TopologyModel.LibraryVersion);
         Assert.AreEqual(3, model.MessageTypes.Count);
         Assert.AreEqual(4, model.Contracts.Count);
         Assert.AreEqual(8, model.MetadataTables.Count);
@@ -100,6 +100,7 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.IsFalse(script1.Contains("ACTIVATION", StringComparison.OrdinalIgnoreCase), "Queues MUST NOT configure SQL internal activation (ADR-010).");
         Assert.IsFalse(script1.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase), "Provisioning scripts MUST NOT contain WITH CLEANUP (ADR-003).");
         Assert.IsFalse(script1.Contains("Password=", StringComparison.OrdinalIgnoreCase), "Offline scripts MUST contain zero credentials (NFR-020).");
+        StringAssert.Contains(script1, "sqlcmd -b", StringComparison.Ordinal);
         StringAssert.Contains(script1, "RETENTION = OFF", StringComparison.Ordinal);
         StringAssert.Contains(script1, "POISON_MESSAGE_HANDLING (STATUS = ON)", StringComparison.Ordinal);
         StringAssert.Contains(script1, "POISON_MESSAGE_HANDLING (STATUS = OFF)", StringComparison.Ordinal);
@@ -125,7 +126,7 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(script1, "CREATE SERVICE [//servicebroker.net/services/system/tsql-initiator]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE OR ALTER PROCEDURE [sb].[sp_Send]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE OR ALTER PROCEDURE [sb].[sp_Publish]", StringComparison.Ordinal);
-        StringAssert.Contains(script1, "Schema v5", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "Schema v6", StringComparison.Ordinal);
     }
 
     [TestMethod]

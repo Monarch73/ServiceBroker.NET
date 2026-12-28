@@ -28,6 +28,7 @@ public sealed class PipelineDiagnosticsService
     private readonly EndpointRoutingResolver? _routingResolver;
     private readonly ITemporaryEndpointStore? _temporaryEndpointStore;
     private readonly IRecurringScheduleStore? _recurringScheduleStore;
+    private readonly SqlServerTransportOptions? _transportOptions;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PipelineDiagnosticsService"/> class.
@@ -42,7 +43,8 @@ public sealed class PipelineDiagnosticsService
         TimeProvider? timeProvider = null,
         EndpointRoutingResolver? routingResolver = null,
         ITemporaryEndpointStore? temporaryEndpointStore = null,
-        IRecurringScheduleStore? recurringScheduleStore = null)
+        IRecurringScheduleStore? recurringScheduleStore = null,
+        IOptions<SqlServerTransportOptions>? transportOptions = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
@@ -60,6 +62,7 @@ public sealed class PipelineDiagnosticsService
         _routingResolver = routingResolver;
         _temporaryEndpointStore = temporaryEndpointStore;
         _recurringScheduleStore = recurringScheduleStore;
+        _transportOptions = transportOptions?.Value;
     }
 
     /// <summary>
@@ -127,7 +130,10 @@ public sealed class PipelineDiagnosticsService
             ConversationStates: snapshot.ConversationStates,
             TransmissionQueueErrors: snapshot.TransmissionErrors,
             ActiveRecurringScheduleCount: activeRecurringCount,
-            TSqlInitiatorQueueDepth: tsqlInitiatorQueueDepth);
+            TSqlInitiatorQueueDepth: tsqlInitiatorQueueDepth,
+            AlternateEndpoint: string.IsNullOrWhiteSpace(_transportOptions?.AlternateEndpoint)
+                ? null
+                : _transportOptions.AlternateEndpoint);
     }
 
     private List<EndpointDiagnosticsDto> BuildEndpointDiagnostics(

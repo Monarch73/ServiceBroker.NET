@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Service.Broker;
 
@@ -12,6 +13,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// <param name="MessageTypes">Logical URN message types for <see cref="ScheduledMessageOperationKind.Publish"/>.</param>
 /// <param name="EnvelopeJsonUtf8">Canonical v1.0 UTF-8 JSON <c>MessageEnvelope</c> bytes.</param>
 /// <param name="ScheduledEnqueueTimeUtc">Desired enqueue timestamp (normalized to UTC).</param>
+/// <param name="ParsedEnvelope">Optional already deserialized form of <paramref name="EnvelopeJsonUtf8"/>, which avoids parsing it again.</param>
 public sealed record ScheduleMessageCommand(
     Guid TokenId,
     ScheduledMessageOperationKind OperationKind,
@@ -19,4 +21,5 @@ public sealed record ScheduleMessageCommand(
     string? PartitionKey,
     IReadOnlyList<string> MessageTypes,
     ReadOnlyMemory<byte> EnvelopeJsonUtf8,
-    DateTimeOffset ScheduledEnqueueTimeUtc);
+    DateTimeOffset ScheduledEnqueueTimeUtc,
+    MessageEnvelope? ParsedEnvelope = null);

@@ -161,7 +161,10 @@ internal sealed class ClientRequestClient<TRequest> : IRequestClient<TRequest>
         BrokerRequestTransportResponse rawResponse = await _pipeline.ExecuteSingleWithResultAsync(
             request,
             sendContext,
-            OutgoingDispatchSpec.Request(_destinationEndpoint, _activeScopeProvider),
+            OutgoingDispatchSpec.Request(
+                _destinationEndpoint,
+                _activeScopeProvider,
+                OutgoingMessagePipeline.ResolvePropagatedAlternateHops(_ambientConsumeAccessor?.Current)),
             (Transport: _transport, DestinationEndpoint: _destinationEndpoint, Timeout: effectiveTimeout),
             static async (prepared, state, ct) =>
             {

@@ -10,6 +10,7 @@ Zero-Docker **in-memory test harness (`ITestHarness`)** for [**ServiceBroker.NET
 - **Awaitable Probe Lists:** `Sent`, `Published`, `Scheduled`, `Consumed`, `Faulted`, `DeadLettered`, `GetPendingScheduledMessageCount()`, `RecurringScheduler`, `GetActiveRecurringScheduleCount()`, `HasRegisteredEndpoint(string)`, scoped `GetConsumerHarness<TConsumer>()`, and event-driven `GetSagaStateMachineHarness<TStateMachine, TState>()` with `AnyAsync`, `FirstOrDefaultAsync`, and `SelectAsync`.
 - **Broker-Durable Batch Consumers (`IConsumer<Batch<T>>`):** Test `ConfigureBatchConsumer<TConsumer, TMessage>(...)`, `ManualTimeProvider` `TimeLimit` flushes, `PartitionKey` FIFO pipelining, `MaxClientCreditsPerStream` credit validation, `harness.Consumed.SelectAsync<Batch<T>>()` and `SelectAsync<T>()`, and per-item `Fault<T>` / DLQ assertions with zero Docker.
 - **Temporary / Per-Instance Fan-Out Endpoints:** Test `TemporaryEndpoint(...)` fan-out delivery, graceful teardown on `StopAsync()`, virtual-time orphan reaping with `TimeProvider`, and `EnableDeadLetterQueue = false` with `PublishFaults = true`.
+- **Topic, Header & Alternate Routing Parity:** Test `BindRoutingKey<T>`, `BindHeaders<T>`, `Bind<T>`, deduplicated fan-out, `TestHarnessOptions.AlternateEndpoint`, and `AlternateEndpointsByMessageType` using the shared `SubscriptionRouteMatcher` with zero Docker.
 - **Virtual Time (`TimeProvider`):** Plug in a manual/`FakeTimeProvider` for instant, deterministic testing of delayed redeliveries, request timeouts, delivery lease expiry, and message TTL expiration.
 - **Fault & Edge-Case Simulation:** Inject raw/corrupt envelope bytes (`InjectRawEnvelopeAsync`) and simulate broker delivery rollbacks / poison-message quarantine (`SimulateDeliveryAbandonAsync`).
 - **Override Existing Registrations:** Call `AddServiceBrokerTestHarness()` after an app's `AddServiceBrokerClient(...)` setup (e.g., in `WebApplicationFactory`) to swap in the in-memory transport cleanly.
@@ -377,6 +378,45 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<Fault<SubmitOrder>>());
 Assert.IsTrue(await harness.Consumed.AnyAsync<Fault>());
 ```
 
+## Testing Topic Wildcard Routing, Header Filters & Alternate Endpoints
+
+`InMemoryEndpointQueue` evaluates subscription bindings using the exact same `SubscriptionRouteMatcher` as `ServiceBroker.Net.Service`, including per-endpoint deduplication, `HeaderMatchMode.All`/`Any`, combined bindings, `TestHarnessOptions.AlternateEndpoint` / `AlternateEndpointsByMessageType`, and `sb-alternate-reason` loop prevention:
+
+```csharp
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.ReceiveEndpoint("eu-orders", ep =>
+        {
+            ep.ConfigureConsumer<RegionalOrderConsumer>();
+            ep.BindRoutingKey<OrderSubmitted>("orders.eu.*");
+        });
+
+        cfg.ReceiveEndpoint("unroutable", ep =>
+        {
+            ep.ConfigureConsumer<UnroutableOrderConsumer>();
+            ep.BindHeaders<OrderSubmitted>(new Dictionary<string, string>
+            {
+                [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+            });
+        });
+    },
+    harness => harness.AlternateEndpoint = "unroutable");
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+await harness.Bus.PublishAsync(
+    new OrderSubmitted("ORD-US-1", 25m, DateTimeOffset.UtcNow),
+    ctx => ctx.RoutingKey = "orders.us.standard");
+
+Assert.IsTrue(await harness.Consumed.AnyAsync<OrderSubmitted>(m => m.OrderId == "ORD-US-1"));
+Assert.AreEqual(0, (await harness.Published.SelectAsync<OrderSubmitted>()).Single().SubscriberCount);
+```
+
+See the [Developer Guide](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/developer-guide.md#topic-wildcard-routing-keys-header-routing--alternate-endpoints) for additional routing examples.
+
 ## Options (`TestHarnessOptions`)
 
 | Property | Default | Purpose |
@@ -389,6 +429,8 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<Fault>());
 | `DeliveryLeaseDuration` | `30s` | Lease duration granted on dispatch and extended on heartbeats. |
 | `MaxClientCreditsPerStream` | `256` | Maximum initial delivery credits allowed per pipelined batch consume stream (matches the default server limit). |
 | `RecurringMisfireGracePeriod` | `60s` | Grace window distinguishing normal timer jitter from a misfire when evaluating recurring CRON schedules. |
+| `AlternateEndpoint` | `null` | Optional durable fallback endpoint receiving publishes that match zero subscribers. |
+| `AlternateEndpointsByMessageType` | *(empty)* | Per-message-type durable alternate endpoint overrides keyed by logical URN (evaluated before `AlternateEndpoint`). |
 | `TimeProvider` | `null` | Optional virtual `TimeProvider` override (defaults to DI `TimeProvider` or `TimeProvider.System`). |
 
 ## Intentional Differences from Real SQL Server Service Broker

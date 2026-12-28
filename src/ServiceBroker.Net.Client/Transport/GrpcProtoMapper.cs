@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using Google.Protobuf;
 using ServiceBroker.Net.Client.Configuration;
 using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 
 namespace ServiceBroker.Net.Client.Transport;
@@ -20,6 +21,7 @@ internal static class GrpcProtoMapper
             EndpointName = message.EndpointName ?? string.Empty,
             PartitionKey = message.PartitionKey ?? string.Empty,
             EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(message.EnvelopeJsonUtf8),
+            RoutingKey = message.RoutingKey ?? string.Empty,
         };
         proto.MessageTypes.AddRange(message.MessageTypes);
         return proto;
@@ -137,6 +139,36 @@ internal static class GrpcProtoMapper
         };
         request.SubscribedMessageTypes.AddRange(
             endpoint.ConsumerBindings.Select(static b => b.MessageTypeUrn).Distinct(StringComparer.Ordinal));
+
+        if (endpoint.SubscriptionBindings.Count > 0)
+        {
+            // Wave 2 contract: when subscription_bindings is non-empty, the server ignores subscribed_message_types,
+            // so emit ALL bindings (both filtered and unfiltered).
+            foreach (SubscriptionBinding binding in endpoint.SubscriptionBindings)
+            {
+                var protoBinding = new SubscriptionBindingProto
+                {
+                    MessageType = binding.MessageTypeUrn,
+                    RoutingKeyPattern = binding.RoutingKeyPattern ?? string.Empty,
+                    HeaderMatchMode = binding.HeaderMatchMode switch
+                    {
+                        HeaderMatchMode.Any => HeaderMatchModeProto.Any,
+                        _ => HeaderMatchModeProto.All,
+                    },
+                };
+
+                if (binding.HeaderFilters is not null)
+                {
+                    foreach (KeyValuePair<string, string> filter in binding.HeaderFilters)
+                    {
+                        protoBinding.HeaderFilters[filter.Key] = filter.Value;
+                    }
+                }
+
+                request.SubscriptionBindings.Add(protoBinding);
+            }
+        }
+
         return request;
     }
 

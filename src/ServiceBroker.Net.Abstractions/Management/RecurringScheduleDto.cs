@@ -28,6 +28,7 @@ namespace ServiceBroker.Net.Management;
 /// <param name="Headers">Optional message headers (redacted unless payload inspection is enabled and authorized).</param>
 /// <param name="Payload">Optional JSON message payload (<see langword="null"/> unless payload inspection is enabled and authorized).</param>
 /// <param name="PayloadRedacted"><see langword="true"/> when the payload was withheld due to redaction policy.</param>
+/// <param name="RoutingKey">Optional routing key applied to each fired message envelope.</param>
 public sealed record RecurringScheduleDto(
     string ScheduleKey,
     RecurringScheduleOrigin Origin,
@@ -48,4 +49,5 @@ public sealed record RecurringScheduleDto(
     DateTimeOffset UpdatedAtUtc,
     IReadOnlyDictionary<string, string>? Headers,
     JsonElement? Payload,
-    bool PayloadRedacted);
+    bool PayloadRedacted,
+    string? RoutingKey = null);

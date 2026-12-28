@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Service.Broker;
 
@@ -9,31 +10,45 @@ namespace ServiceBroker.Net.Service.Broker;
 public interface ISubscriptionRegistry
 {
     /// <summary>
-    /// Idempotently upserts all logical message type URNs subscribed by <paramref name="endpointName"/> into
-    /// the subscription store and invalidates the local cache immediately.
+    /// Validates that every binding of <paramref name="subscriberServiceUri"/> fits within persistence key limits.
+    /// </summary>
+    /// <param name="subscriberServiceUri">The subscriber Service Broker service URI.</param>
+    /// <param name="bindings">The bindings to validate.</param>
+    void ValidateBindingsForService(
+        string subscriberServiceUri,
+        IReadOnlyList<SubscriptionBinding> bindings);
+
+    /// <summary>
+    /// Replaces the bindings of <paramref name="endpointName"/> for every message type in <paramref name="bindings"/>
+    /// and invalidates the local cache immediately.
     /// </summary>
     /// <param name="schemaName">The database schema name.</param>
     /// <param name="subscriberServiceUri">The subscriber Service Broker service URI.</param>
     /// <param name="endpointName">The logical subscriber endpoint name.</param>
-    /// <param name="subscribedMessageTypes">The logical message type URNs handled by the endpoint.</param>
+    /// <param name="bindings">The complete set of bindings per listed message type.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
-    Task UpsertSubscriptionsAsync(
+    Task UpsertSubscriptionBindingsAsync(
         string schemaName,
         string subscriberServiceUri,
         string endpointName,
-        IEnumerable<string> subscribedMessageTypes,
+        IReadOnlyList<SubscriptionBinding> bindings,
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Resolves all unique subscribed Service Broker service URIs matching any logical URN in <paramref name="messageTypes"/>.
+    /// Resolves all unique subscriber service URIs whose bindings match a message.
     /// </summary>
     /// <param name="schemaName">The database schema name.</param>
     /// <param name="messageTypes">The message type URNs to resolve subscribers for.</param>
+    /// <param name="getRoutingContext">
+    /// Returns the routing key and headers of the message. Called at most once, and only when a filtered binding has
+    /// to be evaluated.
+    /// </param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>The deduplicated list of subscriber Service Broker service URIs.</returns>
     Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
         string schemaName,
         IReadOnlyList<string> messageTypes,
+        Func<MessageRoutingContext> getRoutingContext,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -52,17 +67,20 @@ public interface ISubscriptionRegistry
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Permanently removes a subscription row and invalidates the local cache.
+    /// Permanently removes one binding, or every binding of the subscriber for the message type, and invalidates the
+    /// local cache.
     /// </summary>
     /// <param name="schemaName">The database schema name.</param>
     /// <param name="messageType">The subscribed logical message type URN.</param>
     /// <param name="subscriberService">The subscriber Service Broker service URI.</param>
+    /// <param name="bindingKey">The binding to delete, or <see langword="null"/> for all bindings.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
-    /// <returns><see langword="true"/> if a matching row was deleted; otherwise <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> if at least one row was deleted; otherwise <see langword="false"/>.</returns>
     Task<bool> DeleteSubscriptionAsync(
         string schemaName,
         string messageType,
         string subscriberService,
+        string? bindingKey = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>

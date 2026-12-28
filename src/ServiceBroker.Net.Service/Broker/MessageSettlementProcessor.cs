@@ -217,6 +217,7 @@ internal sealed partial class MessageSettlementProcessor
                 resolvedPublishTypes[i],
                 downstreamPublish.EnvelopeJsonUtf8,
                 partitionKey,
+                downstreamPublish.Envelope,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -233,7 +234,8 @@ internal sealed partial class MessageSettlementProcessor
                         PartitionKey: downstreamSchedule.PartitionKey,
                         MessageTypes: downstreamSchedule.MessageTypes,
                         EnvelopeJsonUtf8: downstreamSchedule.EnvelopeJsonUtf8,
-                        ScheduledEnqueueTimeUtc: downstreamSchedule.ScheduledEnqueueTimeUtc),
+                        ScheduledEnqueueTimeUtc: downstreamSchedule.ScheduledEnqueueTimeUtc,
+                        ParsedEnvelope: downstreamSchedule.Envelope),
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -430,6 +432,7 @@ internal sealed partial class MessageSettlementProcessor
                     resolvedFaultTypes[i],
                     faultPublish.EnvelopeJsonUtf8,
                     partitionKey,
+                    faultPublish.Envelope,
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -516,12 +519,7 @@ internal sealed partial class MessageSettlementProcessor
             return false;
         }
 
-        MessageEnvelope faultEnvelope;
-        try
-        {
-            faultEnvelope = _serializer.DeserializeEnvelope(item.EnvelopeJsonUtf8);
-        }
-        catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
+        if (item.Envelope is not { } faultEnvelope)
         {
             LogFaultPublishValidationRejected(_logger, endpointName, deliveryId, "Fault publish item failed MessageEnvelope deserialization.");
             return false;
@@ -606,7 +604,7 @@ internal sealed partial class MessageSettlementProcessor
             DownstreamPublishItem downstreamPublish = ack.DownstreamPublishes[i];
             IReadOnlyList<string> effectiveTypes = ResolveEffectiveMessageTypes(
                 downstreamPublish.MessageTypes,
-                downstreamPublish.EnvelopeJsonUtf8);
+                downstreamPublish.Envelope);
             _authorizer.AuthorizeAllMessageTypes(principal, BrokerAclOperation.Publish, effectiveTypes);
             resolvedPublishTypes[i] = effectiveTypes;
         }
@@ -624,7 +622,7 @@ internal sealed partial class MessageSettlementProcessor
                 {
                     IReadOnlyList<string> effectiveTypes = ResolveEffectiveMessageTypes(
                         downstreamSchedule.MessageTypes,
-                        downstreamSchedule.EnvelopeJsonUtf8);
+                        downstreamSchedule.Envelope);
                     _authorizer.AuthorizeAllMessageTypes(principal, BrokerAclOperation.SchedulePublish, effectiveTypes);
                 }
             }
@@ -633,18 +631,8 @@ internal sealed partial class MessageSettlementProcessor
         return resolvedPublishTypes;
     }
 
-    private IReadOnlyList<string> ResolveEffectiveMessageTypes(
-        IReadOnlyList<string> messageTypes,
-        ReadOnlyMemory<byte> envelopeJsonUtf8)
-    {
-        if (messageTypes.Count > 0)
-        {
-            return messageTypes;
-        }
-
-        MessageEnvelope? envelope = EndpointReceiveWorker.TryPeekEnvelope(_serializer, envelopeJsonUtf8);
-        return envelope?.MessageTypes ?? [];
-    }
+    private static IReadOnlyList<string> ResolveEffectiveMessageTypes(IReadOnlyList<string> messageTypes, MessageEnvelope? envelope) =>
+        messageTypes.Count > 0 ? messageTypes : envelope?.MessageTypes ?? [];
 
     private SettlementOutcome ProcessExpiredOrAbandoned(
         EndpointTopologyModel endpoint,

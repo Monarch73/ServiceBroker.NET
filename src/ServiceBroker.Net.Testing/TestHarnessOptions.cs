@@ -1,3 +1,5 @@
+using ServiceBroker.Net.Protocol;
+
 namespace ServiceBroker.Net.Testing;
 
 /// <summary>
@@ -46,6 +48,23 @@ public sealed class TestHarnessOptions
     /// <c>RecurringMisfirePolicy</c> classifies the tick as a misfire (default 60 seconds).
     /// </summary>
     public TimeSpan RecurringMisfireGracePeriod { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Gets or sets an optional durable fallback endpoint that receives published messages matching zero subscribers.
+    /// </summary>
+    public string? AlternateEndpoint { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of alternate-endpoint routings allowed for a single message chain
+    /// (default <see cref="AlternateRoutingHops.DefaultMaxHops"/>, range <c>1..100</c>).
+    /// </summary>
+    public int MaxAlternateRoutingHops { get; set; } = AlternateRoutingHops.DefaultMaxHops;
+
+    /// <summary>
+    /// Gets per-message-type durable alternate endpoint overrides keyed by logical URN (evaluated before <see cref="AlternateEndpoint"/>).
+    /// </summary>
+    public IDictionary<string, string> AlternateEndpointsByMessageType { get; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Gets or sets an optional <see cref="System.TimeProvider"/> override used for broker timers, delayed redeliveries,

@@ -50,28 +50,47 @@ public sealed class ScheduledMessageManagementService
     public Task<ScheduledMessagesResponse> ListScheduledMessagesAsync(
         int? maxCount = null,
         CancellationToken cancellationToken = default) =>
-        ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized: true, cancellationToken);
+        ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized: true, statusFilter: null, cancellationToken);
 
     /// <summary>
-    /// Lists up to <paramref name="maxCount"/> pending scheduled messages ordered by scheduled enqueue time ascending,
+    /// Lists up to <paramref name="maxCount"/> scheduled messages ordered by scheduled enqueue time ascending,
     /// redacting payloads and sensitive headers unless both <see cref="ManagementOptions.EnablePayloadInspection"/>
     /// and <paramref name="payloadInspectionAuthorized"/> are <see langword="true"/>.
+    /// </summary>
+    public Task<ScheduledMessagesResponse> ListScheduledMessagesAsync(
+        int? maxCount,
+        bool payloadInspectionAuthorized,
+        CancellationToken cancellationToken = default) =>
+        ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized, statusFilter: null, cancellationToken);
+
+    /// <summary>
+    /// Lists up to <paramref name="maxCount"/> scheduled messages filtered by <paramref name="statusFilter"/>
+    /// (<c>all</c>, <c>pending</c>, or <c>failed</c>). When <c>all</c> is requested, applies a fair quota so
+    /// permanently failed rows cannot hide pending rows.
     /// </summary>
     public async Task<ScheduledMessagesResponse> ListScheduledMessagesAsync(
         int? maxCount,
         bool payloadInspectionAuthorized,
+        string? statusFilter,
         CancellationToken cancellationToken = default)
     {
         bool effectiveInspection = _options.EnablePayloadInspection && payloadInspectionAuthorized;
         int requestedCount = maxCount ?? _options.DefaultScheduledPeekCount;
         int clampedMax = Math.Clamp(requestedCount, 1, _options.MaxScheduledPeekCount);
+        string normalizedStatus = NormalizeStatusFilter(statusFilter);
         string schemaName = _topologyStateProvider.CurrentModel.SchemaName;
 
-        IReadOnlyList<ScheduledMessageRecord> records = await _store
-            .ListPendingAsync(schemaName, clampedMax, cancellationToken)
-            .ConfigureAwait(false);
+        IReadOnlyList<ScheduledMessageRecord> records = normalizedStatus switch
+        {
+            "pending" => await _store.ListPendingAsync(schemaName, clampedMax, cancellationToken).ConfigureAwait(false),
+            "failed" => await _store.ListFailedAsync(schemaName, clampedMax, cancellationToken).ConfigureAwait(false),
+            _ => await ListCombinedWithFairQuotaAsync(schemaName, clampedMax, cancellationToken).ConfigureAwait(false),
+        };
         long totalPending = await _store
             .CountPendingAsync(schemaName, cancellationToken)
+            .ConfigureAwait(false);
+        long totalFailed = await _store
+            .CountFailedAsync(schemaName, cancellationToken)
             .ConfigureAwait(false);
 
         var items = new List<ScheduledMessageDto>(records.Count);
@@ -105,12 +124,13 @@ public sealed class ScheduledMessageManagementService
             PayloadInspectionEnabled: effectiveInspection,
             Count: items.Count,
             TotalPendingCount: totalPending,
-            Messages: items);
+            Messages: items,
+            TotalFailedCount: totalFailed);
     }
 
     /// <summary>
-    /// Cancels a pending scheduled message by its <paramref name="tokenId"/> string.
-    /// Blocked when <see cref="ManagementOptions.ReadOnlyMode"/> is enabled.
+    /// Cancels a pending scheduled message or deletes a permanently failed scheduled message by its
+    /// <paramref name="tokenId"/> string. Blocked when <see cref="ManagementOptions.ReadOnlyMode"/> is enabled.
     /// </summary>
     public async Task<CancelScheduledMessageResponse> CancelScheduledMessageAsync(
         string tokenId,
@@ -127,8 +147,63 @@ public sealed class ScheduledMessageManagementService
         bool cancelled = await _scheduledMessageService
             .CancelAsync(parsedTokenId, cancellationToken)
             .ConfigureAwait(false);
+        if (!cancelled)
+        {
+            string schemaName = _topologyStateProvider.CurrentModel.SchemaName;
+            cancelled = await _store
+                .DeleteFailedAsync(schemaName, parsedTokenId, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         return new CancelScheduledMessageResponse(parsedTokenId, cancelled);
+    }
+
+    private static string NormalizeStatusFilter(string? statusFilter)
+    {
+        if (string.IsNullOrWhiteSpace(statusFilter) || string.Equals(statusFilter.Trim(), "all", StringComparison.OrdinalIgnoreCase))
+        {
+            return "all";
+        }
+
+        string normalized = statusFilter.Trim().ToLowerInvariant();
+        if (normalized is "pending" or "failed")
+        {
+            return normalized;
+        }
+
+        throw new ManagementOperationValidationException(
+            $"Unsupported scheduled message status filter '{statusFilter}'. Allowed values are 'all', 'pending', or 'failed'.");
+    }
+
+    private async Task<IReadOnlyList<ScheduledMessageRecord>> ListCombinedWithFairQuotaAsync(
+        string schemaName,
+        int clampedMax,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<ScheduledMessageRecord> failedRecords = await _store
+            .ListFailedAsync(schemaName, clampedMax, cancellationToken)
+            .ConfigureAwait(false);
+        IReadOnlyList<ScheduledMessageRecord> pendingRecords = await _store
+            .ListPendingAsync(schemaName, clampedMax, cancellationToken)
+            .ConfigureAwait(false);
+
+        int maxFailed = clampedMax == 1 && failedRecords.Count > 0
+            ? 1
+            : Math.Min(failedRecords.Count, Math.Max(clampedMax - pendingRecords.Count, clampedMax / 2));
+        int maxPending = Math.Min(pendingRecords.Count, clampedMax - maxFailed);
+
+        var records = new List<ScheduledMessageRecord>(maxFailed + maxPending);
+        for (int i = 0; i < maxFailed; i++)
+        {
+            records.Add(failedRecords[i]);
+        }
+
+        for (int i = 0; i < maxPending; i++)
+        {
+            records.Add(pendingRecords[i]);
+        }
+
+        return records;
     }
 
     private MessageEnvelope? TryDeserializeEnvelope(ReadOnlyMemory<byte> envelopeJsonUtf8)

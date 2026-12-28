@@ -5,10 +5,11 @@ namespace ServiceBroker.Net.Tests.Unit.Outbox;
 
 internal sealed class StubConsumeContext : ConsumeContext
 {
-    public StubConsumeContext(Guid messageId, string endpointName)
+    public StubConsumeContext(Guid messageId, string endpointName, IReadOnlyDictionary<string, string>? headers = null)
     {
         MessageId = messageId;
         DestinationService = endpointName;
+        Headers = headers ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         BrokerInfo = new ServiceBrokerReceiveInfo(
             DeliveryId: messageId.ToString("D"),
             ConversationGroupId: Guid.CreateVersion7(),
@@ -45,7 +46,7 @@ internal sealed class StubConsumeContext : ConsumeContext
 
     public string? ResponseService { get; }
 
-    public IReadOnlyDictionary<string, string> Headers { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, string> Headers { get; }
 
     public CancellationToken CancellationToken { get; }
 

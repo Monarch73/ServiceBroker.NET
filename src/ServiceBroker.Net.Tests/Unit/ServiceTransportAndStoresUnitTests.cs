@@ -164,6 +164,62 @@ public sealed class ServiceTransportAndStoresUnitTests
     }
 
     [TestMethod]
+    public async Task DialogPoolManager_SendWithRecoveryAsync_PinsSlotPerTransactionAcrossMaxMessagesPerDialog()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var store = new InMemoryDialogPoolStore();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            MaxDialogAge = TimeSpan.FromMinutes(10),
+            MaxMessagesPerDialog = 2,
+            DialogPoolSize = 4,
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
+
+        using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
+        const string targetUri = "//servicebroker.net/services/orders";
+
+        await using (var batchTx = new FakeBrokerTransactionContext(txFactory))
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                await pool.SendWithRecoveryAsync(
+                    model,
+                    batchTx,
+                    targetUri,
+                    slotIndex: 0,
+                    model.EnvelopeMessageTypeUri,
+                    new byte[] { (byte)i },
+                    cancellationToken: TestContext.CancellationToken);
+            }
+        }
+
+        Assert.AreEqual(0L, pool.RotationCount, "A single transaction must not rotate its own active dialog slot mid-batch.");
+        Assert.AreEqual(0, transport.EndConversationCalls.Count);
+        Assert.AreEqual(1, transport.BeginDialogCalls.Count);
+
+        // Next transaction rotates cleanly outside the finished batch transaction.
+        await using (var nextTx = new FakeBrokerTransactionContext(txFactory))
+        {
+            await pool.SendWithRecoveryAsync(
+                model,
+                nextTx,
+                targetUri,
+                slotIndex: 0,
+                model.EnvelopeMessageTypeUri,
+                new byte[] { 99 },
+                cancellationToken: TestContext.CancellationToken);
+        }
+
+        Assert.AreEqual(1L, pool.RotationCount);
+        Assert.AreEqual(1, transport.EndConversationCalls.Count);
+        Assert.AreEqual(2, transport.BeginDialogCalls.Count);
+    }
+
+    [TestMethod]
     public async Task DialogPoolManager_NewBrokerGuidChange_PurgesAllSlotsAndRebuilds()
     {
         var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
@@ -236,6 +292,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         IReadOnlyList<string> first = await registry.ResolveSubscriberServicesAsync(
             "sb",
             ["urn:message:orders:placed:v1"],
+            static () => throw new AssertFailedException("Unfiltered bindings must not read the envelope."),
             TestContext.CancellationToken);
         CollectionAssert.AreEqual(ExpectedBillingSubscriber, first.ToArray());
         Assert.AreEqual(1, store.LoadIndexCount);
@@ -245,6 +302,7 @@ public sealed class ServiceTransportAndStoresUnitTests
         IReadOnlyList<string> cached = await registry.ResolveSubscriberServicesAsync(
             "sb",
             ["urn:message:orders:placed:v1"],
+            static () => throw new AssertFailedException("Unfiltered bindings must not read the envelope."),
             TestContext.CancellationToken);
         CollectionAssert.AreEqual(ExpectedBillingSubscriber, cached.ToArray());
         Assert.AreEqual(1, store.LoadIndexCount);
@@ -254,20 +312,22 @@ public sealed class ServiceTransportAndStoresUnitTests
         _ = await registry.ResolveSubscriberServicesAsync(
             "sb",
             ["urn:message:orders:placed:v1"],
+            static () => throw new AssertFailedException("Unfiltered bindings must not read the envelope."),
             TestContext.CancellationToken);
         Assert.AreEqual(2, store.LoadIndexCount);
 
         // 4. Upsert invalidates cache immediately even before TTL expires.
-        await registry.UpsertSubscriptionsAsync(
+        await registry.UpsertSubscriptionBindingsAsync(
             "sb",
             "//servicebroker.net/services/audit",
             "audit",
-            ["urn:message:orders:placed:v1"],
+            [SubscriptionBinding.CreateUnfiltered("urn:message:orders:placed:v1")],
             TestContext.CancellationToken);
 
         IReadOnlyList<string> afterUpsert = await registry.ResolveSubscriberServicesAsync(
             "sb",
             ["urn:message:orders:placed:v1"],
+            static () => throw new AssertFailedException("Unfiltered bindings must not read the envelope."),
             TestContext.CancellationToken);
         CollectionAssert.AreEquivalent(
             ExpectedAuditAndBillingSubscribers,
@@ -279,12 +339,13 @@ public sealed class ServiceTransportAndStoresUnitTests
             "sb",
             "urn:message:orders:placed:v1",
             "//servicebroker.net/services/billing",
-            TestContext.CancellationToken);
+            cancellationToken: TestContext.CancellationToken);
         Assert.IsTrue(deleted);
 
         IReadOnlyList<string> afterDelete = await registry.ResolveSubscriberServicesAsync(
             "sb",
             ["urn:message:orders:placed:v1"],
+            static () => throw new AssertFailedException("Unfiltered bindings must not read the envelope."),
             TestContext.CancellationToken);
         CollectionAssert.AreEqual(ExpectedAuditSubscriber, afterDelete.ToArray());
         Assert.AreEqual(4, store.LoadIndexCount);
@@ -980,59 +1041,57 @@ public sealed class ServiceTransportAndStoresUnitTests
 
     private sealed class InMemorySubscriptionStore : ISubscriptionStore
     {
-        private readonly List<(string MessageType, string SubscriberService, string EndpointName, DateTime RegisteredAt, DateTime LastSeenAt)> _rows = [];
+        private readonly List<SubscriptionDto> _rows = [];
 
         public int LoadIndexCount { get; private set; }
 
         public void Seed(string messageType, string subscriberService, string endpointName)
         {
-            DateTime now = DateTime.UtcNow;
-            _rows.Add((messageType, subscriberService, endpointName, now, now));
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            _rows.Add(new SubscriptionDto(messageType, subscriberService, endpointName, now, now));
         }
 
-        public Task UpsertSubscriptionsAsync(
+        public Task<IReadOnlyList<ReplacedBindingCount>> UpsertSubscriptionBindingsAsync(
             string schemaName,
             string endpointName,
             string subscriberService,
-            IReadOnlyList<string> messageTypes,
+            IReadOnlyList<SubscriptionBinding> bindings,
             DateTime nowUtc,
             CancellationToken cancellationToken = default)
         {
-            foreach (string messageType in messageTypes)
+            foreach (string messageType in bindings.Select(static b => b.MessageTypeUrn).Distinct())
             {
-                int idx = _rows.FindIndex(r => r.MessageType == messageType && r.SubscriberService == subscriberService);
-                if (idx >= 0)
-                {
-                    _rows[idx] = (messageType, subscriberService, endpointName, _rows[idx].RegisteredAt, nowUtc);
-                }
-                else
-                {
-                    _rows.Add((messageType, subscriberService, endpointName, nowUtc, nowUtc));
-                }
+                _rows.RemoveAll(r => r.MessageType == messageType && r.SubscriberService == subscriberService);
             }
 
-            return Task.CompletedTask;
+            _rows.AddRange(bindings.Select(b => new SubscriptionDto(
+                b.MessageTypeUrn,
+                subscriberService,
+                endpointName,
+                nowUtc,
+                nowUtc,
+                b.BindingKey,
+                b.RoutingKeyPattern,
+                b.HeaderFilters,
+                b.HeaderMatchMode == HeaderMatchMode.All)));
+            return Task.FromResult<IReadOnlyList<ReplacedBindingCount>>([]);
         }
 
         public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(
             string schemaName,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<SubscriptionDto>>(
-                _rows.Select(r => new SubscriptionDto(
-                    r.MessageType,
-                    r.SubscriberService,
-                    r.EndpointName,
-                    new DateTimeOffset(DateTime.SpecifyKind(r.RegisteredAt, DateTimeKind.Utc)),
-                    new DateTimeOffset(DateTime.SpecifyKind(r.LastSeenAt, DateTimeKind.Utc))))
-                .ToArray());
+            Task.FromResult<IReadOnlyList<SubscriptionDto>>([.. _rows]);
 
         public Task<bool> DeleteSubscriptionAsync(
             string schemaName,
             string messageType,
             string subscriberService,
+            string? bindingKey = null,
             CancellationToken cancellationToken = default)
         {
-            int removed = _rows.RemoveAll(r => r.MessageType == messageType && r.SubscriberService == subscriberService);
+            int removed = _rows.RemoveAll(r => r.MessageType == messageType
+                && r.SubscriberService == subscriberService
+                && (bindingKey is null || r.BindingKey == bindingKey));
             return Task.FromResult(removed > 0);
         }
 
@@ -1045,15 +1104,21 @@ public sealed class ServiceTransportAndStoresUnitTests
             return Task.FromResult(removed);
         }
 
-        public Task<IReadOnlyList<(string MessageType, string SubscriberService)>> LoadSubscriptionIndexAsync(
+        public Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexAsync(
             string schemaName,
             CancellationToken cancellationToken = default)
         {
             LoadIndexCount++;
-            IReadOnlyList<(string, string)> pairs = _rows
-                .Select(r => (r.MessageType, r.SubscriberService))
-                .ToArray();
-            return Task.FromResult(pairs);
+            return Task.FromResult<IReadOnlyList<SubscriptionIndexEntry>>(
+            [
+                .. _rows.Select(static r => new SubscriptionIndexEntry(
+                    r.MessageType,
+                    r.SubscriberService,
+                    r.BindingKey,
+                    r.RoutingKeyPattern,
+                    r.HeaderFilters,
+                    r.MatchAllHeaders ? HeaderMatchMode.All : HeaderMatchMode.Any)),
+            ]);
         }
     }
 
@@ -1177,23 +1242,25 @@ public sealed class ServiceTransportAndStoresUnitTests
                 cancellationToken: cancellationToken);
         }
 
-        public Task<int> PublishAsync(
+        public Task<PublishDispatchResult> PublishAsync(
             IReadOnlyList<string> messageTypes,
             ReadOnlyMemory<byte> envelopeUtf8Bytes,
             string? partitionKey = null,
+            MessageEnvelope? parsedEnvelope = null,
             CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task PublishBatchAsync(
-            IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+            IReadOnlyList<PublishBatchItem> messages,
             CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<int> PublishOnTransactionAsync(
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(
             IBrokerTransactionContext transaction,
             IReadOnlyList<string> messageTypes,
             ReadOnlyMemory<byte> envelopeUtf8Bytes,
             string? partitionKey = null,
+            MessageEnvelope? parsedEnvelope = null,
             CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
     }

@@ -13,9 +13,13 @@ internal readonly record struct OutgoingDispatchSpec(
     string? DestinationService,
     string? MessageKind,
     bool StartProduceActivity,
-    IServiceProvider? ActiveScopeProvider)
+    IServiceProvider? ActiveScopeProvider,
+    string? PropagatedAlternateHops = null)
 {
-    public static OutgoingDispatchSpec Send(string endpointName, IServiceProvider? activeScopeProvider = null)
+    public static OutgoingDispatchSpec Send(
+        string endpointName,
+        IServiceProvider? activeScopeProvider = null,
+        string? propagatedAlternateHops = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointName);
         return new OutgoingDispatchSpec(
@@ -25,10 +29,13 @@ internal readonly record struct OutgoingDispatchSpec(
             DestinationService: null,
             MessageKind: null,
             StartProduceActivity: true,
-            ActiveScopeProvider: activeScopeProvider);
+            ActiveScopeProvider: activeScopeProvider,
+            PropagatedAlternateHops: propagatedAlternateHops);
     }
 
-    public static OutgoingDispatchSpec Publish(IServiceProvider? activeScopeProvider = null) =>
+    public static OutgoingDispatchSpec Publish(
+        IServiceProvider? activeScopeProvider = null,
+        string? propagatedAlternateHops = null) =>
         new(
             OutgoingDispatchKind.Publish,
             ServiceBrokerDiagnostics.Operations.Publish,
@@ -36,9 +43,13 @@ internal readonly record struct OutgoingDispatchSpec(
             DestinationService: null,
             MessageKind: null,
             StartProduceActivity: true,
-            ActiveScopeProvider: activeScopeProvider);
+            ActiveScopeProvider: activeScopeProvider,
+            PropagatedAlternateHops: propagatedAlternateHops);
 
-    public static OutgoingDispatchSpec Response(string? destinationService, IServiceProvider activeScopeProvider)
+    public static OutgoingDispatchSpec Response(
+        string? destinationService,
+        IServiceProvider activeScopeProvider,
+        string? propagatedAlternateHops = null)
     {
         ArgumentNullException.ThrowIfNull(activeScopeProvider);
         return new OutgoingDispatchSpec(
@@ -48,10 +59,14 @@ internal readonly record struct OutgoingDispatchSpec(
             DestinationService: destinationService,
             MessageKind: ServiceBrokerHeaders.MessageKinds.Response,
             StartProduceActivity: false,
-            ActiveScopeProvider: activeScopeProvider);
+            ActiveScopeProvider: activeScopeProvider,
+            PropagatedAlternateHops: propagatedAlternateHops);
     }
 
-    public static OutgoingDispatchSpec Request(string? destinationEndpoint, IServiceProvider? activeScopeProvider = null) =>
+    public static OutgoingDispatchSpec Request(
+        string? destinationEndpoint,
+        IServiceProvider? activeScopeProvider = null,
+        string? propagatedAlternateHops = null) =>
         new(
             OutgoingDispatchKind.Send,
             ServiceBrokerDiagnostics.Operations.Request,
@@ -59,5 +74,6 @@ internal readonly record struct OutgoingDispatchSpec(
             DestinationService: null,
             MessageKind: ServiceBrokerHeaders.MessageKinds.Request,
             StartProduceActivity: true,
-            ActiveScopeProvider: activeScopeProvider);
+            ActiveScopeProvider: activeScopeProvider,
+            PropagatedAlternateHops: propagatedAlternateHops);
 }

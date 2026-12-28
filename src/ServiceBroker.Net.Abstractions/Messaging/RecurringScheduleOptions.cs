@@ -28,6 +28,11 @@ public sealed class RecurringScheduleOptions
     public string? PartitionKey { get; set; }
 
     /// <summary>
+    /// Gets or sets an optional dot-delimited routing key applied to each fired message envelope.
+    /// </summary>
+    public string? RoutingKey { get; set; }
+
+    /// <summary>
     /// Gets or sets an optional time-to-live applied relative to each individual firing timestamp.
     /// </summary>
     public TimeSpan? TimeToLive { get; set; }

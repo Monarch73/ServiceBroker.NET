@@ -37,20 +37,20 @@ public sealed class TemporaryEndpointServiceUnitTests
     private const string CustomDlqSlug = "central-errors";
 
     [TestMethod]
-    public void SchemaV3ScriptAndLeastPrivilegeGrantsMatchContract()
+    public void ProvisioningScriptAndLeastPrivilegeGrantsMatchContract()
     {
         var topologyOptions = new TopologyOptions();
         topologyOptions.Endpoints.Add(new EndpointTopologyDefinition(DurableSlug));
         TopologyModel model = TopologyModel.Build(topologyOptions);
 
-        Assert.AreEqual(5, TopologyModel.CurrentSchemaVersion);
-        Assert.AreEqual("2.4.0", TopologyModel.LibraryVersion);
+        Assert.AreEqual(6, TopologyModel.CurrentSchemaVersion);
+        Assert.AreEqual("2.5.0", TopologyModel.LibraryVersion);
         Assert.IsTrue(model.MetadataTables.Contains(TopologyModel.TemporaryEndpointsTableName, StringComparer.Ordinal));
 
         string script = TopologyScriptGenerator.GenerateProvisioningScript(model);
         StringAssert.Contains(script, "CREATE TABLE [sb].[TemporaryEndpoints]", StringComparison.Ordinal);
         StringAssert.Contains(script, "IX_sb_TemporaryEndpoints_State_ExpiresAtUtc", StringComparison.Ordinal);
-        StringAssert.Contains(script, "Schema v5", StringComparison.Ordinal);
+        StringAssert.Contains(script, "Schema v6", StringComparison.Ordinal);
         Assert.IsFalse(script.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase));
 
         string defaultGrants = TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, "sb_runtime");
@@ -397,7 +397,7 @@ public sealed class TemporaryEndpointServiceUnitTests
             DeadLetterReason: (int)DeadLetterReason.NonRetryableException,
             StackTrace: string.Empty,
             ClientHostName: "host",
-            FaultPublishes: [new DownstreamPublishItem(faultEnvelope.MessageTypes, null, faultBytes)]);
+            FaultPublishes: [new DownstreamPublishItem(faultEnvelope.MessageTypes, null, faultBytes, faultEnvelope)]);
 
         SettlementOutcome outcome = await processor.ProcessSettlementAsync(
             noDlqEndpoint,
@@ -816,10 +816,14 @@ public sealed class TemporaryEndpointServiceUnitTests
 
     private sealed class RecordingSubscriptionRegistry(List<string>? steps = null) : ISubscriptionRegistry
     {
-        public Task UpsertSubscriptionsAsync(string schemaName, string subscriberServiceUri, string endpointName, IEnumerable<string> subscribedMessageTypes, CancellationToken cancellationToken = default) =>
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings)
+        {
+        }
+
+        public Task UpsertSubscriptionBindingsAsync(string schemaName, string subscriberServiceUri, string endpointName, IReadOnlyList<SubscriptionBinding> bindings, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, CancellationToken cancellationToken = default) =>
+        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, Func<MessageRoutingContext> getRoutingContext, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<string>>([]);
 
         public void InvalidateCache()
@@ -829,7 +833,7 @@ public sealed class TemporaryEndpointServiceUnitTests
         public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<SubscriptionDto>>([]);
 
-        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
+        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, string? bindingKey = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
 
         public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default)
@@ -868,6 +872,12 @@ public sealed class TemporaryEndpointServiceUnitTests
             steps?.Add($"retire_dialog:{targetServiceUri}");
             return Task.FromResult(1);
         }
+
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
     }
 
     private sealed class StaticTopologyStateProvider(ITopologyModel model) : ITopologyStateProvider
@@ -889,12 +899,12 @@ public sealed class TemporaryEndpointServiceUnitTests
         public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task SendBatchAsync(IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.FromResult(0);
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) => Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
             PublishedCount++;
-            return Task.FromResult(1);
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
     }
 

@@ -8,7 +8,7 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// Concrete <see cref="ConsumeContext{TMessage}"/> buffering downstream sends/publishes/responses for atomic <c>DeliveryAck</c> commit
 /// and automatically propagating <c>CorrelationId</c> and <c>CausationId</c> (<c>FR-014</c>, <c>FR-030</c>, <c>FR-047</c>).
 /// </summary>
-internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
+internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>, IAlternateHopProvider
     where TMessage : class
 {
     private readonly MessageEnvelope _envelope;
@@ -115,7 +115,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         return _pipeline.ExecuteSingleAsync(
             message,
             publishContext,
-            OutgoingDispatchSpec.Publish(_scopedProvider),
+            OutgoingDispatchSpec.Publish(_scopedProvider, ResolvePropagatedAlternateHops()),
             (Buffer: _outgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchAsync(
@@ -152,7 +152,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         return _pipeline.ExecuteSingleWithResultAsync(
             message,
             sendContext,
-            OutgoingDispatchSpec.Send(endpointName, _scopedProvider),
+            OutgoingDispatchSpec.Send(endpointName, _scopedProvider, ResolvePropagatedAlternateHops()),
             (Buffer: _outgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider, EndpointName: endpointName),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchScheduledAsync(
@@ -203,7 +203,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         return _pipeline.ExecuteSingleWithResultAsync(
             message,
             publishContext,
-            OutgoingDispatchSpec.Publish(_scopedProvider),
+            OutgoingDispatchSpec.Publish(_scopedProvider, ResolvePropagatedAlternateHops()),
             (Buffer: _outgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchScheduledAsync(
@@ -230,6 +230,11 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         DateTimeOffset scheduledUtc = ScheduleDelayPolicy.ValidateDelay(delay, _pipeline.TimeProvider);
         return SchedulePublishAsync(scheduledUtc, message, configure, cancellationToken);
     }
+
+    string? IAlternateHopProvider.PropagatedAlternateHops => ResolvePropagatedAlternateHops();
+
+    private string? ResolvePropagatedAlternateHops() =>
+        AlternateRoutingHops.ExtractPropagatedHops(Headers);
 
     public Task<bool> CancelScheduledAsync(Guid tokenId, CancellationToken cancellationToken = default)
     {
@@ -288,7 +293,7 @@ internal sealed class ClientConsumeContext<TMessage> : ConsumeContext<TMessage>
         await _pipeline.ExecuteSingleAsync(
             response,
             sendContext,
-            OutgoingDispatchSpec.Response(ResponseService, _scopedProvider),
+            OutgoingDispatchSpec.Response(ResponseService, _scopedProvider, ResolvePropagatedAlternateHops()),
             _outgoingBuffer,
             static (prepared, buffer, _) =>
             {

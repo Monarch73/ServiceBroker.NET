@@ -100,7 +100,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
         string targetServiceUri = await ResolveRequestTargetServiceUriAsync(
             model,
             destinationEndpoint,
-            incomingEnvelope.MessageTypes,
+            incomingEnvelope,
             cancellationToken).ConfigureAwait(false);
 
         // Stamp ResponseService & sb-message-kind = "request" on the envelope transmitted over SQL Service Broker.
@@ -201,7 +201,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
     private async Task<string> ResolveRequestTargetServiceUriAsync(
         ITopologyModel model,
         string? destinationEndpoint,
-        IReadOnlyList<string> messageTypes,
+        MessageEnvelope envelope,
         CancellationToken cancellationToken)
     {
         if (!string.IsNullOrWhiteSpace(destinationEndpoint))
@@ -209,8 +209,15 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
             return _topologyStateProvider.ResolveTargetServiceUri(destinationEndpoint);
         }
 
+        IReadOnlyList<string> messageTypes = envelope.MessageTypes;
         IReadOnlyList<string> subscribers = await _subscriptionRegistry
-            .ResolveSubscriberServicesAsync(model.SchemaName, messageTypes, cancellationToken)
+            .ResolveSubscriberServicesAsync(
+                model.SchemaName,
+                messageTypes,
+                () => new MessageRoutingContext(
+                    SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(explicitRoutingKey: null, envelope),
+                    envelope.Headers),
+                cancellationToken)
             .ConfigureAwait(false);
 
         if (subscribers.Count == 1)
@@ -222,7 +229,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
         {
             string primaryType = messageTypes.Count > 0 ? messageTypes[0] : ServiceBrokerServiceDefaults.UnknownMessageType;
             throw new ServiceBrokerConfigurationException(
-                $"Cannot resolve destination endpoint for request '{primaryType}': no subscriber is registered in [sb].[Subscriptions] and no explicit destinationEndpoint was provided.");
+                $"Cannot resolve destination endpoint for request '{primaryType}': no matching subscriber is registered in [sb].[Subscriptions] and no explicit destinationEndpoint was provided.");
         }
 
         throw new ServiceBrokerConfigurationException(

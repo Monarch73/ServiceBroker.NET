@@ -12,7 +12,7 @@ Complete application developer guide for **ServiceBroker.NET** across all 7 NuGe
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IRecurringMessageScheduler`, `CronExpression`, `RecurringScheduleOptions`, `RecurringMisfirePolicy`, `RecurringScheduleOrigin`, `RecurringScheduleHandle`, `RecurringScheduleKeyValidator`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`) and URN message identity (`[MessageType]`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`), routing contracts (`HeaderMatchMode`, `RoutingKeyValidator`, `SubscriptionBinding`, `SubscriptionBindingKey`, `SubscriptionRouteMatcher`), and URN message identity (`[MessageType]`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, temporary endpoint metrics with `"tmp:*"` label, rejections & rate-limit waits), & secret redaction |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTO contracts |
@@ -244,6 +244,141 @@ await host.RunAsync();
 When the worker starts, `ServiceBroker.Net.Client` automatically registers its endpoints and event subscriptions with `ServiceBroker.Net.Service`, opens credit-gated HTTP/2 `ConsumeStream` channels, sends automatic delivery lease heartbeats for long-running consumers, reconnects automatically if the broker restarts, and drains in-flight work cleanly on `SIGTERM`.
 
 For client-side resilience (**Kill Switch**, **Circuit Breaker**, **Rate Limiting** with `FixedWindow`/`SlidingWindow`/`TokenBucket` — zero extra NuGet packages, `TimeProvider`-native) and convention-based **`ConsumerDefinition<TConsumer>`** registration, see [`src/ServiceBroker.Net.Client/README.md`](../src/ServiceBroker.Net.Client/README.md). Each resilience policy can be configured globally on `IServiceBrokerClientConfigurator` (with independent per-endpoint runtime state) or overridden/opted out via `.None()` per endpoint or consumer definition.
+
+---
+
+## Topic Wildcard Routing Keys, Header Routing & Alternate Endpoints
+
+ServiceBroker.NET supports AMQP-style dot-delimited topic wildcard routing (`*` matches exactly one segment, `#` matches zero or more segments; case-sensitive), exact-value header filters (`HeaderMatchMode.All` / `HeaderMatchMode.Any`; case-insensitive keys, case-sensitive values, including read-only matching of `sb-*` system headers), combined topic + header bindings (logical `AND`), strict per-endpoint delivery deduplication, and broker-configured fallback alternate endpoints.
+
+### 1. Publishing & Scheduling with `RoutingKey`
+
+Set `SendContext.RoutingKey` on publishes, sends, batches, or `RecurringScheduleOptions.RoutingKey` on recurring CRON schedules. On the consumer side, read the effective key via the C# 14 extension property `ConsumeContext.RoutingKey` (`ConsumeContextRoutingExtensions`):
+
+```csharp
+// Publish with routing key and custom headers
+await publisher.PublishAsync(
+    new OrderSubmitted("ORD-100", 149.95m, DateTimeOffset.UtcNow),
+    ctx =>
+    {
+        ctx.RoutingKey = "orders.eu.vip";
+        ctx.Headers["x-region"] = "eu";
+        ctx.Headers["x-tier"] = "vip";
+    },
+    ct);
+
+// Recurring CRON publish carrying a routing key
+cfg.AddRecurringPublish(
+    scheduleKey: "orders:eu-heartbeat",
+    cronExpression: "@hourly",
+    message: new OrderSubmitted("heartbeat", 0m, DateTimeOffset.UtcNow),
+    configure: opt => opt.RoutingKey = "orders.eu.heartbeat");
+
+// Consumer reading the C# 14 extension property ConsumeContext.RoutingKey
+public sealed class RegionalOrderConsumer(ILogger<RegionalOrderConsumer> logger) : IConsumer<OrderSubmitted>
+{
+    public Task ConsumeAsync(ConsumeContext<OrderSubmitted> context, CancellationToken cancellationToken = default)
+    {
+        logger.LogInformation("Received {OrderId} (RoutingKey={RoutingKey})", context.Message.OrderId, context.RoutingKey);
+        return Task.CompletedTask;
+    }
+}
+```
+
+### 2. Filtered Subscription Bindings (`BindRoutingKey`, `BindHeaders`, `Bind`)
+
+Declare filtered bindings on `IReceiveEndpointConfigurator` (also available on `ITemporaryEndpointConfigurator` and inside `ConsumerDefinition<TConsumer>`). Declaring any explicit binding for `TMessage` **suppresses** the implicit unfiltered catch-all subscription for `TMessage`. Multiple bindings on the same endpoint combine with logical `OR` and are strictly deduplicated so an endpoint matching overlapping patterns receives **exactly one** copy:
+
+```csharp
+cfg.ReceiveEndpoint("eu-orders", ep =>
+{
+    ep.ConfigureConsumer<RegionalOrderConsumer>();
+
+    // Topic wildcard binding (overlapping bindings are deduplicated per endpoint)
+    ep.BindRoutingKey<OrderSubmitted>("orders.eu.*");
+    ep.BindRoutingKey<OrderSubmitted>("orders.eu.#");
+});
+
+cfg.ReceiveEndpoint("vip-or-tsql-audit", ep =>
+{
+    ep.ConfigureConsumer<RegionalOrderConsumer>();
+
+    // Header-only binding (HeaderMatchMode.All is default; HeaderMatchMode.Any matches at least one)
+    ep.BindHeaders<OrderSubmitted>(
+        new Dictionary<string, string> { ["x-tier"] = "vip", [ServiceBrokerHeaders.Source] = ServiceBrokerHeaders.Sources.TSql },
+        HeaderMatchMode.Any);
+});
+
+cfg.ReceiveEndpoint("eu-vip-orders", ep =>
+{
+    ep.ConfigureConsumer<RegionalOrderConsumer>();
+
+    // Combined binding: topic pattern AND header filters must both match
+    ep.Bind<OrderSubmitted>(b => b
+        .WithRoutingKey("orders.eu.*")
+        .WithHeader("x-region", "eu")
+        .WithHeader("x-tier", "vip")
+        .WithHeaderMatchMode(HeaderMatchMode.All));
+});
+```
+
+### 3. Alternate Fallback Endpoints & Typed-Consumer Gotcha
+
+Configure `AlternateEndpoint` (global) and/or `AlternateEndpointsByMessageType` (per-URN override, bound via `SqlServerTransportOptions.BindFrom(IConfiguration)`) on `ServiceBroker.Net.Service` so publishes matching zero subscribers route to a durable fallback endpoint stamped with `sb-alternate-reason = "no-matching-subscribers"` and `sb-alternate-endpoint = <name>`:
+
+> **Bounded hop-counter loop prevention (`sb-alternate-hops`):** Each time a message is routed to an alternate endpoint, the broker stamps `sb-alternate-reason = "no-matching-subscribers"`, `sb-alternate-endpoint = <name>`, and increments `sb-alternate-hops` (`1`, `2`, ... up to `MaxAlternateRoutingHops`, default `3`, range `1..100`). Clients automatically propagate `sb-alternate-hops` across outgoing operations issued via `ConsumeContext`, scoped DI services (`IPublishEndpoint`, `ISendEndpointProvider`, `IMessageScheduler`, `IRequestClient<T>`), `Fault<T>` publishing, and the EF Core outbox while consuming a message that carries it (normal messages carry zero extra headers). Because `sb-alternate-reason` remains `"no-matching-subscribers"` on every alternate-routed delivery, `BindHeaders` filters continue matching every hop. Once a chain reaches `MaxAlternateRoutingHops`, the broker stops alternate routing and logs `EventId 1015` — breaking direct, multi-step, cross-type, `Send`-mediated, and `Fault<T>`-mediated loops while still allowing unrelated unroutable events in the chain to reach their alternate endpoint until the limit is reached. Note that alternate routing adds up to 3 system headers (`sb-alternate-reason`, `sb-alternate-endpoint`, `sb-alternate-hops`) toward the 64-header envelope limit.
+>
+> **Important — Do not publish via singleton `IBus` inside consumers:** Publishing or sending through the injected singleton `IBus` inside a consumer bypasses the ambient `ConsumeContext` (just as it bypasses atomic consume-and-forward and the transactional outbox), so `sb-alternate-hops` is **not** propagated and an alternate consumer using `IBus` can loop indefinitely. Consumers — especially those attached to an `AlternateEndpoint` — should always publish/send through `ConsumeContext` or scoped `IPublishEndpoint` / `ISendEndpointProvider`.
+
+> **Important — Typed Consumers on `AlternateEndpoint`:** When attaching a typed `IConsumer<T>` to your configured `AlternateEndpoint`, **always** bind it with `BindHeaders<T>` filtering on `ServiceBrokerHeaders.AlternateReason = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers`. Without that filter, the alternate endpoint registers an **unfiltered catch-all Pub/Sub subscription** for `T` and receives every normal publish of `T` as well!
+
+```csharp
+cfg.ReceiveEndpoint("unroutable-events", ep =>
+{
+    ep.ConfigureConsumer<UnroutableOrderConsumer>();
+    ep.BindHeaders<OrderSubmitted>(new Dictionary<string, string>
+    {
+        [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+    });
+});
+```
+
+### 4. Testing Topic, Header & Alternate Routing in `ITestHarness`
+
+`ServiceBroker.Net.Testing` shares `SubscriptionRouteMatcher` with the broker service and mirrors `AlternateEndpoint` and `AlternateEndpointsByMessageType` on `TestHarnessOptions`:
+
+```csharp
+services.AddServiceBrokerTestHarness(
+    cfg =>
+    {
+        cfg.ReceiveEndpoint("eu-orders", ep =>
+        {
+            ep.ConfigureConsumer<RegionalOrderConsumer>();
+            ep.BindRoutingKey<OrderSubmitted>("orders.eu.*");
+        });
+
+        cfg.ReceiveEndpoint("unroutable", ep =>
+        {
+            ep.ConfigureConsumer<UnroutableOrderConsumer>();
+            ep.BindHeaders<OrderSubmitted>(new Dictionary<string, string>
+            {
+                [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+            });
+        });
+    },
+    harness => harness.AlternateEndpoint = "unroutable");
+
+await using ServiceProvider sp = services.BuildServiceProvider();
+ITestHarness harness = sp.GetRequiredService<ITestHarness>();
+await harness.StartAsync();
+
+await harness.Bus.PublishAsync(
+    new OrderSubmitted("ORD-US-1", 25m, DateTimeOffset.UtcNow),
+    ctx => ctx.RoutingKey = "orders.us.standard");
+
+Assert.IsTrue(await harness.Consumed.AnyAsync<OrderSubmitted>(m => m.OrderId == "ORD-US-1"));
+Assert.AreEqual(0, (await harness.Published.SelectAsync<OrderSubmitted>()).Single().SubscriberCount);
+```
 
 ---
 
@@ -502,12 +637,14 @@ SQL Server 2022+, 2025, and Azure SQL Managed Instance (`COMPATIBILITY_LEVEL >= 
 
 - Both procedures run `WITH EXECUTE AS OWNER` with zero dynamic SQL and require only `GRANT EXECUTE` via the least-privilege `[sb_sql_producer]` role (see [DBA & Operations Runbook](./operations-runbook.md#9-t-sql-native-producer-onboarding-sb_sql_producer-schema-v5)).
 - Multi-byte Unicode payloads (CJK, currency symbols, emojis) are encoded safely to UTF-8 without BOM regardless of the database's default collation.
-- **Validation Error Catalog (`THROW 51001`–`51011`, State `1`):**
+- **Validation Error Catalog (`THROW 51001`–`51013`, State `1`):**
   - `51001` / `51002`: Invalid `@TargetEndpoint` format (`^[a-z0-9][a-z0-9_-]{0,63}$`) or unknown target service URI in `sys.services`.
   - `51003`: Invalid `@MessageType` (must be a lowercase `urn:` identifier, max 256 chars, no CLR markers).
   - `51004` / `51005` / `51006`: Invalid `@PayloadJson`, non-object `@HeadersJson`, or non-string/oversized header entry (key `<= 256`, value `<= 4096`).
   - `51007` / `51008`: Reserved `sb-*` header spoofing or total headers (caller + system) exceeding `64`.
   - `51009` / `51010` / `51011`: `@TimeToLiveSeconds <= 0`, blank `@SourceEndpoint`, or UTF-8 encoded envelope exceeding `MaxMessageSizeBytes`.
+  - `51012`: Invalid `@RoutingKey` (must be `NULL`/empty or dot-delimited `[a-zA-Z0-9_-]` segments, max 255 chars, max 64 segments, no wildcards `*`/`#` or leading/trailing/consecutive dots).
+  - `51013`: Timed out acquiring the shared subscription registration lock (`sys.sp_getapplock`) inside `[sb].[sp_Publish]`.
 
 ### 1. ERP Stored Procedure — Point-to-Point `[sb].[sp_Send]`
 
@@ -547,7 +684,7 @@ GO
 
 Full signature: `@MessageType`, `@PayloadJson`, `@MessageId OUTPUT`, `@CorrelationId`, `@PartitionKey`, `@HeadersJson`, `@TimeToLiveSeconds`, `@SourceEndpoint`, `@RoutingKey`, `@MatchedSubscribers OUTPUT`, `@CausationId`, `@ConversationId`.
 
-Because `[sb].[sp_Publish]` enlists in the caller's ambient transaction (and never writes to `[sb].[TSqlDialogPool]` on warm slots or calls `END CONVERSATION`), events deliver atomically on `COMMIT` and disappear cleanly with zero leaked dialogs on `ROLLBACK`:
+Because `[sb].[sp_Publish]` enlists in the caller's ambient transaction (and never writes to `[sb].[TSqlDialogPool]` on warm slots or calls `END CONVERSATION`), events deliver atomically on `COMMIT` and disappear cleanly with zero leaked dialogs on `ROLLBACK`. Since Schema v6, `[sb].[sp_Publish]` also evaluates `[sb].[fn_MatchRoutingKey]` and SQL Server 2022 `OPENJSON` header filters (`MatchAllHeaders = 1` / `0`, including `sb-source = "tsql"` matching) directly against `[sb].[Subscriptions]`, deduplicating target services in ascending order and returning the exact `@MatchedSubscribers` count:
 
 ```sql
 CREATE OR ALTER TRIGGER [erp].[tr_Orders_AfterInsert_Publish]
@@ -574,6 +711,7 @@ BEGIN
             'orderId': @OrderId,
             'totalAmount': @TotalAmount
         );
+        DECLARE @headers NVARCHAR(MAX) = JSON_OBJECT('x-region': N'eu', 'x-tier': N'vip');
         SET @messageId = NULL;
 
         EXEC [sb].[sp_Publish]
@@ -581,7 +719,9 @@ BEGIN
             @PayloadJson = @payload,
             @MessageId = @messageId OUTPUT,
             @PartitionKey = @OrderId,
+            @HeadersJson = @headers,
             @SourceEndpoint = N'erp-orders-trigger',
+            @RoutingKey = N'orders.eu.created',
             @MatchedSubscribers = @matched OUTPUT;
 
         FETCH NEXT FROM cur INTO @OrderId, @TotalAmount;
@@ -599,14 +739,16 @@ GO
 DECLARE @messageId UNIQUEIDENTIFIER;
 DECLARE @causationId UNIQUEIDENTIFIER = NEWID();
 DECLARE @conversationId UNIQUEIDENTIFIER = NEWID();
+DECLARE @payload NVARCHAR(MAX) = JSON_OBJECT('orderId': N'ORD-ETL-42', 'totalAmount': 129.95);
+DECLARE @headers NVARCHAR(MAX) = JSON_OBJECT('x-batch-id': N'etl-20261227', 'x-region': N'eu-west');
 
 EXEC [sb].[sp_Send]
     @TargetEndpoint = N'orders',
     @MessageType = N'urn:message:orders:submit-order:v1',
-    @PayloadJson = JSON_OBJECT('orderId': N'ORD-ETL-42', 'totalAmount': 129.95),
+    @PayloadJson = @payload,
     @MessageId = @messageId OUTPUT,
     @PartitionKey = N'tenant-eu',
-    @HeadersJson = JSON_OBJECT('x-batch-id': N'etl-20261227', 'x-region': N'eu-west'),
+    @HeadersJson = @headers,
     @TimeToLiveSeconds = 3600,
     @SourceEndpoint = N'nightly-etl',
     @RoutingKey = N'orders.eu.bulk',

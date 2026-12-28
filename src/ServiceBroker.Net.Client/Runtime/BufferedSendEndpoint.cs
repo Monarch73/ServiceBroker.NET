@@ -77,7 +77,10 @@ internal sealed class BufferedSendEndpoint : ISendEndpoint
         return _pipeline.ExecuteSingleAsync(
             message,
             sendContext,
-            OutgoingDispatchSpec.Send(_endpointName, _scopedProvider),
+            OutgoingDispatchSpec.Send(
+                _endpointName,
+                _scopedProvider,
+                OutgoingMessagePipeline.ResolvePropagatedAlternateHops(_incomingContext)),
             (Buffer: _outgoingBuffer, EndpointName: _endpointName, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchAsync(

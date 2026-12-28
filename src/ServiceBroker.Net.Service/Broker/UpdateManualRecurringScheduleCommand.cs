@@ -21,6 +21,8 @@ namespace ServiceBroker.Net.Service.Broker;
 /// <param name="Payload">Replacement JSON payload when <paramref name="HasPayloadUpdate"/> is <see langword="true"/>.</param>
 /// <param name="HasHeadersUpdate">When <see langword="true"/>, replaces stored headers with <paramref name="Headers"/>; otherwise preserves existing headers.</param>
 /// <param name="Headers">Replacement headers when <paramref name="HasHeadersUpdate"/> is <see langword="true"/>.</param>
+/// <param name="RoutingKey">Optional routing key applied to each fired message envelope when <paramref name="HasRoutingKeyUpdate"/> is <see langword="true"/>; <see langword="null"/> clears any previously configured routing key.</param>
+/// <param name="HasRoutingKeyUpdate">When <see langword="true"/>, replaces or clears the stored routing key using <paramref name="RoutingKey"/>; otherwise preserves the existing routing key.</param>
 public sealed record UpdateManualRecurringScheduleCommand(
     string ScheduleKey,
     string CronExpression,
@@ -35,4 +37,6 @@ public sealed record UpdateManualRecurringScheduleCommand(
     bool HasPayloadUpdate,
     JsonElement? Payload,
     bool HasHeadersUpdate,
-    IReadOnlyDictionary<string, string>? Headers);
+    IReadOnlyDictionary<string, string>? Headers,
+    string? RoutingKey = null,
+    bool HasRoutingKeyUpdate = false);

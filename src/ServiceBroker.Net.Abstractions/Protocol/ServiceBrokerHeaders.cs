@@ -23,6 +23,19 @@ public static class ServiceBrokerHeaders
     /// <summary>Optional routing key metadata propagated with point-to-point or published messages.</summary>
     public const string RoutingKey = "sb-routing-key";
 
+    /// <summary>Reason why a published message was routed to an alternate endpoint (see <see cref="AlternateReasons"/>).</summary>
+    public const string AlternateReason = "sb-alternate-reason";
+
+    /// <summary>Name of the alternate endpoint that received an unroutable published message.</summary>
+    public const string AlternateEndpoint = "sb-alternate-endpoint";
+
+    /// <summary>
+    /// Integer count of how many times a message chain has been routed to an alternate endpoint,
+    /// propagated across downstream sends, publishes, batches, schedules, requests, responses, and outbox dispatches
+    /// to break direct and multi-hop alternate-routing loops.
+    /// </summary>
+    public const string AlternateHops = "sb-alternate-hops";
+
     /// <summary>ISO-8601 UTC timestamp indicating when a scheduled message is due to be enqueued.</summary>
     public const string ScheduledEnqueueTime = "sb-scheduled-enqueue-time";
 
@@ -92,5 +105,12 @@ public static class ServiceBrokerHeaders
     {
         /// <summary>Message enqueued from the native T-SQL stored procedure bridge.</summary>
         public const string TSql = "tsql";
+    }
+
+    /// <summary>Canonical values for the <see cref="AlternateReason"/> header.</summary>
+    public static class AlternateReasons
+    {
+        /// <summary>No subscription binding matched the published message.</summary>
+        public const string NoMatchingSubscribers = "no-matching-subscribers";
     }
 }

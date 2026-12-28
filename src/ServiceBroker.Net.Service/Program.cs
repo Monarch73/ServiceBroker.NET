@@ -66,7 +66,8 @@ if (!string.IsNullOrWhiteSpace(sqlConnection))
     builder.Services.AddServiceBrokerService(
         options =>
         {
-            builder.Configuration.GetSection(ServiceBrokerServiceDefaults.ServiceBrokerSectionName).Bind(options);
+            IConfigurationSection serviceBrokerSection = builder.Configuration.GetSection(ServiceBrokerServiceDefaults.ServiceBrokerSectionName);
+            options.BindFrom(serviceBrokerSection);
             options.ConnectionString = sqlConnection;
         },
         mgmt =>

@@ -50,7 +50,7 @@ public sealed class ServiceEngineMajorUnitTests
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, options);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options, new SystemTextJsonMessageSerializer());
         var provisioner = new TopologyProvisioner(connectionFactory);
         using var engine = new BrokerEngine(
             connectionFactory,
@@ -161,7 +161,7 @@ public sealed class ServiceEngineMajorUnitTests
         var ackPayload = new DeliveryAckPayload(
             DeliveryId: "del-ack-1",
             DownstreamSends: [new DownstreamSendItem("billing", "cust-1", new byte[] { 1, 2 })],
-            DownstreamPublishes: [new DownstreamPublishItem(["urn:message:orders:v1"], null, new byte[] { 3 })],
+            DownstreamPublishes: [new DownstreamPublishItem(["urn:message:orders:v1"], null, new byte[] { 3 }, Envelope: null)],
             ResponseEnvelopeJsonUtf8: new byte[] { 4, 5 });
         ackDelivery.TrySetAck(ackPayload);
 
@@ -219,7 +219,7 @@ public sealed class ServiceEngineMajorUnitTests
         var dynamicReplyStore = new SqlDynamicReplyTopologyStore(txFactory);
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, options);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options, new SystemTextJsonMessageSerializer());
         using var engine = new BrokerEngine(
             connectionFactory,
             txFactory,

@@ -224,6 +224,9 @@ internal sealed class OutgoingMessagePipeline
                     await InvokePreObserverAsync(spec.Kind, message, sendContext, cancellationToken).ConfigureAwait(false);
                 }
 
+                string? propagatedAlternateHops =
+                    spec.PropagatedAlternateHops ?? ResolveAmbientAlternateHops(resolvedServiceProvider);
+
                 await ExecuteFiltersAsync(
                     spec.Kind,
                     resolvedServiceProvider,
@@ -232,7 +235,7 @@ internal sealed class OutgoingMessagePipeline
                     (ctx, _) =>
                     {
                         (OutgoingTransportMessage transportMessage, string envelopeMessageType, int serializedLength) =
-                            SerializeBatchItem(message, ctx, spec.Kind, endpointName, totalBytes);
+                            SerializeBatchItem(message, ctx, spec.Kind, endpointName, totalBytes, propagatedAlternateHops);
                         totalBytes += serializedLength;
                         items.Add(new PreparedBatchItem(transportMessage, envelopeMessageType, ctx.ScheduledEnqueueTime));
                         return Task.CompletedTask;
@@ -302,7 +305,8 @@ internal sealed class OutgoingMessagePipeline
         SendContext sendContext,
         OutgoingDispatchKind kind,
         string endpointName,
-        long currentTotalBytes)
+        long currentTotalBytes,
+        string? alternateHops)
         where TMessage : class
     {
         MessageEnvelope envelope = EnvelopeFactory.Create(
@@ -312,7 +316,8 @@ internal sealed class OutgoingMessagePipeline
             _config.Options.ApplicationName,
             destinationService: null,
             sendContext,
-            _timeProvider);
+            _timeProvider,
+            alternateHops: alternateHops);
 
         ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
         long updatedTotalBytes = currentTotalBytes + bytes.Length;
@@ -327,7 +332,8 @@ internal sealed class OutgoingMessagePipeline
             kind == OutgoingDispatchKind.Publish ? string.Empty : endpointName,
             sendContext.PartitionKey,
             envelope.MessageTypes,
-            bytes);
+            bytes,
+            envelope.RoutingKey);
         return (transportMessage, envelope.MessageType, bytes.Length);
     }
 
@@ -376,6 +382,9 @@ internal sealed class OutgoingMessagePipeline
                             ctx.ConversationId)
                         : null;
 
+                    string? propagatedAlternateHops =
+                        spec.PropagatedAlternateHops ?? ResolveAmbientAlternateHops(filterScope.ServiceProvider);
+
                     try
                     {
                         MessageEnvelope envelope = EnvelopeFactory.Create(
@@ -387,10 +396,16 @@ internal sealed class OutgoingMessagePipeline
                             ctx,
                             _timeProvider,
                             messageKind: spec.MessageKind,
-                            resolvedMessageType: reg);
+                            resolvedMessageType: reg,
+                            alternateHops: propagatedAlternateHops);
 
                         ReadOnlyMemory<byte> bytes = _serializer.SerializeEnvelope(envelope);
                         activity?.SetTag(ServiceBrokerDiagnostics.Tags.MessagingMessageBodySize, bytes.Length);
+                        if (envelope.RoutingKey is not null)
+                        {
+                            activity?.SetTag(ServiceBrokerDiagnostics.Tags.ServiceBrokerRoutingKey, envelope.RoutingKey);
+                        }
+
                         var prepared = new PreparedOutgoingMessage(envelope, bytes, reg, ctx);
                         await dispatchTerminal(prepared, state, ct).ConfigureAwait(false);
                     }
@@ -417,6 +432,17 @@ internal sealed class OutgoingMessagePipeline
             throw;
         }
     }
+
+    internal static string? ResolvePropagatedAlternateHops(ConsumeContext? context) =>
+        context switch
+        {
+            null => null,
+            IAlternateHopProvider provider => provider.PropagatedAlternateHops,
+            _ => AlternateRoutingHops.ExtractPropagatedHops(context.Headers),
+        };
+
+    private static string? ResolveAmbientAlternateHops(IServiceProvider? serviceProvider) =>
+        ResolvePropagatedAlternateHops(serviceProvider?.GetService<ConsumeContextAccessor>()?.Current);
 
     private static void PopulateDestinationEndpoint(in OutgoingDispatchSpec spec, SendContext sendContext)
     {
@@ -498,6 +524,7 @@ internal sealed class OutgoingMessagePipeline
         destination.TimeToLive = source.TimeToLive;
         destination.ScheduledEnqueueTime = source.ScheduledEnqueueTime;
         destination.PartitionKey = source.PartitionKey;
+        destination.RoutingKey = source.RoutingKey;
         destination.DestinationEndpoint = source.DestinationEndpoint;
 
         foreach (KeyValuePair<string, string> header in source.Headers)

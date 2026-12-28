@@ -333,7 +333,7 @@ public sealed class Phase10ObservabilityUnitTests
         var provisioner = new TopologyProvisioner(failingFactory);
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, opts);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, opts);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, opts);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, opts, new SystemTextJsonMessageSerializer());
         using var engine = new BrokerEngine(failingFactory, txFactory, provisioner, dialogPool, multicast, opts);
         var lifetime = new FakeHostApplicationLifetime();
         using var pipelineState = new ReceivePipelineState(opts);

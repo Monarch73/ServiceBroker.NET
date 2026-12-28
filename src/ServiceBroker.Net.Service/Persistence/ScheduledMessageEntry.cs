@@ -12,6 +12,8 @@ namespace ServiceBroker.Net.Service.Persistence;
 /// <param name="MessageTypes">Logical URN message types associated with a scheduled publish.</param>
 /// <param name="EnvelopeJsonUtf8">Canonical v1.0 UTF-8 JSON <c>MessageEnvelope</c> bytes.</param>
 /// <param name="ScheduledEnqueueTimeUtc">Normalized UTC scheduled enqueue timestamp.</param>
+/// <param name="ConversationHandle">SQL Server conversation handle of the timer dialog associated with this scheduled message.</param>
+/// <param name="CreatedAtUtc">Normalized UTC timestamp when the scheduled message row was originally inserted.</param>
 public sealed record ScheduledMessageEntry(
     Guid TokenId,
     ScheduledMessageOperationKind OperationKind,
@@ -19,4 +21,6 @@ public sealed record ScheduledMessageEntry(
     string? PartitionKey,
     IReadOnlyList<string> MessageTypes,
     ReadOnlyMemory<byte> EnvelopeJsonUtf8,
-    DateTimeOffset ScheduledEnqueueTimeUtc);
+    DateTimeOffset ScheduledEnqueueTimeUtc,
+    Guid ConversationHandle = default,
+    DateTimeOffset CreatedAtUtc = default);

@@ -376,7 +376,12 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
     public async Task Interceptor_Request_ExplicitAutoResolvedAndZeroRuleFastDeny()
     {
         var serializer = new SystemTextJsonMessageSerializer();
-        ReadOnlyMemory<byte> envelopeBytes = SerializeEnvelope(serializer, [OrdersEventUrn]);
+        MessageEnvelope envelope = serializer.DeserializeEnvelope(SerializeEnvelope(serializer, [OrdersEventUrn]));
+        ReadOnlyMemory<byte> envelopeBytes = serializer.SerializeEnvelope(envelope with
+        {
+            RoutingKey = "orders.eu",
+            Headers = new Dictionary<string, string> { ["region"] = "EU" },
+        });
 
         // Zero AllowRequest rules => fast-deny without touching ISubscriptionRegistry.
         BrokerSecurityOptions noRequestOptions = CreateApiKeySecurityOptions(
@@ -421,6 +426,8 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
 
         Assert.AreEqual(StatusCode.PermissionDenied, autoDenyEx.StatusCode);
         Assert.AreEqual(1, allowSubs.ResolveCalls);
+        Assert.AreEqual("orders.eu", allowSubs.LastRoutingContext!.Value.RoutingKey);
+        Assert.AreEqual("EU", allowSubs.LastRoutingContext.Value.Headers!["region"]);
 
         allowSubs.SubscriberServiceUris = [$"//servicebroker.net/services/{OrdersEndpoint}"];
         bool autoAllowed = false;
@@ -433,6 +440,33 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
                 return Task.FromResult(new ServiceProto.BrokerResponseMessage());
             });
         Assert.IsTrue(autoAllowed);
+    }
+
+    [TestMethod]
+    public async Task Interceptor_RequestAutoResolve_MapsCorruptSubscriptionAndBrokerUnavailable()
+    {
+        var serializer = new SystemTextJsonMessageSerializer();
+        ReadOnlyMemory<byte> envelopeBytes = SerializeEnvelope(serializer, [OrdersEventUrn]);
+
+        BrokerSecurityOptions options = CreateApiKeySecurityOptions(
+            [new EndpointAclRule { Principal = "svc-checkout", AllowRequest = [OrdersEndpoint] }]);
+        (BrokerAuthorizationInterceptor interceptor, StubSubscriptionRegistry subs, _) = CreateInterceptor(options);
+
+        subs.ResolveException = new CorruptSubscriptionException(OrdersEventUrn, $"//servicebroker.net/services/{OrdersEndpoint}");
+        RpcException corruptEx = await Assert.ThrowsExactlyAsync<RpcException>(() =>
+            interceptor.UnaryServerHandler(
+                new ServiceProto.BrokerRequestMessage { EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(envelopeBytes) },
+                CreateAuthenticatedCallContext("/servicebroker.v1.BrokerService/Request", securityOptions: options),
+                (_, _) => Task.FromResult(new ServiceProto.BrokerResponseMessage())));
+        Assert.AreEqual(StatusCode.FailedPrecondition, corruptEx.StatusCode);
+
+        subs.ResolveException = new BrokerUnavailableException("Subscription store lock timeout.");
+        RpcException unavailableEx = await Assert.ThrowsExactlyAsync<RpcException>(() =>
+            interceptor.UnaryServerHandler(
+                new ServiceProto.BrokerRequestMessage { EnvelopeJsonUtf8 = UnsafeByteOperations.UnsafeWrap(envelopeBytes) },
+                CreateAuthenticatedCallContext("/servicebroker.v1.BrokerService/Request", securityOptions: options),
+                (_, _) => Task.FromResult(new ServiceProto.BrokerResponseMessage())));
+        Assert.AreEqual(StatusCode.Unavailable, unavailableEx.StatusCode);
     }
 
     [TestMethod]
@@ -596,7 +630,7 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
                 new DeliveryAckPayload(
                     "d-pub",
                     DownstreamSends: [new DownstreamSendItem(OrdersEndpoint, null, authorizedSendBytes)],
-                    DownstreamPublishes: [new DownstreamPublishItem([], null, unauthorizedPublishBytes)],
+                    DownstreamPublishes: [new DownstreamPublishItem([], null, unauthorizedPublishBytes, Envelope: null)],
                     ResponseEnvelopeJsonUtf8: ReadOnlyMemory<byte>.Empty)),
             (
                 "downstream_schedules_send",
@@ -614,7 +648,8 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
                             null,
                             [],
                             authorizedSendBytes,
-                            DateTimeOffset.UtcNow.AddMinutes(5)),
+                            DateTimeOffset.UtcNow.AddMinutes(5),
+                            Envelope: null),
                     ])),
             (
                 "downstream_schedules_publish_envelope_fallback",
@@ -632,7 +667,8 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
                             null,
                             [],
                             unauthorizedPublishBytes,
-                            DateTimeOffset.UtcNow.AddMinutes(5)),
+                            DateTimeOffset.UtcNow.AddMinutes(5),
+                            Envelope: null),
                     ])),
         };
 
@@ -964,21 +1000,34 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
     private sealed class StubSubscriptionRegistry : ISubscriptionRegistry
     {
         public int ResolveCalls { get; private set; }
+        public MessageRoutingContext? LastRoutingContext { get; private set; }
         public IReadOnlyList<string> SubscriberServiceUris { get; set; } = [];
+        public Exception? ResolveException { get; set; }
 
-        public Task UpsertSubscriptionsAsync(
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings)
+        {
+        }
+
+        public Task UpsertSubscriptionBindingsAsync(
             string schemaName,
             string subscriberServiceUri,
             string endpointName,
-            IEnumerable<string> subscribedMessageTypes,
+            IReadOnlyList<SubscriptionBinding> bindings,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
             string schemaName,
             IReadOnlyList<string> messageTypes,
+            Func<MessageRoutingContext> getRoutingContext,
             CancellationToken cancellationToken = default)
         {
             ResolveCalls++;
+            if (ResolveException is not null)
+            {
+                throw ResolveException;
+            }
+
+            LastRoutingContext = getRoutingContext();
             return Task.FromResult(SubscriberServiceUris);
         }
 
@@ -995,6 +1044,7 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
             string schemaName,
             string messageType,
             string subscriberService,
+            string? bindingKey = null,
             CancellationToken cancellationToken = default) => Task.FromResult(false);
 
         public Task<int> DeleteSubscriptionsForServiceAsync(
@@ -1209,22 +1259,22 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
             Interlocked.Increment(ref _sends);
             return Task.CompletedTask;
         }
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _publishes);
-            return Task.FromResult(1);
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _publishes);
-            return Task.FromResult(1);
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
         public Task SendBatchAsync(IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default)
         {
             Interlocked.Add(ref _sends, messages.Count);
             return Task.CompletedTask;
         }
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default)
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default)
         {
             Interlocked.Add(ref _publishes, messages.Count);
             return Task.CompletedTask;
@@ -1267,6 +1317,8 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
             Task.CompletedTask;
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) => AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) => RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
     }
 
     private sealed class StubDelayedRetryStore : IDelayedRetryStore

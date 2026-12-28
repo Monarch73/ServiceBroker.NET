@@ -41,6 +41,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession.AcceptAsync(
             reader,
             writer,
+            new SystemTextJsonMessageSerializer(),
             TestContext.CancellationToken);
 
         Assert.IsNull(session);
@@ -56,7 +57,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         var writer = new StubServerStreamWriter<ServiceProto.ConsumeServerFrame>();
 
         RpcException ex = await Assert.ThrowsExactlyAsync<RpcException>(
-            () => GrpcConsumeStreamSession.AcceptAsync(reader, writer, TestContext.CancellationToken));
+            () => GrpcConsumeStreamSession.AcceptAsync(reader, writer, new SystemTextJsonMessageSerializer(), TestContext.CancellationToken));
 
         Assert.AreEqual(StatusCode.InvalidArgument, ex.StatusCode);
     }
@@ -87,7 +88,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             };
 
             RpcException ex = Assert.ThrowsExactly<RpcException>(
-                () => GrpcConsumeStreamSession.MapScheduledOutgoingMessage(scheduled));
+                () => GrpcConsumeStreamSession.MapScheduledOutgoingMessage(scheduled, new SystemTextJsonMessageSerializer()));
 
             Assert.AreEqual(StatusCode.InvalidArgument, ex.StatusCode);
         }
@@ -127,6 +128,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             using GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession.AcceptAsync(
                 reader,
                 writer,
+                new SystemTextJsonMessageSerializer(),
                 TestContext.CancellationToken);
 
             Assert.IsNotNull(session);
@@ -152,7 +154,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         var ack = new DeliveryAckPayload(
             DeliveryId: "del-ack",
             DownstreamSends: [new DownstreamSendItem("billing", "pk-1", sendBytes)],
-            DownstreamPublishes: [new DownstreamPublishItem(["urn:event:order:created:v1"], "pk-2", publishBytes)],
+            DownstreamPublishes: [new DownstreamPublishItem(["urn:event:order:created:v1"], "pk-2", publishBytes, Envelope: null)],
             ResponseEnvelopeJsonUtf8: responseBytes);
 
         SettlementOutcome outcome = await harness.Processor.ProcessSettlementAsync(
@@ -751,13 +753,13 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
             return Task.CompletedTask;
         }
 
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.FromResult(0);
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) => Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
             Publishes.Add((messageTypes, envelopeUtf8Bytes, partitionKey));
-            return Task.FromResult(1);
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
     }
 
@@ -820,6 +822,8 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
 
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) => Task.FromResult(0);
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) => AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) => RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
     }
 
     private sealed class StubDelayedRetryStore : IDelayedRetryStore

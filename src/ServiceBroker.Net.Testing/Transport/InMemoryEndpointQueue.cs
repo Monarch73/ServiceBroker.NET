@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Client.Configuration;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Testing.Transport;
 
@@ -8,7 +9,7 @@ internal sealed class InMemoryEndpointQueue : IDisposable
     private readonly LinkedList<InMemoryQueuedDelivery> _pending = new();
     private readonly Dictionary<string, InMemoryQueuedDelivery> _inFlight = new(StringComparer.Ordinal);
     private readonly HashSet<string> _inFlightPartitionKeys = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _subscribedMessageTypes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<SubscriptionBinding> _subscriptionBindings = [];
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _leaseDuration;
     private readonly Action<InMemoryEndpointQueue>? _onOrphanExpired;
@@ -163,10 +164,19 @@ internal sealed class InMemoryEndpointQueue : IDisposable
             timerToDispose = _orphanReapTimer;
             _orphanReapTimer = null;
 
-            _subscribedMessageTypes.Clear();
-            foreach (ConsumerMessageBinding binding in endpoint.ConsumerBindings)
+            _subscriptionBindings.Clear();
+            if (endpoint.SubscriptionBindings.Count > 0)
             {
-                _subscribedMessageTypes.Add(binding.MessageTypeUrn);
+                _subscriptionBindings.AddRange(endpoint.SubscriptionBindings);
+            }
+            else
+            {
+                foreach (string urn in endpoint.ConsumerBindings
+                    .Select(static b => b.MessageTypeUrn)
+                    .Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    _subscriptionBindings.Add(SubscriptionBinding.CreateUnfiltered(urn));
+                }
             }
         }
 
@@ -184,7 +194,10 @@ internal sealed class InMemoryEndpointQueue : IDisposable
         }
     }
 
-    public bool IsSubscribedToAny(IReadOnlyList<string> messageTypes)
+    public bool MatchesAnyBinding(
+        IReadOnlyList<string> messageTypes,
+        string? routingKey,
+        IReadOnlyDictionary<string, string>? headers)
     {
         ArgumentNullException.ThrowIfNull(messageTypes);
         if (messageTypes.Count == 0)
@@ -194,16 +207,21 @@ internal sealed class InMemoryEndpointQueue : IDisposable
 
         lock (_gate)
         {
-            if (_subscribedMessageTypes.Count == 0)
+            if (_subscriptionBindings.Count == 0)
             {
                 return false;
             }
 
-            for (int i = 0; i < messageTypes.Count; i++)
+            for (int i = 0; i < _subscriptionBindings.Count; i++)
             {
-                if (_subscribedMessageTypes.Contains(messageTypes[i]))
+                SubscriptionBinding binding = _subscriptionBindings[i];
+                for (int j = 0; j < messageTypes.Count; j++)
                 {
-                    return true;
+                    if (string.Equals(binding.MessageTypeUrn, messageTypes[j], StringComparison.OrdinalIgnoreCase)
+                        && SubscriptionRouteMatcher.IsMatch(binding, routingKey, headers))
+                    {
+                        return true;
+                    }
                 }
             }
 
@@ -469,7 +487,7 @@ internal sealed class InMemoryEndpointQueue : IDisposable
 
             _disposed = true;
             _isRegistered = false;
-            _subscribedMessageTypes.Clear();
+            _subscriptionBindings.Clear();
             timerToDispose = _orphanReapTimer;
             _orphanReapTimer = null;
         }

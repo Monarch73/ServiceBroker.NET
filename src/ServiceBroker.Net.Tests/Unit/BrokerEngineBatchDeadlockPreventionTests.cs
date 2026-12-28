@@ -1,6 +1,7 @@
 using System.Text;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -141,7 +142,8 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
             new UnusedServiceBrokerTransport(),
             new UnusedSubscriptionRegistry(),
             dialogPool,
-            options);
+            options,
+            new SystemTextJsonMessageSerializer());
 
         return new BrokerEngine(
             sqlFactory,
@@ -239,6 +241,8 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
             string targetServiceUri,
             CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) => AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) => RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
     }
 
     private sealed class FakeTransactionFactory : IBrokerTransactionFactory
@@ -333,11 +337,12 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
 
     private sealed class UnusedSubscriptionRegistry : ISubscriptionRegistry
     {
-        public Task UpsertSubscriptionsAsync(string schemaName, string subscriberServiceUri, string endpointName, IEnumerable<string> subscribedMessageTypes, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings) => throw new NotSupportedException();
+        public Task UpsertSubscriptionBindingsAsync(string schemaName, string subscriberServiceUri, string endpointName, IReadOnlyList<SubscriptionBinding> bindings, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, Func<MessageRoutingContext> getRoutingContext, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public void InvalidateCache() => throw new NotSupportedException();
         public Task<IReadOnlyList<ServiceBroker.Net.Management.SubscriptionDto>> ListSubscriptionsAsync(string schemaName, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, string? bindingKey = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 }

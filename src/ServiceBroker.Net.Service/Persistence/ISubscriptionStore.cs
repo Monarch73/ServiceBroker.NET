@@ -1,4 +1,6 @@
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Service.Persistence;
 
@@ -9,19 +11,22 @@ namespace ServiceBroker.Net.Service.Persistence;
 public interface ISubscriptionStore
 {
     /// <summary>
-    /// Autonomously upserts all <paramref name="messageTypes"/> for <paramref name="subscriberService"/> and <paramref name="endpointName"/>.
+    /// Autonomously replaces the bindings of <paramref name="subscriberService"/> for every message type in
+    /// <paramref name="bindings"/> in one transaction. Bindings of other message types and endpoints are not touched.
     /// </summary>
     /// <param name="schemaName">The target SQL schema name.</param>
     /// <param name="endpointName">The logical endpoint name.</param>
     /// <param name="subscriberService">The subscriber Service Broker service URI.</param>
-    /// <param name="messageTypes">The distinct logical message type URNs.</param>
+    /// <param name="bindings">The complete set of bindings per listed message type.</param>
     /// <param name="nowUtc">The UTC timestamp recorded for registration/last-seen tracking.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
-    Task UpsertSubscriptionsAsync(
+    /// <returns>Any message types whose previous filtered bindings were replaced by unfiltered bindings.</returns>
+    /// <exception cref="ServiceBrokerConfigurationException">Thrown before any write when a binding exceeds the SQL Server index key size.</exception>
+    Task<IReadOnlyList<ReplacedBindingCount>> UpsertSubscriptionBindingsAsync(
         string schemaName,
         string endpointName,
         string subscriberService,
-        IReadOnlyList<string> messageTypes,
+        IReadOnlyList<SubscriptionBinding> bindings,
         DateTime nowUtc,
         CancellationToken cancellationToken = default);
 
@@ -36,17 +41,19 @@ public interface ISubscriptionStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Autonomously deletes a single subscription row matching <paramref name="messageType"/> and <paramref name="subscriberService"/>.
+    /// Autonomously deletes the bindings matching <paramref name="messageType"/> and <paramref name="subscriberService"/>.
     /// </summary>
     /// <param name="schemaName">The target SQL schema name.</param>
     /// <param name="messageType">The logical message type URN.</param>
     /// <param name="subscriberService">The subscriber Service Broker service URI.</param>
+    /// <param name="bindingKey">Optional binding key; <see langword="null"/> deletes every binding of the subscriber for the message type.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
-    /// <returns><see langword="true"/> if a row was deleted; otherwise <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> if at least one row was deleted; otherwise <see langword="false"/>.</returns>
     Task<bool> DeleteSubscriptionAsync(
         string schemaName,
         string messageType,
         string subscriberService,
+        string? bindingKey = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -62,12 +69,12 @@ public interface ISubscriptionStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Autonomously loads all <c>(MessageType, SubscriberService)</c> pairs from <c>[sb].[Subscriptions]</c>.
+    /// Autonomously loads the routing-relevant columns of all rows in <c>[sb].[Subscriptions]</c>.
     /// </summary>
     /// <param name="schemaName">The target SQL schema name.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
-    /// <returns>The list of <c>(MessageType, SubscriberService)</c> pairs.</returns>
-    Task<IReadOnlyList<(string MessageType, string SubscriberService)>> LoadSubscriptionIndexAsync(
+    /// <returns>One entry per persisted binding.</returns>
+    Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexAsync(
         string schemaName,
         CancellationToken cancellationToken = default);
 }

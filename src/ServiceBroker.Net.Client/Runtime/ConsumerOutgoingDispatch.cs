@@ -98,7 +98,8 @@ internal static class ConsumerOutgoingDispatch
             endpointName,
             prepared.Context.PartitionKey,
             prepared.Envelope.MessageTypes,
-            prepared.EnvelopeBytes);
+            prepared.EnvelopeBytes,
+            prepared.Envelope.RoutingKey);
 
         if (scheduleTokenId is { } tokenId && scheduledEnqueueTimeUtc is { } scheduledUtc)
         {

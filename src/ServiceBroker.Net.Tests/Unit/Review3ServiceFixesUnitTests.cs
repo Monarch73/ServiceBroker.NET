@@ -227,7 +227,7 @@ public sealed class Review3ServiceFixesUnitTests
         var dynamicReplyStore = new SqlDynamicReplyTopologyStore(txFactory);
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, options);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, options);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, options, new SystemTextJsonMessageSerializer());
         using var engine = new BrokerEngine(
             connectionFactory,
             txFactory,

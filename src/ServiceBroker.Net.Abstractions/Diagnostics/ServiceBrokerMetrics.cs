@@ -46,6 +46,11 @@ public static class ServiceBrokerMetrics
         unit: "{message}",
         description: "Total events published with zero active subscribers (FR-025).");
 
+    private static readonly Counter<long> PublishAlternateRoutedCounter = Meter.CreateCounter<long>(
+        "servicebroker.publish.alternate_routed",
+        unit: "{message}",
+        description: "Total unroutable published events routed to a configured alternate endpoint.");
+
     private static readonly Counter<long> MessagesReceivedCounter = Meter.CreateCounter<long>(
         "servicebroker.messages.received",
         unit: "{message}",
@@ -258,6 +263,17 @@ public static class ServiceBrokerMetrics
     public static void RecordPublishUnsubscribed(string messageType) =>
         PublishUnsubscribedCounter.Add(
             1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerMessageType, messageType));
+
+    /// <summary>
+    /// Records an unroutable published event routed to an alternate endpoint. Never pass a routing key as a tag value.
+    /// </summary>
+    /// <param name="alternateEndpoint">The configured alternate endpoint name.</param>
+    /// <param name="messageType">The logical message type URN.</param>
+    public static void RecordPublishAlternateRouted(string alternateEndpoint, string messageType) =>
+        PublishAlternateRoutedCounter.Add(
+            1,
+            new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.MessagingDestinationName, alternateEndpoint),
             new KeyValuePair<string, object?>(ServiceBrokerDiagnostics.Tags.ServiceBrokerMessageType, messageType));
 
     /// <summary>Records messages received from SQL Server or over a gRPC stream.</summary>

@@ -1024,6 +1024,25 @@ public sealed partial class ArchitectureGuardTests
             files.Add((filePath, sourceNs, cleaned));
         }
 
+        var siblingNamespaces = new Dictionary<string, string>(StringComparer.Ordinal);
+        string childPrefix = $"{rootNamespace}.";
+        foreach (string ns in declaredNamespaces)
+        {
+            if (ns.StartsWith(childPrefix, StringComparison.Ordinal))
+            {
+                string remainder = ns[childPrefix.Length..];
+                int dotIndex = remainder.IndexOf('.');
+                string childSegment = dotIndex >= 0 ? remainder[..dotIndex] : remainder;
+                siblingNamespaces.TryAdd(childSegment, childPrefix + childSegment);
+            }
+        }
+
+        Regex? siblingQualifiedRegex = siblingNamespaces.Count > 0
+            ? new Regex(
+                $"(?<![A-Za-z0-9_.])({string.Join('|', siblingNamespaces.Keys.OrderByDescending(static k => k.Length).Select(Regex.Escape))})\\.[A-Z][A-Za-z0-9_]*",
+                RegexOptions.Compiled)
+            : null;
+
         var graph = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (string ns in declaredNamespaces)
         {
@@ -1054,6 +1073,19 @@ public sealed partial class ArchitectureGuardTests
                 if (!string.Equals(resolved, sourceNs, StringComparison.Ordinal))
                 {
                     targets.Add(resolved);
+                }
+            }
+
+            if (siblingQualifiedRegex is not null && sourceNs.StartsWith(childPrefix, StringComparison.Ordinal))
+            {
+                foreach (Match siblingMatch in siblingQualifiedRegex.Matches(bodyWithoutDirectives))
+                {
+                    string childSegment = siblingMatch.Groups[1].Value;
+                    string resolved = siblingNamespaces[childSegment];
+                    if (!string.Equals(resolved, sourceNs, StringComparison.Ordinal))
+                    {
+                        targets.Add(resolved);
+                    }
                 }
             }
         }

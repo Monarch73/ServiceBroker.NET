@@ -16,6 +16,12 @@ internal static class ServiceBrokerLogEventIds
     public const int PayloadLoggingEnabledWarning = 1011;
     public const int PayloadInspectionEnabledWarning = 1012;
     public const int AdministrativeDialogCleanupExecuted = 1013;
+    public const int PublishRoutedToAlternate = 1014;
+    public const int AlternateRoutingLoopPrevented = 1015;
+    public const int FaultNotRoutedToAlternate = 1016;
+    public const int CorruptSubscriptionRow = 1017;
+    public const int FilteredBindingsReplacedByUnfiltered = 1018;
+    public const int CorruptSubscriptionRowListingFallback = 1019;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;
@@ -32,6 +38,8 @@ internal static class ServiceBrokerLogEventIds
     public const int RecurringScheduleDeleted = 2014;
     public const int RecurringScheduleDialogCloseFailed = 2015;
     public const int RecurringScheduleOrphanTimersReconciled = 2016;
+    public const int ScheduledMessageDispatchFailed = 2017;
+    public const int RecurringScheduleDispatchFailed = 2018;
 
     public const int MessageDeadLettered = 3001;
     public const int ServiceBrokerDialogError = 3002;

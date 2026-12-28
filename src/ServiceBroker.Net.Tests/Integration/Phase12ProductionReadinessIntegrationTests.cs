@@ -214,7 +214,15 @@ public sealed partial class Phase12ProductionReadinessIntegrationTests
             await using var dropLogin = new SqlCommand(
                 $"IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'{loginName}') DROP LOGIN [{loginName}];",
                 masterConn);
-            await dropLogin.ExecuteNonQueryAsync(CancellationToken.None);
+            try
+            {
+                await dropLogin.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (SqlException ex)
+            {
+                // A session that is still closing blocks DROP LOGIN; throwing here would hide the failure of the test itself.
+                TestContext.WriteLine($"Could not drop test login '{loginName}': {ex.Message}");
+            }
         }
     }
 

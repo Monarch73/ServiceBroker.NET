@@ -13,7 +13,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Current framework metadata schema version stored in <c>[sb].[SchemaVersions]</c>.
     /// </summary>
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 6;
 
     /// <summary>
     /// Default SQL Server schema owning Service Broker queues and metadata tables.
@@ -33,7 +33,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical library version recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string LibraryVersion = "2.4.0";
+    public const string LibraryVersion = "2.5.0";
 
     /// <summary>
     /// Canonical initial schema version description preserved for historical reference.
@@ -43,7 +43,7 @@ public sealed class TopologyModel : ITopologyModel
     /// <summary>
     /// Canonical current schema version description recorded in <c>[sb].[SchemaVersions]</c> and provisioning scripts.
     /// </summary>
-    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.4 topology with T-SQL native publish/send bridge";
+    public const string CurrentSchemaDescription = "ServiceBroker.NET v2.5 topology with topic wildcard and header routing";
 
     /// <summary>
     /// Metadata table tracking applied topology schema versions and <c>service_broker_guid</c>.
@@ -99,6 +99,11 @@ public sealed class TopologyModel : ITopologyModel
     /// Stored procedure name for multicast T-SQL native event publishes.
     /// </summary>
     public const string PublishStoredProcedureName = "sp_Publish";
+
+    /// <summary>
+    /// Scalar function name for topic wildcard matching in T-SQL native event publishes.
+    /// </summary>
+    public const string MatchRoutingKeyFunctionName = "fn_MatchRoutingKey";
 
     /// <summary>
     /// Default least-privilege SQL database role granted <c>EXECUTE</c>-only access to T-SQL enqueue procedures.
@@ -185,6 +190,12 @@ public sealed class TopologyModel : ITopologyModel
     /// </summary>
     public const string SentByAny = "ANY";
 
+    private const string SubscriptionRegistrationLockSuffix = ":registration";
+    internal const int SubscriptionRegistrationLockTimeoutMs = 15_000;
+
+    internal static string FormatSubscriptionRegistrationLockResource(string qualifiedSubscriptionsTable) =>
+        $"{qualifiedSubscriptionsTable}{SubscriptionRegistrationLockSuffix}";
+
     private const string BusQueueSuffix = "_bus";
     private const string BusServiceSegment = "/bus";
     private const string ReplyServiceSegment = "/reply/";
@@ -209,6 +220,8 @@ public sealed class TopologyModel : ITopologyModel
         RecurringSchedulesTableName,
         TSqlDialogPoolTableName,
     ];
+
+    private static readonly IReadOnlyList<string> FixedScalarFunctions = [MatchRoutingKeyFunctionName];
 
     private static readonly IReadOnlyList<string> FixedStoredProcedures =
     [
@@ -346,6 +359,9 @@ public sealed class TopologyModel : ITopologyModel
 
     /// <inheritdoc />
     public IReadOnlyList<string> StoredProcedures => FixedStoredProcedures;
+
+    /// <inheritdoc />
+    public IReadOnlyList<string> ScalarFunctions => FixedScalarFunctions;
 
     /// <inheritdoc />
     public IReadOnlyList<EndpointTopologyModel> Endpoints { get; }

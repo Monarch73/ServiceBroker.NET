@@ -606,6 +606,8 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         CircuitBreakerPolicyDefinition circuitBreaker = ep.CircuitBreakerPolicy ?? _globalCircuitBreaker;
         RateLimitPolicyDefinition rateLimit = ep.RateLimitPolicy ?? _globalRateLimit;
 
+        IReadOnlyList<SubscriptionBinding> subscriptionBindings = CompileSubscriptionBindings(ep.EndpointName, bindings, ep.SubscriptionBindings);
+
         var registration = new ClientEndpointRegistration(
             ep.EndpointName,
             ep.ConcurrencyLimit,
@@ -625,10 +627,74 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             ep.PublishFaults ?? options.PublishFaults,
             ep.IsTemporary,
             ep.IsTemporary ? ep.TtlAfterDisconnect : null,
-            ep.EnableDeadLetterQueue);
+            ep.EnableDeadLetterQueue)
+        {
+            SubscriptionBindings = subscriptionBindings,
+        };
 
         ClientConfigurationValidator.ValidateCompiledBatchBindings(registration);
         return registration;
+    }
+
+    private static List<SubscriptionBinding> CompileSubscriptionBindings(
+        string endpointName,
+        List<ConsumerMessageBinding> consumerBindings,
+        IReadOnlyList<PendingSubscriptionBinding> pendingBindings)
+    {
+        var urnByMessageType = new Dictionary<Type, string>();
+        var distinctUrns = new List<string>();
+        var seenUrns = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < consumerBindings.Count; i++)
+        {
+            ConsumerMessageBinding consumerBinding = consumerBindings[i];
+            urnByMessageType.TryAdd(consumerBinding.MessageType, consumerBinding.MessageTypeUrn);
+            if (seenUrns.Add(consumerBinding.MessageTypeUrn))
+            {
+                distinctUrns.Add(consumerBinding.MessageTypeUrn);
+            }
+        }
+
+        var compiled = new List<SubscriptionBinding>();
+        var seenBindings = new HashSet<SubscriptionBinding>();
+        var explicitlyBoundUrns = new HashSet<string>(StringComparer.Ordinal);
+
+        for (int i = 0; i < pendingBindings.Count; i++)
+        {
+            PendingSubscriptionBinding pending = pendingBindings[i];
+            if (!urnByMessageType.TryGetValue(pending.MessageType, out string? urn))
+            {
+                throw new ServiceBrokerConfigurationException(
+                    $"Endpoint '{endpointName}' declares a subscription binding for message type '{pending.MessageType.FullName}', which is not consumed by any consumer registered on that endpoint.");
+            }
+
+            SubscriptionBinding binding = SubscriptionBinding.Create(
+                urn,
+                pending.RoutingKeyPattern,
+                pending.HeaderFilters,
+                pending.HeaderMatchMode);
+            explicitlyBoundUrns.Add(urn);
+            if (seenBindings.Add(binding))
+            {
+                compiled.Add(binding);
+            }
+        }
+
+        for (int i = 0; i < distinctUrns.Count; i++)
+        {
+            string urn = distinctUrns[i];
+            if (explicitlyBoundUrns.Contains(urn))
+            {
+                continue;
+            }
+
+            SubscriptionBinding unfiltered = SubscriptionBinding.CreateUnfiltered(urn);
+            if (seenBindings.Add(unfiltered))
+            {
+                compiled.Add(unfiltered);
+            }
+        }
+
+        return compiled;
     }
 
     private void RegisterStartupRecurringSchedule(
@@ -643,7 +709,7 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
         var options = new RecurringScheduleOptions();
         configure?.Invoke(options);
 
-        (string validKey, string normalizedCron, string timeZoneId, Dictionary<string, string> headers) =
+        (string validKey, string normalizedCron, string timeZoneId, Dictionary<string, string> headers, string? routingKey) =
             ClientConfigurationValidator.ValidateRecurringSchedule(
                 scheduleKey,
                 isPublish,
@@ -668,7 +734,8 @@ internal sealed class ServiceBrokerClientConfigurator(IServiceCollection? servic
             TimeToLive: options.TimeToLive,
             Headers: headers,
             Message: message,
-            MessageClrType: messageClrType));
+            MessageClrType: messageClrType,
+            RoutingKey: routingKey));
     }
 
     private void RegisterConsumerType(Type consumerType)

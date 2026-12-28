@@ -5,8 +5,8 @@ using ServiceBroker.Net.Service.Infrastructure;
 namespace ServiceBroker.Net.Service.Topology;
 
 /// <summary>
-/// Builds the native T-SQL enqueue bridge stored procedure DDL statements
-/// (<c>sp_Send</c> and <c>sp_Publish</c>) using <see cref="ServiceBrokerHeaders"/> constants,
+/// Builds the native T-SQL enqueue bridge DDL statements
+/// (<c>fn_MatchRoutingKey</c>, <c>sp_Send</c>, and <c>sp_Publish</c>) using <see cref="ServiceBrokerHeaders"/> constants,
 /// strict UTF-8 encoding, and pooled dialog reuse with zero dynamic SQL.
 /// </summary>
 internal static class TSqlBridgeProcedureScriptBuilder
@@ -14,10 +14,80 @@ internal static class TSqlBridgeProcedureScriptBuilder
     private const string EnvelopeVersion = MessageEnvelope.CurrentVersion;
     private const int MaxTargetEndpointLength = 64;
     private const int MaxMessageTypeLength = 256;
-    private const int MaxHeaderKeyLength = 256;
-    private const int MaxHeaderValueLength = 4096;
-    private const int MaxTotalHeaders = 64;
+    private const int MaxHeaderKeyLength = RoutingKeyValidator.MaxHeaderFilterKeyLength;
+    private const int MaxHeaderValueLength = SystemTextJsonMessageSerializer.DefaultMaxHeaderValueLength;
+    private const int MaxTotalHeaders = SystemTextJsonMessageSerializer.DefaultMaxHeaderCount;
     private const string Utf8Collation = "Latin1_General_100_CI_AS_SC_UTF8";
+
+    /// <summary>
+    /// Builds the idempotent <c>CREATE OR ALTER FUNCTION</c> statement for <c>fn_MatchRoutingKey</c>, the T-SQL counterpart
+    /// of <see cref="SubscriptionRouteMatcher.IsTopicMatch(string?, string?)"/>. On a mismatch only the most recent
+    /// <c>#</c> is extended, which bounds the work to pattern segments times key segments.
+    /// </summary>
+    internal static string BuildMatchRoutingKeyFunctionSql(ITopologyModel model)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+
+        string function = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.MatchRoutingKeyFunctionName);
+
+        return $$"""
+            CREATE OR ALTER FUNCTION {{function}} (@Pattern NVARCHAR(256), @RoutingKey NVARCHAR(256))
+            RETURNS BIT
+            WITH SCHEMABINDING
+            AS
+            BEGIN
+                IF @Pattern IS NULL
+                BEGIN
+                    RETURN 1;
+                END;
+
+                -- A trailing dot terminates every segment; an absent routing key has no segments.
+                DECLARE @p NVARCHAR(257) = @Pattern + N'.';
+                DECLARE @k NVARCHAR(257) = CASE WHEN DATALENGTH(@RoutingKey) > 0 THEN @RoutingKey + N'.' ELSE N'' END;
+                DECLARE @pEnd INT = DATALENGTH(@p) / 2;
+                DECLARE @kEnd INT = DATALENGTH(@k) / 2;
+                IF @kEnd - DATALENGTH(REPLACE(@k, N'.', N'')) / 2 > {{RoutingKeyValidator.MaxRoutingKeySegments}}
+                BEGIN
+                    RETURN 0;
+                END;
+
+                DECLARE @pPos INT = 1, @kPos INT = 1, @hashP INT = 0, @hashK INT = 0;
+                DECLARE @pNext INT, @kNext INT, @segment NVARCHAR(256);
+                WHILE @kPos <= @kEnd
+                BEGIN
+                    SET @pNext = CASE WHEN @pPos <= @pEnd THEN CHARINDEX(N'.', @p, @pPos) + 1 ELSE @pPos END;
+                    SET @segment = CASE WHEN @pPos <= @pEnd THEN SUBSTRING(@p, @pPos, @pNext - @pPos - 1) END;
+                    SET @kNext = CHARINDEX(N'.', @k, @kPos) + 1;
+
+                    IF @segment = N'#'
+                    BEGIN
+                        SET @hashP = @pNext;
+                        SET @hashK = @kPos;
+                        SET @pPos = @pNext;
+                    END
+                    ELSE IF @segment = N'*'
+                        OR @segment COLLATE Latin1_General_100_BIN2 = SUBSTRING(@k, @kPos, @kNext - @kPos - 1) COLLATE Latin1_General_100_BIN2
+                    BEGIN
+                        SET @pPos = @pNext;
+                        SET @kPos = @kNext;
+                    END
+                    ELSE IF @hashP > 0
+                    BEGIN
+                        SET @hashK = CHARINDEX(N'.', @k, @hashK) + 1;
+                        SET @pPos = @hashP;
+                        SET @kPos = @hashK;
+                    END
+                    ELSE
+                    BEGIN
+                        RETURN 0;
+                    END;
+                END;
+
+                -- The key is consumed, so only # segments may remain in the pattern.
+                RETURN CASE WHEN DATALENGTH(REPLACE(SUBSTRING(@p, @pPos, @pEnd), N'#.', N'')) = 0 THEN 1 ELSE 0 END;
+            END;
+            """;
+    }
 
     /// <summary>
     /// Builds the idempotent <c>CREATE OR ALTER PROCEDURE</c> statement for <c>sp_Send</c>.
@@ -99,6 +169,8 @@ internal static class TSqlBridgeProcedureScriptBuilder
 
         string publishProc = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.PublishStoredProcedureName);
         string subscriptionsTable = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.SubscriptionsTableName);
+        string lockResourceLiteral = TopologyModel.FormatSubscriptionRegistrationLockResource(subscriptionsTable).Replace("'", "''", StringComparison.Ordinal);
+        string matchFunction = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, TopologyModel.MatchRoutingKeyFunctionName);
         ProcedureContext context = BuildContext(model);
 
         string commonValidation = BuildCommonTSqlValidationSql();
@@ -108,6 +180,14 @@ internal static class TSqlBridgeProcedureScriptBuilder
             includeDestinationService: false);
         string slotHash = BuildTSqlDialogSlotHashSql();
         string acquireAndSend = BuildAcquirePooledDialogAndSendSql(context, "        ");
+
+        // Header keys are ASCII case-insensitive, values are exact, and of keys that differ only in case the last one counts,
+        // exactly as in SubscriptionRouteMatcher. DATALENGTH is needed because "=" ignores trailing spaces.
+        const string matchingHeader =
+            "SELECT 1 FROM (SELECT TOP (1) h.[Value] FROM @headers AS h "
+            + "WHERE h.[Key] = UPPER(f.[key] COLLATE Latin1_General_100_BIN2) AND DATALENGTH(h.[Key]) = DATALENGTH(f.[key]) "
+            + "ORDER BY h.[Ordinal] DESC) AS m "
+            + "WHERE m.[Value] = f.[value] COLLATE Latin1_General_100_BIN2 AND DATALENGTH(m.[Value]) = DATALENGTH(f.[value])";
 
         return $"""
             CREATE OR ALTER PROCEDURE {publishProc}
@@ -134,18 +214,108 @@ internal static class TSqlBridgeProcedureScriptBuilder
 
             {envelopeAndUtf8}
 
+                -- Filter keys are ASCII, so other header keys can never match.
+                DECLARE @headers TABLE (
+                    [Ordinal] INT IDENTITY(1, 1) NOT NULL PRIMARY KEY CLUSTERED,
+                    [Key] NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NOT NULL,
+                    [Value] NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NULL
+                );
+                INSERT INTO @headers ([Key], [Value])
+                SELECT UPPER([key] COLLATE Latin1_General_100_BIN2), [value]
+                FROM OPENJSON(@mergedHeadersJson)
+                WHERE [key] COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[^ -~]%'
+                OPTION (MAXDOP 1);
+
                 DECLARE @subscribers TABLE (
                     [RowId] INT IDENTITY(1, 1) NOT NULL PRIMARY KEY CLUSTERED,
                     [SubscriberService] NVARCHAR(256) NOT NULL
                 );
 
-                INSERT INTO @subscribers ([SubscriberService])
-                SELECT DISTINCT [SubscriberService]
-                FROM {subscriptionsTable}
-                WHERE [MessageType] = @MessageType
-                ORDER BY [SubscriberService] ASC;
+                DECLARE @subReadStartedTran BIT = 0;
+                DECLARE @hadXactAbort BIT = CASE WHEN (@@OPTIONS & 16384) <> 0 THEN 1 ELSE 0 END;
+                DECLARE @subLockAcquired BIT = 0;
 
-                SET @MatchedSubscribers = @@ROWCOUNT;
+                IF @@TRANCOUNT = 0
+                BEGIN
+                    SET XACT_ABORT ON;
+                    BEGIN TRANSACTION;
+                    SET @subReadStartedTran = 1;
+                END;
+
+                BEGIN TRY
+                    DECLARE @subLockResult INT;
+                    EXECUTE @subLockResult = sys.sp_getapplock
+                        @Resource = N'{lockResourceLiteral}',
+                        @LockMode = 'Shared',
+                        @LockOwner = 'Transaction',
+                        @LockTimeout = {TopologyModel.SubscriptionRegistrationLockTimeoutMs},
+                        @DbPrincipal = 'public';
+
+                    IF @subLockResult < 0
+                    BEGIN
+                        THROW 51013, N'Timed out acquiring shared subscription registration lock.', 1;
+                    END;
+
+                    SET @subLockAcquired = 1;
+
+                    INSERT INTO @subscribers ([SubscriberService])
+                    SELECT DISTINCT s.[SubscriberService]
+                    FROM {subscriptionsTable} AS s
+                    WHERE s.[MessageType] = @MessageType
+                        AND (s.[RoutingKeyPattern] IS NULL OR {matchFunction}(s.[RoutingKeyPattern], @normalizedRoutingKey) = 1)
+                        AND (s.[HeaderFiltersJson] IS NULL
+                            OR (s.[MatchAllHeaders] = 1 AND NOT EXISTS (
+                                SELECT 1
+                                FROM OPENJSON(s.[HeaderFiltersJson]) AS f
+                                WHERE NOT EXISTS ({matchingHeader})))
+                            OR (s.[MatchAllHeaders] = 0 AND EXISTS (
+                                SELECT 1
+                                FROM OPENJSON(s.[HeaderFiltersJson]) AS f
+                                WHERE EXISTS ({matchingHeader}))))
+                    ORDER BY s.[SubscriberService] ASC;
+
+                    SET @MatchedSubscribers = @@ROWCOUNT;
+
+                    EXECUTE sys.sp_releaseapplock
+                        @Resource = N'{lockResourceLiteral}',
+                        @LockOwner = 'Transaction',
+                        @DbPrincipal = 'public';
+                    SET @subLockAcquired = 0;
+
+                    IF @subReadStartedTran = 1
+                    BEGIN
+                        COMMIT TRANSACTION;
+                        SET @subReadStartedTran = 0;
+                        IF @hadXactAbort = 0
+                        BEGIN
+                            SET XACT_ABORT OFF;
+                        END;
+                    END;
+                END TRY
+                BEGIN CATCH
+                    IF @subReadStartedTran = 1
+                    BEGIN
+                        IF XACT_STATE() <> 0
+                        BEGIN
+                            ROLLBACK TRANSACTION;
+                        END;
+                        SET @subReadStartedTran = 0;
+                        IF @hadXactAbort = 0
+                        BEGIN
+                            SET XACT_ABORT OFF;
+                        END;
+                    END
+                    ELSE IF @subLockAcquired = 1 AND XACT_STATE() = 1
+                    BEGIN
+                        EXECUTE sys.sp_releaseapplock
+                            @Resource = N'{lockResourceLiteral}',
+                            @LockOwner = 'Transaction',
+                            @DbPrincipal = 'public';
+                        SET @subLockAcquired = 0;
+                    END;
+                    THROW;
+                END CATCH;
+
                 IF @MatchedSubscribers = 0
                 BEGIN
                     RETURN;
@@ -240,9 +410,22 @@ internal static class TSqlBridgeProcedureScriptBuilder
                 END;
             END;
 
+            DECLARE @normalizedRoutingKey NVARCHAR(256) = CASE WHEN DATALENGTH(@RoutingKey) > 0 THEN @RoutingKey END;
+            IF @normalizedRoutingKey IS NOT NULL
+                AND (DATALENGTH(@normalizedRoutingKey) / 2 > {RoutingKeyValidator.MaxRoutingKeyLength}
+                    OR DATALENGTH(@normalizedRoutingKey) <> LEN(@normalizedRoutingKey) * 2
+                    OR @normalizedRoutingKey COLLATE Latin1_General_100_BIN2 LIKE N'%[^-a-zA-Z0-9_.]%'
+                    OR LEFT(@normalizedRoutingKey, 1) = N'.'
+                    OR RIGHT(@normalizedRoutingKey, 1) = N'.'
+                    OR CHARINDEX(N'..', @normalizedRoutingKey) > 0
+                    OR LEN(@normalizedRoutingKey) - LEN(REPLACE(@normalizedRoutingKey, N'.', N'')) >= {RoutingKeyValidator.MaxRoutingKeySegments})
+            BEGIN
+                THROW 51012, N'RoutingKey must be dot-delimited non-empty segments of ASCII letters, digits, _ or - (max {RoutingKeyValidator.MaxRoutingKeyLength} chars, {RoutingKeyValidator.MaxRoutingKeySegments} segments).', 1;
+            END;
+
             DECLARE @systemHeaderCount INT = 2
                 + CASE WHEN @PartitionKey IS NOT NULL AND LEN(LTRIM(RTRIM(@PartitionKey))) > 0 THEN 1 ELSE 0 END
-                + CASE WHEN @RoutingKey IS NOT NULL AND LEN(LTRIM(RTRIM(@RoutingKey))) > 0 THEN 1 ELSE 0 END;
+                + CASE WHEN @normalizedRoutingKey IS NOT NULL THEN 1 ELSE 0 END;
 
             IF (@callerHeaderCount + @systemHeaderCount) > {MaxTotalHeaders}
             BEGIN
@@ -312,9 +495,9 @@ internal static class TSqlBridgeProcedureScriptBuilder
             BEGIN
                 SET @mergedHeadersJson = JSON_MODIFY(@mergedHeadersJson, N'$."{{ServiceBrokerHeaders.PartitionKey}}"', @PartitionKey);
             END;
-            IF @RoutingKey IS NOT NULL AND LEN(LTRIM(RTRIM(@RoutingKey))) > 0
+            IF @normalizedRoutingKey IS NOT NULL
             BEGIN
-                SET @mergedHeadersJson = JSON_MODIFY(@mergedHeadersJson, N'$."{{ServiceBrokerHeaders.RoutingKey}}"', @RoutingKey);
+                SET @mergedHeadersJson = JSON_MODIFY(@mergedHeadersJson, N'$."{{ServiceBrokerHeaders.RoutingKey}}"', @normalizedRoutingKey);
             END;
 
             DECLARE @envelopeJson NVARCHAR(MAX) = JSON_OBJECT(
@@ -329,6 +512,7 @@ internal static class TSqlBridgeProcedureScriptBuilder
                 'sentAt': @sentAtIso,
                 'expiresAt': @expiresAtIso,
                 'sourceService': @SourceEndpoint,{{destinationLine}}
+                'routingKey': @normalizedRoutingKey,
                 'contentType': N'application/json; charset=utf-8',
                 'headers': JSON_QUERY(@mergedHeadersJson),
                 'payload': JSON_QUERY(@PayloadJson)

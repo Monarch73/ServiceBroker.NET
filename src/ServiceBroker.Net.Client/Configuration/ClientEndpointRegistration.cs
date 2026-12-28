@@ -1,5 +1,6 @@
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
@@ -25,6 +26,8 @@ internal sealed record ClientEndpointRegistration(
     bool EnableDeadLetterQueue = true)
 {
     public string MetricEndpointName => ServiceBrokerDiagnostics.GetMetricDestinationName(EndpointName, IsTemporary);
+
+    public IReadOnlyList<SubscriptionBinding> SubscriptionBindings { get; init; } = [];
 
     public bool HasBatchConsumers
     {

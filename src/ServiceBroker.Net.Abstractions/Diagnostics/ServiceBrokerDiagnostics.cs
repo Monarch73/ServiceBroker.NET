@@ -117,6 +117,12 @@ public static class ServiceBrokerDiagnostics
 
         /// <summary>Bounded trigger kind classification for a recurring schedule firing.</summary>
         public const string ServiceBrokerRecurringTriggerKind = "servicebroker.recurring.trigger_kind";
+
+        /// <summary>Routing key of a published message (tracing tag only; never attach to metrics).</summary>
+        public const string ServiceBrokerRoutingKey = "servicebroker.routing_key";
+
+        /// <summary>Alternate endpoint that received an unroutable published message (tracing tag only; never attach to metrics).</summary>
+        public const string ServiceBrokerAlternateEndpoint = "servicebroker.alternate_endpoint";
     }
 
     /// <summary>Bounded trigger kind values for <see cref="Tags.ServiceBrokerRecurringTriggerKind"/>.</summary>

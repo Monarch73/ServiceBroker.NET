@@ -442,7 +442,8 @@ internal sealed class InMemoryRecurringScheduler : IAsyncDisposable
                 snapshot.EndpointName,
                 snapshot.PartitionKey,
                 snapshot.MessageTypes,
-                bytes));
+                bytes,
+                SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(explicitRoutingKey: null, envelope)));
     }
 
     private ITimer CreateUnarmedTimer(string scheduleKey, out TimerCallbackState state)

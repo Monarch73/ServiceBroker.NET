@@ -8,6 +8,7 @@ Application services referencing `ServiceBroker.Net.Client` hold **zero SQL Serv
 
 - **Zero SQL Credentials in Apps:** Only `ServiceBroker.Net.Service` talks to SQL Server; clients connect over gRPC (port `5001`).
 - **Temporary / Per-Instance Fan-Out Endpoints:** Register ephemeral per-replica endpoints via `TemporaryEndpoint(...)` with deterministic SHA-256 `tmp-{prefix}-{hash12}` slugs, configurable disconnect TTL and optional DLQ, graceful shutdown unregister, `ValidateOnly` fail-fast validation, and cardinality-safe `"tmp:*"` metrics.
+- **Topic Wildcard & Header Routing:** Bind endpoints with `BindRoutingKey<TMessage>`, `BindHeaders<TMessage>` (`All`/`Any`), or combined `Bind<TMessage>` (`ISubscriptionBindingConfigurator`), publish with `SendContext.RoutingKey` / `RecurringScheduleOptions.RoutingKey`, and read the effective key via C# 14 `ConsumeContext.RoutingKey`.
 - **Familiar Ergonomics:** `IBus`, `IMessageScheduler`, `IRecurringMessageScheduler`, `ISendEndpointProvider`, `IPublishEndpoint`, `IRequestClient<TRequest>`, and `IConsumer<TMessage>` with focused DI lifetimes.
 - **Native Message Scheduling & Cancellation:** Schedule one-shot commands/events via `IMessageScheduler`, `IBus`, `ConsumeContext`, or `SendContext.ScheduledEnqueueTime`, and declare recurring CRON schedules via `IRecurringMessageScheduler` (`AddRecurringSend` / `AddRecurringPublish`). Backed by native SQL Server `BEGIN CONVERSATION TIMER` on the broker with zero table polling, DST-safe timezones, atomic consume-and-schedule via `DeliveryAck.downstream_schedules`, and deadlock-free cancellation.
 - **Strict Ordering & Parallelism:** Optional `PartitionKey` guarantees FIFO delivery per entity (via SQL conversation groups) while scaling horizontally across keys.
@@ -36,7 +37,7 @@ dotnet add package ServiceBroker.Net.Client
 | Package | Namespace | Purpose |
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI extensions, client runtime & `IServiceBrokerHostedService` marker |
-| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, `ITemporaryEndpointConfigurator`, receive endpoint configurators (including `ConfigureConsumer(Type)`), and `IServiceBrokerClientServiceConfigurator` (including `AddConsumer(Type, IConsumerDefinition?)`) |
+| `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Configuration` | Client options, retry/redelivery, `IKillSwitchConfigurator`, `ICircuitBreakerConfigurator`, `IRateLimitConfigurator`, `RateLimitAlgorithm`, `ISubscriptionBindingConfigurator`, `IConsumerDefinition`, `ConsumerDefinition<TConsumer>`, `ITemporaryEndpointConfigurator`, receive endpoint configurators (including `BindRoutingKey`, `BindHeaders`, `Bind`, `ConfigureConsumer(Type)`), and `IServiceBrokerClientServiceConfigurator` (including `AddConsumer(Type, IConsumerDefinition?)`) |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Health` | Health check integration for broker gRPC connectivity and Kill Switch `Paused`/`Degraded` reporting |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client.Extensibility` | Additive provider seams (`IBrokerOutgoingSink` with `TryRemoveScheduled`, `IBrokerConsumeOutgoingScope` with `ClearBufferedOutgoing()`, `IBrokerEnvelopePreparer` with `PrepareScheduleSendAsync` / `PrepareSchedulePublishAsync`, `IRawBrokerTransportDispatcher` with `ScheduleRawAsync`, `PreparedOutgoingEnvelope` with `ScheduleTokenId` & `ScheduledEnqueueTimeUtc`, `BrokerOutgoingOperationKind`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | `IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IRecurringMessageScheduler`, `CronExpression`, `RecurringScheduleOptions`, `RecurringMisfirePolicy`, `RecurringScheduleOrigin`, `RecurringScheduleHandle`, `RecurringScheduleKeyValidator`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` interfaces |
@@ -202,6 +203,47 @@ builder.Services.AddHealthChecks().AddServiceBrokerClientHealthCheck();
 var host = builder.Build();
 await host.RunAsync();
 ```
+
+## Topic Wildcard Routing Keys & Header Routing
+
+Declare AMQP-style dot-delimited topic patterns (`*` = 1 segment, `#` = 0+ segments; case-sensitive) and exact-value header filters (`HeaderMatchMode.All` / `HeaderMatchMode.Any`; case-insensitive keys, case-sensitive values, including `sb-*` system headers) directly on `IReceiveEndpointConfigurator` (also supported on `ITemporaryEndpointConfigurator` and `ConsumerDefinition<TConsumer>`). Declaring any explicit binding for `TMessage` suppresses the implicit unfiltered catch-all binding for `TMessage`, and overlapping bindings on the same endpoint are deduplicated to a single delivery:
+
+```csharp
+// Publishing & recurring scheduling with RoutingKey
+await publisher.PublishAsync(
+    new OrderSubmitted("ORD-100", 149.95m, DateTimeOffset.UtcNow),
+    ctx =>
+    {
+        ctx.RoutingKey = "orders.eu.vip";
+        ctx.Headers["x-region"] = "eu";
+        ctx.Headers["x-tier"] = "vip";
+    },
+    ct);
+
+cfg.AddRecurringPublish(
+    scheduleKey: "orders:eu-heartbeat",
+    cronExpression: "@hourly",
+    message: new OrderSubmitted("heartbeat", 0m, DateTimeOffset.UtcNow),
+    configure: opt => opt.RoutingKey = "orders.eu.heartbeat");
+
+// Subscribing with BindRoutingKey, BindHeaders, and combined Bind (AND)
+cfg.ReceiveEndpoint("eu-vip-orders", ep =>
+{
+    ep.ConfigureConsumer<OrderSubmittedConsumer>();
+    ep.BindRoutingKey<OrderSubmitted>("orders.eu.*");
+    ep.BindHeaders<OrderSubmitted>(
+        new Dictionary<string, string> { ["x-tier"] = "vip" },
+        HeaderMatchMode.All);
+    ep.Bind<OrderSubmitted>(b => b
+        .WithRoutingKey("orders.eu.#")
+        .WithHeader("x-region", "eu")
+        .WithHeaderMatchMode(HeaderMatchMode.Any));
+});
+```
+
+> **Tip for `AlternateEndpoint` Consumers:** When attaching a typed `IConsumer<T>` to a broker-configured `AlternateEndpoint`, bind it with `ep.BindHeaders<T>(new Dictionary<string, string> { [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers });` so it does not register an unfiltered catch-all subscription.
+
+See the [Developer Guide](https://github.com/Monarch73/ServiceBroker.NET/blob/main/docs/developer-guide.md#topic-wildcard-routing-keys-header-routing--alternate-endpoints) for full validation rules, T-SQL `[sb].[sp_Publish]` matching, and `AlternateEndpoint` configuration.
 
 ## Resilience (Kill Switch, Circuit Breaker & Rate Limiting)
 

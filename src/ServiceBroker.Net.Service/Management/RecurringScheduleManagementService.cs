@@ -127,6 +127,10 @@ public sealed class RecurringScheduleManagementService
                 request.MessageTypes,
                 requireMessageTypeForSend: true);
         Dictionary<string, string> headers = ValidateAndNormalizeHeaders(request.Headers);
+        bool hasRoutingKeyUpdate = request.RoutingKey is not null;
+        string? routingKey = hasRoutingKeyUpdate
+            ? ValidateOptionalRoutingKey(request.RoutingKey)
+            : null;
         ValidateNonNullPayload(request.Payload, "Payload is required and cannot be null.");
 
         string? partitionKey = NormalizeOptionalString(request.PartitionKey);
@@ -136,6 +140,11 @@ public sealed class RecurringScheduleManagementService
         if (partitionKey is not null)
         {
             headers[ServiceBrokerHeaders.PartitionKey] = partitionKey;
+        }
+
+        if (routingKey is not null)
+        {
+            headers[ServiceBrokerHeaders.RoutingKey] = routingKey;
         }
 
         string? destinationService = request.OperationKind == ScheduledMessageOperationKind.Send && validatedEndpoint is not null
@@ -158,6 +167,7 @@ public sealed class RecurringScheduleManagementService
             ContentType = _serializer.ContentType,
             Headers = headers,
             Payload = request.Payload.Clone(),
+            RoutingKey = routingKey,
         };
 
         ReadOnlyMemory<byte> envelopeBytes = SerializeAndValidateSize(envelope);
@@ -226,6 +236,10 @@ public sealed class RecurringScheduleManagementService
         Dictionary<string, string>? validatedHeaders = hasHeadersUpdate
             ? ValidateAndNormalizeHeaders(request.Headers)
             : null;
+        bool hasRoutingKeyUpdate = request.RoutingKey is not null;
+        string? routingKey = hasRoutingKeyUpdate
+            ? ValidateOptionalRoutingKey(request.RoutingKey)
+            : null;
 
         bool hasPayloadUpdate = request.Payload.HasValue;
         JsonElement? validatedPayload = null;
@@ -249,7 +263,9 @@ public sealed class RecurringScheduleManagementService
             HasPayloadUpdate: hasPayloadUpdate,
             Payload: validatedPayload,
             HasHeadersUpdate: hasHeadersUpdate,
-            Headers: validatedHeaders);
+            Headers: validatedHeaders,
+            RoutingKey: routingKey,
+            HasRoutingKeyUpdate: hasRoutingKeyUpdate);
 
         try
         {
@@ -509,6 +525,18 @@ public sealed class RecurringScheduleManagementService
         }
     }
 
+    private static string? ValidateOptionalRoutingKey(string? routingKey)
+    {
+        try
+        {
+            return RoutingKeyValidator.ValidateOptionalRoutingKey(routingKey);
+        }
+        catch (ServiceBrokerConfigurationException ex)
+        {
+            throw new ManagementOperationValidationException(ex.Message);
+        }
+    }
+
     private static string? NormalizeOptionalString(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
@@ -562,7 +590,8 @@ public sealed class RecurringScheduleManagementService
             UpdatedAtUtc: record.UpdatedAtUtc,
             Headers: ManagementHeaderSanitizer.SanitizeHeadersForDto(envelope?.Headers, effectiveInspection),
             Payload: effectiveInspection ? envelope?.Payload : null,
-            PayloadRedacted: !effectiveInspection);
+            PayloadRedacted: !effectiveInspection,
+            RoutingKey: SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(null, envelope));
     }
 
     private MessageEnvelope? TryDeserializeEnvelope(ReadOnlyMemory<byte> envelopeJsonUtf8)

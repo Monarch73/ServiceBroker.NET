@@ -7,4 +7,5 @@ internal sealed record OutgoingTransportMessage(
     string EndpointName,
     string? PartitionKey,
     IReadOnlyList<string> MessageTypes,
-    ReadOnlyMemory<byte> EnvelopeJsonUtf8);
+    ReadOnlyMemory<byte> EnvelopeJsonUtf8,
+    string? RoutingKey = null);

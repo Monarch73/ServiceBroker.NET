@@ -19,6 +19,7 @@ namespace ServiceBroker.Net.Management;
 /// <param name="TimeToLiveMs">Optional per-firing time-to-live in milliseconds.</param>
 /// <param name="Headers">Optional replacement headers; <see langword="null"/> preserves existing stored headers.</param>
 /// <param name="Payload">Optional replacement JSON payload; <see langword="null"/> preserves existing stored payload.</param>
+/// <param name="RoutingKey">Optional routing key applied to each fired message envelope; <see langword="null"/> (omitted) preserves the existing stored routing key, <c>""</c> clears it, and a non-empty value replaces it.</param>
 public sealed record UpdateManualRecurringScheduleRequest(
     string CronExpression,
     string? TimeZoneId,
@@ -30,4 +31,5 @@ public sealed record UpdateManualRecurringScheduleRequest(
     string? PartitionKey,
     long? TimeToLiveMs,
     IReadOnlyDictionary<string, string>? Headers,
-    JsonElement? Payload);
+    JsonElement? Payload,
+    string? RoutingKey = null);

@@ -28,6 +28,9 @@ A neutral, factual architecture and pattern mapping guide for `.NET` teams movin
 | `AddEntityFrameworkOutbox` / `UseEntityFrameworkInbox` | `AddEntityFrameworkOutbox<TDbContext>(...)` / `UseEntityFrameworkInbox<TDbContext>()` (`ServiceBroker.Net.EntityFrameworkCore`) | Bring-your-own-driver EF Core transactional outbox & inbox mapped inside your **application** `DbContext` (never `[sb]`). |
 | `ITestHarness` | `ITestHarness` (`ServiceBroker.Net.Testing`) | Zero-Docker in-memory test harness executing the real `ServiceBroker.Net.Client` pipeline with virtual `TimeProvider` and awaitable probe lists. |
 | `TemporaryEndpoint` / auto-delete exclusive queues | `cfg.TemporaryEndpoint("prefix", ep => ...)` | Ephemeral per-replica fan-out endpoints backed by deterministic `tmp-{prefix}-{hash12}` slugs, lease renewal, graceful teardown, and orphan reaping. |
+| Topic exchange (`orders.eu.*`, `audit.#`) | `ep.BindRoutingKey<TMessage>("orders.eu.*")` + `ctx.RoutingKey` | Native AMQP-style dot-delimited wildcard routing (`*` = 1 segment, `#` = 0+ segments, case-sensitive) evaluated via linear-time `SubscriptionRouteMatcher` and `[sb].[fn_MatchRoutingKey]` with per-endpoint deduplication. |
+| Headers exchange (`x-match: all` / `any`) | `ep.BindHeaders<TMessage>(headers, HeaderMatchMode.All \| Any)` / `ep.Bind<TMessage>(...)` | Native exact-value header matching (case-insensitive keys, case-sensitive values, read-only `sb-*` headers allowed). Combine topic + header filters on one binding with `ep.Bind<TMessage>(...)` (logical `AND`). |
+| Alternate exchange (unroutable publish fallback) | `SqlServerTransportOptions.AlternateEndpoint` / `AlternateEndpointsByMessageType` | Broker-configured fallback endpoint receiving unroutable publishes with `sb-alternate-reason = "no-matching-subscribers"`, `sb-alternate-endpoint`, and automatic loop prevention. Mirrored on `TestHarnessOptions`. |
 
 ---
 
@@ -68,7 +71,7 @@ Adopt ServiceBroker.NET service by service without a big-bang cutover:
 
 1. **Provision Broker Infrastructure**
    - [ ] Confirm target SQL Server version is 2022, 2025, or Azure SQL Managed Instance with `COMPATIBILITY_LEVEL >= 160` (not pre-2022 releases or Azure SQL Single DB `EngineEdition=5`).
-   - [ ] Export and review Schema v5 T-SQL (`GET /api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer`) and deploy `ServiceBroker.Net.Service` in `ValidateOnly` mode.
+   - [ ] Export and review Schema v6 T-SQL (`GET /api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer`) and deploy `ServiceBroker.Net.Service` in `ValidateOnly` mode.
    - [ ] Configure `:5000` (Management/WebUI/RBAC) and `:5001` (gRPC auth/TLS/ACLs) network boundaries and opt-in `OTEL_EXPORTER_OTLP_ENDPOINT`.
 
 2. **Contract Preparation (Dual-Compatible)**

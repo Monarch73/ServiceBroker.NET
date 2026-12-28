@@ -339,6 +339,7 @@ public static class ManagementApiEndpoints
 
     private static async Task<IResult> ListScheduledMessagesAsync(
         [FromQuery] int? maxCount,
+        [FromQuery] string? status,
         HttpContext httpContext,
         [FromServices] ScheduledMessageManagementService scheduledMessages,
         [FromServices] IOptions<BrokerSecurityOptions> securityOptions,
@@ -352,7 +353,7 @@ public static class ManagementApiEndpoints
             principalResolver,
             roleEvaluator);
         ScheduledMessagesResponse result = await scheduledMessages
-            .ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized, ct)
+            .ListScheduledMessagesAsync(maxCount, payloadInspectionAuthorized, status, ct)
             .ConfigureAwait(false);
         return Results.Ok(result);
     }
@@ -369,7 +370,7 @@ public static class ManagementApiEndpoints
             ? Results.Ok(result)
             : Results.Problem(
                 title: "Scheduled message not found",
-                detail: $"No pending scheduled message matching token '{result.TokenId}' was found.",
+                detail: $"No pending or failed scheduled message matching token '{result.TokenId}' was found.",
                 statusCode: StatusCodes.Status404NotFound,
                 extensions: new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
@@ -542,7 +543,9 @@ public static class ManagementApiEndpoints
             ? Results.Ok(new { deleted = true })
             : Results.Problem(
                 title: "Subscription not found",
-                detail: $"No subscription matching message type '{request.MessageType}' and subscriber '{request.SubscriberService}' was found.",
+                detail: request.BindingKey is null
+                    ? $"No subscription matching message type '{request.MessageType}' and subscriber '{request.SubscriberService}' was found."
+                    : $"No subscription matching message type '{request.MessageType}', subscriber '{request.SubscriberService}', and binding key '{request.BindingKey}' was found.",
                 statusCode: StatusCodes.Status404NotFound,
                 extensions: new Dictionary<string, object?>(StringComparer.Ordinal) { ["deleted"] = false });
     }

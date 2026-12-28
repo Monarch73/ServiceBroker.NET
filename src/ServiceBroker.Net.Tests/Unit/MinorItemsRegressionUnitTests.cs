@@ -315,6 +315,7 @@ public sealed class MinorItemsRegressionUnitTests
         public IReadOnlyList<ServiceBrokerContractDefinition> Contracts { get; init; } = inner.Contracts;
         public IReadOnlyList<string> MetadataTables => inner.MetadataTables;
         public IReadOnlyList<string> StoredProcedures => inner.StoredProcedures;
+        public IReadOnlyList<string> ScalarFunctions => inner.ScalarFunctions;
         public IReadOnlyList<EndpointTopologyModel> Endpoints => inner.Endpoints;
         public IReadOnlyList<ServiceBrokerQueueDefinition> Queues { get; init; } = inner.Queues;
         public IReadOnlyList<ServiceBrokerServiceDefinition> Services => inner.Services;

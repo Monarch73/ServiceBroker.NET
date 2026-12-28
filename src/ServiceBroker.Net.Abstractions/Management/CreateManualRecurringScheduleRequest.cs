@@ -18,6 +18,7 @@ namespace ServiceBroker.Net.Management;
 /// <param name="TimeToLiveMs">Optional per-firing time-to-live in milliseconds.</param>
 /// <param name="Headers">Optional custom headers cloned onto each fired message envelope.</param>
 /// <param name="Payload">JSON message payload template cloned onto each fired message envelope.</param>
+/// <param name="RoutingKey">Optional routing key applied to each fired message envelope.</param>
 public sealed record CreateManualRecurringScheduleRequest(
     string ScheduleKey,
     string CronExpression,
@@ -30,4 +31,5 @@ public sealed record CreateManualRecurringScheduleRequest(
     string? PartitionKey,
     long? TimeToLiveMs,
     IReadOnlyDictionary<string, string>? Headers,
-    JsonElement Payload);
+    JsonElement Payload,
+    string? RoutingKey = null);

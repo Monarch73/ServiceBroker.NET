@@ -181,20 +181,6 @@ internal sealed partial class EndpointReceiveWorker
         }
     }
 
-    internal static MessageEnvelope? TryPeekEnvelope(IMessageSerializer serializer, ReadOnlyMemory<byte> messageBody)
-    {
-        ArgumentNullException.ThrowIfNull(serializer);
-
-        try
-        {
-            return serializer.DeserializeEnvelope(messageBody);
-        }
-        catch (Exception ex) when (ex is MessageSerializationException or MessageTooLargeException)
-        {
-            return null;
-        }
-    }
-
     internal static int ParseRedeliveryAttempt(MessageEnvelope? envelope)
     {
         if (envelope is not null
@@ -449,7 +435,7 @@ internal sealed partial class EndpointReceiveWorker
                     countedAppBatch = true;
                 }
 
-                MessageEnvelope? parsedEnvelope = TryPeekEnvelope(_serializer, message.MessageBody);
+                MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, message.MessageBody);
                 int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
 
                 if (await TryQuarantinePoisonMessageAsync(
@@ -600,7 +586,7 @@ internal sealed partial class EndpointReceiveWorker
                 countedAppBatch = true;
             }
 
-            MessageEnvelope? parsedEnvelope = TryPeekEnvelope(_serializer, message.MessageBody);
+            MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, message.MessageBody);
             int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
 
             if (await TryQuarantinePoisonMessageAsync(

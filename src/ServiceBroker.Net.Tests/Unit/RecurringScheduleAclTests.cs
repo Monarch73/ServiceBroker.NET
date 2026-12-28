@@ -424,16 +424,21 @@ public sealed class RecurringScheduleAclTests
 
     private sealed class StubSubscriptionRegistry : ISubscriptionRegistry
     {
-        public Task UpsertSubscriptionsAsync(
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings)
+        {
+        }
+
+        public Task UpsertSubscriptionBindingsAsync(
             string schemaName,
             string subscriberServiceUri,
             string endpointName,
-            IEnumerable<string> subscribedMessageTypes,
+            IReadOnlyList<SubscriptionBinding> bindings,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
             string schemaName,
             IReadOnlyList<string> messageTypes,
+            Func<MessageRoutingContext> getRoutingContext,
             CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<string>>([]);
 
@@ -450,6 +455,7 @@ public sealed class RecurringScheduleAclTests
             string schemaName,
             string messageType,
             string subscriberService,
+            string? bindingKey = null,
             CancellationToken cancellationToken = default) => Task.FromResult(false);
 
         public Task<int> DeleteSubscriptionsForServiceAsync(

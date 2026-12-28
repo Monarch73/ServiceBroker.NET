@@ -97,7 +97,7 @@ public sealed partial class ScheduledMessageService : IScheduledMessageService
             throw new MessageTooLargeException(command.EnvelopeJsonUtf8.Length, _options.MaxMessageSizeBytes);
         }
 
-        MessageEnvelope envelope = _serializer.DeserializeEnvelope(command.EnvelopeJsonUtf8);
+        MessageEnvelope envelope = command.ParsedEnvelope ?? _serializer.DeserializeEnvelope(command.EnvelopeJsonUtf8);
         (string? validatedEndpoint, IReadOnlyList<string> resolvedMessageTypes, string metricTarget) =
             ValidateTarget(command, envelope);
 
@@ -122,6 +122,7 @@ public sealed partial class ScheduledMessageService : IScheduledMessageService
                 resolvedMessageTypes,
                 command.EnvelopeJsonUtf8,
                 partitionKey,
+                envelope,
                 cancellationToken).ConfigureAwait(false);
 
             return new ScheduledMessageResult(tokenId, envelope.MessageId, scheduledUtc, DispatchedImmediately: true);
@@ -241,6 +242,7 @@ public sealed partial class ScheduledMessageService : IScheduledMessageService
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeJsonUtf8,
         string? partitionKey,
+        MessageEnvelope envelope,
         CancellationToken cancellationToken)
     {
         if (operationKind == ScheduledMessageOperationKind.Send)
@@ -264,6 +266,7 @@ public sealed partial class ScheduledMessageService : IScheduledMessageService
             messageTypes,
             envelopeJsonUtf8,
             partitionKey,
+            envelope,
             cancellationToken);
     }
 

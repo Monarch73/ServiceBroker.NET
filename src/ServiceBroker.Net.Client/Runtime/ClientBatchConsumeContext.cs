@@ -10,7 +10,7 @@ namespace ServiceBroker.Net.Client.Runtime;
 /// Buffers batch-level downstream sends/publishes/schedules onto the last item's <see cref="AtomicOutgoingBuffer"/>
 /// so they commit atomically after items <c>0..N-2</c> settle, and rejects <c>RespondAsync</c>.
 /// </summary>
-internal sealed class ClientBatchConsumeContext<TMessage> : ConsumeContext<Batch<TMessage>>
+internal sealed class ClientBatchConsumeContext<TMessage> : ConsumeContext<Batch<TMessage>>, IAlternateHopProvider
     where TMessage : class
 {
     private static readonly IReadOnlyDictionary<string, string> EmptyHeaders = FrozenDictionary<string, string>.Empty;
@@ -136,7 +136,7 @@ internal sealed class ClientBatchConsumeContext<TMessage> : ConsumeContext<Batch
         return _pipeline.ExecuteSingleWithResultAsync(
             message,
             sendContext,
-            OutgoingDispatchSpec.Send(endpointName, _scopedProvider),
+            OutgoingDispatchSpec.Send(endpointName, _scopedProvider, ResolvePropagatedAlternateHops()),
             (Buffer: _lastItemOutgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider, EndpointName: endpointName),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchScheduledAsync(
@@ -187,7 +187,7 @@ internal sealed class ClientBatchConsumeContext<TMessage> : ConsumeContext<Batch
         return _pipeline.ExecuteSingleWithResultAsync(
             message,
             publishContext,
-            OutgoingDispatchSpec.Publish(_scopedProvider),
+            OutgoingDispatchSpec.Publish(_scopedProvider, ResolvePropagatedAlternateHops()),
             (Buffer: _lastItemOutgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchScheduledAsync(
@@ -261,7 +261,7 @@ internal sealed class ClientBatchConsumeContext<TMessage> : ConsumeContext<Batch
         return _pipeline.ExecuteSingleAsync(
             message,
             publishContext,
-            OutgoingDispatchSpec.Publish(_scopedProvider),
+            OutgoingDispatchSpec.Publish(_scopedProvider, ResolvePropagatedAlternateHops()),
             (Buffer: _lastItemOutgoingBuffer, Accessor: _accessor, TimeProvider: _pipeline.TimeProvider),
             static (prepared, state, ct) =>
                 ConsumerOutgoingDispatch.DispatchAsync(
@@ -274,6 +274,11 @@ internal sealed class ClientBatchConsumeContext<TMessage> : ConsumeContext<Batch
                     ct),
             cancellationToken);
     }
+
+    string? IAlternateHopProvider.PropagatedAlternateHops => ResolvePropagatedAlternateHops();
+
+    private string? ResolvePropagatedAlternateHops() =>
+        AlternateRoutingHops.CombineBatchHops(Message.Select(static item => item.Headers));
 
     private static Guid? ResolveUniformGuid(
         Batch<TMessage> batch,

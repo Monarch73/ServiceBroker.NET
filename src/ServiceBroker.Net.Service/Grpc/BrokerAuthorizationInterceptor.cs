@@ -67,9 +67,9 @@ internal sealed partial class BrokerAuthorizationInterceptor(
         {
             await AuthorizeUnaryRequestAsync(request, principal, context.CancellationToken).ConfigureAwait(false);
         }
-        catch (BrokerAuthorizationException)
+        catch (Exception ex) when (BrokerGrpcService.MapToRpcException(ex) is { } rpcEx)
         {
-            throw new RpcException(new Status(StatusCode.PermissionDenied, BrokerAuthorizer.GenericDeniedMessage));
+            throw rpcEx;
         }
 
         return await continuation(request, context).ConfigureAwait(false);
@@ -267,7 +267,7 @@ internal sealed partial class BrokerAuthorizationInterceptor(
             return;
         }
 
-        MessageEnvelope? envelope = EndpointReceiveWorker.TryPeekEnvelope(_serializer, brokerRequest.EnvelopeJsonUtf8.Memory);
+        MessageEnvelope? envelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, brokerRequest.EnvelopeJsonUtf8.Memory);
         if (envelope is null || envelope.MessageTypes.Count == 0)
         {
             return;
@@ -277,6 +277,9 @@ internal sealed partial class BrokerAuthorizationInterceptor(
             .ResolveSubscriberServicesAsync(
                 _topologyStateProvider.CurrentModel.SchemaName,
                 envelope.MessageTypes,
+                () => new MessageRoutingContext(
+                    SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(explicitRoutingKey: null, envelope),
+                    envelope.Headers),
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -340,7 +343,7 @@ internal sealed partial class BrokerAuthorizationInterceptor(
             return protoMessageTypes;
         }
 
-        MessageEnvelope? envelope = EndpointReceiveWorker.TryPeekEnvelope(_serializer, envelopeJsonUtf8);
+        MessageEnvelope? envelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, envelopeJsonUtf8);
         return envelope?.MessageTypes ?? [];
     }
 

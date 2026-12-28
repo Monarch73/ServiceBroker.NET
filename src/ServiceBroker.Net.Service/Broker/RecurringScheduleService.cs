@@ -276,6 +276,9 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
         }
 
         string? partitionKey = string.IsNullOrWhiteSpace(command.PartitionKey) ? null : command.PartitionKey;
+        string? routingKey = command.HasRoutingKeyUpdate
+            ? RoutingKeyValidator.ValidateOptionalRoutingKey(command.RoutingKey)
+            : null;
         string? validatedEndpoint = command.OperationKind == ScheduledMessageOperationKind.Send
             ? SqlIdentifierValidator.ValidateEndpointName(command.EndpointName)
             : null;
@@ -307,7 +310,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
 
                     MessageEnvelope existingTemplate = _serializer.DeserializeEnvelope(existing.EnvelopeJsonUtf8);
                     (ReadOnlyMemory<byte> updatedEnvelopeBytes, IReadOnlyList<string> resolvedMessageTypes, string targetLabel) =
-                        BuildUpdatedManualEnvelope(model, command, existingTemplate, validatedEndpoint, partitionKey);
+                        BuildUpdatedManualEnvelope(model, command, existingTemplate, validatedEndpoint, partitionKey, routingKey);
 
                     bool preservePaused = existing.IsPaused;
                     Guid? newHandle = null;
@@ -544,7 +547,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
 
                     DateTimeOffset nowUtc = _timeProvider.GetUtcNow().ToUniversalTime();
                     MessageEnvelope template = _serializer.DeserializeEnvelope(row.EnvelopeJsonUtf8);
-                    (Guid messageId, ReadOnlyMemory<byte> envelopeBytes) = RecurringEnvelopeBuilder.Build(
+                    (Guid messageId, MessageEnvelope builtEnvelope, ReadOnlyMemory<byte> envelopeBytes) = RecurringEnvelopeBuilder.Build(
                         template,
                         row.ScheduleKey,
                         row.OperationKind,
@@ -553,7 +556,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
                         nowUtc,
                         _serializer);
 
-                    string targetLabel = await DispatchRowAsync(transaction, row, template, envelopeBytes, ct)
+                    string targetLabel = await DispatchRowAsync(transaction, row, template, builtEnvelope, envelopeBytes, ct)
                         .ConfigureAwait(false);
 
                     await _store.RecordFireAndRearmAsync(
@@ -691,18 +694,57 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
             return nextFireUtc.HasValue;
         }
 
-        MessageEnvelope template = _serializer.DeserializeEnvelope(row.EnvelopeJsonUtf8);
-        (Guid messageId, ReadOnlyMemory<byte> envelopeBytes) = RecurringEnvelopeBuilder.Build(
-            template,
-            row.ScheduleKey,
-            row.OperationKind,
-            row.PartitionKey,
-            row.TimeToLiveMs,
-            nowUtc,
-            _serializer);
+        string metricTarget;
+        Guid messageId = Guid.Empty;
+        bool dispatched = false;
+        try
+        {
+            MessageEnvelope template = _serializer.DeserializeEnvelope(row.EnvelopeJsonUtf8);
+            (messageId, MessageEnvelope builtEnvelope, ReadOnlyMemory<byte> envelopeBytes) = RecurringEnvelopeBuilder.Build(
+                template,
+                row.ScheduleKey,
+                row.OperationKind,
+                row.PartitionKey,
+                row.TimeToLiveMs,
+                nowUtc,
+                _serializer);
 
-        string metricTarget = await DispatchRowAsync(transaction, row, template, envelopeBytes, cancellationToken)
-            .ConfigureAwait(false);
+            metricTarget = await DispatchRowAsync(transaction, row, template, builtEnvelope, envelopeBytes, cancellationToken)
+                .ConfigureAwait(false);
+            dispatched = true;
+        }
+        catch (Exception ex) when (ScheduledDispatchFailureClassifier.IsPermanentDispatchException(ex))
+        {
+            string failedTarget = ResolveMetricTarget(row);
+            await _store.RecordFireAndRearmAsync(
+                transaction,
+                schemaName,
+                row.ScheduleKey,
+                nextFireUtc.HasValue ? timerHandle : null,
+                nextFireUtc?.UtcDateTime,
+                lastFireTimeUtc: null,
+                incrementFireCount: false,
+                nowUtc.UtcDateTime,
+                cancellationToken).ConfigureAwait(false);
+
+            if (nextFireUtc is { } failedRearmDue)
+            {
+                int failedRearmSeconds = ComputeClampedTimerSeconds(failedRearmDue, nowUtc);
+                await _transport
+                    .BeginConversationTimerAsync(transaction, timerHandle, failedRearmSeconds, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            postCommitActions.Add(() =>
+            {
+                if (_logger is not null)
+                {
+                    LogRecurringScheduleDispatchFailed(_logger, row.ScheduleKey, failedTarget, nextFireUtc, ex);
+                }
+            });
+
+            return nextFireUtc.HasValue;
+        }
 
         await _store.RecordFireAndRearmAsync(
             transaction,
@@ -711,7 +753,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
             nextFireUtc.HasValue ? timerHandle : null,
             nextFireUtc?.UtcDateTime,
             nowUtc.UtcDateTime,
-            incrementFireCount: true,
+            incrementFireCount: dispatched,
             nowUtc.UtcDateTime,
             cancellationToken).ConfigureAwait(false);
 
@@ -921,7 +963,8 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
         UpdateManualRecurringScheduleCommand command,
         MessageEnvelope existingTemplate,
         string? validatedEndpoint,
-        string? partitionKey)
+        string? partitionKey,
+        string? routingKey)
     {
         string primaryMessageType = !string.IsNullOrWhiteSpace(command.MessageType)
             ? command.MessageType.Trim()
@@ -983,6 +1026,19 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
             updatedHeaders.Remove(ServiceBrokerHeaders.PartitionKey);
         }
 
+        string? effectiveRoutingKey = command.HasRoutingKeyUpdate
+            ? routingKey
+            : SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(explicitRoutingKey: null, existingTemplate);
+
+        if (effectiveRoutingKey is not null)
+        {
+            updatedHeaders[ServiceBrokerHeaders.RoutingKey] = effectiveRoutingKey;
+        }
+        else
+        {
+            updatedHeaders.Remove(ServiceBrokerHeaders.RoutingKey);
+        }
+
         string? destinationService = command.OperationKind == ScheduledMessageOperationKind.Send && validatedEndpoint is not null
             ? TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, validatedEndpoint)
             : null;
@@ -998,6 +1054,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
             DestinationService = destinationService,
             Headers = updatedHeaders,
             Payload = payload,
+            RoutingKey = effectiveRoutingKey,
         };
 
         ReadOnlyMemory<byte> serialized = _serializer.SerializeEnvelope(updatedEnvelope);
@@ -1042,6 +1099,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
         IBrokerTransactionContext transaction,
         RecurringScheduleLockedRow row,
         MessageEnvelope template,
+        MessageEnvelope builtEnvelope,
         ReadOnlyMemory<byte> envelopeBytes,
         CancellationToken cancellationToken)
     {
@@ -1049,7 +1107,7 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
         {
             if (string.IsNullOrWhiteSpace(row.TargetEndpoint))
             {
-                throw new InvalidOperationException(
+                throw new ServiceBrokerConfigurationException(
                     $"Persisted recurring Send schedule '{row.ScheduleKey}' is missing a target endpoint.");
             }
 
@@ -1072,7 +1130,8 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
             messageTypes,
             envelopeBytes,
             row.PartitionKey,
-            cancellationToken).ConfigureAwait(false);
+            builtEnvelope,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return messageTypes.Count > 0
             ? messageTypes[0]
@@ -1209,4 +1268,16 @@ public sealed partial class RecurringScheduleService : IRecurringScheduleService
         Level = LogLevel.Information,
         Message = "Reconciled and re-armed {ReconciledCount} orphaned recurring schedule timer(s).")]
     private static partial void LogRecurringScheduleOrphanTimersReconciled(ILogger logger, int reconciledCount);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.RecurringScheduleDispatchFailed,
+        EventName = "RecurringScheduleDispatchFailed",
+        Level = LogLevel.Error,
+        Message = "Recurring schedule '{ScheduleKey}' (Target='{Target}') failed permanently on this firing and was skipped to avoid poisoning q_scheduler (NextFireTimeUtc={NextFireTimeUtc:O}).")]
+    private static partial void LogRecurringScheduleDispatchFailed(
+        ILogger logger,
+        string scheduleKey,
+        string target,
+        DateTimeOffset? nextFireTimeUtc,
+        Exception exception);
 }

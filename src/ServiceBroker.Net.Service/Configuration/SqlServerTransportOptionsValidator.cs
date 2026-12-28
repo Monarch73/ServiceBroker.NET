@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Configuration;
@@ -128,6 +129,18 @@ internal sealed class SqlServerTransportOptionsValidator(
         if (deadLetterRoutingResult.Failed)
         {
             return deadLetterRoutingResult;
+        }
+
+        ValidateOptionsResult alternateEndpointResult = AlternateEndpointValidator.ValidateTransportOptions(options);
+        if (alternateEndpointResult.Failed)
+        {
+            return alternateEndpointResult;
+        }
+
+        if (options.MaxAlternateRoutingHops is < AlternateRoutingHops.MinMaxHops or > AlternateRoutingHops.MaxAllowedHops)
+        {
+            return ValidateOptionsResult.Fail(
+                $"MaxAlternateRoutingHops must be between {AlternateRoutingHops.MinMaxHops} and {AlternateRoutingHops.MaxAllowedHops} (configured: {options.MaxAlternateRoutingHops}).");
         }
 
         ILogger? warningLogger = logger is not null && Volatile.Read(ref _poolWarningLogged) == 0

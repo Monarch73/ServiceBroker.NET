@@ -286,7 +286,7 @@ internal static partial class ClientConfigurationValidator
         }
     }
 
-    public static (string ScheduleKey, string CronExpression, string TimeZoneId, Dictionary<string, string> Headers)
+    public static (string ScheduleKey, string CronExpression, string TimeZoneId, Dictionary<string, string> Headers, string? RoutingKey)
         ValidateRecurringSchedule(
             string scheduleKey,
             bool isPublish,
@@ -351,6 +351,8 @@ internal static partial class ClientConfigurationValidator
             copiedHeaders[entry.Key] = entry.Value;
         }
 
-        return (validKey, parsedCron.RawExpression, timeZoneId, copiedHeaders);
+        string? routingKey = RoutingKeyValidator.ValidateOptionalRoutingKey(options.RoutingKey);
+
+        return (validKey, parsedCron.RawExpression, timeZoneId, copiedHeaders, routingKey);
     }
 }

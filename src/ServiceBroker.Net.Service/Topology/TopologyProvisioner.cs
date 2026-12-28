@@ -52,6 +52,13 @@ public sealed class TopologyProvisioner
     private const string ServiceExistsSql = "SELECT 1 FROM sys.services WHERE name = @Name;";
     private const string ProcedureExistsSql = "SELECT 1 FROM sys.procedures AS p INNER JOIN sys.schemas AS s ON p.schema_id = s.schema_id WHERE s.name = @Schema AND p.name = @Name;";
 
+    private const string FunctionExistsSql = "SELECT 1 FROM sys.objects AS o INNER JOIN sys.schemas AS s ON o.schema_id = s.schema_id WHERE s.name = @Schema AND o.name = @Name AND o.type = 'FN';";
+    private const string SubscriptionColumnExistsSql = $"SELECT 1 FROM sys.columns AS c INNER JOIN sys.tables AS t ON c.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = N'{TopologyModel.SubscriptionsTableName}' AND c.name = @Name;";
+    private const string SubscriptionPrimaryKeyColumnExistsSql = $"SELECT 1 FROM sys.indexes AS i INNER JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id INNER JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = N'{TopologyModel.SubscriptionsTableName}' AND i.is_primary_key = 1 AND c.name = @Name;";
+    private const string BindingKeyColumnName = "BindingKey";
+
+    private static readonly string[] RoutingColumnNames = [BindingKeyColumnName, "RoutingKeyPattern", "HeaderFiltersJson", "MatchAllHeaders"];
+
     private readonly ISqlConnectionFactory _connectionFactory;
     private readonly ILogger<TopologyProvisioner>? _logger;
 
@@ -243,6 +250,20 @@ public sealed class TopologyProvisioner
             }
         }
 
+        foreach (string functionName in model.ScalarFunctions)
+        {
+            if (!await SchemaObjectExistsAsync(
+                    connection,
+                    null,
+                    FunctionExistsSql,
+                    model.SchemaName,
+                    functionName,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                missing.Add($"FUNCTION:[{model.SchemaName}].[{functionName}]");
+            }
+        }
+
         return schemaVersionsTableExists;
     }
 
@@ -293,9 +314,46 @@ public sealed class TopologyProvisioner
                 await ValidateRecurringScheduleIndexesAsync(connection, model.SchemaName, missing, cancellationToken)
                     .ConfigureAwait(false);
             }
+            else if (string.Equals(tableName, TopologyModel.SubscriptionsTableName, StringComparison.Ordinal))
+            {
+                await ValidateSubscriptionRoutingColumnsAsync(connection, model.SchemaName, missing, cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         return schemaVersionsTableExists;
+    }
+
+    private static async Task ValidateSubscriptionRoutingColumnsAsync(
+        SqlConnection connection,
+        string schemaName,
+        List<string> missing,
+        CancellationToken cancellationToken)
+    {
+        foreach (string columnName in RoutingColumnNames)
+        {
+            if (!await SchemaObjectExistsAsync(
+                    connection,
+                    null,
+                    SubscriptionColumnExistsSql,
+                    schemaName,
+                    columnName,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                missing.Add($"COLUMN:[{schemaName}].[{TopologyModel.SubscriptionsTableName}].[{columnName}]");
+            }
+        }
+
+        if (!await SchemaObjectExistsAsync(
+                connection,
+                null,
+                SubscriptionPrimaryKeyColumnExistsSql,
+                schemaName,
+                BindingKeyColumnName,
+                cancellationToken).ConfigureAwait(false))
+        {
+            missing.Add($"PRIMARY KEY:[{schemaName}].[{TopologyModel.SubscriptionsTableName}].({BindingKeyColumnName})");
+        }
     }
 
     private static async Task ValidateRecurringScheduleIndexesAsync(

@@ -63,4 +63,41 @@ public interface IScheduledMessageStore
     Task<long> CountPendingAsync(
         string schemaName,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns up to <paramref name="maxCount"/> permanently <see cref="ScheduledMessageStatus.Failed"/> scheduled
+    /// messages ordered by scheduled enqueue time ascending.
+    /// </summary>
+    Task<IReadOnlyList<ScheduledMessageRecord>> ListFailedAsync(
+        string schemaName,
+        int maxCount,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns the total count of permanently <see cref="ScheduledMessageStatus.Failed"/> scheduled messages.
+    /// </summary>
+    Task<long> CountFailedAsync(
+        string schemaName,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes a permanently <see cref="ScheduledMessageStatus.Failed"/> scheduled message identified by
+    /// <paramref name="tokenId"/>. Returns <see langword="true"/> if a failed row was deleted.
+    /// </summary>
+    Task<bool> DeleteFailedAsync(
+        string schemaName,
+        Guid tokenId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks a scheduled message as permanently <see cref="ScheduledMessageStatus.Failed"/> inside <paramref name="transaction"/>
+    /// (re-inserting the row if it was already removed during claim) so it is retained for inspection without rolling back
+    /// <c>[sb].[q_scheduler]</c>.
+    /// </summary>
+    Task MarkFailedAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        ScheduledMessageEntry entry,
+        DateTime failedAtUtc,
+        CancellationToken cancellationToken = default);
 }

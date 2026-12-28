@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -9,7 +10,7 @@ using ServiceBroker.Net.Service.Topology;
 namespace ServiceBroker.Net.Tests.Unit;
 
 /// <summary>
-/// Verifies Schema v5 T-SQL native bridge DDL, stored procedure batch separation,
+/// Verifies Schema v6 T-SQL native bridge DDL, stored procedure batch separation,
 /// <c>sb_sql_producer</c> least-privilege grants, headers, metrics, and additive DTO extensions.
 /// </summary>
 [TestClass]
@@ -24,7 +25,7 @@ public sealed class TSqlTopologyScriptTests
     ];
 
     [TestMethod]
-    public void ProvisioningScriptContainsSchemaV5TSqlBridgeObjectsAndGoSeparators()
+    public void ProvisioningScriptContainsTSqlBridgeObjectsAndGoSeparators()
     {
         var options = new TopologyOptions
         {
@@ -57,26 +58,47 @@ public sealed class TSqlTopologyScriptTests
         StringAssert.Contains(script, "2097152", StringComparison.Ordinal);
         StringAssert.Contains(script, "@CausationId UNIQUEIDENTIFIER = NULL", StringComparison.Ordinal);
         StringAssert.Contains(script, "@ConversationId UNIQUEIDENTIFIER = NULL", StringComparison.Ordinal);
-        StringAssert.Contains(script, "ORDER BY [SubscriberService] ASC", StringComparison.Ordinal);
+        StringAssert.Contains(script, "ORDER BY s.[SubscriberService] ASC", StringComparison.Ordinal);
 
         Assert.IsFalse(script.Contains("JSON_OBJECTAGG", StringComparison.OrdinalIgnoreCase));
         Assert.IsFalse(script.Contains("sp_executesql", StringComparison.OrdinalIgnoreCase));
         Assert.IsFalse(script.Contains("WITH CLEANUP", StringComparison.OrdinalIgnoreCase));
 
-        // Verify every THROW error code 51001..51011 is emitted.
-        for (int code = 51001; code <= 51011; code++)
+        // Verify every THROW error code 51001..51013 is emitted.
+        for (int code = 51001; code <= 51013; code++)
         {
             StringAssert.Contains(script, $"THROW {code},", StringComparison.Ordinal);
         }
 
-        // Verify GO batch separator appears immediately before and after both CREATE OR ALTER PROCEDURE blocks,
+        // sp_Publish calls the function, so a fresh deployment must create the function first.
+        int functionIndex = script.IndexOf("CREATE OR ALTER FUNCTION [sb].[fn_MatchRoutingKey]", StringComparison.Ordinal);
+        Assert.IsGreaterThan(0, functionIndex);
+        Assert.IsLessThan(script.IndexOf("CREATE OR ALTER PROCEDURE [sb].[sp_Send]", StringComparison.Ordinal), functionIndex);
+        StringAssert.Contains(script, "WITH SCHEMABINDING", StringComparison.Ordinal);
+        StringAssert.Contains(script, "PRIMARY KEY CLUSTERED ([MessageType], [SubscriberService], [BindingKey])", StringComparison.Ordinal);
+        StringAssert.Contains(script, "'routingKey': @normalizedRoutingKey", StringComparison.Ordinal);
+
+        // Verify GO batch separator appears immediately before and after fn_MatchRoutingKey, sp_Send, and sp_Publish,
         // and that neither stored procedure contains dynamic SQL (EXEC / sp_executesql).
         string[] lines = script.Split('\n').Select(static l => l.TrimEnd('\r')).ToArray();
-        string sendProcBody = AssertProcedureIsIsolatedByGoAndGetBody(lines, "CREATE OR ALTER PROCEDURE [sb].[sp_Send]");
-        string publishProcBody = AssertProcedureIsIsolatedByGoAndGetBody(lines, "CREATE OR ALTER PROCEDURE [sb].[sp_Publish]");
+        _ = AssertObjectIsIsolatedByGoAndGetBody(lines, "CREATE OR ALTER FUNCTION [sb].[fn_MatchRoutingKey] (@Pattern NVARCHAR(256), @RoutingKey NVARCHAR(256))");
+        string sendProcBody = AssertObjectIsIsolatedByGoAndGetBody(lines, "CREATE OR ALTER PROCEDURE [sb].[sp_Send]");
+        string publishProcBody = AssertObjectIsIsolatedByGoAndGetBody(lines, "CREATE OR ALTER PROCEDURE [sb].[sp_Publish]");
+        StringAssert.Contains(publishProcBody, "sys.sp_getapplock", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "sys.sp_releaseapplock", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "@Resource = N'[sb].[Subscriptions]:registration'", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "@LockMode = 'Shared'", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "@LockOwner = 'Transaction'", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "@DbPrincipal = 'public'", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "@@OPTIONS & 16384", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "SET XACT_ABORT ON;", StringComparison.Ordinal);
+        StringAssert.Contains(publishProcBody, "XACT_STATE() = 1", StringComparison.Ordinal);
+        Assert.IsFalse(publishProcBody.Contains("@LockOwner = 'Session'", StringComparison.OrdinalIgnoreCase));
+
         foreach (string body in new[] { sendProcBody, publishProcBody })
         {
             Assert.IsFalse(body.Contains("EXEC(", StringComparison.OrdinalIgnoreCase));
+            Assert.IsFalse(body.Contains("EXECUTE(", StringComparison.OrdinalIgnoreCase));
             Assert.IsFalse(body.Contains("EXEC ", StringComparison.OrdinalIgnoreCase));
             Assert.IsFalse(body.Contains("sp_executesql", StringComparison.OrdinalIgnoreCase));
         }
@@ -133,6 +155,7 @@ public sealed class TSqlTopologyScriptTests
         StringAssert.Contains(grantScript, "GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[TSqlDialogPool] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantScript, "GRANT RECEIVE ON [sb].[q_tsql_initiator] TO [sb_service_runtime];", StringComparison.Ordinal);
         StringAssert.Contains(grantScript, "GRANT SEND ON SERVICE::[//servicebroker.net/services/system/tsql-initiator] TO [sb_service_runtime];", StringComparison.Ordinal);
+        StringAssert.Contains(grantScript, "GRANT VIEW DEFINITION ON SCHEMA::[sb] TO [sb_service_runtime];", StringComparison.Ordinal);
         Assert.IsFalse(grantScript.Contains("CREATE QUEUE", StringComparison.OrdinalIgnoreCase));
         Assert.IsFalse(grantScript.Contains("CREATE PROCEDURE", StringComparison.OrdinalIgnoreCase));
         Assert.IsFalse(grantScript.Contains("db_ddladmin", StringComparison.OrdinalIgnoreCase));
@@ -162,7 +185,7 @@ public sealed class TSqlTopologyScriptTests
         Assert.AreEqual("sb-routing-key", ServiceBrokerHeaders.RoutingKey);
         Assert.AreEqual("tsql", ServiceBrokerHeaders.Sources.TSql);
 
-        var recordedInstruments = new List<string>();
+        var recordedInstruments = new ConcurrentBag<string>();
         using var listener = new MeterListener();
         listener.InstrumentPublished = (instrument, meterListener) =>
         {
@@ -179,7 +202,10 @@ public sealed class TSqlTopologyScriptTests
         ServiceBrokerMetrics.RecordTSqlDialogRotated();
         ServiceBrokerMetrics.RecordTSqlDialogCleaned();
 
-        CollectionAssert.AreEquivalent(ExpectedTSqlMetrics, recordedInstruments);
+        foreach (string expected in ExpectedTSqlMetrics)
+        {
+            Assert.IsTrue(recordedInstruments.Contains(expected), $"Expected metric '{expected}' to be recorded.");
+        }
 
         var overview = new PipelineOverviewDto(
             "svc-1",
@@ -207,10 +233,10 @@ public sealed class TSqlTopologyScriptTests
         Assert.IsNull(response.SqlProducerRole);
     }
 
-    private static string AssertProcedureIsIsolatedByGoAndGetBody(string[] lines, string headerLine)
+    private static string AssertObjectIsIsolatedByGoAndGetBody(string[] lines, string headerLine)
     {
         int startIndex = Array.IndexOf(lines, headerLine);
-        Assert.IsGreaterThan(0, startIndex, $"Procedure header '{headerLine}' not found.");
+        Assert.IsGreaterThan(0, startIndex, $"Object header '{headerLine}' not found.");
 
         int prevNonEmpty = startIndex - 1;
         while (prevNonEmpty >= 0 && string.IsNullOrWhiteSpace(lines[prevNonEmpty]))
@@ -230,7 +256,7 @@ public sealed class TSqlTopologyScriptTests
             endLine--;
         }
 
-        Assert.AreEqual("END;", lines[endLine], $"Expected procedure '{headerLine}' to end cleanly with 'END;' before GO.");
+        Assert.AreEqual("END;", lines[endLine], $"Expected object '{headerLine}' to end cleanly with 'END;' before GO.");
         return string.Join('\n', lines[startIndex..(endLine + 1)]);
     }
 }

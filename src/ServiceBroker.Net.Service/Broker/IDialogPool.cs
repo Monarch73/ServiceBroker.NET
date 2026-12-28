@@ -47,6 +47,19 @@ public interface IDialogPool
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Acquires an active pooled dialog handle pinned for the lifetime of <paramref name="transaction"/> so
+    /// subsequent sends on the same slot inside the same transaction never trigger mid-transaction rotation
+    /// and self-deadlock on the retiring conversation handle.
+    /// </summary>
+    Task<CachedDialogSlot> AcquireSlotForTransactionAsync(
+        ITopologyModel model,
+        IBrokerTransactionContext transaction,
+        string targetServiceUri,
+        int slotIndex,
+        string? contractUri = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle.
     /// </summary>
     /// <param name="model">The active topology model.</param>
@@ -58,6 +71,19 @@ public interface IDialogPool
     /// <returns>The replacement <see cref="CachedDialogSlot"/>.</returns>
     Task<CachedDialogSlot> RecoverBrokenSlotAsync(
         ITopologyModel model,
+        string targetServiceUri,
+        int slotIndex,
+        Guid failedHandle,
+        string? contractUri = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle and updates the
+    /// handle pinned for <paramref name="transaction"/>.
+    /// </summary>
+    Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(
+        ITopologyModel model,
+        IBrokerTransactionContext transaction,
         string targetServiceUri,
         int slotIndex,
         Guid failedHandle,

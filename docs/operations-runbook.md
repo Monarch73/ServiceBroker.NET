@@ -1,6 +1,6 @@
 # ServiceBroker.NET — DBA & Operations Runbook
 
-This runbook covers production deployment, least-privilege SQL Server administration, network security boundaries for the unauthenticated Monitoring WebUI, observability, and incident response for **ServiceBroker.NET v2.4** (Schema v5).
+This runbook covers production deployment, least-privilege SQL Server administration, network security boundaries for the unauthenticated Monitoring WebUI, observability, and incident response for **ServiceBroker.NET v2.5** (Schema v6).
 
 ---
 
@@ -457,3 +457,61 @@ Schema v5 (`TopologyModel.CurrentSchemaVersion = 5`, `LibraryVersion = "2.4.0"`)
 | Service | `4014` | `TSqlInitiatorCleanerConnectivityRecovered` | `Information` | T-SQL initiator cleaner loop recovered SQL connectivity cleanly. |
 | Service | `4015` | `TSqlDialogPoolRotated` | `Information` | Expired `[sb].[TSqlDialogPool]` slot rotated cleanly via two-transaction handoff. |
 | Service | `4016` | `TSqlDialogOldHandleCloseFailed` | `Warning` | Closing the superseded `[sb].[TSqlDialogPool]` dialog handle failed post-swap (non-fatal; Tx 1 swap already committed). |
+
+---
+
+## 10. Topic Wildcard Routing Keys, Header Routing & Alternate Endpoints (Schema v6)
+
+Schema v6 (`TopologyModel.CurrentSchemaVersion = 6`, `LibraryVersion = "2.5.0"`) upgrades `[sb].[Subscriptions]` in place and adds `[sb].[fn_MatchRoutingKey]` with full backward compatibility for existing unfiltered subscriptions (`BindingKey = ""`).
+
+### 10.1 Schema v5 -> v6 Upgrade & `ValidateOnly` Checks
+
+1. **Export the idempotent Schema v6 script:**
+   ```bash
+   curl -s "http://servicebroker-service:5000/api/v1/topology/script?grantRole=sb_service_runtime&sqlProducerRole=sb_sql_producer" | jq -r .script > deploy-topology-v6.sql
+   ```
+2. **Apply `deploy-topology-v6.sql` via your DBA / CI pipeline** (or run `ProvisioningMode=AutoCreate` in dev/staging). Existing v5 rows are preserved with `BindingKey = N''`, `RoutingKeyPattern = NULL`, `HeaderFiltersJson = NULL`, and `MatchAllHeaders = 1`.
+   - `sb_service_runtime` retains strictly DML permissions (**zero DDL**).
+   - `sb_sql_producer` retains strictly `GRANT EXECUTE` on `[sb].[sp_Send]` and `[sb].[sp_Publish]` (no extra grants needed for `[sb].[fn_MatchRoutingKey]` because `sp_Publish` runs `WITH EXECUTE AS OWNER`).
+3. **Read-only `ValidateOnly` checks:** At startup, `ValidateOnly` verifies:
+   - `COLUMN:[sb].[Subscriptions].[BindingKey]`, `[RoutingKeyPattern]`, `[HeaderFiltersJson]`, and `[MatchAllHeaders]`
+   - `PRIMARY KEY:[sb].[Subscriptions].(BindingKey)` (3-column composite PK)
+   - `FUNCTION:[sb].[fn_MatchRoutingKey]`
+4. **Rolling upgrade ordering & compatibility notes:**
+   - **Upgrade the broker before clients:** Apply Schema v6 and roll out `ServiceBroker.Net.Service` before deploying clients that register filtered bindings or publish with `RoutingKey`. Older broker replicas ignore unknown proto3 fields, registering unfiltered catch-all rows and dropping `routing_key`.
+   - **Mixed-version client replicas:** An older client replica re-registering the same endpoint sends no `subscription_bindings` and replaces any existing filtered bindings with an unfiltered catch-all row (logging `EventId 1018`). Drain older replicas during rollout or re-register newer replicas afterward.
+   - **Stricter T-SQL `@RoutingKey` validation (`THROW 51012`):** Schema v5 accepted arbitrary `NVARCHAR(256)` strings for `@RoutingKey`. Schema v6 validates dot-delimited `[a-zA-Z0-9_-]` segments (max 255 chars, max 64 segments, no wildcards, spaces, slashes, or colons) and rejects non-conforming calls with error `51012`.
+   - **Subscription lock timeout (`THROW 51013`):** `[sb].[sp_Publish]` acquires a shared transaction-scoped `sys.sp_getapplock` (`@LockOwner = 'Transaction'`, `@DbPrincipal = 'public'`) synchronized with subscriber re-registration and releases it immediately via `sys.sp_releaseapplock` right after reading `[sb].[Subscriptions]`. When called with `@@TRANCOUNT = 0`, it wraps the scan in `SET XACT_ABORT ON` + a local transaction (restoring the caller's `XACT_ABORT` option afterward) so client command timeouts roll back cleanly without leaking locks, while open caller transactions do not hold the lock across subsequent work and concurrent updates remain safe when `READ_COMMITTED_SNAPSHOT` is `OFF`.
+
+### 10.2 Observability: Bounded Metric & Event IDs (`1014`–`1019`, `2017`–`2018`)
+
+- **Metric (`Meter` `"ServiceBroker.Net"`):**
+  - `servicebroker.publish.alternate_routed` (`Counter<long>`, unit `{message}`): Tagged **strictly** with bounded `messaging.destination.name` (configured alternate endpoint name) and `servicebroker.message_type` (URN). Raw routing keys and patterns are never attached to metrics (only to trace `Activity` tags `servicebroker.routing_key` and `servicebroker.alternate_endpoint`).
+
+| Component | EventId | Name | Level | Meaning / Action |
+| :--- | :---: | :--- | :--- | :--- |
+| Service | `1014` | `PublishRoutedToAlternate` | `Information` | Unroutable publish matched zero subscribers and was forwarded to the configured `AlternateEndpoint` (`sb-alternate-reason = "no-matching-subscribers"`). |
+| Service | `1015` | `AlternateRoutingLoopPrevented` | `Warning` | Envelope reached `MaxAlternateRoutingHops` (default `3`, tracked via `sb-alternate-hops`) or carried a corrupt/legacy alternate marker without a hop count; alternate routing skipped to prevent a direct or multi-hop loop. |
+| Service | `1016` | `FaultNotRoutedToAlternate` | `Warning` | Publishing a `Fault<T>` envelope to the alternate endpoint failed (e.g., payload size/serialization) before sending; dead-lettering proceeded normally. |
+| Service | `1017` | `CorruptSubscriptionRow` | `Error` | A `[sb].[Subscriptions]` row has unusable filter columns; publishing that message type fails until the subscriber re-registers or the row is deleted. |
+| Service | `1018` | `FilteredBindingsReplacedByUnfiltered` | `Warning` | An endpoint registered a message type without filters and removed existing filtered binding(s); check for mixed older client replicas. |
+| Service | `1019` | `CorruptSubscriptionRowListingFallback` | `Error` | `SqlSubscriptionStore` could not parse header filters while listing subscriptions; returned row without filters so operators can inspect and retire it. |
+| Service | `2017` | `ScheduledMessageDispatchFailed` | `Error` | A scheduled message failed permanently at dispatch time (e.g., header limit exceeded during alternate routing, invalid envelope/config, or `CorruptSubscriptionException`) and is always retained in `[sb].[ScheduledMessages]` with `Status = Failed` (`3`) even when `DeleteCompletedScheduledMessages` is `true` so `[sb].[q_scheduler]` is not poisoned. Inspect and remove failed rows via the WebUI **Scheduled** tab (which includes a status filter), `GET /api/v1/scheduled` (`?status=all|pending|failed`), `DELETE /api/v1/scheduled/{tokenId}`, or SQL (`SELECT`/`DELETE FROM [sb].[ScheduledMessages] WHERE [Status] = 3`). |
+| Service | `2018` | `RecurringScheduleDispatchFailed` | `Error` | A recurring schedule firing failed permanently (including `CorruptSubscriptionException`) and was skipped/re-armed so `[sb].[q_scheduler]` is not poisoned. |
+
+### 10.3 `BindingKey`-Scoped Subscription Retirement & WebUI Subscriptions Tab
+
+- **WebUI (`/` -> Subscriptions tab):** Displays 7 columns: `Message Type URN`, `Endpoint`, `Routing Key Pattern` (`Any key` when null), `Header Filters` (`ALL`/`ANY` badge + escaped `key=value` pills, or `None`), `Subscriber Service`, `Last Seen (UTC)`, and `Action` (`Retire` button carrying `data-binding-key`). The Overview endpoints table also marks the configured global `AlternateEndpoint` with an `Alternate` badge.
+- **Tip for typed consumers on `AlternateEndpoint`:** Always bind a typed `IConsumer<T>` on your fallback endpoint with `ep.BindHeaders<T>(new Dictionary<string, string> { [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers });` so it does not register an unfiltered catch-all Pub/Sub subscription.
+- **Management REST API (`DELETE /api/v1/subscriptions`):**
+  - Provide `"bindingKey"` to retire **only** that single binding (sibling bindings for the same endpoint and message type remain active):
+    ```bash
+    curl -X DELETE "http://servicebroker-service:5000/api/v1/subscriptions" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "messageType": "urn:message:orders:order-submitted:v1",
+        "subscriberService": "//servicebroker.net/services/eu-orders",
+        "bindingKey": "<64-char-hex-binding-key>"
+      }'
+    ```
+  - Omit `"bindingKey"` (or pass `null`) to retire all bindings for `(messageType, subscriberService)`.

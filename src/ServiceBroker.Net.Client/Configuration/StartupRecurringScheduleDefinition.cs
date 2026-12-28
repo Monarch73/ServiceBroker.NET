@@ -16,4 +16,5 @@ internal sealed record StartupRecurringScheduleDefinition(
     TimeSpan? TimeToLive,
     IReadOnlyDictionary<string, string> Headers,
     object Message,
-    Type MessageClrType);
+    Type MessageClrType,
+    string? RoutingKey = null);

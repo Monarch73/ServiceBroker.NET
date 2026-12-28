@@ -47,6 +47,7 @@ public sealed class RecurringScheduleServiceTests
             ExpiresAt = FixedNow.AddMinutes(-30),
             SourceService = "//servicebroker.net/services/broker/bus",
             DestinationService = "//servicebroker.net/services/jobs",
+            RoutingKey = "jobs.nightly",
             Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 [ServiceBrokerHeaders.TraceParent] = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
@@ -57,7 +58,7 @@ public sealed class RecurringScheduleServiceTests
         };
 
         DateTimeOffset fireTime = FixedNow.AddMinutes(5);
-        (Guid id1, ReadOnlyMemory<byte> bytes1) = RecurringEnvelopeBuilder.Build(
+        (Guid id1, MessageEnvelope builtEnvelope, ReadOnlyMemory<byte> bytes1) = RecurringEnvelopeBuilder.Build(
             template,
             "nightly-cleanup",
             ScheduledMessageOperationKind.Send,
@@ -65,7 +66,7 @@ public sealed class RecurringScheduleServiceTests
             timeToLiveMs: 30_000,
             fireTime,
             serializer);
-        (Guid id2, _) = RecurringEnvelopeBuilder.Build(
+        (Guid id2, _, _) = RecurringEnvelopeBuilder.Build(
             template,
             "nightly-cleanup",
             ScheduledMessageOperationKind.Send,
@@ -75,6 +76,7 @@ public sealed class RecurringScheduleServiceTests
             serializer);
 
         MessageEnvelope built = serializer.DeserializeEnvelope(bytes1);
+        Assert.AreEqual(id1, builtEnvelope.MessageId);
         Assert.AreNotEqual(template.MessageId, id1);
         Assert.AreNotEqual(id1, id2);
         Assert.AreEqual(id1, built.MessageId);
@@ -83,6 +85,8 @@ public sealed class RecurringScheduleServiceTests
         Assert.IsNull(built.ConversationId);
         Assert.AreEqual(fireTime, built.SentAt);
         Assert.AreEqual(fireTime.AddMilliseconds(30_000), built.ExpiresAt);
+        Assert.AreEqual("jobs.nightly", built.RoutingKey);
+        Assert.AreEqual("jobs.nightly", built.Headers[ServiceBrokerHeaders.RoutingKey]);
         Assert.AreEqual("nightly-cleanup", built.Headers[ServiceBrokerHeaders.RecurringScheduleKey]);
         Assert.AreEqual(fireTime.ToString("O"), built.Headers[ServiceBrokerHeaders.RecurringFireTimeUtc]);
         Assert.AreEqual(ServiceBrokerHeaders.MessageKinds.Command, built.Headers[ServiceBrokerHeaders.MessageKind]);
@@ -130,6 +134,113 @@ public sealed class RecurringScheduleServiceTests
         Assert.AreEqual(handle, fixture.Store.Rows["heartbeat"].ConversationHandle);
         Assert.AreEqual(FixedNow.AddMinutes(2), fixture.Store.Rows["heartbeat"].NextFireTimeUtc);
         Assert.AreEqual(50, fixture.Transport.Timers[^1].TimeoutSeconds);
+        Assert.AreEqual(handle, fixture.Transport.Timers[^1].Handle);
+        foreach (Action action in postCommit)
+        {
+            action();
+        }
+    }
+
+    [TestMethod]
+    public async Task ProcessDialogTimerAsync_CorruptSubscriptionException_RearmsWithoutThrowing()
+    {
+        var fixture = new RecurringTestFixture(gracePeriod: TimeSpan.FromSeconds(60));
+        await fixture.Service.UpsertAsync(
+            new UpsertRecurringScheduleCommand(
+                "corrupt-sub-recurring",
+                "0 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                ["urn:message:jobs:corrupt:v1"],
+                fixture.CreateEnvelopeBytes()),
+            TestContext.CancellationToken);
+
+        Guid handle = fixture.Store.Rows["corrupt-sub-recurring"].ConversationHandle!.Value;
+        fixture.Dispatcher.ThrowOnPublish = new CorruptSubscriptionException("urn:message:jobs:corrupt:v1", "//servicebroker.net/services/broken");
+        fixture.TimeProvider.SetNow(FixedNow.AddMinutes(1));
+
+        var postCommit = new List<Action>();
+        bool rearmed = await fixture.Service.ProcessDialogTimerAsync(
+            new FakeBrokerTransactionContext(),
+            fixture.Model.SchemaName,
+            handle,
+            postCommit,
+            TestContext.CancellationToken);
+
+        Assert.IsTrue(rearmed);
+        Assert.AreEqual(0L, fixture.Store.Rows["corrupt-sub-recurring"].TotalFireCount);
+        Assert.AreEqual(FixedNow.AddMinutes(2), fixture.Store.Rows["corrupt-sub-recurring"].NextFireTimeUtc);
+        Assert.AreEqual(handle, fixture.Transport.Timers[^1].Handle);
+    }
+
+    [TestMethod]
+    public async Task ProcessDialogTimerAsync_InvalidOperationException_PropagatesForRetry()
+    {
+        var fixture = new RecurringTestFixture(gracePeriod: TimeSpan.FromSeconds(60));
+        await fixture.Service.UpsertAsync(
+            new UpsertRecurringScheduleCommand(
+                "pool-timeout-recurring",
+                "0 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                ["urn:message:jobs:pool:v1"],
+                fixture.CreateEnvelopeBytes()),
+            TestContext.CancellationToken);
+
+        Guid handle = fixture.Store.Rows["pool-timeout-recurring"].ConversationHandle!.Value;
+        fixture.Dispatcher.ThrowOnPublish = new InvalidOperationException("Connection pool timeout.");
+        fixture.TimeProvider.SetNow(FixedNow.AddMinutes(1));
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            fixture.Service.ProcessDialogTimerAsync(
+                new FakeBrokerTransactionContext(),
+                fixture.Model.SchemaName,
+                handle,
+                [],
+                TestContext.CancellationToken));
+
+        Assert.AreEqual(0L, fixture.Store.Rows["pool-timeout-recurring"].TotalFireCount);
+        Assert.AreEqual(FixedNow.AddMinutes(1), fixture.Store.Rows["pool-timeout-recurring"].NextFireTimeUtc);
+    }
+
+    [TestMethod]
+    public async Task ProcessDialogTimerAsync_PermanentDispatchFailure_RearmsWithoutThrowing()
+    {
+        var fixture = new RecurringTestFixture(gracePeriod: TimeSpan.FromSeconds(60));
+        await fixture.Service.UpsertAsync(
+            new UpsertRecurringScheduleCommand(
+                "poison-recurring",
+                "0 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                ["urn:message:jobs:poison:v1"],
+                fixture.CreateEnvelopeBytes()),
+            TestContext.CancellationToken);
+
+        Guid handle = fixture.Store.Rows["poison-recurring"].ConversationHandle!.Value;
+        fixture.Dispatcher.ThrowOnPublish = new MessageSerializationException("Header count 65 exceeds maximum 64.");
+        fixture.TimeProvider.SetNow(FixedNow.AddMinutes(1));
+
+        var postCommit = new List<Action>();
+        bool rearmed = await fixture.Service.ProcessDialogTimerAsync(
+            new FakeBrokerTransactionContext(),
+            fixture.Model.SchemaName,
+            handle,
+            postCommit,
+            TestContext.CancellationToken);
+
+        Assert.IsTrue(rearmed);
+        Assert.AreEqual(0L, fixture.Store.Rows["poison-recurring"].TotalFireCount);
+        Assert.AreEqual(FixedNow.AddMinutes(2), fixture.Store.Rows["poison-recurring"].NextFireTimeUtc);
         Assert.AreEqual(handle, fixture.Transport.Timers[^1].Handle);
         foreach (Action action in postCommit)
         {
@@ -435,6 +546,68 @@ public sealed class RecurringScheduleServiceTests
         Assert.AreEqual("keep-secret", persistedTemplate.Headers["x-secret"]);
         Assert.AreEqual("urn:message:jobs:updated:v1", persistedTemplate.MessageType);
         Assert.AreEqual("pk-updated", persistedTemplate.Headers[ServiceBrokerHeaders.PartitionKey]);
+
+        // 3b. RoutingKey preservation when HasRoutingKeyUpdate is false, update when true, and clear when true + null.
+        RecurringScheduleRecord rkManual = await fixture.Service.CreateManualAsync(
+            new UpsertRecurringScheduleCommand(
+                "manual-rk-job",
+                "0 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                ["urn:message:jobs:rk:v1"],
+                fixture.CreateEnvelopeBytes("""{"rk":1}""", new Dictionary<string, string> { [ServiceBrokerHeaders.RoutingKey] = "jobs.eu.nightly" })),
+            TestContext.CancellationToken);
+        MessageEnvelope rkSeeded = fixture.Serializer.DeserializeEnvelope(rkManual.EnvelopeJsonUtf8);
+        Assert.AreEqual("jobs.eu.nightly", rkSeeded.Headers[ServiceBrokerHeaders.RoutingKey]);
+
+        RecurringScheduleRecord? rkPreserved = await fixture.Service.UpdateManualAsync(
+            new UpdateManualRecurringScheduleCommand(
+                "manual-rk-job",
+                "*/5 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                "urn:message:jobs:rk:v1",
+                ["urn:message:jobs:rk:v1"],
+                null,
+                HasPayloadUpdate: false,
+                Payload: null,
+                HasHeadersUpdate: false,
+                Headers: null,
+                RoutingKey: null,
+                HasRoutingKeyUpdate: false),
+            TestContext.CancellationToken);
+        MessageEnvelope rkPreservedEnv = fixture.Serializer.DeserializeEnvelope(rkPreserved!.EnvelopeJsonUtf8);
+        Assert.AreEqual("jobs.eu.nightly", rkPreservedEnv.RoutingKey);
+        Assert.AreEqual("jobs.eu.nightly", rkPreservedEnv.Headers[ServiceBrokerHeaders.RoutingKey]);
+
+        RecurringScheduleRecord? rkCleared = await fixture.Service.UpdateManualAsync(
+            new UpdateManualRecurringScheduleCommand(
+                "manual-rk-job",
+                "*/5 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                "urn:message:jobs:rk:v1",
+                ["urn:message:jobs:rk:v1"],
+                null,
+                HasPayloadUpdate: false,
+                Payload: null,
+                HasHeadersUpdate: false,
+                Headers: null,
+                RoutingKey: null,
+                HasRoutingKeyUpdate: true),
+            TestContext.CancellationToken);
+        MessageEnvelope rkClearedEnv = fixture.Serializer.DeserializeEnvelope(rkCleared!.EnvelopeJsonUtf8);
+        Assert.IsNull(rkClearedEnv.RoutingKey);
+        Assert.IsFalse(rkClearedEnv.Headers.ContainsKey(ServiceBrokerHeaders.RoutingKey));
 
         // 4. Create a gRPC schedule; manual CreateManualAsync and UpdateManualAsync both reject it.
         await fixture.Service.UpsertAsync(
@@ -885,6 +1058,17 @@ public sealed class RecurringScheduleServiceTests
 
         public Task<long> CountPendingAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult(0L);
+
+        public Task MarkFailedAsync(IBrokerTransactionContext transaction, string schemaName, ScheduledMessageEntry entry, DateTime failedAtUtc, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<IReadOnlyList<ScheduledMessageRecord>> ListFailedAsync(string schemaName, int maxCount, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<ScheduledMessageRecord>>([]);
+
+        public Task<long> CountFailedAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0L);
+
+        public Task<bool> DeleteFailedAsync(string schemaName, Guid tokenId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 
     private sealed class FakeBrokerTransactionContext : IBrokerTransactionContext
@@ -996,6 +1180,7 @@ public sealed class RecurringScheduleServiceTests
     {
         public List<(string TargetServiceUri, string? PartitionKey)> Sent { get; } = [];
         public List<(IReadOnlyList<string> MessageTypes, string? PartitionKey)> Published { get; } = [];
+        public Exception? ThrowOnPublish { get; set; }
 
         public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
@@ -1007,14 +1192,19 @@ public sealed class RecurringScheduleServiceTests
             return Task.CompletedTask;
         }
 
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult(1);
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) =>
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
+            if (ThrowOnPublish is not null)
+            {
+                throw ThrowOnPublish;
+            }
+
             Published.Add((messageTypes, partitionKey));
-            return Task.FromResult(1);
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
     }
 }

@@ -22,7 +22,8 @@ internal static class ClientTransportScheduleHelper
             endpointName,
             prepared.Context.PartitionKey,
             prepared.Envelope.MessageTypes,
-            prepared.EnvelopeBytes);
+            prepared.EnvelopeBytes,
+            prepared.Envelope.RoutingKey);
 
         string metricTarget = operationKind == ScheduledTransportOperationKind.Send
             ? endpointName
@@ -67,7 +68,8 @@ internal static class ClientTransportScheduleHelper
             endpointName,
             prepared.Context.PartitionKey,
             prepared.Envelope.MessageTypes,
-            prepared.EnvelopeBytes);
+            prepared.EnvelopeBytes,
+            prepared.Envelope.RoutingKey);
 
         string metricTarget = operationKind == ScheduledTransportOperationKind.Send
             ? endpointName

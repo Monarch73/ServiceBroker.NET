@@ -49,6 +49,11 @@ public class SendContext
     public string? PartitionKey { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional dot-delimited, case-sensitive routing key evaluated against topic subscription patterns.
+    /// </summary>
+    public string? RoutingKey { get; set; }
+
+    /// <summary>
     /// Gets or sets the logical destination endpoint name for point-to-point send or request operations.
     /// </summary>
     public string? DestinationEndpoint { get; set; }

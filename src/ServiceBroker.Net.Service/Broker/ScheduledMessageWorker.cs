@@ -2,6 +2,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -170,43 +171,61 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
 
         if (entry is not null)
         {
-            string metricTarget;
-            if (entry.OperationKind == ScheduledMessageOperationKind.Send)
-            {
-                if (string.IsNullOrWhiteSpace(entry.TargetEndpoint))
-                {
-                    throw new InvalidOperationException(
-                        $"Persisted scheduled Send message '{entry.TokenId}' is missing a target endpoint.");
-                }
-
-                string targetEndpoint = entry.TargetEndpoint;
-                string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(targetEndpoint);
-                await _dispatcher.SendOnTransactionAsync(
-                    transaction,
-                    targetServiceUri,
-                    entry.EnvelopeJsonUtf8,
-                    entry.PartitionKey,
-                    cancellationToken).ConfigureAwait(false);
-                metricTarget = targetEndpoint;
-            }
-            else
-            {
-                await _dispatcher.PublishOnTransactionAsync(
-                    transaction,
-                    entry.MessageTypes,
-                    entry.EnvelopeJsonUtf8,
-                    entry.PartitionKey,
-                    cancellationToken).ConfigureAwait(false);
-                metricTarget = entry.MessageTypes.Count > 0
+            string metricTarget = entry.OperationKind == ScheduledMessageOperationKind.Send
+                ? !string.IsNullOrWhiteSpace(entry.TargetEndpoint)
+                    ? entry.TargetEndpoint
+                    : ServiceBrokerServiceDefaults.UnknownMessageType
+                : entry.MessageTypes.Count > 0
                     ? entry.MessageTypes[0]
                     : ServiceBrokerServiceDefaults.UnknownMessageType;
-            }
 
-            postCommitActions.Add(() =>
+            try
             {
-                Interlocked.Increment(ref _dispatchedCount);
-                ServiceBrokerMetrics.RecordScheduledMessageDispatched(metricTarget);
-            });
+                if (entry.OperationKind == ScheduledMessageOperationKind.Send)
+                {
+                    if (string.IsNullOrWhiteSpace(entry.TargetEndpoint))
+                    {
+                        throw new ServiceBrokerConfigurationException(
+                            $"Persisted scheduled Send message '{entry.TokenId}' is missing a target endpoint.");
+                    }
+
+                    string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(entry.TargetEndpoint);
+                    await _dispatcher.SendOnTransactionAsync(
+                        transaction,
+                        targetServiceUri,
+                        entry.EnvelopeJsonUtf8,
+                        entry.PartitionKey,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _dispatcher.PublishOnTransactionAsync(
+                        transaction,
+                        entry.MessageTypes,
+                        entry.EnvelopeJsonUtf8,
+                        entry.PartitionKey,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+
+                postCommitActions.Add(() =>
+                {
+                    Interlocked.Increment(ref _dispatchedCount);
+                    ServiceBrokerMetrics.RecordScheduledMessageDispatched(metricTarget);
+                });
+            }
+            catch (Exception ex) when (ScheduledDispatchFailureClassifier.IsPermanentDispatchException(ex))
+            {
+                await _store
+                    .MarkFailedAsync(
+                        transaction,
+                        schemaName,
+                        entry,
+                        _timeProvider.GetUtcNow().UtcDateTime,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                postCommitActions.Add(() => LogDispatchFailed(_logger, entry.TokenId, entry.OperationKind, metricTarget, ex));
+            }
         }
         else if (_recurringScheduleService is not null)
         {
@@ -236,4 +255,16 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         Level = LogLevel.Information,
         Message = "ScheduledMessageWorker recovered SQL connectivity cleanly.")]
     private static partial void LogWorkerRecovered(ILogger logger);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.ScheduledMessageDispatchFailed,
+        EventName = "ScheduledMessageDispatchFailed",
+        Level = LogLevel.Error,
+        Message = "Scheduled message '{TokenId}' (OperationKind={OperationKind}, Target='{Target}') failed permanently and was set aside to avoid poisoning q_scheduler.")]
+    private static partial void LogDispatchFailed(
+        ILogger logger,
+        Guid tokenId,
+        ScheduledMessageOperationKind operationKind,
+        string target,
+        Exception exception);
 }

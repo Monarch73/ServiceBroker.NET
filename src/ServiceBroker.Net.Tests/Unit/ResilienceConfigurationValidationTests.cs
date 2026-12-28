@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
@@ -234,7 +235,8 @@ public sealed class ResilienceConfigurationValidationTests
     [TestMethod]
     public void DiagnosticsAndMetrics_RecordResilienceEventsWithBoundedTags()
     {
-        var recorded = new List<(string InstrumentName, object Value, KeyValuePair<string, object?>[] Tags)>();
+        string endpointName = $"orders-resilience-{Guid.NewGuid():N}";
+        var recorded = new ConcurrentBag<(string InstrumentName, object Value, KeyValuePair<string, object?>[] Tags)>();
         using var listener = new MeterListener();
         listener.InstrumentPublished = static (instrument, meterListener) =>
         {
@@ -249,22 +251,25 @@ public sealed class ResilienceConfigurationValidationTests
             recorded.Add((inst.Name, val, tags.ToArray())));
         listener.Start();
 
-        ServiceBrokerMetrics.RecordKillSwitchStateTransition("orders", ServiceBrokerDiagnostics.ResilienceStates.Open);
-        ServiceBrokerMetrics.RecordCircuitBreakerStateTransition("orders", ServiceBrokerDiagnostics.ResilienceStates.HalfOpen);
-        ServiceBrokerMetrics.RecordCircuitBreakerRejected("orders");
-        ServiceBrokerMetrics.RecordRateLimitWait("orders", 42.5);
+        ServiceBrokerMetrics.RecordKillSwitchStateTransition(endpointName, ServiceBrokerDiagnostics.ResilienceStates.Open);
+        ServiceBrokerMetrics.RecordCircuitBreakerStateTransition(endpointName, ServiceBrokerDiagnostics.ResilienceStates.HalfOpen);
+        ServiceBrokerMetrics.RecordCircuitBreakerRejected(endpointName);
+        ServiceBrokerMetrics.RecordRateLimitWait(endpointName, 42.5);
 
-        Assert.IsTrue(recorded.Any(static r =>
+        Assert.IsTrue(recorded.Any(r =>
             r.InstrumentName == "servicebroker.kill_switch.transitions"
+            && r.Tags.Any(t => t.Key == ServiceBrokerDiagnostics.Tags.MessagingDestinationName && (string?)t.Value == endpointName)
             && r.Tags.Any(static t => t.Key == ServiceBrokerDiagnostics.Tags.ServiceBrokerResilienceState && (string?)t.Value == "open")));
-        Assert.IsTrue(recorded.Any(static r =>
+        Assert.IsTrue(recorded.Any(r =>
             r.InstrumentName == "servicebroker.circuit_breaker.transitions"
+            && r.Tags.Any(t => t.Key == ServiceBrokerDiagnostics.Tags.MessagingDestinationName && (string?)t.Value == endpointName)
             && r.Tags.Any(static t => t.Key == ServiceBrokerDiagnostics.Tags.ServiceBrokerResilienceState && (string?)t.Value == "half_open")));
-        Assert.IsTrue(recorded.Any(static r =>
+        Assert.IsTrue(recorded.Any(r =>
             r.InstrumentName == "servicebroker.circuit_breaker.rejected"
-            && r.Tags.Any(static t => t.Key == ServiceBrokerDiagnostics.Tags.MessagingDestinationName && (string?)t.Value == "orders")));
-        Assert.IsTrue(recorded.Any(static r =>
+            && r.Tags.Any(t => t.Key == ServiceBrokerDiagnostics.Tags.MessagingDestinationName && (string?)t.Value == endpointName)));
+        Assert.IsTrue(recorded.Any(r =>
             r.InstrumentName == "servicebroker.rate_limit.wait.duration"
+            && r.Tags.Any(t => t.Key == ServiceBrokerDiagnostics.Tags.MessagingDestinationName && (string?)t.Value == endpointName)
             && r.Value is double d && Math.Abs(d - 42.5) < 0.001));
     }
 

@@ -252,6 +252,273 @@ public sealed class ScheduledMessageServiceTests
     }
 
     [TestMethod]
+    public async Task ScheduledMessageWorker_PermanentDispatchFailure_MarksFailedEndsDialogAndContinues()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: false);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult poisoned = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Publish,
+                EndpointName: null,
+                PartitionKey: null,
+                MessageTypes: ["urn:message:orders:poison:v1"],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        ScheduledMessageResult healthy = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-ok",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        fixture.Dispatcher.ThrowOnPublish = new MessageSerializationException("Header count 65 exceeds maximum 64.");
+
+        Guid poisonedHandle = fixture.Transport.Timers[0].Handle;
+        Guid healthyHandle = fixture.Transport.Timers[1].Handle;
+        fixture.Transport.EnqueueReceiveBatch(
+        [
+            CreateTimerMessage(poisonedHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+            CreateTimerMessage(healthyHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+        ]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(1, worker.DispatchedCount);
+        Assert.HasCount(1, fixture.Dispatcher.Sent);
+        Assert.AreEqual("pk-ok", fixture.Dispatcher.Sent[0].PartitionKey);
+        Assert.HasCount(2, fixture.Transport.EndedHandles);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, poisonedHandle);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, healthyHandle);
+        Assert.AreEqual(ScheduledMessageStatus.Failed, fixture.Store.Inserted.Single(r => r.TokenId == poisoned.TokenId).Status);
+        Assert.AreEqual(ScheduledMessageStatus.Dispatched, fixture.Store.Inserted.Single(r => r.TokenId == healthy.TokenId).Status);
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_DefaultDeleteCompleted_StillRetainsFailedRowForPermanentAndCorruptSubscriptionErrors()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult serializationFail = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Publish,
+                EndpointName: null,
+                PartitionKey: null,
+                MessageTypes: ["urn:message:orders:bad-hdr:v1"],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        ScheduledMessageResult corruptSubFail = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Publish,
+                EndpointName: null,
+                PartitionKey: null,
+                MessageTypes: ["urn:message:orders:corrupt-sub:v1"],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        ScheduledMessageResult healthy = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-default-ok",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        fixture.Dispatcher.ThrowOnPublishByType = messageTypes =>
+            messageTypes.Contains("urn:message:orders:corrupt-sub:v1", StringComparer.Ordinal)
+                ? new CorruptSubscriptionException("urn:message:orders:corrupt-sub:v1", "//servicebroker.net/services/broken")
+                : new MessageSerializationException("Header count 65 exceeds maximum 64.");
+
+        Guid hdrHandle = fixture.Transport.Timers[0].Handle;
+        Guid corruptHandle = fixture.Transport.Timers[1].Handle;
+        Guid healthyHandle = fixture.Transport.Timers[2].Handle;
+        fixture.Transport.EnqueueReceiveBatch(
+        [
+            CreateTimerMessage(hdrHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+            CreateTimerMessage(corruptHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+            CreateTimerMessage(healthyHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+        ]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(1, worker.DispatchedCount);
+        Assert.HasCount(1, fixture.Dispatcher.Sent);
+        Assert.AreEqual("pk-default-ok", fixture.Dispatcher.Sent[0].PartitionKey);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, hdrHandle);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, corruptHandle);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, healthyHandle);
+
+        ScheduledMessageRecord retainedHdr = fixture.Store.Inserted.Single(r => r.TokenId == serializationFail.TokenId);
+        Assert.AreEqual(ScheduledMessageStatus.Failed, retainedHdr.Status);
+        Assert.AreEqual(hdrHandle, retainedHdr.ConversationHandle);
+        Assert.AreEqual(FixedNow, retainedHdr.DispatchedAtUtc);
+
+        ScheduledMessageRecord retainedCorrupt = fixture.Store.Inserted.Single(r => r.TokenId == corruptSubFail.TokenId);
+        Assert.AreEqual(ScheduledMessageStatus.Failed, retainedCorrupt.Status);
+        Assert.AreEqual(corruptHandle, retainedCorrupt.ConversationHandle);
+        Assert.AreEqual(FixedNow, retainedCorrupt.DispatchedAtUtc);
+
+        Assert.IsFalse(fixture.Store.Inserted.Any(r => r.TokenId == healthy.TokenId));
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_MissingTargetEndpoint_MarksFailedWithoutPoisoning()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        Guid tokenId = Guid.CreateVersion7();
+        Guid timerHandle = Guid.CreateVersion7();
+        await fixture.Store.InsertAsync(
+            new FakeBrokerTransactionContext(),
+            fixture.Model.SchemaName,
+            tokenId,
+            timerHandle,
+            ScheduledMessageOperationKind.Send,
+            targetEndpoint: null,
+            partitionKey: null,
+            messageTypes: null,
+            fixture.CreateEnvelopeBytes(),
+            FixedNow.AddSeconds(10).UtcDateTime,
+            FixedNow.UtcDateTime,
+            TestContext.CancellationToken);
+
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(0, worker.DispatchedCount);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, timerHandle);
+        Assert.AreEqual(ScheduledMessageStatus.Failed, fixture.Store.Inserted.Single(r => r.TokenId == tokenId).Status);
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_InvalidOperationException_TreatedAsTransientAndRetried()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        fixture.Options.Value.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(1);
+        fixture.Options.Value.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(5);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult scheduled = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-pool",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        Guid timerHandle = fixture.Transport.Timers[0].Handle;
+        ScheduledMessageRecord originalRow = fixture.Store.Inserted.Single(r => r.TokenId == scheduled.TokenId);
+        int sendAttempts = 0;
+        fixture.Dispatcher.OnSend = () =>
+        {
+            if (Interlocked.Increment(ref sendAttempts) == 1)
+            {
+                // In SQL Server, throwing inside the receive transaction rolls back the DELETE in ClaimForDispatchAsync.
+                // Simulate that rollback on the in-memory store for attempt 1.
+                Assert.IsEmpty(fixture.Transport.EndedHandles, "Transient InvalidOperationException must not end the timer dialog.");
+                fixture.Store.Inserted.Add(originalRow);
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+        };
+
+        // Attempt 1 fails with InvalidOperationException (not committed / not ended).
+        // Attempt 2 succeeds cleanly.
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(2, sendAttempts);
+        Assert.AreEqual(1, worker.DispatchedCount);
+        Assert.HasCount(1, fixture.Dispatcher.Sent);
+        Assert.AreEqual("pk-pool", fixture.Dispatcher.Sent[0].PartitionKey);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, timerHandle);
+        Assert.IsFalse(fixture.Store.Inserted.Any(r => r.TokenId == scheduled.TokenId && r.Status == ScheduledMessageStatus.Failed));
+    }
+
+    [TestMethod]
     public async Task ScheduledMessageWorker_DialogTimerDispatchesSendAndPublishAndIgnoresCancelled()
     {
         using var fixture = new SchedulerTestFixture();
@@ -355,7 +622,8 @@ public sealed class ScheduledMessageServiceTests
                     PartitionKey: "k1",
                     MessageTypes: [],
                     EnvelopeJsonUtf8: envelopeBytes,
-                    ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(15)),
+                    ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(15),
+                    Envelope: null),
             ]);
 
         var tx = new FakeBrokerTransactionContext();
@@ -830,7 +1098,9 @@ public sealed class ScheduledMessageServiceTests
                 record.PartitionKey,
                 record.MessageTypes,
                 record.EnvelopeJsonUtf8,
-                record.ScheduledEnqueueTimeUtc));
+                record.ScheduledEnqueueTimeUtc,
+                record.ConversationHandle,
+                record.CreatedAtUtc));
         }
 
         public Task<Guid?> CancelAsync(
@@ -869,6 +1139,58 @@ public sealed class ScheduledMessageServiceTests
 
         public Task<long> CountPendingAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult<long>(Inserted.Count(static r => r.Status == ScheduledMessageStatus.Pending));
+
+        public Task<IReadOnlyList<ScheduledMessageRecord>> ListFailedAsync(string schemaName, int maxCount, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<ScheduledMessageRecord>>(
+                [.. Inserted.Where(static r => r.Status == ScheduledMessageStatus.Failed)
+                    .OrderBy(static r => r.ScheduledEnqueueTimeUtc)
+                    .Take(maxCount)]);
+
+        public Task<long> CountFailedAsync(string schemaName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<long>(Inserted.Count(static r => r.Status == ScheduledMessageStatus.Failed));
+
+        public Task<bool> DeleteFailedAsync(string schemaName, Guid tokenId, CancellationToken cancellationToken = default)
+        {
+            int idx = Inserted.FindIndex(r => r.TokenId == tokenId && r.Status == ScheduledMessageStatus.Failed);
+            if (idx < 0)
+            {
+                return Task.FromResult(false);
+            }
+
+            Inserted.RemoveAt(idx);
+            return Task.FromResult(true);
+        }
+
+        public Task MarkFailedAsync(IBrokerTransactionContext transaction, string schemaName, ScheduledMessageEntry entry, DateTime failedAtUtc, CancellationToken cancellationToken = default)
+        {
+            var failedOffset = new DateTimeOffset(DateTime.SpecifyKind(failedAtUtc, DateTimeKind.Utc), TimeSpan.Zero);
+            int idx = Inserted.FindIndex(r => r.TokenId == entry.TokenId);
+            if (idx >= 0)
+            {
+                Inserted[idx] = Inserted[idx] with
+                {
+                    Status = ScheduledMessageStatus.Failed,
+                    DispatchedAtUtc = failedOffset,
+                };
+            }
+            else
+            {
+                Inserted.Add(new ScheduledMessageRecord(
+                    entry.TokenId,
+                    entry.ConversationHandle,
+                    entry.OperationKind,
+                    entry.TargetEndpoint,
+                    entry.PartitionKey,
+                    entry.MessageTypes,
+                    entry.EnvelopeJsonUtf8,
+                    entry.ScheduledEnqueueTimeUtc,
+                    ScheduledMessageStatus.Failed,
+                    entry.CreatedAtUtc == default ? failedOffset : entry.CreatedAtUtc,
+                    failedOffset));
+            }
+
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class FakeBrokerTransactionContext : IBrokerTransactionContext
@@ -989,6 +1311,9 @@ public sealed class ScheduledMessageServiceTests
     {
         public List<(string TargetServiceUri, string? PartitionKey)> Sent { get; } = [];
         public List<(IReadOnlyList<string> MessageTypes, string? PartitionKey)> Published { get; } = [];
+        public Exception? ThrowOnPublish { get; set; }
+        public Func<IReadOnlyList<string>, Exception?>? ThrowOnPublishByType { get; set; }
+        public Action? OnSend { get; set; }
 
         public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
@@ -998,20 +1323,31 @@ public sealed class ScheduledMessageServiceTests
 
         public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
         {
+            OnSend?.Invoke();
             Sent.Add((targetServiceUri, partitionKey));
             return Task.CompletedTask;
         }
 
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult(1);
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
 
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) =>
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
+            if (ThrowOnPublishByType?.Invoke(messageTypes) is { } typeEx)
+            {
+                throw typeEx;
+            }
+
+            if (ThrowOnPublish is not null)
+            {
+                throw ThrowOnPublish;
+            }
+
             Published.Add((messageTypes, partitionKey));
-            return Task.FromResult(1);
+            return Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
         }
     }
 
@@ -1024,8 +1360,12 @@ public sealed class ScheduledMessageServiceTests
         public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) => 0;
         public Task<CachedDialogSlot> AcquireSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
         public Task<CachedDialogSlot> RecoverBrokenSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
         public Task SendWithRecoveryAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string messageTypeUri, ReadOnlyMemory<byte> messageBody, string? contractUri = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
@@ -1057,10 +1397,14 @@ public sealed class ScheduledMessageServiceTests
 
     private sealed class FakeSubscriptionRegistry : ISubscriptionRegistry
     {
-        public Task UpsertSubscriptionsAsync(string schemaName, string subscriberServiceUri, string endpointName, IEnumerable<string> subscribedMessageTypes, CancellationToken cancellationToken = default) =>
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings)
+        {
+        }
+
+        public Task UpsertSubscriptionBindingsAsync(string schemaName, string subscriberServiceUri, string endpointName, IReadOnlyList<SubscriptionBinding> bindings, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, CancellationToken cancellationToken = default) =>
+        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, Func<MessageRoutingContext> getRoutingContext, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<string>>([]);
 
         public void InvalidateCache()
@@ -1070,7 +1414,7 @@ public sealed class ScheduledMessageServiceTests
         public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<SubscriptionDto>>([]);
 
-        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
+        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, string? bindingKey = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
 
         public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default) =>

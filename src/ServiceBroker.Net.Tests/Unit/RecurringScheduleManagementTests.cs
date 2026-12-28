@@ -342,6 +342,69 @@ public sealed partial class RecurringScheduleManagementTests
     }
 
     [TestMethod]
+    public async Task PutRecurring_RoutingKey_PreservesWhenOmitted_UpdatesWhenProvided_ClearsWhenEmpty()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        var store = new InMemoryRecurringStore();
+        var serializer = new SystemTextJsonMessageSerializer();
+        await using TestRecurringApp app = await TestRecurringApp.StartAsync(
+            store,
+            serializer,
+            new ManagementOptions { EnablePayloadInspection = true, ReadOnlyMode = false },
+            ManagementAuthMode.Anonymous,
+            ct);
+
+        using JsonDocument payloadDoc = JsonDocument.Parse("""{"job":"rk-test"}""");
+        var createReq = new CreateManualRecurringScheduleRequest(
+            ScheduleKey: "ops.rk-job",
+            CronExpression: "0 */10 * * *",
+            TimeZoneId: "UTC",
+            MisfirePolicy: RecurringMisfirePolicy.SkipMissed,
+            OperationKind: ScheduledMessageOperationKind.Publish,
+            TargetEndpoint: null,
+            MessageType: "urn:message:orders:rk:v1",
+            MessageTypes: ["urn:message:orders:rk:v1"],
+            PartitionKey: null,
+            TimeToLiveMs: null,
+            Headers: null,
+            Payload: payloadDoc.RootElement.Clone(),
+            RoutingKey: "orders.eu.nightly");
+
+        using HttpResponseMessage createdResp = await app.Http.PostAsJsonAsync("/api/v1/recurring", createReq, JsonOptions, ct);
+        Assert.AreEqual(HttpStatusCode.Created, createdResp.StatusCode);
+        RecurringScheduleDto? created = await createdResp.Content.ReadFromJsonAsync<RecurringScheduleDto>(JsonOptions, ct);
+        Assert.AreEqual("orders.eu.nightly", created!.RoutingKey);
+
+        // Omitted (null) routing key preserves existing value.
+        var preserveReq = new UpdateManualRecurringScheduleRequest(
+            CronExpression: "0 */15 * * *",
+            TimeZoneId: "UTC",
+            MisfirePolicy: RecurringMisfirePolicy.SkipMissed,
+            OperationKind: ScheduledMessageOperationKind.Publish,
+            TargetEndpoint: null,
+            MessageType: "urn:message:orders:rk:v1",
+            MessageTypes: ["urn:message:orders:rk:v1"],
+            PartitionKey: null,
+            TimeToLiveMs: null,
+            Headers: null,
+            Payload: null,
+            RoutingKey: null);
+        using HttpResponseMessage preserveResp = await app.Http.PutAsJsonAsync("/api/v1/recurring/ops.rk-job", preserveReq, JsonOptions, ct);
+        Assert.AreEqual(HttpStatusCode.OK, preserveResp.StatusCode);
+        Assert.AreEqual("orders.eu.nightly", (await preserveResp.Content.ReadFromJsonAsync<RecurringScheduleDto>(JsonOptions, ct))!.RoutingKey);
+
+        // Non-empty routing key replaces existing value.
+        using HttpResponseMessage updateResp = await app.Http.PutAsJsonAsync("/api/v1/recurring/ops.rk-job", preserveReq with { RoutingKey = "orders.ap.daily" }, JsonOptions, ct);
+        Assert.AreEqual(HttpStatusCode.OK, updateResp.StatusCode);
+        Assert.AreEqual("orders.ap.daily", (await updateResp.Content.ReadFromJsonAsync<RecurringScheduleDto>(JsonOptions, ct))!.RoutingKey);
+
+        // Empty string explicitly clears routing key.
+        using HttpResponseMessage clearResp = await app.Http.PutAsJsonAsync("/api/v1/recurring/ops.rk-job", preserveReq with { RoutingKey = string.Empty }, JsonOptions, ct);
+        Assert.AreEqual(HttpStatusCode.OK, clearResp.StatusCode);
+        Assert.IsNull((await clearResp.Content.ReadFromJsonAsync<RecurringScheduleDto>(JsonOptions, ct))!.RoutingKey);
+    }
+
+    [TestMethod]
     public async Task OperationalControls_WorkForBothOrigins_EnforceRbacReadOnlyAndAuditZeroSecretLeakage()
     {
         CancellationToken ct = TestContext.CancellationToken;
@@ -607,6 +670,8 @@ public sealed partial class RecurringScheduleManagementTests
         Assert.Contains("id=\"tab-recurring\"", html, StringComparison.Ordinal);
         Assert.Contains("id=\"btnCreateRecurring\"", html, StringComparison.Ordinal);
         Assert.Contains("id=\"recurringModal\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"recRoutingKey\"", html, StringComparison.Ordinal);
+        Assert.Contains("routingKey: isEdit ? routingKey : (routingKey || null)", html, StringComparison.Ordinal);
         Assert.Contains("data-action=\"edit-recurring\"", html, StringComparison.Ordinal);
         Assert.Contains("data-action=\"pause-recurring\"", html, StringComparison.Ordinal);
         Assert.Contains("data-action=\"resume-recurring\"", html, StringComparison.Ordinal);
@@ -942,9 +1007,21 @@ public sealed partial class RecurringScheduleManagementTests
             }
 
             MessageEnvelope currentEnv = serializer.DeserializeEnvelope(existing.EnvelopeJsonUtf8);
-            IReadOnlyDictionary<string, string> nextHeaders = (command.HasHeadersUpdate
-                ? command.Headers
-                : currentEnv.Headers) ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var nextHeaders = new Dictionary<string, string>(
+                (command.HasHeadersUpdate ? command.Headers : currentEnv.Headers) ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                StringComparer.OrdinalIgnoreCase);
+            if (command.HasRoutingKeyUpdate)
+            {
+                if (command.RoutingKey is not null)
+                {
+                    nextHeaders[ServiceBrokerHeaders.RoutingKey] = command.RoutingKey;
+                }
+                else
+                {
+                    nextHeaders.Remove(ServiceBrokerHeaders.RoutingKey);
+                }
+            }
+
             JsonElement nextPayload = command.HasPayloadUpdate
                 ? command.Payload!.Value.Clone()
                 : currentEnv.Payload.Clone();
@@ -954,6 +1031,7 @@ public sealed partial class RecurringScheduleManagementTests
                 MessageTypes = command.MessageTypes.Count > 0 ? command.MessageTypes : currentEnv.MessageTypes,
                 Headers = nextHeaders,
                 Payload = nextPayload,
+                RoutingKey = command.HasRoutingKeyUpdate ? command.RoutingKey : currentEnv.RoutingKey,
             };
 
             RecurringScheduleRecord updated = existing with
@@ -1040,6 +1118,10 @@ public sealed partial class RecurringScheduleManagementTests
             Task.FromResult<IReadOnlyList<ScheduledMessageRecord>>([]);
         public Task<long> CountPendingAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult(0L);
+        public Task MarkFailedAsync(IBrokerTransactionContext transaction, string schemaName, ScheduledMessageEntry entry, DateTime failedAtUtc, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<ScheduledMessageRecord>> ListFailedAsync(string schemaName, int maxCount, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<ScheduledMessageRecord>>([]);
+        public Task<long> CountFailedAsync(string schemaName, CancellationToken cancellationToken = default) => Task.FromResult(0L);
+        public Task<bool> DeleteFailedAsync(string schemaName, Guid tokenId, CancellationToken cancellationToken = default) => Task.FromResult(false);
     }
 
     private sealed class StubCatalogStore(BrokerDiagnosticsCatalogSnapshot snapshot) : IBrokerCatalogStore
@@ -1053,16 +1135,20 @@ public sealed partial class RecurringScheduleManagementTests
 
     private sealed class StubSubscriptionRegistry : ISubscriptionRegistry
     {
-        public Task UpsertSubscriptionsAsync(string schemaName, string subscriberServiceUri, string endpointName, IEnumerable<string> subscribedMessageTypes, CancellationToken cancellationToken = default) =>
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings)
+        {
+        }
+
+        public Task UpsertSubscriptionBindingsAsync(string schemaName, string subscriberServiceUri, string endpointName, IReadOnlyList<SubscriptionBinding> bindings, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
-        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, CancellationToken cancellationToken = default) =>
+        public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(string schemaName, IReadOnlyList<string> messageTypes, Func<MessageRoutingContext> getRoutingContext, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<string>>([]);
         public void InvalidateCache()
         {
         }
         public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<SubscriptionDto>>([]);
-        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, CancellationToken cancellationToken = default) =>
+        public Task<bool> DeleteSubscriptionAsync(string schemaName, string messageType, string subscriberService, string? bindingKey = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
         public Task<int> DeleteSubscriptionsForServiceAsync(string schemaName, string subscriberService, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);

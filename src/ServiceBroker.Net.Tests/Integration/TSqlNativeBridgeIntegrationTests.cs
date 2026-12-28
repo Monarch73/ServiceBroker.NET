@@ -766,7 +766,7 @@ public sealed class TSqlNativeBridgeIntegrationTests
     }
 
     [TestMethod]
-    public async Task SchemaV4ToV5UpgradeValidateOnlyAndNewBrokerRecovery()
+    public async Task SchemaV4ToCurrentUpgradeValidateOnlyAndNewBrokerRecovery()
     {
         CancellationToken ct = TestContext.CancellationToken;
         await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
@@ -803,10 +803,10 @@ public sealed class TSqlNativeBridgeIntegrationTests
             await seedV4.ExecuteNonQueryAsync(ct);
         }
 
-        // 2. Upgrade v4 -> v5 via AutoCreate.
+        // 2. Upgrade v4 to the current schema via AutoCreate.
         var provisioner = new TopologyProvisioner(testDb.CreateConnectionFactory());
         TopologyProvisioningResult upgraded = await provisioner.ProvisionAsync(model, autoOptions, ct);
-        Assert.AreEqual(5, upgraded.SchemaVersion);
+        Assert.AreEqual(6, upgraded.SchemaVersion);
         Assert.AreEqual(TopologyModel.CurrentSchemaVersion, upgraded.SchemaVersion);
 
         // 3. Grant EXECUTE to sb_sql_producer, re-run AutoCreate idempotently, and verify grants are preserved.
@@ -1008,7 +1008,19 @@ public sealed class TSqlNativeBridgeIntegrationTests
                 () => capture.Count >= totalMessages,
                 TimeSpan.FromSeconds(45),
                 $"All {totalMessages} sp_Send soak messages consumed",
-                ct);
+                ct,
+                async () =>
+                {
+                    string queue = TopologyModel.FormatEndpointQueueName(endpointName);
+                    int queued = await CountAsync($"[sb].[{queue}]");
+                    int deadLettered = await CountAsync($"[sb].[{queue}{TopologyModel.DeadLetterQueueSuffix}]");
+                    int retrying = await CountAsync($"[sb].[{TopologyModel.DefaultRetryQueueName}]");
+                    int transmitting = await CountAsync("sys.transmission_queue");
+                    return $"received={capture.Count}/{totalMessages}, {queue}={queued}, dead-letter queue={deadLettered}, retry queue={retrying}, sys.transmission_queue={transmitting}";
+
+                    Task<int> CountAsync(string source) =>
+                        QueryScalarIntAsync(testDb.ConnectionString, $"SELECT COUNT(*) FROM {source} WITH (NOLOCK);", ct);
+                });
             Assert.AreEqual(totalMessages, capture.Count);
 
             HashSet<Guid> originalHandles = await ReadTSqlPoolHandlesAsync(testDb.ConnectionString, targetServiceUri, ct);
@@ -1074,6 +1086,7 @@ public sealed class TSqlNativeBridgeIntegrationTests
         statement.Contains(TopologyModel.TSqlDialogPoolTableName, StringComparison.OrdinalIgnoreCase)
         || statement.Contains(TopologyModel.DefaultTSqlInitiatorQueueName, StringComparison.OrdinalIgnoreCase)
         || statement.Contains(TopologyModel.TSqlInitiatorServicePath, StringComparison.OrdinalIgnoreCase)
+        || statement.Contains(TopologyModel.MatchRoutingKeyFunctionName, StringComparison.OrdinalIgnoreCase)
         || statement.Contains(TopologyModel.SendStoredProcedureName, StringComparison.OrdinalIgnoreCase)
         || statement.Contains(TopologyModel.PublishStoredProcedureName, StringComparison.OrdinalIgnoreCase);
 
@@ -1327,14 +1340,16 @@ public sealed class TSqlNativeBridgeIntegrationTests
         Func<bool> condition,
         TimeSpan timeout,
         string description,
-        CancellationToken ct) =>
-        WaitUntilAsync(() => Task.FromResult(condition()), timeout, description, ct);
+        CancellationToken ct,
+        Func<Task<string>>? describeState = null) =>
+        WaitUntilAsync(() => Task.FromResult(condition()), timeout, description, ct, describeState);
 
     private static async Task WaitUntilAsync(
         Func<Task<bool>> condition,
         TimeSpan timeout,
         string description,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<Task<string>>? describeState = null)
     {
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed < timeout)
@@ -1347,7 +1362,8 @@ public sealed class TSqlNativeBridgeIntegrationTests
             await Task.Delay(TimeSpan.FromMilliseconds(50), ct);
         }
 
-        Assert.Fail($"Timed out after {timeout.TotalSeconds:F1}s waiting for: {description}.");
+        string state = describeState is null ? string.Empty : $" State: {await describeState()}.";
+        Assert.Fail($"Timed out after {timeout.TotalSeconds:F1}s waiting for: {description}.{state}");
     }
 
     private static IHost BuildOrderCommandClient(

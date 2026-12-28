@@ -173,6 +173,11 @@ internal sealed partial class FaultEventFactory
                 headers[ServiceBrokerHeaders.PartitionKey] = partitionKey;
             }
 
+            if (AlternateRoutingHops.ExtractPropagatedHops(originalEnvelope.Headers) is { } alternateHops)
+            {
+                headers[ServiceBrokerHeaders.AlternateHops] = alternateHops;
+            }
+
             if (originalEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.TraceParent, out string? traceParent)
                 && !string.IsNullOrWhiteSpace(traceParent))
             {

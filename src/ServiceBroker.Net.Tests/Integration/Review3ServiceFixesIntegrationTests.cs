@@ -277,7 +277,7 @@ public sealed class Review3ServiceFixesIntegrationTests
         var subscriptionStore = new SqlSubscriptionStore(txFactory);
         using var dialogPool = new DialogPoolManager(dialogPoolStore, txFactory, transport, transportOpts);
         using var subscriptions = new SubscriptionRegistry(subscriptionStore, transportOpts);
-        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, transportOpts);
+        var multicast = new MulticastPublishEndpoint(dialogPoolStore, transport, subscriptions, dialogPool, transportOpts, new SystemTextJsonMessageSerializer());
         var provisioner = new TopologyProvisioner(factory);
         using var engine = new BrokerEngine(factory, txFactory, provisioner, dialogPool, multicast, transportOpts);
         await engine.InitializeAsync(TestContext.CancellationToken);
@@ -545,7 +545,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             var lpSubscriptionStore = new SqlSubscriptionStore(lpTxFactory);
             using var lpPool = new DialogPoolManager(lpDialogPoolStore, lpTxFactory, transport, lpOpts);
             using var lpSubs = new SubscriptionRegistry(lpSubscriptionStore, lpOpts);
-            var lpMulti = new MulticastPublishEndpoint(lpDialogPoolStore, transport, lpSubs, lpPool, lpOpts);
+            var lpMulti = new MulticastPublishEndpoint(lpDialogPoolStore, transport, lpSubs, lpPool, lpOpts, new SystemTextJsonMessageSerializer());
             var lpProvisioner = new TopologyProvisioner(lpFactory);
             using var lpEngine = new BrokerEngine(lpFactory, lpTxFactory, lpProvisioner, lpPool, lpMulti, lpOpts);
             await lpEngine.InitializeAsync(TestContext.CancellationToken);
@@ -712,7 +712,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             var adminSubscriptionStore = new SqlSubscriptionStore(adminTxFactory);
             using var emptyPool = new DialogPoolManager(adminDialogPoolStore, adminTxFactory, transport, emptyEpOpts);
             using var emptySubs = new SubscriptionRegistry(adminSubscriptionStore, emptyEpOpts);
-            var emptyMulti = new MulticastPublishEndpoint(adminDialogPoolStore, transport, emptySubs, emptyPool, emptyEpOpts);
+            var emptyMulti = new MulticastPublishEndpoint(adminDialogPoolStore, transport, emptySubs, emptyPool, emptyEpOpts, new SystemTextJsonMessageSerializer());
             using var emptyEngine = new BrokerEngine(adminFactory, adminTxFactory, new TopologyProvisioner(adminFactory), emptyPool, emptyMulti, emptyEpOpts);
             Assert.IsEmpty(emptyEngine.CurrentModel.Endpoints);
 

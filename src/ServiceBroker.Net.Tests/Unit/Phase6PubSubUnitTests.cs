@@ -11,6 +11,7 @@ using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Persistence;
 
 namespace ServiceBroker.Net.Tests.Unit;
 
@@ -33,29 +34,32 @@ public sealed class Phase6PubSubUnitTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
-    public void SubscriptionRegistryResolveFromIndexDeduplicatesPolymorphicSubscribersAndHandlesZeroMatches()
+    public void SubscriptionIndexResolveDeduplicatesPolymorphicSubscribersAndHandlesZeroMatches()
     {
-        var index = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
-        {
-            ["urn:message:pub6:gold-order-submitted:v1"] = ["//servicebroker.net/services/vip-audit"],
-            ["urn:message:pub6:order-submitted-iface:v1"] =
-            [
-                "//servicebroker.net/services/vip-audit",
-                "//servicebroker.net/services/base-audit",
-            ],
-        };
+        static SubscriptionIndexEntry CreateEntry(string messageType, string subscriberService) =>
+            new(messageType, subscriberService, SubscriptionBindingKey.Unfiltered, null, null, HeaderMatchMode.All);
+
+        var index = SubscriptionIndex.Build(
+        [
+            CreateEntry("urn:message:pub6:gold-order-submitted:v1", "//servicebroker.net/services/vip-audit"),
+            CreateEntry("urn:message:pub6:order-submitted-iface:v1", "//servicebroker.net/services/vip-audit"),
+            CreateEntry("urn:message:pub6:order-submitted-iface:v1", "//servicebroker.net/services/base-audit"),
+        ]);
+        static MessageRoutingContext FailOnEnvelopeAccess() =>
+            throw new AssertFailedException("Unfiltered bindings must not read the envelope.");
 
         // Union across concrete + interface URNs deduplicates vip-audit to 1 entry and sorts deterministically
-        IReadOnlyList<string> resolved = SubscriptionRegistry.ResolveFromIndex(
-            index,
-            ["urn:message:pub6:gold-order-submitted:v1", "urn:message:pub6:order-submitted-iface:v1"]);
+        IReadOnlyList<string> resolved = index.Resolve(
+            ["urn:message:pub6:gold-order-submitted:v1", "urn:message:pub6:order-submitted-iface:v1"],
+            FailOnEnvelopeAccess);
 
         CollectionAssert.AreEqual(ExpectedUniqueServices, resolved.ToArray());
 
         // 0 subscribers returns empty cleanly
-        IReadOnlyList<string> empty = SubscriptionRegistry.ResolveFromIndex(index, ["urn:message:pub6:unknown:v1"]);
+        IReadOnlyList<string> empty = index.Resolve(
+            ["urn:message:pub6:unknown:v1"], FailOnEnvelopeAccess);
         Assert.AreEqual(0, empty.Count);
-        Assert.AreEqual(0, SubscriptionRegistry.ResolveFromIndex(index, []).Count);
+        Assert.AreEqual(0, index.Resolve([], FailOnEnvelopeAccess).Count);
     }
 
     [TestMethod]

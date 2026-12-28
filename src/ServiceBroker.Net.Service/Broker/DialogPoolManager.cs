@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Service.Configuration;
@@ -29,6 +30,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
 
     private readonly ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> _slots = new();
     private readonly ConcurrentDictionary<DialogSlotKey, SemaphoreSlim> _slotLocks = new();
+    private readonly ConditionalWeakTable<IBrokerTransactionContext, ConcurrentDictionary<DialogSlotKey, CachedDialogSlot>> _transactionSlots = new();
     private readonly SemaphoreSlim _purgeGate = new(1, 1);
     private readonly Lock _brokerGuidLock = new();
 
@@ -142,6 +144,64 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         }
     }
 
+    /// <inheritdoc />
+    public async Task<CachedDialogSlot> AcquireSlotForTransactionAsync(
+        ITopologyModel model,
+        IBrokerTransactionContext transaction,
+        string targetServiceUri,
+        int slotIndex,
+        string? contractUri = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
+        ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
+
+        var key = new DialogSlotKey(model.BusInitiatorServiceUri, targetServiceUri, slotIndex);
+        ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> pinned = _transactionSlots.GetOrCreateValue(transaction);
+        if (pinned.TryGetValue(key, out CachedDialogSlot? existing))
+        {
+            return existing;
+        }
+
+        CachedDialogSlot acquired = await AcquireSlotAsync(
+            model,
+            targetServiceUri,
+            slotIndex,
+            contractUri,
+            cancellationToken).ConfigureAwait(false);
+        pinned[key] = acquired;
+        return acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(
+        ITopologyModel model,
+        IBrokerTransactionContext transaction,
+        string targetServiceUri,
+        int slotIndex,
+        Guid failedHandle,
+        string? contractUri = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
+        ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
+
+        CachedDialogSlot replacement = await RecoverBrokenSlotAsync(
+            model,
+            targetServiceUri,
+            slotIndex,
+            failedHandle,
+            contractUri,
+            cancellationToken).ConfigureAwait(false);
+        var key = new DialogSlotKey(model.BusInitiatorServiceUri, targetServiceUri, slotIndex);
+        _transactionSlots.GetOrCreateValue(transaction)[key] = replacement;
+        return replacement;
+    }
+
     /// <summary>
     /// Recovers from a closed, errored, or <c>NEW_BROKER</c>-invalidated conversation handle (<c>8426</c>, <c>8429</c>, <c>8462</c>)
     /// using an optional explicit Service Broker contract URI, purging <c>[sb].[DialogPool]</c> if <c>service_broker_guid</c> changed or replacing only the broken slot otherwise.
@@ -206,8 +266,9 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
         ArgumentException.ThrowIfNullOrWhiteSpace(messageTypeUri);
 
-        CachedDialogSlot slot = await AcquireSlotAsync(
+        CachedDialogSlot slot = await AcquireSlotForTransactionAsync(
             model,
+            transaction,
             targetServiceUri,
             slotIndex,
             contractUri,
@@ -223,8 +284,9 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         }
         catch (Exception ex) when (SqlTransientErrorDetector.IsDialogStateError(ex))
         {
-            CachedDialogSlot replacement = await RecoverBrokenSlotAsync(
+            CachedDialogSlot replacement = await RecoverBrokenSlotForTransactionAsync(
                 model,
+                transaction,
                 targetServiceUri,
                 slotIndex,
                 slot.ConversationHandle,

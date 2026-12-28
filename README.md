@@ -58,7 +58,8 @@ flowchart LR
 | **Client SQL credentials** | **Zero** — clients connect over HTTP/2 gRPC (`:5001`) with no `SqlClient` dependency or port `1433` access | No SQL credentials on clients (broker credentials/certs required per client) |
 | **Per-endpoint ACLs** | Built-in deny-by-default linear-time glob ACLs (`Send`, `Publish`, `Request`, `Consume`, `Schedule*`, `Cancel`) over `ApiKey` / `JwtBearer` / `MutualTls` | Native vhost/exchange/queue permissions (varies by broker edition & auth plugin) |
 | **DBA zero-DDL provisioning** | `GET /api/v1/topology/script?grantRole=sb_service_runtime` + `ProvisioningMode=ValidateOnly` | Managed via broker CLI/API definitions rather than SQL Server DBA change pipelines |
-| **OpenTelemetry observability** | Opt-in OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) with W3C `traceparent` + 55 `servicebroker.*` metrics + Grafana/Prometheus pack | Native or plugin-based Prometheus/OTel exporters depending on broker |
+| **OpenTelemetry observability** | Opt-in OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) with W3C `traceparent` + 56 `servicebroker.*` metrics + Grafana/Prometheus pack | Native or plugin-based Prometheus/OTel exporters depending on broker |
+| **Topic, Header & Alternate Routing** | Native AMQP-style wildcard routing keys (`*` / `#`), header filters (`All` / `Any`), combined bindings with per-endpoint deduplication, and broker-configured `AlternateEndpoint` fallbacks | Native topic, headers, and alternate exchange bindings (varies by broker) |
 | **Native T-SQL Bridge (`[sb].[sp_Send]` / `[sb].[sp_Publish]`)** | **Zero-polling transactional T-SQL enqueue** directly from stored procedures, triggers, ERP, and ETL jobs inside the caller's SQL transaction (`WITH EXECUTE AS OWNER`, `sb_sql_producer` `EXECUTE`-only role) | Requires an external outbox table + polling relay or separate ingestion pipeline |
 | **Recurring CRON scheduling** | **Zero-polling native SQL `BEGIN CONVERSATION TIMER`** (`IRecurringMessageScheduler`, DST-safe timezones, misfire policies, idempotent multi-replica upserts, `Grpc` vs `Manual` origin isolation) | Typically requires a separate external scheduler process or polling job table |
 | **Built-in RBAC WebUI** | Embedded dark-mode SPA (`:5000`) with strict CSP, redacted payloads, topology/DLQ/scheduled/recurring ops (including Create/Edit for manual schedules), & `Viewer`/`Operator`/`Admin`/`PayloadReader` RBAC | Separate management UI plugin/console; payload redaction and RBAC vary by platform |
@@ -70,7 +71,7 @@ flowchart LR
 
 **Choose ServiceBroker.NET when:**
 - You already operate **SQL Server 2022, 2025, or Azure SQL Managed Instance** (`EngineEdition` `2`, `3`, `4`, `8`, database `COMPATIBILITY_LEVEL >= 160`).
-- You want ACID transactional messaging, **consume-and-forward atomicity**, transactional **Outbox/Inbox**, **Sagas**, one-shot delayed delivery, and zero-polling **recurring CRON scheduling** (`IRecurringMessageScheduler`) without operating a second stateful broker cluster.
+- You want ACID transactional messaging, **topic wildcard routing keys (`*` / `#`) & header routing (`All` / `Any`) with `AlternateEndpoint` fallbacks**, **consume-and-forward atomicity**, transactional **Outbox/Inbox**, **Sagas**, one-shot delayed delivery, and zero-polling **recurring CRON scheduling** (`IRecurringMessageScheduler`) without operating a second stateful broker cluster.
 - Security and DBA governance require **zero SQL credentials on microservices**, strict gRPC ACLs, and **`ValidateOnly` zero-DDL rollouts**.
 
 **Do NOT choose ServiceBroker.NET when:**

@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
@@ -248,11 +249,12 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// Publishes a serialized canonical JSON event envelope to all subscribed endpoints using native SQL multicast <c>SEND</c>
     /// inside a committed SQL transaction (<c>FR-025</c>, <c>FR-027</c>, <c>FR-028</c>).
     /// </summary>
-    /// <returns>The number of unique subscriber endpoints delivered to.</returns>
-    public async Task<int> PublishAsync(
+    /// <returns>The dispatch outcome.</returns>
+    public async Task<PublishDispatchResult> PublishAsync(
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
+        MessageEnvelope? parsedEnvelope = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(messageTypes);
@@ -260,11 +262,13 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
         EnforcePayloadSize(envelopeUtf8Bytes.Length);
 
         return await ExecuteTransactionalWithDeadlockRetryAsync(
-            (transaction, ct) => PublishOnTransactionAsync(
+            (transaction, ct) => _multicastPublish.PublishOnTransactionAsync(
+                _currentModel,
                 transaction,
                 messageTypes,
                 envelopeUtf8Bytes,
                 partitionKey,
+                parsedEnvelope,
                 ct),
             cancellationToken).ConfigureAwait(false);
     }
@@ -272,11 +276,12 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// <summary>
     /// Executes a native SQL Service Broker multicast <c>SEND</c> on an already-open caller/receive <see cref="IBrokerTransactionContext"/>.
     /// </summary>
-    public Task<int> PublishOnTransactionAsync(
+    public Task<PublishDispatchResult> PublishOnTransactionAsync(
         IBrokerTransactionContext transaction,
         IReadOnlyList<string> messageTypes,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         string? partitionKey = null,
+        MessageEnvelope? parsedEnvelope = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(transaction);
@@ -289,6 +294,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
             messageTypes,
             envelopeUtf8Bytes,
             partitionKey,
+            parsedEnvelope,
             cancellationToken);
     }
 
@@ -371,13 +377,13 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// Either every event in the batch commits together, or zero events commit on failure.
     /// </summary>
     public Task PublishBatchAsync(
-        IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages,
+        IReadOnlyList<PublishBatchItem> messages,
         CancellationToken cancellationToken = default) =>
         ExecuteBatchInTransactionAsync(
             messages,
             static m => m.EnvelopeUtf8Bytes.Length,
             (transaction, item, ct) =>
-                PublishOnTransactionAsync(transaction, item.MessageTypes, item.EnvelopeUtf8Bytes, item.PartitionKey, ct),
+                PublishOnTransactionAsync(transaction, item.MessageTypes, item.EnvelopeUtf8Bytes, item.PartitionKey, item.ParsedEnvelope, ct),
             cancellationToken);
 
     private async Task ExecuteBatchInTransactionAsync<TItem>(

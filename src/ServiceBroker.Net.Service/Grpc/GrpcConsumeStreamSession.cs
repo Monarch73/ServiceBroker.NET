@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using Google.Protobuf;
 using Grpc.Core;
+using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Protocol.V1;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Security;
@@ -17,15 +19,18 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
 
     private readonly IAsyncStreamReader<ConsumeClientFrame> _requestStream;
     private readonly IServerStreamWriter<ConsumeServerFrame> _responseStream;
+    private readonly IMessageSerializer _serializer;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private GrpcConsumeStreamSession(
         IAsyncStreamReader<ConsumeClientFrame> requestStream,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
+        IMessageSerializer serializer,
         ConsumeSessionInit init)
     {
         _requestStream = requestStream;
         _responseStream = responseStream;
+        _serializer = serializer;
         Init = init;
     }
 
@@ -34,11 +39,13 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
     public static async Task<GrpcConsumeStreamSession?> AcceptAsync(
         IAsyncStreamReader<ConsumeClientFrame> requestStream,
         IServerStreamWriter<ConsumeServerFrame> responseStream,
+        IMessageSerializer serializer,
         CancellationToken cancellationToken,
         BrokerPrincipal? principal = null)
     {
         ArgumentNullException.ThrowIfNull(requestStream);
         ArgumentNullException.ThrowIfNull(responseStream);
+        ArgumentNullException.ThrowIfNull(serializer);
 
         if (!await requestStream.MoveNext(cancellationToken).ConfigureAwait(false))
         {
@@ -62,7 +69,7 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             IsTemporary: wireInit.IsTemporary,
             AllowPipelinedBatchDelivery: wireInit.AllowPipelinedBatchDelivery);
 
-        return new GrpcConsumeStreamSession(requestStream, responseStream, init);
+        return new GrpcConsumeStreamSession(requestStream, responseStream, serializer, init);
     }
 
     public async IAsyncEnumerable<ConsumeClientEvent> ReadClientEventsAsync(
@@ -70,7 +77,7 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
     {
         while (await _requestStream.MoveNext(cancellationToken).ConfigureAwait(false))
         {
-            ConsumeClientEvent? mapped = MapClientFrame(_requestStream.Current);
+            ConsumeClientEvent? mapped = MapClientFrame(_requestStream.Current, _serializer);
             if (mapped is not null)
             {
                 yield return mapped;
@@ -145,14 +152,14 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
 
     public void Dispose() => _writeLock.Dispose();
 
-    private static ConsumeClientEvent? MapClientFrame(ConsumeClientFrame frame) => frame.FrameCase switch
+    private static ConsumeClientEvent? MapClientFrame(ConsumeClientFrame frame, IMessageSerializer serializer) => frame.FrameCase switch
     {
         ConsumeClientFrame.FrameOneofCase.Credits when frame.Credits is not null =>
             new ConsumeClientEvent(ConsumeClientEventKind.Credits, AdditionalCredits: frame.Credits.AdditionalCredits),
         ConsumeClientFrame.FrameOneofCase.Ack when frame.Ack is not null =>
-            new ConsumeClientEvent(ConsumeClientEventKind.Ack, DeliveryId: frame.Ack.DeliveryId, Ack: MapAck(frame.Ack)),
+            new ConsumeClientEvent(ConsumeClientEventKind.Ack, DeliveryId: frame.Ack.DeliveryId, Ack: MapAck(frame.Ack, serializer)),
         ConsumeClientFrame.FrameOneofCase.Nack when frame.Nack is not null =>
-            new ConsumeClientEvent(ConsumeClientEventKind.Nack, DeliveryId: frame.Nack.DeliveryId, Nack: MapNack(frame.Nack)),
+            new ConsumeClientEvent(ConsumeClientEventKind.Nack, DeliveryId: frame.Nack.DeliveryId, Nack: MapNack(frame.Nack, serializer)),
         ConsumeClientFrame.FrameOneofCase.Heartbeat when frame.Heartbeat is not null =>
             new ConsumeClientEvent(ConsumeClientEventKind.Heartbeat, DeliveryId: frame.Heartbeat.DeliveryId),
         ConsumeClientFrame.FrameOneofCase.Drain =>
@@ -160,25 +167,22 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
         _ => null,
     };
 
-    private static DeliveryAckPayload MapAck(DeliveryAck ack)
+    private static DeliveryAckPayload MapAck(DeliveryAck ack, IMessageSerializer serializer)
     {
         DownstreamSendItem[] sends = ack.DownstreamSends.Count == 0
             ? []
-            : [.. ack.DownstreamSends.Select(static s => new DownstreamSendItem(
+            : [.. ack.DownstreamSends.Select(s => new DownstreamSendItem(
                 s.EndpointName,
                 string.IsNullOrEmpty(s.PartitionKey) ? null : s.PartitionKey,
-                s.EnvelopeJsonUtf8.Memory))];
+                ReconcileRoutingKey(s, serializer).EnvelopeUtf8Bytes))];
 
         DownstreamPublishItem[] publishes = ack.DownstreamPublishes.Count == 0
             ? []
-            : [.. ack.DownstreamPublishes.Select(static p => new DownstreamPublishItem(
-                p.MessageTypes,
-                string.IsNullOrEmpty(p.PartitionKey) ? null : p.PartitionKey,
-                p.EnvelopeJsonUtf8.Memory))];
+            : [.. ack.DownstreamPublishes.Select(p => MapPublish(p, serializer))];
 
         DownstreamScheduleItem[]? schedules = ack.DownstreamSchedules.Count == 0
             ? null
-            : [.. ack.DownstreamSchedules.Select(MapScheduledOutgoingMessage)];
+            : [.. ack.DownstreamSchedules.Select(s => MapScheduledOutgoingMessage(s, serializer))];
 
         return new DeliveryAckPayload(
             ack.DeliveryId,
@@ -188,7 +192,7 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             schedules);
     }
 
-    internal static DownstreamScheduleItem MapScheduledOutgoingMessage(ScheduledOutgoingMessage? scheduled)
+    internal static DownstreamScheduleItem MapScheduledOutgoingMessage(ScheduledOutgoingMessage? scheduled, IMessageSerializer serializer)
     {
         if (scheduled is null)
         {
@@ -226,6 +230,7 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
         string? endpointName = string.IsNullOrEmpty(msg.EndpointName) ? null : msg.EndpointName;
         string? partitionKey = string.IsNullOrEmpty(msg.PartitionKey) ? null : msg.PartitionKey;
         IReadOnlyList<string> messageTypes = msg.MessageTypes.Count == 0 ? [] : [.. msg.MessageTypes];
+        (MessageEnvelope? envelope, ReadOnlyMemory<byte> bytes) = ReconcileRoutingKey(msg, serializer);
 
         return new DownstreamScheduleItem(
             tokenId,
@@ -233,18 +238,44 @@ internal sealed class GrpcConsumeStreamSession : IConsumeDeliverySession
             endpointName,
             partitionKey,
             messageTypes,
-            msg.EnvelopeJsonUtf8.Memory,
-            DateTimeOffset.FromUnixTimeMilliseconds(unixMs));
+            bytes,
+            DateTimeOffset.FromUnixTimeMilliseconds(unixMs),
+            envelope);
     }
 
-    private static DeliveryNackPayload MapNack(DeliveryNack nack)
+    private static DownstreamPublishItem MapPublish(OutgoingMessage message, IMessageSerializer serializer)
+    {
+        (MessageEnvelope? envelope, ReadOnlyMemory<byte> bytes) = ReconcileRoutingKey(message, serializer);
+        return new DownstreamPublishItem(
+            message.MessageTypes,
+            string.IsNullOrEmpty(message.PartitionKey) ? null : message.PartitionKey,
+            bytes,
+            envelope);
+    }
+
+    /// <summary>
+    /// Rewrite step shared by every message a client sends with a settlement. A message with an invalid routing key ends
+    /// the stream, which abandons the delivery: it is redelivered until the poison guard moves it to the dead-letter queue.
+    /// </summary>
+    private static (MessageEnvelope? Envelope, ReadOnlyMemory<byte> EnvelopeUtf8Bytes) ReconcileRoutingKey(
+        OutgoingMessage message,
+        IMessageSerializer serializer)
+    {
+        try
+        {
+            return EnvelopeRoutingKeyReconciler.ReconcileIfEnvelope(serializer, message.RoutingKey, message.EnvelopeJsonUtf8.Memory);
+        }
+        catch (Exception ex) when (ex is ServiceBrokerConfigurationException or MessageSerializationException or MessageTooLargeException)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+    }
+
+    private static DeliveryNackPayload MapNack(DeliveryNack nack, IMessageSerializer serializer)
     {
         DownstreamPublishItem[]? faultPublishes = nack.FaultPublishes.Count == 0
             ? null
-            : [.. nack.FaultPublishes.Select(static p => new DownstreamPublishItem(
-                p.MessageTypes,
-                string.IsNullOrEmpty(p.PartitionKey) ? null : p.PartitionKey,
-                p.EnvelopeJsonUtf8.Memory))];
+            : [.. nack.FaultPublishes.Select(p => MapPublish(p, serializer))];
 
         return new DeliveryNackPayload(
             DeliveryId: nack.DeliveryId,

@@ -42,6 +42,7 @@ message OutgoingMessage {
   string partition_key = 2;           // Optional deterministic dialog slot affinity
   repeated string message_types = 3;  // URN hierarchy for Publish subscriber resolution
   bytes envelope_json_utf8 = 4;       // Canonical v1.0 UTF-8 JSON MessageEnvelope
+  string routing_key = 5;             // Optional dot-delimited AMQP-style routing key
 }
 
 enum ScheduledOperationKind {
@@ -57,6 +58,19 @@ message ScheduledOutgoingMessage {
   int64 scheduled_enqueue_unix_ms = 4;
 }
 
+enum HeaderMatchModeProto {
+  HEADER_MATCH_MODE_PROTO_UNSPECIFIED = 0; // Defaults to ALL
+  HEADER_MATCH_MODE_PROTO_ALL = 1;
+  HEADER_MATCH_MODE_PROTO_ANY = 2;
+}
+
+message SubscriptionBindingProto {
+  string message_type = 1;                  // Logical URN
+  string routing_key_pattern = 2;           // Optional AMQP-style wildcard pattern (*, #)
+  map<string, string> header_filters = 3;   // Optional exact-value header filters
+  HeaderMatchModeProto header_match_mode = 4;
+}
+
 message RegisterEndpointRequest {
   string client_instance_id = 1;
   string application_name = 2;
@@ -70,6 +84,7 @@ message RegisterEndpointRequest {
   bool is_temporary = 10;
   int32 orphan_ttl_seconds = 11;
   bool enable_dead_letter_queue = 12;
+  repeated SubscriptionBindingProto subscription_bindings = 13; // Optional explicit filtered/unfiltered bindings
 }
 
 message RegisterEndpointResponse {
@@ -93,7 +108,11 @@ message SendBatchRequest { repeated OutgoingMessage messages = 1; }
 message SendBatchResponse { repeated string message_ids = 1; }
 
 message PublishRequest { OutgoingMessage message = 1; }
-message PublishResponse { string message_id = 1; int32 subscriber_count = 2; }
+message PublishResponse {
+  string message_id = 1;
+  int32 subscriber_count = 2;
+  bool routed_to_alternate = 3;             // True when 0 subscribers matched and AlternateEndpoint received the event
+}
 message PublishBatchRequest { repeated OutgoingMessage messages = 1; }
 message PublishBatchResponse { repeated string message_ids = 1; }
 

@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
@@ -8,6 +9,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
     private readonly Action<Type> _registerConsumer = registerConsumer;
     private readonly List<Type> _consumerTypes = [];
     private readonly List<Type> _consumeFilterTypes = [];
+    private readonly List<PendingSubscriptionBinding> _subscriptionBindings = [];
     private readonly Dictionary<(Type ConsumerType, Type MessageType), List<Action<BatchOptions>>> _batchConsumerOptions = [];
     private ExplicitPropertyFlags _explicitProperties;
 
@@ -117,6 +119,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
 
     public IReadOnlyList<Type> ConsumerTypes => _consumerTypes;
     public IReadOnlyList<Type> ConsumeFilterTypes => _consumeFilterTypes;
+    public IReadOnlyList<PendingSubscriptionBinding> SubscriptionBindings => _subscriptionBindings;
     public RetryPolicyDefinition? ImmediateRetryPolicy { get; private set; }
     public RetryPolicyDefinition? DelayedRedeliveryPolicy { get; private set; }
     public KillSwitchPolicyDefinition? KillSwitchPolicy { get; private set; }
@@ -225,6 +228,29 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         return this;
     }
 
+    public IReceiveEndpointConfigurator BindRoutingKey<TMessage>(string pattern)
+        where TMessage : class =>
+        Bind<TMessage>(cfg => cfg.WithRoutingKey(pattern));
+
+    public IReceiveEndpointConfigurator BindHeaders<TMessage>(
+        IEnumerable<KeyValuePair<string, string>> requiredHeaders,
+        HeaderMatchMode matchMode = HeaderMatchMode.All)
+        where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(requiredHeaders);
+        return Bind<TMessage>(cfg => cfg.WithHeaders(requiredHeaders, matchMode));
+    }
+
+    public IReceiveEndpointConfigurator Bind<TMessage>(Action<ISubscriptionBindingConfigurator> configure)
+        where TMessage : class
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var impl = new SubscriptionBindingConfigurator();
+        configure(impl);
+        _subscriptionBindings.Add(impl.Build(typeof(TMessage)));
+        return this;
+    }
+
     public void AddConsumerType(Type consumerType)
     {
         ArgumentNullException.ThrowIfNull(consumerType);
@@ -265,6 +291,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
         };
         clone._consumerTypes.AddRange(_consumerTypes);
         clone._consumeFilterTypes.AddRange(_consumeFilterTypes);
+        clone._subscriptionBindings.AddRange(_subscriptionBindings);
         foreach (KeyValuePair<(Type ConsumerType, Type MessageType), List<Action<BatchOptions>>> kvp in _batchConsumerOptions)
         {
             clone._batchConsumerOptions[kvp.Key] = [.. kvp.Value];
@@ -379,6 +406,8 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
                 target._consumeFilterTypes.Add(filterType);
             }
         }
+
+        target._subscriptionBindings.AddRange(_subscriptionBindings);
     }
 
     [Flags]

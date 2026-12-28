@@ -44,6 +44,8 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(observer);
 
+        ValidateAlternateEndpoints(options);
+
         _options = options;
         _clientInstanceId = clientOptions.ClientInstanceId;
         _sizeValidator = new InMemorySizeValidator(options, clientOptions);
@@ -813,6 +815,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
         string? partitionKey = InMemoryEnvelopeCodec.NormalizePartitionKey(message.PartitionKey)
             ?? InMemoryEnvelopeCodec.ExtractPartitionKey(envelope);
+        string? effectiveRoutingKey = SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(message.RoutingKey, envelope);
         List<InMemoryEndpointQueue> matchedQueues = [];
 
         foreach (InMemoryEndpointQueue queue in _queues.Values)
@@ -822,13 +825,19 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
                 continue;
             }
 
-            if (queue.IsSubscribedToAny(messageTypes))
+            if (queue.MatchesAnyBinding(messageTypes, effectiveRoutingKey, envelope?.Headers))
             {
                 matchedQueues.Add(queue);
             }
         }
 
         _observer.OnPublished(message, envelope, matchedQueues.Count, fromConsumerAck);
+
+        if (matchedQueues.Count == 0)
+        {
+            TryEnqueueOnAlternateEndpoint(messageTypes, envelope, effectiveRoutingKey, partitionKey);
+            return 0;
+        }
 
         foreach (InMemoryEndpointQueue queue in matchedQueues)
         {
@@ -847,6 +856,110 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         return matchedQueues.Count;
     }
 
+    private void TryEnqueueOnAlternateEndpoint(
+        IReadOnlyList<string> messageTypes,
+        MessageEnvelope? envelope,
+        string? effectiveRoutingKey,
+        string? partitionKey)
+    {
+        if (envelope is null || ResolveAlternateEndpoint(messageTypes) is not { } alternateEndpoint)
+        {
+            return;
+        }
+
+        if (!AlternateRoutingHops.TryAdvance(envelope.Headers, _options.MaxAlternateRoutingHops, out int nextHopCount))
+        {
+            return;
+        }
+
+        InMemoryEndpointQueue alternateQueue = GetOrCreateQueue(alternateEndpoint);
+        var headers = new Dictionary<string, string>(envelope.Headers, StringComparer.OrdinalIgnoreCase)
+        {
+            [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+            [ServiceBrokerHeaders.AlternateEndpoint] = alternateEndpoint,
+            [ServiceBrokerHeaders.AlternateHops] = nextHopCount.ToString(CultureInfo.InvariantCulture),
+        };
+
+        if (effectiveRoutingKey is not null)
+        {
+            headers[ServiceBrokerHeaders.RoutingKey] = effectiveRoutingKey;
+        }
+
+        MessageEnvelope alternateEnvelope = envelope with
+        {
+            DestinationService = alternateQueue.ServiceName,
+            RoutingKey = envelope.RoutingKey ?? effectiveRoutingKey,
+            Headers = headers,
+        };
+
+        ReadOnlyMemory<byte> alternateBytes;
+        try
+        {
+            alternateBytes = _codec.Serialize(alternateEnvelope);
+            _sizeValidator.ValidateMessageSize(alternateBytes.Length);
+        }
+        catch (Exception ex) when (
+            ex is MessageTooLargeException or MessageSerializationException
+            && DefaultMessageTypeNameFormatter.IsFaultEnvelope(envelope))
+        {
+            return;
+        }
+
+        InMemoryQueuedDelivery delivery = CreateDelivery(
+            alternateQueue.ServiceName,
+            alternateBytes,
+            partitionKey,
+            conversationId: alternateEnvelope.ConversationId,
+            redeliveryAttempt: InMemoryEnvelopeCodec.ParseRedeliveryCount(alternateEnvelope),
+            expectsResponse: false,
+            pendingRequest: null);
+
+        alternateQueue.Enqueue(delivery);
+    }
+
+    private string? ResolveAlternateEndpoint(IReadOnlyList<string> messageTypes)
+    {
+        for (int i = 0; i < messageTypes.Count; i++)
+        {
+            if (_options.AlternateEndpointsByMessageType.TryGetValue(messageTypes[i], out string? alternateEndpoint))
+            {
+                return alternateEndpoint;
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(_options.AlternateEndpoint) ? null : _options.AlternateEndpoint;
+    }
+
+    private static void ValidateAlternateEndpoints(TestHarnessOptions options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.AlternateEndpoint))
+        {
+            ValidateDurableAlternateEndpoint(options.AlternateEndpoint);
+        }
+
+        if (options.MaxAlternateRoutingHops is < AlternateRoutingHops.MinMaxHops or > AlternateRoutingHops.MaxAllowedHops)
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"MaxAlternateRoutingHops must be between {AlternateRoutingHops.MinMaxHops} and {AlternateRoutingHops.MaxAllowedHops} (configured: {options.MaxAlternateRoutingHops}).");
+        }
+
+        foreach ((string messageTypeUrn, string endpointName) in options.AlternateEndpointsByMessageType)
+        {
+            DefaultMessageTypeNameFormatter.ValidateUrn(messageTypeUrn, requireCanonicalMessageFormat: false);
+            ValidateDurableAlternateEndpoint(endpointName);
+        }
+    }
+
+    private static void ValidateDurableAlternateEndpoint(string? endpointName)
+    {
+        ClientConfigurationValidator.ValidateEndpointName(endpointName);
+        if (TemporaryEndpointSlugGenerator.HasTemporaryPrefix(endpointName!))
+        {
+            throw new ServiceBrokerConfigurationException(
+                $"Endpoint '{endpointName}' is a temporary endpoint. Alternate endpoints must be durable.");
+        }
+    }
+
     private string ResolveRequestEndpoint(string? destinationEndpoint, MessageEnvelope? envelope)
     {
         if (!string.IsNullOrWhiteSpace(destinationEndpoint))
@@ -859,10 +972,11 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             : envelope.MessageTypes.Count > 0
                 ? envelope.MessageTypes
                 : [envelope.MessageType];
+        string? effectiveRoutingKey = SubscriptionRouteMatcher.ResolveEffectiveRoutingKey(explicitRoutingKey: null, envelope);
 
         foreach (InMemoryEndpointQueue queue in _queues.Values)
         {
-            if (queue.IsSubscribedToAny(candidateTypes))
+            if (queue.MatchesAnyBinding(candidateTypes, effectiveRoutingKey, envelope?.Headers))
             {
                 return queue.EndpointName;
             }

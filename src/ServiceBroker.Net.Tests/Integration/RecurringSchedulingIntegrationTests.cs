@@ -89,11 +89,11 @@ public sealed partial class RecurringSchedulingIntegrationTests
             await seedV3.ExecuteNonQueryAsync(ct);
         }
 
-        // 2. AutoCreate upgrades cleanly to Schema v5 with recurring table/indexes and T-SQL bridge objects.
+        // 2. AutoCreate upgrades cleanly to the current schema with recurring table/indexes and T-SQL bridge objects.
         SqlConnectionFactory factory = testDb.CreateConnectionFactory();
         var provisioner = new TopologyProvisioner(factory);
         TopologyProvisioningResult upgraded = await provisioner.ProvisionAsync(model, topoOptions, ct);
-        Assert.AreEqual(5, upgraded.SchemaVersion);
+        Assert.AreEqual(6, upgraded.SchemaVersion);
         Assert.AreEqual(TopologyModel.CurrentSchemaVersion, upgraded.SchemaVersion);
         Assert.IsFalse(upgraded.BrokerGuidChanged);
 

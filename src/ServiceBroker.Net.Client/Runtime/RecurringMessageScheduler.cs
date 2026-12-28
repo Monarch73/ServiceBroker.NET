@@ -153,6 +153,7 @@ internal sealed class RecurringMessageScheduler : IRecurringMessageScheduler
             TimeZoneId = definition.TimeZoneId,
             MisfirePolicy = definition.MisfirePolicy,
             PartitionKey = definition.PartitionKey,
+            RoutingKey = definition.RoutingKey,
             TimeToLive = definition.TimeToLive,
         };
 
@@ -182,7 +183,7 @@ internal sealed class RecurringMessageScheduler : IRecurringMessageScheduler
         RecurringScheduleOptions options,
         CancellationToken cancellationToken)
     {
-        (string validKey, string normalizedCron, string timeZoneId, Dictionary<string, string> headers) =
+        (string validKey, string normalizedCron, string timeZoneId, Dictionary<string, string> headers, string? routingKey) =
             ClientConfigurationValidator.ValidateRecurringSchedule(
                 scheduleKey,
                 isPublish,
@@ -201,6 +202,11 @@ internal sealed class RecurringMessageScheduler : IRecurringMessageScheduler
             headers[ServiceBrokerHeaders.PartitionKey] = partitionKey;
         }
 
+        if (routingKey is not null)
+        {
+            headers[ServiceBrokerHeaders.RoutingKey] = routingKey;
+        }
+
         // Intentionally omit ambient traceparent/tracestate so stale request traces never repeat on future ticks.
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow().ToUniversalTime();
         var templateEnvelope = new MessageEnvelope
@@ -214,6 +220,7 @@ internal sealed class RecurringMessageScheduler : IRecurringMessageScheduler
             ExpiresAt = null,
             SourceService = _config.Options.ApplicationName,
             DestinationService = null,
+            RoutingKey = routingKey,
             ContentType = _serializer.ContentType,
             Headers = headers,
             Payload = _serializer.SerializePayload(message, messageClrType),
@@ -233,7 +240,8 @@ internal sealed class RecurringMessageScheduler : IRecurringMessageScheduler
             EndpointName: isPublish ? string.Empty : endpointName!,
             PartitionKey: partitionKey,
             MessageTypes: isPublish ? reg.MessageTypes : [],
-            EnvelopeJsonUtf8: envelopeBytes);
+            EnvelopeJsonUtf8: envelopeBytes,
+            RoutingKey: routingKey);
 
         var transportRequest = new RecurringScheduleTransportRequest(
             ScheduleKey: validKey,

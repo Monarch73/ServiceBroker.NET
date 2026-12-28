@@ -1,4 +1,5 @@
 using ServiceBroker.Net.Messaging;
+using ServiceBroker.Net.Protocol;
 
 namespace ServiceBroker.Net.Client.Configuration;
 
@@ -83,4 +84,39 @@ public interface IReceiveEndpointConfigurator
 
     /// <summary>Adds an endpoint-scoped consume filter executed after global consume filters.</summary>
     IReceiveEndpointConfigurator AddConsumeFilter<TFilter>() where TFilter : class, IConsumeFilter;
+
+    /// <summary>
+    /// Binds a dot-delimited topic routing key pattern (<c>*</c> matches one segment, <c>#</c> matches zero or more segments)
+    /// for <typeparamref name="TMessage"/> on this receive endpoint. Declaring any explicit binding for a message type
+    /// suppresses the implicit unfiltered catch-all binding for that message type.
+    /// </summary>
+    /// <typeparam name="TMessage">The message contract type consumed on this endpoint.</typeparam>
+    /// <param name="pattern">The topic routing key pattern.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator BindRoutingKey<TMessage>(string pattern)
+        where TMessage : class;
+
+    /// <summary>
+    /// Binds exact-value header filters for <typeparamref name="TMessage"/> on this receive endpoint.
+    /// Declaring any explicit binding for a message type suppresses the implicit unfiltered catch-all binding for that message type.
+    /// </summary>
+    /// <typeparam name="TMessage">The message contract type consumed on this endpoint.</typeparam>
+    /// <param name="requiredHeaders">The non-empty collection of exact-value header filters.</param>
+    /// <param name="matchMode">Whether all filters (<see cref="HeaderMatchMode.All"/>) or at least one filter (<see cref="HeaderMatchMode.Any"/>) must match.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator BindHeaders<TMessage>(
+        IEnumerable<KeyValuePair<string, string>> requiredHeaders,
+        HeaderMatchMode matchMode = HeaderMatchMode.All)
+        where TMessage : class;
+
+    /// <summary>
+    /// Declares a subscription binding combining optional topic wildcard and header filters for <typeparamref name="TMessage"/>
+    /// on this receive endpoint. Declaring any explicit binding for a message type suppresses the implicit unfiltered catch-all
+    /// binding for that message type.
+    /// </summary>
+    /// <typeparam name="TMessage">The message contract type consumed on this endpoint.</typeparam>
+    /// <param name="configure">Configuration callback for <see cref="ISubscriptionBindingConfigurator"/>.</param>
+    /// <returns>The updated configurator.</returns>
+    IReceiveEndpointConfigurator Bind<TMessage>(Action<ISubscriptionBindingConfigurator> configure)
+        where TMessage : class;
 }

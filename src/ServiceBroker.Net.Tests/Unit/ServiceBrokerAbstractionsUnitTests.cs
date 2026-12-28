@@ -227,19 +227,20 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             transport,
             registry,
             dialogPool,
-            options);
+            options,
+            new SystemTextJsonMessageSerializer());
 
         await using var tx = new StubBrokerTransactionContext();
 
         // 1. Zero subscribers -> returns 0 and skips dialog pool and transport
-        int unsubscribedCount = await multicast.PublishOnTransactionAsync(
+        PublishDispatchResult unsubscribed = await multicast.PublishOnTransactionAsync(
             model,
             tx,
             ["urn:message:ut:unsubscribed:v1"],
             "{}"u8.ToArray(),
             cancellationToken: TestContext.CancellationToken);
 
-        Assert.AreEqual(0, unsubscribedCount);
+        Assert.AreEqual(new PublishDispatchResult(0, RoutedToAlternate: false), unsubscribed);
         Assert.AreEqual(1L, multicast.UnsubscribedPublishCount);
         Assert.AreEqual(0L, multicast.MulticastSqlSendCount);
         Assert.AreEqual(0, transport.MulticastCalls.Count);
@@ -251,7 +252,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             "//servicebroker.net/services/audit",
         ];
 
-        int deliveredCount = await multicast.PublishOnTransactionAsync(
+        PublishDispatchResult delivered = await multicast.PublishOnTransactionAsync(
             model,
             tx,
             ["urn:message:ut:order-placed:v1"],
@@ -259,7 +260,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             partitionKey: "order-1",
             cancellationToken: TestContext.CancellationToken);
 
-        Assert.AreEqual(2, deliveredCount);
+        Assert.AreEqual(2, delivered.SubscriberCount);
         Assert.AreEqual(1L, multicast.MulticastSqlSendCount);
         Assert.AreEqual(2, dialogPool.AcquireSlotCalls.Count);
         Assert.AreEqual(1, transport.MulticastCalls.Count);
@@ -609,14 +610,14 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<int> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult(0);
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
 
-        public Task PublishBatchAsync(IReadOnlyList<(IReadOnlyList<string> MessageTypes, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) =>
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<int> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult(0);
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
     }
 
     private sealed class StubDialogPool : IDialogPool
@@ -685,6 +686,8 @@ public sealed class ServiceBrokerAbstractionsUnitTests
 
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) => AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) => RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
     }
 
     private sealed class StubSubscriptionRegistry : ISubscriptionRegistry
@@ -693,11 +696,15 @@ public sealed class ServiceBrokerAbstractionsUnitTests
 
         public List<(string SchemaName, string SubscriberServiceUri, string EndpointName)> UpsertCalls { get; } = [];
 
-        public Task UpsertSubscriptionsAsync(
+        public void ValidateBindingsForService(string subscriberServiceUri, IReadOnlyList<SubscriptionBinding> bindings)
+        {
+        }
+
+        public Task UpsertSubscriptionBindingsAsync(
             string schemaName,
             string subscriberServiceUri,
             string endpointName,
-            IEnumerable<string> subscribedMessageTypes,
+            IReadOnlyList<SubscriptionBinding> bindings,
             CancellationToken cancellationToken = default)
         {
             UpsertCalls.Add((schemaName, subscriberServiceUri, endpointName));
@@ -707,6 +714,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
             string schemaName,
             IReadOnlyList<string> messageTypes,
+            Func<MessageRoutingContext> getRoutingContext,
             CancellationToken cancellationToken = default) =>
             Task.FromResult(SubscribersToReturn);
 
@@ -723,6 +731,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             string schemaName,
             string messageType,
             string subscriberService,
+            string? bindingKey = null,
             CancellationToken cancellationToken = default) =>
             Task.FromResult(false);
 

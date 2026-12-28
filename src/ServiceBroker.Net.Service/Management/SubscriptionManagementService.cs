@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 
@@ -34,7 +35,10 @@ public sealed class SubscriptionManagementService
     public Task<IReadOnlyList<SubscriptionDto>> ListSubscriptionsAsync(CancellationToken cancellationToken = default) =>
         _subscriptions.ListSubscriptionsAsync(_topologyStateProvider.CurrentModel.SchemaName, cancellationToken);
 
-    /// <summary>Permanently retires a subscription row in <c>[sb].[Subscriptions]</c> (<c>FR-049</c>).</summary>
+    /// <summary>
+    /// Permanently retires a subscription row (or all bindings for a message type and subscriber when
+    /// <see cref="DeleteSubscriptionRequest.BindingKey"/> is <see langword="null"/>) in <c>[sb].[Subscriptions]</c> (<c>FR-049</c>).
+    /// </summary>
     public Task<bool> DeleteSubscriptionAsync(DeleteSubscriptionRequest request, CancellationToken cancellationToken = default)
     {
         ManagementGuard.EnsureWriteAllowed(_options, "subscription deletion");
@@ -45,10 +49,17 @@ public sealed class SubscriptionManagementService
             throw new ManagementOperationValidationException("Both messageType and subscriberService are required.");
         }
 
+        if (request.BindingKey is { Length: > SubscriptionBindingKey.MaxLength })
+        {
+            throw new ManagementOperationValidationException(
+                $"Binding key length ({request.BindingKey.Length}) exceeds the maximum of {SubscriptionBindingKey.MaxLength} characters.");
+        }
+
         return _subscriptions.DeleteSubscriptionAsync(
             _topologyStateProvider.CurrentModel.SchemaName,
             request.MessageType,
             request.SubscriberService,
+            request.BindingKey,
             cancellationToken);
     }
 }

@@ -132,6 +132,11 @@ public interface ITopologyModel
     IReadOnlyList<string> StoredProcedures { get; }
 
     /// <summary>
+    /// Gets all framework scalar function names in <see cref="SchemaName"/> in deterministic order.
+    /// </summary>
+    IReadOnlyList<string> ScalarFunctions { get; }
+
+    /// <summary>
     /// Gets all configured receive endpoint topology entries.
     /// </summary>
     IReadOnlyList<EndpointTopologyModel> Endpoints { get; }
