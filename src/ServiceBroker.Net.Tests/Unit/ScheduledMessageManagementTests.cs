@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
@@ -478,18 +479,7 @@ public sealed class ScheduledMessageManagementTests
             pendingToken = pendingToken.ToString("D"),
         });
 
-        using var node = new Process
-        {
-            StartInfo = new ProcessStartInfo("node")
-            {
-                ArgumentList = { "-e", harnessScript },
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            },
-        };
-        node.Start();
+        using Process node = StartNodeProcessOrInconclusive("node", harnessScript, IsRunningInCi());
         await node.StandardInput.WriteAsync(payload);
         node.StandardInput.Close();
         string stdout = await node.StandardOutput.ReadToEndAsync(ct);
@@ -513,6 +503,65 @@ public sealed class ScheduledMessageManagementTests
         StringAssert.StartsWith(confirms[0].GetString(), "Delete failed scheduled message", StringComparison.Ordinal);
         StringAssert.StartsWith(confirms[1].GetString(), "Delete failed scheduled message", StringComparison.Ordinal);
         StringAssert.StartsWith(confirms[2].GetString(), "Cancel scheduled message", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void StartNodeProcessOrInconclusive_MissingExecutable_IsInconclusiveLocallyAndThrowsInCi()
+    {
+        const string missingExecutable = "servicebroker-nonexistent-node-binary-xyz";
+
+        AssertInconclusiveException inconclusive = Assert.ThrowsExactly<AssertInconclusiveException>(
+            () => StartNodeProcessOrInconclusive(missingExecutable, string.Empty, isCi: false));
+        StringAssert.Contains(inconclusive.Message, "Node", StringComparison.OrdinalIgnoreCase);
+
+        Assert.ThrowsExactly<Win32Exception>(
+            () => StartNodeProcessOrInconclusive(missingExecutable, string.Empty, isCi: true));
+    }
+
+    internal static Process StartNodeProcessOrInconclusive(string executable, string harnessScript, bool isCi)
+    {
+        var process = new Process
+        {
+            StartInfo = new ProcessStartInfo(executable)
+            {
+                ArgumentList = { "-e", harnessScript },
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            },
+        };
+
+        try
+        {
+            process.Start();
+            return process;
+        }
+        catch (Win32Exception ex) when (!isCi)
+        {
+            process.Dispose();
+            Assert.Inconclusive($"Node.js ('{executable}') is missing from PATH on this machine; skipping WebUI script test locally. ({ex.Message})");
+            throw new UnreachableException();
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsRunningInCi() =>
+        IsTruthyEnvironmentVariable("CI")
+        || IsTruthyEnvironmentVariable("GITHUB_ACTIONS")
+        || IsTruthyEnvironmentVariable("TF_BUILD")
+        || IsTruthyEnvironmentVariable("GITLAB_CI");
+
+    private static bool IsTruthyEnvironmentVariable(string name)
+    {
+        string? value = Environment.GetEnvironmentVariable(name);
+        return !string.IsNullOrWhiteSpace(value)
+            && !string.Equals(value, "0", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
     }
 
     [TestMethod]

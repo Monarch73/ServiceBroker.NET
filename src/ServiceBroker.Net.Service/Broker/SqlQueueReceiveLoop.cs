@@ -33,6 +33,32 @@ internal static class SqlQueueReceiveLoop
         }
     }
 
+    public static Task RunAsync(
+        IBrokerTransactionFactory transactionFactory,
+        IServiceBrokerTransport transport,
+        SqlServerTransportOptions options,
+        string schemaName,
+        string queueName,
+        ILogger logger,
+        TimeProvider timeProvider,
+        Action<ILogger> logRecovered,
+        Action<ILogger, int, Exception> logError,
+        Func<IBrokerTransactionContext, IReadOnlyList<ReceivedBrokerMessage>, List<Action>, CancellationToken, Task> processBatchAsync,
+        CancellationToken stoppingToken) =>
+        RunAsync(
+            transactionFactory,
+            transport,
+            options,
+            schemaName,
+            queueName,
+            logger,
+            timeProvider,
+            logRecovered,
+            logError,
+            processBatchAsync,
+            ensureXactAbortOff: false,
+            stoppingToken);
+
     public static async Task RunAsync(
         IBrokerTransactionFactory transactionFactory,
         IServiceBrokerTransport transport,
@@ -44,6 +70,7 @@ internal static class SqlQueueReceiveLoop
         Action<ILogger> logRecovered,
         Action<ILogger, int, Exception> logError,
         Func<IBrokerTransactionContext, IReadOnlyList<ReceivedBrokerMessage>, List<Action>, CancellationToken, Task> processBatchAsync,
+        bool ensureXactAbortOff,
         CancellationToken stoppingToken)
     {
         ArgumentNullException.ThrowIfNull(transactionFactory);
@@ -70,7 +97,7 @@ internal static class SqlQueueReceiveLoop
             try
             {
                 session = await transactionFactory
-                    .OpenSessionAsync(ensureXactAbortOff: false, stoppingToken)
+                    .OpenSessionAsync(ensureXactAbortOff: ensureXactAbortOff, stoppingToken)
                     .ConfigureAwait(false);
 
                 while (!stoppingToken.IsCancellationRequested)
@@ -87,12 +114,6 @@ internal static class SqlQueueReceiveLoop
                         waitTimeoutMs: waitTimeoutMs,
                         cancellationToken: stoppingToken).ConfigureAwait(false);
 
-                    if (outageAttempt > 0)
-                    {
-                        outageAttempt = 0;
-                        logRecovered(logger);
-                    }
-
                     var postCommitActions = new List<Action>();
                     await processBatchAsync(
                         transaction,
@@ -101,6 +122,12 @@ internal static class SqlQueueReceiveLoop
                         stoppingToken).ConfigureAwait(false);
 
                     await transaction.CommitAsync(stoppingToken).ConfigureAwait(false);
+
+                    if (outageAttempt > 0)
+                    {
+                        outageAttempt = 0;
+                        logRecovered(logger);
+                    }
 
                     // Execute post-commit callbacks strictly after SQL transaction commit succeeds.
                     foreach (Action complete in postCommitActions)

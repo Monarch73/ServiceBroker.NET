@@ -787,6 +787,86 @@ public sealed class RecurringScheduleServiceTests
     }
 
     [TestMethod]
+    public async Task ScheduledMessageWorker_RecurringScheduleTransientFailure_RollsBackSavepointRearmsTimerAndDeliversOnce()
+    {
+        var fixture = new RecurringTestFixture();
+        fixture.Options.Value.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(500);
+        fixture.Options.Value.SqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
+
+        await fixture.Service.UpsertAsync(
+            new UpsertRecurringScheduleCommand(
+                "retry-recurring",
+                "0 * * * * *",
+                "UTC",
+                RecurringMisfirePolicy.SkipMissed,
+                ScheduledMessageOperationKind.Publish,
+                null,
+                null,
+                ["urn:message:jobs:tick:v1"],
+                fixture.CreateEnvelopeBytes()),
+            TestContext.CancellationToken);
+
+        Guid handle = fixture.Store.Rows["retry-recurring"].ConversationHandle!.Value;
+        fixture.TimeProvider.SetNow(FixedNow.AddMinutes(1));
+
+        int attempts = 0;
+        fixture.Dispatcher.OnPublish = () =>
+        {
+            if (Interlocked.Increment(ref attempts) <= 6)
+            {
+                throw new InvalidOperationException("Connection pool exhausted.");
+            }
+        };
+
+        for (int i = 0; i < 7; i++)
+        {
+            fixture.Transport.EnqueueReceiveBatch(
+            [
+                new ReceivedBrokerMessage(
+                    ConversationGroupId: Guid.CreateVersion7(),
+                    ConversationHandle: handle,
+                    MessageSequenceNumber: i + 1,
+                    MessageTypeName: ServiceBrokerSystemMessageTypes.DialogTimer,
+                    MessageBody: ReadOnlyMemory<byte>.Empty,
+                    ServiceName: fixture.Model.SchedulerServiceUri,
+                    ContractName: fixture.Model.SchedulerContractUri,
+                    QueuingOrder: i + 1),
+            ]);
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            new EmptyScheduledMessageStore(),
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider,
+            fixture.Service);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(7, attempts);
+        Assert.IsTrue(fixture.TransactionFactory.EnsureXactAbortOffRequested);
+        Assert.HasCount(6, fixture.TransactionFactory.RolledBackSavepoints);
+        Assert.AreEqual(0, fixture.TransactionFactory.RollbackCount);
+        int[] retryDelays = [.. fixture.Transport.Timers.Skip(1).Take(6).Select(static t => t.TimeoutSeconds)];
+        Assert.HasCount(6, retryDelays);
+        Assert.AreEqual(1, retryDelays[0]);
+        Assert.AreEqual(2, retryDelays[1]);
+        Assert.IsGreaterThanOrEqualTo(3, retryDelays[2]);
+        Assert.HasCount(1, fixture.Dispatcher.Published);
+        Assert.AreEqual(1L, fixture.Store.Rows["retry-recurring"].TotalFireCount);
+        Assert.IsEmpty(fixture.Transport.EndedHandles, "Re-armed recurring dialog MUST remain open after retry recovery.");
+    }
+
+    [TestMethod]
     public void ComputeClampedTimerSeconds_AndValidatorBounds_WorkAsExpected()
     {
         Assert.AreEqual(1, RecurringScheduleService.ComputeClampedTimerSeconds(FixedNow.AddSeconds(-5), FixedNow));
@@ -1071,21 +1151,41 @@ public sealed class RecurringScheduleServiceTests
             Task.FromResult(false);
     }
 
-    private sealed class FakeBrokerTransactionContext : IBrokerTransactionContext
+    private sealed class FakeBrokerTransactionContext(FakeBrokerTransactionFactory? factory = null) : IBrokerTransactionContext
     {
-        public Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            factory?.RecordCommit();
+            return Task.CompletedTask;
+        }
+
+        public Task RollbackAsync(CancellationToken cancellationToken = default)
+        {
+            factory?.RecordRollback();
+            return Task.CompletedTask;
+        }
+
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            factory?.Savepoints.Add(savepointName);
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            factory?.RolledBackSavepoints.Add(savepointName);
+            return Task.FromResult(true);
+        }
+
         public Task SafeRollbackAsync() => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class FakeBrokerConnectionSession : IBrokerConnectionSession
+    private sealed class FakeBrokerConnectionSession(FakeBrokerTransactionFactory? factory = null) : IBrokerConnectionSession
     {
         public bool IsOpen => true;
         public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext());
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(factory));
         public void ClearPoolOnTransientError(Exception exception)
         {
         }
@@ -1095,14 +1195,33 @@ public sealed class RecurringScheduleServiceTests
     private sealed class FakeBrokerTransactionFactory : IBrokerTransactionFactory
     {
         private int _autonomousTransactionCount;
-        public int AutonomousTransactionCount => Volatile.Read(ref _autonomousTransactionCount);
+        private int _commitCount;
+        private int _rollbackCount;
 
-        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession());
+        public int AutonomousTransactionCount => Volatile.Read(ref _autonomousTransactionCount);
+        public int CommitCount => Volatile.Read(ref _commitCount);
+        public int RollbackCount => Volatile.Read(ref _rollbackCount);
+        public bool EnsureXactAbortOffRequested { get; private set; }
+        public List<string> Savepoints { get; } = [];
+        public List<string> RolledBackSavepoints { get; } = [];
+
+        public void RecordCommit() => Interlocked.Increment(ref _commitCount);
+        public void RecordRollback() => Interlocked.Increment(ref _rollbackCount);
+
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default)
+        {
+            if (ensureXactAbortOff)
+            {
+                EnsureXactAbortOffRequested = true;
+            }
+
+            return ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession(this));
+        }
+
         public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext());
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
         public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext());
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
 
         public async Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default)
         {
@@ -1181,6 +1300,7 @@ public sealed class RecurringScheduleServiceTests
         public List<(string TargetServiceUri, string? PartitionKey)> Sent { get; } = [];
         public List<(IReadOnlyList<string> MessageTypes, string? PartitionKey)> Published { get; } = [];
         public Exception? ThrowOnPublish { get; set; }
+        public Action? OnPublish { get; set; }
 
         public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
@@ -1198,6 +1318,7 @@ public sealed class RecurringScheduleServiceTests
             Task.CompletedTask;
         public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default)
         {
+            OnPublish?.Invoke();
             if (ThrowOnPublish is not null)
             {
                 throw ThrowOnPublish;

@@ -28,6 +28,9 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
 
     private static readonly string[] ExpectedPostCommitSequence = ["process:1", "commit", "postCommit"];
     private static readonly int[] ExpectedFourThousandEventIds = [4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4010, 4011, 4012, 4013, 4014, 4015, 4016];
+    private static readonly int[] ExpectedUpperRetryDelays = [1, 2, 4, 8, 16, 30, 30];
+    private static readonly int[] ExpectedLowerRetryDelays = [1, 2, 3, 6, 12, 23, 23];
+    private static readonly int[] ExpectedClampedRetryDelays = [1, 2, 2, 2];
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -240,6 +243,103 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
         Assert.AreEqual(1, loggedErrors.Count);
         Assert.IsGreaterThanOrEqualTo(50, loggedErrors[0]);
         Assert.AreEqual(1, recoveredCount);
+    }
+
+    [TestMethod]
+    public async Task SqlQueueReceiveLoop_RunAsync_DoesNotResetBackoffWhenProcessBatchFailsRepeatedly()
+    {
+        var loggedErrors = new List<int>();
+        var recoveredCount = 0;
+        var recoveredDuringFailure = false;
+        int attempt = 0;
+        using var cts = new CancellationTokenSource();
+        var timeProvider = new ImmediateDelayTimeProvider();
+
+        var transactionFactory = new FakeBrokerTransactionFactory(onCommit: static () => { });
+        var transport = new FakeReceiveTransport(_ =>
+        [
+            new ReceivedBrokerMessage(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                1,
+                "urn:message:test:v1",
+                "{}"u8.ToArray(),
+                "//servicebroker.net/services/test",
+                "//servicebroker.net/v1/contracts/messaging",
+                1),
+        ]);
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = ValidConnectionString,
+            SqlReconnectMinDelay = TimeSpan.FromMilliseconds(10),
+            SqlReconnectMaxDelay = TimeSpan.FromSeconds(10),
+        };
+
+        await SqlQueueReceiveLoop.RunAsync(
+            transactionFactory,
+            transport,
+            options,
+            schemaName: "sb",
+            queueName: "q_test",
+            logger: NullLogger.Instance,
+            timeProvider: timeProvider,
+            logRecovered: _ =>
+            {
+                if (attempt <= 10)
+                {
+                    recoveredDuringFailure = true;
+                }
+
+                recoveredCount++;
+            },
+            logError: (_, delayMs, _) => loggedErrors.Add(delayMs),
+            processBatchAsync: (_, _, postCommitActions, _) =>
+            {
+                attempt++;
+                if (attempt <= 10)
+                {
+                    throw new InvalidOperationException($"Simulated processing failure #{attempt}");
+                }
+
+                postCommitActions.Add(() => cts.Cancel());
+                return Task.CompletedTask;
+            },
+            stoppingToken: cts.Token);
+
+        Assert.IsFalse(recoveredDuringFailure, "logRecovered must NOT fire before transaction commit succeeds.");
+        Assert.HasCount(10, loggedErrors);
+        Assert.IsGreaterThan(10, loggedErrors.Max(), "Backoff delay must grow across consecutive processing failures.");
+        Assert.AreEqual(1, recoveredCount);
+    }
+
+    [TestMethod]
+    public void TimerDispatchRetryTracker_ComputeRetryDelaySeconds_GrowsMonotonicallyAndBoundsEntries()
+    {
+        TimeSpan minDelay = TimeSpan.FromMilliseconds(500);
+        TimeSpan maxDelay = TimeSpan.FromSeconds(30);
+
+        int[] upperDelays = [.. Enumerable.Range(0, 7).Select(i =>
+            TimerDispatchRetryTracker.ComputeRetryDelaySeconds(i, minDelay, maxDelay, isDeadlock: false, randomSample: 1.0))];
+        CollectionAssert.AreEqual(ExpectedUpperRetryDelays, upperDelays);
+
+        int[] lowerDelays = [.. Enumerable.Range(0, 7).Select(i =>
+            TimerDispatchRetryTracker.ComputeRetryDelaySeconds(i, minDelay, maxDelay, isDeadlock: false, randomSample: 0.0))];
+        CollectionAssert.AreEqual(ExpectedLowerRetryDelays, lowerDelays);
+
+        int[] clampedDelays = [.. Enumerable.Range(0, 4).Select(i =>
+            TimerDispatchRetryTracker.ComputeRetryDelaySeconds(i, minDelay, TimeSpan.FromSeconds(2), isDeadlock: false, randomSample: 1.0))];
+        CollectionAssert.AreEqual(ExpectedClampedRetryDelays, clampedDelays);
+
+        Assert.AreEqual(1, TimerDispatchRetryTracker.ComputeRetryDelaySeconds(5, minDelay, maxDelay, isDeadlock: true, randomSample: 1.0));
+
+        var tracker = new TimerDispatchRetryTracker();
+        DateTimeOffset now = new(2026, 12, 28, 1, 0, 0, TimeSpan.Zero);
+        for (int i = 0; i < 4200; i++)
+        {
+            tracker.RecordFailure(Guid.NewGuid(), 1, now.AddMilliseconds(i));
+        }
+
+        Assert.IsLessThanOrEqualTo(4096, tracker.TrackedCount);
     }
 
     [TestMethod]

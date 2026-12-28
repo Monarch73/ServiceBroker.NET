@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -28,6 +29,7 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
     private readonly ILogger<ScheduledMessageWorker> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly IRecurringScheduleService? _recurringScheduleService;
+    private readonly TimerDispatchRetryTracker _retryTracker = new();
     private long _dispatchedCount;
 
     /// <summary>
@@ -108,6 +110,7 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
             static (logger, delayMs, ex) => LogWorkerError(logger, delayMs, ex),
             (transaction, batch, postCommitActions, ct) =>
                 ProcessBatchAsync(transaction, model.SchemaName, batch, postCommitActions, ct),
+            ensureXactAbortOff: true,
             stoppingToken).ConfigureAwait(false);
     }
 
@@ -119,6 +122,7 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         CancellationToken cancellationToken)
     {
         var endedHandles = new HashSet<Guid>();
+        int timerIndex = 0;
         foreach (ReceivedBrokerMessage message in batch)
         {
             if (endedHandles.Contains(message.ConversationHandle))
@@ -128,10 +132,12 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
 
             if (string.Equals(message.MessageTypeName, ServiceBrokerSystemMessageTypes.DialogTimer, StringComparison.Ordinal))
             {
-                bool dialogEnded = await ProcessDialogTimerAsync(
+                string savepointName = string.Create(CultureInfo.InvariantCulture, $"sb_sched_{timerIndex++}");
+                bool dialogEnded = await ProcessDialogTimerWithSavepointAsync(
                     transaction,
                     schemaName,
                     message.ConversationHandle,
+                    savepointName,
                     postCommitActions,
                     cancellationToken).ConfigureAwait(false);
                 if (dialogEnded)
@@ -149,6 +155,64 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
             {
                 endedHandles.Add(message.ConversationHandle);
             }
+        }
+    }
+
+    private async Task<bool> ProcessDialogTimerWithSavepointAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        Guid timerHandle,
+        string savepointName,
+        List<Action> postCommitActions,
+        CancellationToken cancellationToken)
+    {
+        await transaction.SavepointAsync(savepointName, cancellationToken).ConfigureAwait(false);
+        int postCommitStartCount = postCommitActions.Count;
+
+        try
+        {
+            bool dialogEnded = await ProcessDialogTimerAsync(
+                transaction,
+                schemaName,
+                timerHandle,
+                postCommitActions,
+                cancellationToken).ConfigureAwait(false);
+            postCommitActions.Add(() => _retryTracker.Clear(timerHandle));
+            return dialogEnded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (postCommitActions.Count > postCommitStartCount)
+            {
+                postCommitActions.RemoveRange(postCommitStartCount, postCommitActions.Count - postCommitStartCount);
+            }
+
+            if (!await transaction.TryRollbackToSavepointAsync(savepointName, cancellationToken).ConfigureAwait(false))
+            {
+                throw;
+            }
+
+            (int attemptNumber, int retryDelaySeconds) = _retryTracker.PeekNextRetry(
+                timerHandle,
+                _options.SqlReconnectMinDelay,
+                _options.SqlReconnectMaxDelay,
+                SqlTransientErrorDetector.IsDeadlock(ex));
+            await _transport
+                .BeginConversationTimerAsync(transaction, timerHandle, retryDelaySeconds, cancellationToken)
+                .ConfigureAwait(false);
+
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+            postCommitActions.Add(() =>
+            {
+                _retryTracker.RecordFailure(timerHandle, attemptNumber, nowUtc);
+                LogDispatchDeferred(_logger, timerHandle, attemptNumber, retryDelaySeconds, ex);
+            });
+
+            return false;
         }
     }
 
@@ -266,5 +330,17 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
         Guid tokenId,
         ScheduledMessageOperationKind operationKind,
         string target,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred,
+        EventName = "ScheduledMessageDispatchDeferred",
+        Level = LogLevel.Warning,
+        Message = "Scheduled timer dispatch for dialog '{ConversationHandle}' failed transiently (attempt {AttemptNumber}); rolled back to savepoint and re-armed timer for {RetryDelaySeconds} s to avoid poisoning q_scheduler.")]
+    private static partial void LogDispatchDeferred(
+        ILogger logger,
+        Guid conversationHandle,
+        int attemptNumber,
+        int retryDelaySeconds,
         Exception exception);
 }

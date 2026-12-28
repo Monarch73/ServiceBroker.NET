@@ -23,11 +23,14 @@ using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Messaging;
 using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
+using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Management;
+using ServiceBroker.Net.Service.Persistence;
 using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
 using ServiceBroker.Net.Service.WebUi;
 using ServiceBroker.Net.Tests.Fixtures;
 using ServiceBroker.Net.Tests.Unit.Outbox;
@@ -1126,15 +1129,19 @@ public sealed partial class MessageSchedulingIntegrationTests
 
         public Uri HttpAddress { get; }
         public Uri GrpcAddress { get; }
+        public IServiceProvider Services => _app.Services;
 
         public static async Task<SchedulingTestServerHost> StartAsync(
             string sqlConnectionString,
             Action<SqlServerTransportOptions> configureSql,
             Action<ManagementOptions> configureMgmt,
-            CancellationToken ct)
+            CancellationToken ct,
+            Action<IServiceCollection>? configureServices = null,
+            Action<ILoggingBuilder>? configureLogging = null)
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.Logging.SetMinimumLevel(LogLevel.Warning);
+            configureLogging?.Invoke(builder.Logging);
 
             builder.WebHost.ConfigureKestrel(kestrel =>
             {
@@ -1150,6 +1157,7 @@ public sealed partial class MessageSchedulingIntegrationTests
                     configureSql(opt);
                 },
                 configureMgmt);
+            configureServices?.Invoke(builder.Services);
             builder.Services.AddHealthChecks().AddServiceBrokerHealthCheck();
 
             WebApplication app = builder.Build();
@@ -1283,6 +1291,482 @@ public sealed partial class MessageSchedulingIntegrationTests
                 new SchedCommand("atomic-followup-ok"),
                 cancellationToken: cancellationToken);
         }
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessage_SecondConnectionFailsMoreThanFiveTimes_KeepsSchedulerQueueEnabledAndDeliversExactlyOnce()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+        var eventCapture = new EventIdCapturingLoggerProvider();
+        FaultInjectingBrokerTransactionFactory? faultFactory = null;
+
+        await using SchedulingTestServerHost server = await SchedulingTestServerHost.StartAsync(
+            testDb.ConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMinDelay = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromSeconds(1);
+            },
+            static _ => { },
+            ct,
+            configureServices: services =>
+            {
+                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IBrokerTransactionFactory));
+                services.Remove(existing);
+                services.AddSingleton<IBrokerTransactionFactory>(sp =>
+                {
+                    var inner = (IBrokerTransactionFactory)ActivatorUtilities.CreateInstance(sp, existing.ImplementationType!);
+                    faultFactory = new FaultInjectingBrokerTransactionFactory(inner);
+                    return faultFactory;
+                });
+            },
+            configureLogging: logging => logging.AddProvider(eventCapture));
+
+        var capture = new DeliveryCaptureState();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-sched-det-retry",
+            services => services.AddSingleton(capture),
+            cfg => cfg.ReceiveEndpoint(OrdersEndpoint, ep => ep.ConfigureConsumer<CaptureCommandConsumer>()));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            ScheduledMessageHandle handle = await bus.ScheduleSendAsync(
+                OrdersEndpoint,
+                TimeSpan.FromSeconds(2),
+                new SchedCommand("cmd-det-retry"),
+                cancellationToken: ct);
+            Assert.AreNotEqual(Guid.Empty, handle.TokenId);
+
+            Assert.IsNotNull(faultFactory);
+            faultFactory.SetRemainingAutonomousFailures(7);
+
+            await WaitUntilAsync(
+                () => capture.GetCommandDeliveryCount("cmd-det-retry") == 1,
+                TimeSpan.FromSeconds(30),
+                "Scheduled message delivered after 7 consecutive autonomous transaction failures",
+                ct);
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+
+            Assert.IsTrue(await IsQueueReceiveEnabledAsync(testDb.ConnectionString, SchedulerQueueName, ct), "q_scheduler must remain enabled.");
+            Assert.AreEqual(7, faultFactory.InjectedFailureCount);
+            Assert.IsGreaterThanOrEqualTo(7, eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred));
+            Assert.AreEqual(1, capture.GetCommandDeliveryCount("cmd-det-retry"));
+            Assert.AreEqual(0L, await CountAllScheduledRowsAsync(testDb.ConnectionString, ct));
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task ScheduledAndRecurring_UnderRepeatedSecondConnectionFailures_PreserveCancellationAndDeliverRecurringOnce()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+        var eventCapture = new EventIdCapturingLoggerProvider();
+        FaultInjectingDialogPool? faultPool = null;
+
+        await using SchedulingTestServerHost server = await SchedulingTestServerHost.StartAsync(
+            testDb.ConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMinDelay = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromSeconds(1);
+                opt.RecurringMisfireGracePeriod = TimeSpan.FromMinutes(2);
+                opt.Endpoints.Add(new EndpointTopologyDefinition(OrdersEndpoint));
+            },
+            static _ => { },
+            ct,
+            configureServices: services =>
+            {
+                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IDialogPool));
+                services.Remove(existing);
+                services.AddSingleton<IDialogPool>(sp =>
+                {
+                    var inner = sp.GetRequiredService<DialogPoolManager>();
+                    faultPool = new FaultInjectingDialogPool(inner);
+                    return faultPool;
+                });
+            },
+            configureLogging: logging => logging.AddProvider(eventCapture));
+
+        var capture = new DeliveryCaptureState();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-sched-rec-retry",
+            services => services.AddSingleton(capture),
+            cfg => cfg.ReceiveEndpoint(OrdersEndpoint, ep => ep.ConfigureConsumer<CaptureCommandConsumer>()));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            var recurringService = server.Services.GetRequiredService<IRecurringScheduleService>();
+            var serializer = server.Services.GetRequiredService<IMessageSerializer>();
+
+            ScheduledMessageHandle cancelledHandle = await bus.ScheduleSendAsync(
+                OrdersEndpoint,
+                TimeSpan.FromSeconds(2),
+                new SchedCommand("cmd-cancel-during-retry"),
+                cancellationToken: ct);
+
+            byte[] recurringEnvelope = serializer.SerializeEnvelope(new MessageEnvelope
+            {
+                EnvelopeVersion = MessageEnvelope.CurrentVersion,
+                MessageId = Guid.CreateVersion7(),
+                MessageType = "urn:message:it-sched:command:v1",
+                MessageTypes = ["urn:message:it-sched:command:v1"],
+                SentAt = DateTimeOffset.UtcNow,
+                SourceService = "//servicebroker.net/services/it-sched-rec-retry",
+                ContentType = serializer.ContentType,
+                Payload = serializer.SerializePayload(new SchedCommand("cmd-recurring-after-retry"), typeof(SchedCommand)),
+            }).ToArray();
+
+            await recurringService.UpsertAsync(
+                new UpsertRecurringScheduleCommand(
+                    "it-sched-rec-retry-job",
+                    "*/2 * * * * *",
+                    "UTC",
+                    RecurringMisfirePolicy.SkipMissed,
+                    ScheduledMessageOperationKind.Send,
+                    OrdersEndpoint,
+                    null,
+                    [],
+                    recurringEnvelope),
+                ct);
+
+            Assert.IsNotNull(faultPool);
+            faultPool.SetRemainingAcquireFailures(6);
+
+            await WaitUntilAsync(
+                () => eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred) >= 2,
+                TimeSpan.FromSeconds(20),
+                "At least 2 deferred timer dispatch events before cancelling one-time message",
+                ct);
+
+            Assert.IsTrue(await bus.CancelScheduledAsync(cancelledHandle.TokenId, ct));
+
+            await WaitUntilAsync(
+                () => capture.GetCommandDeliveryCount("cmd-recurring-after-retry") >= 1,
+                TimeSpan.FromSeconds(30),
+                "Recurring schedule delivered after 6 consecutive DialogPool failures",
+                ct);
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+
+            Assert.IsTrue(await IsQueueReceiveEnabledAsync(testDb.ConnectionString, SchedulerQueueName, ct), "q_scheduler must remain enabled.");
+            Assert.AreEqual(6, faultPool.InjectedFailureCount);
+            Assert.AreEqual(0, capture.GetCommandDeliveryCount("cmd-cancel-during-retry"), "Cancelled message must stay cancelled after transient retries.");
+            Assert.IsGreaterThanOrEqualTo(1, capture.GetCommandDeliveryCount("cmd-recurring-after-retry"));
+
+            Assert.IsTrue(await recurringService.DeleteAsync("it-sched-rec-retry-job", ct));
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessage_UnderProlongedRealConnectionPoolShortage_KeepsSchedulerQueueEnabledAndDeliversExactlyOnce()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var constrainedBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString)
+        {
+            MaxPoolSize = 25,
+            ConnectTimeout = 2,
+            Pooling = true,
+        };
+        string constrainedConnectionString = constrainedBuilder.ConnectionString;
+        var eventCapture = new EventIdCapturingLoggerProvider();
+
+        await using SchedulingTestServerHost server = await SchedulingTestServerHost.StartAsync(
+            constrainedConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.MaxTotalSqlReceiveWorkers = 4;
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(500);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromSeconds(2);
+            },
+            static _ => { },
+            ct,
+            configureLogging: logging => logging.AddProvider(eventCapture));
+
+        var capture = new DeliveryCaptureState();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-sched-pool-shortage",
+            services => services.AddSingleton(capture),
+            cfg => cfg.ReceiveEndpoint(OrdersEndpoint, ep => ep.ConfigureConsumer<CaptureCommandConsumer>()));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            // Let OrdersEndpoint register without sending to it so its DialogPool slot remains cold.
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            await bus.ScheduleSendAsync(
+                OrdersEndpoint,
+                TimeSpan.FromSeconds(3),
+                new SchedCommand("cmd-real-pool"),
+                cancellationToken: ct);
+
+            using var shortageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            shortageCts.CancelAfter(TimeSpan.FromSeconds(45));
+            var heldConnections = new ConcurrentBag<SqlConnection>();
+            var competitors = new List<Task>(6);
+
+            try
+            {
+                // Fill the exact same ADO.NET pool immediately so dispatch cannot acquire a 2nd connection.
+                while (!shortageCts.IsCancellationRequested)
+                {
+                    var conn = new SqlConnection(constrainedConnectionString);
+                    try
+                    {
+                        await conn.OpenAsync(shortageCts.Token);
+                        heldConnections.Add(conn);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        await conn.DisposeAsync();
+                        break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        await conn.DisposeAsync();
+                        break;
+                    }
+                }
+
+                for (int i = 0; i < 6; i++)
+                {
+                    competitors.Add(Task.Run(async () =>
+                    {
+                        while (!shortageCts.IsCancellationRequested)
+                        {
+                            var conn = new SqlConnection(constrainedConnectionString);
+                            try
+                            {
+                                await conn.OpenAsync(shortageCts.Token);
+                                await Task.Delay(TimeSpan.FromMilliseconds(250), shortageCts.Token);
+                            }
+                            catch (Exception ex) when (ex is InvalidOperationException or SqlException or OperationCanceledException)
+                            {
+                            }
+                            finally
+                            {
+                                await conn.DisposeAsync();
+                            }
+                        }
+                    }, CancellationToken.None));
+                }
+
+                var shortageTimer = Stopwatch.StartNew();
+                while (shortageTimer.Elapsed < TimeSpan.FromSeconds(45) && !ct.IsCancellationRequested)
+                {
+                    if (eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred) >= 6)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+                }
+            }
+            finally
+            {
+                shortageCts.Cancel();
+                await Task.WhenAll(competitors);
+                while (heldConnections.TryTake(out SqlConnection? conn))
+                {
+                    await conn.DisposeAsync();
+                }
+            }
+
+            int deferredCount = eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred);
+            await WaitUntilAsync(
+                () => capture.GetCommandDeliveryCount("cmd-real-pool") == 1,
+                TimeSpan.FromSeconds(20),
+                "Scheduled command delivered once after real connection pool shortage ended",
+                ct);
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+
+            // Inspect queue state via a separate connection pool so pool recovery doesn't mask it.
+            bool queueEnabled = await IsQueueReceiveEnabledAsync(testDb.ConnectionString, SchedulerQueueName, ct);
+            Assert.IsTrue(queueEnabled, $"q_scheduler must remain enabled after prolonged pool shortage (deferred={deferredCount}).");
+            Assert.IsGreaterThanOrEqualTo(6, deferredCount, "Expected at least 6 real pool-exhaustion deferrals (EventId 2019).");
+            Assert.AreEqual(1, capture.GetCommandDeliveryCount("cmd-real-pool"));
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<bool> IsQueueReceiveEnabledAsync(string connectionString, string queueName, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(
+            "SELECT is_receive_enabled FROM sys.service_queues WHERE name = @queueName;",
+            conn);
+        cmd.Parameters.AddWithValue("@queueName", queueName);
+        object? result = await cmd.ExecuteScalarAsync(ct);
+        return result is bool enabled && enabled;
+    }
+
+    private sealed class EventIdCapturingLoggerProvider : ILoggerProvider
+    {
+        private readonly ConcurrentDictionary<int, int> _counts = new();
+
+        public int CountEventId(int eventId) => _counts.GetValueOrDefault(eventId);
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(_counts);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CapturingLogger(ConcurrentDictionary<int, int> counts) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (eventId.Id != 0)
+                {
+                    counts.AddOrUpdate(eventId.Id, 1, static (_, c) => c + 1);
+                }
+            }
+        }
+    }
+
+    private sealed class FaultInjectingBrokerTransactionFactory(IBrokerTransactionFactory inner) : IBrokerTransactionFactory
+    {
+        private int _remainingAutonomousFailures;
+        private int _injectedFailureCount;
+
+        public int InjectedFailureCount => Volatile.Read(ref _injectedFailureCount);
+
+        public void SetRemainingAutonomousFailures(int count) =>
+            Volatile.Write(ref _remainingAutonomousFailures, count);
+
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
+            inner.OpenSessionAsync(ensureXactAbortOff, cancellationToken);
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            inner.BeginTransactionAsync(cancellationToken);
+
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            inner.BeginAutonomousTransactionAsync(cancellationToken);
+
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default)
+        {
+            ThrowIfInjecting();
+            return inner.ExecuteAutonomousAsync(action, cancellationToken);
+        }
+
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default)
+        {
+            ThrowIfInjecting();
+            return inner.ExecuteAutonomousAsync(action, cancellationToken);
+        }
+
+        private void ThrowIfInjecting()
+        {
+            int remaining = Interlocked.Decrement(ref _remainingAutonomousFailures);
+            if (remaining >= 0)
+            {
+                Interlocked.Increment(ref _injectedFailureCount);
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+
+            Interlocked.CompareExchange(ref _remainingAutonomousFailures, 0, remaining);
+        }
+    }
+
+    private sealed class FaultInjectingDialogPool(IDialogPool inner) : IDialogPool
+    {
+        private int _remainingAcquireFailures;
+        private int _injectedFailureCount;
+
+        public int InjectedFailureCount => Volatile.Read(ref _injectedFailureCount);
+
+        public long RotationCount => inner.RotationCount;
+        public long NewBrokerRecoveryCount => inner.NewBrokerRecoveryCount;
+
+        public void SetRemainingAcquireFailures(int count) =>
+            Volatile.Write(ref _remainingAcquireFailures, count);
+
+        public Task CaptureServiceBrokerGuidAsync(CancellationToken cancellationToken = default) =>
+            inner.CaptureServiceBrokerGuidAsync(cancellationToken);
+
+        public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) =>
+            inner.SelectSlot(partitionKey, targetServiceOrEndpoint);
+
+        public Task<CachedDialogSlot> AcquireSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            inner.AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default)
+        {
+            ThrowIfInjecting();
+            return inner.AcquireSlotForTransactionAsync(model, transaction, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        }
+
+        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            inner.RecoverBrokenSlotAsync(model, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
+
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            inner.RecoverBrokenSlotForTransactionAsync(model, transaction, targetServiceUri, slotIndex, failedHandle, contractUri, cancellationToken);
+
+        public Task SendWithRecoveryAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string messageTypeUri, ReadOnlyMemory<byte> messageBody, string? contractUri = null, CancellationToken cancellationToken = default)
+        {
+            ThrowIfInjecting();
+            return inner.SendWithRecoveryAsync(model, transaction, targetServiceUri, slotIndex, messageTypeUri, messageBody, contractUri, cancellationToken);
+        }
+
+        private void ThrowIfInjecting()
+        {
+            int remaining = Interlocked.Decrement(ref _remainingAcquireFailures);
+            if (remaining >= 0)
+            {
+                Interlocked.Increment(ref _injectedFailureCount);
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+
+            Interlocked.CompareExchange(ref _remainingAcquireFailures, 0, remaining);
+        }
+
+        public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
+            inner.InvalidateHandleAsync(schemaName, conversationHandle, transaction, cancellationToken);
+
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            inner.RetireTargetServiceAsync(schemaName, targetServiceUri, cancellationToken);
     }
 
     private sealed class InboxScheduleTriggerConsumer(OutboxTestDbContext dbContext) : IConsumer<InboxTrigger>

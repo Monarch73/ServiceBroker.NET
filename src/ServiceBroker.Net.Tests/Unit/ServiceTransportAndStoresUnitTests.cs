@@ -472,6 +472,104 @@ public sealed class ServiceTransportAndStoresUnitTests
     }
 
     [TestMethod]
+    public async Task DelayedRetryWorker_TransientDispatchFailure_RollsBackSavepointRearmsTimerAndRedeliversOnce()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 1, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var delayedStore = new InMemoryDelayedRetryStore();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SchemaName = "sb",
+            ProvisioningMode = ProvisioningMode.AutoCreate,
+            SqlReconnectMinDelay = TimeSpan.FromMilliseconds(500),
+            SqlReconnectMaxDelay = TimeSpan.FromSeconds(30),
+            Endpoints = { new EndpointTopologyDefinition("orders") },
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
+        var topologyProvider = new FakeTopologyStateProvider(model);
+
+        Guid timerHandle = Guid.NewGuid();
+        var entry = new DelayedRetryEntry(model.Endpoints[0].ServiceUri, "pk-retry", "{}"u8.ToArray());
+        await delayedStore.InsertAsync(
+            new FakeBrokerTransactionContext(txFactory),
+            model.SchemaName,
+            timerHandle,
+            entry.TargetService,
+            entry.PartitionKey,
+            entry.EnvelopeBody,
+            timeProvider.GetUtcNow().UtcDateTime,
+            timeProvider.GetUtcNow().AddSeconds(1).UtcDateTime,
+            attemptNumber: 1,
+            TestContext.CancellationToken);
+
+        txFactory.OnRollbackToSavepoint = _ => delayedStore.Restore(timerHandle, entry);
+
+        var dispatcher = new FlakyMessageDispatcher(failCount: 6);
+        using var workerCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        for (int i = 0; i < 7; i++)
+        {
+            transport.EnqueueReceiveBatch(
+            [
+                new ReceivedBrokerMessage(
+                    ConversationGroupId: Guid.NewGuid(),
+                    ConversationHandle: timerHandle,
+                    MessageSequenceNumber: i + 1,
+                    MessageTypeName: ServiceBrokerSystemMessageTypes.DialogTimer,
+                    MessageBody: ReadOnlyMemory<byte>.Empty,
+                    ServiceName: model.RetryServiceUri,
+                    ContractName: model.RetryContractUri,
+                    QueuingOrder: i + 1),
+            ]);
+        }
+
+        transport.OnEndConversation = handle =>
+        {
+            if (handle == timerHandle)
+            {
+                workerCts.Cancel();
+            }
+        };
+
+        using var worker = new DelayedRetryWorker(
+            topologyProvider,
+            dispatcher,
+            delayedStore,
+            txFactory,
+            transport,
+            options,
+            new ServiceBrokerSystemMessageHandler(transport),
+            NullLogger<DelayedRetryWorker>.Instance,
+            timeProvider);
+
+        await worker.StartAsync(workerCts.Token);
+        try
+        {
+            await (worker.ExecuteTask ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        Assert.AreEqual(7, dispatcher.SendAttempts);
+        Assert.AreEqual(1, dispatcher.DeliveredCount);
+        Assert.AreEqual(1L, worker.RedeliveredCount);
+        Assert.IsTrue(txFactory.EnsureXactAbortOffRequested);
+        Assert.HasCount(6, txFactory.RolledBackSavepoints);
+        Assert.AreEqual(0, txFactory.RolledBackCount);
+        Assert.HasCount(6, transport.BeginTimerCalls);
+        Assert.AreEqual(1, transport.BeginTimerCalls[0].TimeoutSeconds);
+        Assert.AreEqual(2, transport.BeginTimerCalls[1].TimeoutSeconds);
+        Assert.IsGreaterThanOrEqualTo(3, transport.BeginTimerCalls[2].TimeoutSeconds);
+        CollectionAssert.AreEqual(new[] { timerHandle }, transport.EndConversationCalls);
+    }
+
+    [TestMethod]
     public async Task ReplyEndpointManager_DynamicReplyLifecycle_DelegatesCreateAndDropToTopologyStore()
     {
         var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
@@ -751,8 +849,12 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) =>
-            Task.FromResult(true);
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            factory.RolledBackSavepoints.Add(savepointName);
+            factory.OnRollbackToSavepoint?.Invoke(savepointName);
+            return Task.FromResult(true);
+        }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -779,12 +881,25 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public int RolledBackCount { get; set; }
 
+        public bool EnsureXactAbortOffRequested { get; private set; }
+
+        public List<string> RolledBackSavepoints { get; } = [];
+
+        public Action<string>? OnRollbackToSavepoint { get; set; }
+
         public Exception? ThrowOnNextCommit { get; set; }
 
         public ValueTask<IBrokerConnectionSession> OpenSessionAsync(
             bool ensureXactAbortOff = false,
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession(this));
+            CancellationToken cancellationToken = default)
+        {
+            if (ensureXactAbortOff)
+            {
+                EnsureXactAbortOffRequested = true;
+            }
+
+            return ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession(this));
+        }
 
         public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
             ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
@@ -905,12 +1020,15 @@ public sealed class ServiceTransportAndStoresUnitTests
             return Task.CompletedTask;
         }
 
+        public List<(Guid Handle, int TimeoutSeconds)> BeginTimerCalls { get; } = [];
+
         public Task BeginConversationTimerAsync(
             IBrokerTransactionContext transaction,
             Guid conversationHandle,
             int timeoutSeconds,
             CancellationToken cancellationToken = default)
         {
+            BeginTimerCalls.Add((conversationHandle, timeoutSeconds));
             callLog?.Add(string.Create(CultureInfo.InvariantCulture, $"BeginTimer:{conversationHandle}:{timeoutSeconds}"));
             return Task.CompletedTask;
         }
@@ -1128,6 +1246,8 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public List<Guid> DeletedHandles { get; } = [];
 
+        public void Restore(Guid conversationHandle, DelayedRetryEntry entry) => _entries[conversationHandle] = entry;
+
         public Task InsertAsync(
             IBrokerTransactionContext transaction,
             string schemaName,
@@ -1159,6 +1279,41 @@ public sealed class ServiceTransportAndStoresUnitTests
 
             return Task.FromResult<DelayedRetryEntry?>(null);
         }
+    }
+
+    private sealed class FlakyMessageDispatcher(int failCount) : IBrokerMessageDispatcher
+    {
+        private int _sendAttempts;
+        private int _deliveredCount;
+
+        public int SendAttempts => Volatile.Read(ref _sendAttempts);
+        public int DeliveredCount => Volatile.Read(ref _deliveredCount);
+
+        public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SendBatchAsync(IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _sendAttempts) <= failCount)
+            {
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+
+            Interlocked.Increment(ref _deliveredCount);
+            return Task.CompletedTask;
+        }
+
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
+
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
     }
 
     private sealed class FakeDynamicReplyTopologyStore : IDynamicReplyTopologyStore

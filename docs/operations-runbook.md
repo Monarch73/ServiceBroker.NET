@@ -119,15 +119,17 @@ When `ServiceBroker:Security:Grpc:Mode != None`, `ServiceBroker:Security:Grpc:Im
 ## 5. Incident Response Procedures
 
 ### 5.1 Disabled Queue Alert (`EventId 5001` / SQL Error `9617` / `/health/ready = 503`)
-SQL Server's native `POISON_MESSAGE_HANDLING (STATUS = ON)` disables a queue if 5 consecutive outer SQL rollbacks occur (typically only if `ServiceBroker.Net.Service` itself crashed 5 times on the same message before `PoisonMessageGuard` could quarantine at attempt 3).
+SQL Server's native `POISON_MESSAGE_HANDLING (STATUS = ON)` disables any receive queue — endpoint queues (`[sb].[q_<endpoint>]`) as well as system queues (`[sb].[q_scheduler]`, `[sb].[q_retry]`, `[sb].[q_<broker>_bus]`) — if 5 consecutive outer SQL rollbacks occur. Typical causes are:
+- `ServiceBroker.Net.Service` crashed or restarted 5 consecutive times on the same message before `PoisonMessageGuard` could quarantine it at attempt 3.
+- The outer SQL receive transaction became doomed (`XACT_STATE() = -1`) or lost its SQL connection 5 consecutive times (for example during a severe SQL outage, killed session, or sustained connection-pool exhaustion where even the receive or re-arm transaction cannot commit). When the outer transaction remains committable (`XACT_STATE() = 1`), `ScheduledMessageWorker` (`EventId 2019`) and `DelayedRetryWorker` (`EventId 2020`) roll back to a per-message savepoint and re-arm the native conversation timer with growing backoff, incurring zero outer rollbacks.
 1. Inspect the disabled queue via WebUI (`/`), `GET /api/v1/diagnostics/overview`, or SQL:
    ```sql
    SELECT name, is_receive_enabled FROM sys.service_queues WHERE is_receive_enabled = 0;
    ```
-2. Inspect the head message in the queue or check `Service` logs for `EventId 5001` / `5002`.
-3. Re-enable once resolved:
+2. Inspect the head message in the queue or check `Service` logs for `EventId 2019` / `2020` / `4003` / `4011` / `5001` / `5002`.
+3. Re-enable once resolved (for example `q_<endpoint>`, `q_scheduler`, or `q_retry`):
    ```sql
-   ALTER QUEUE [sb].[q_<endpoint>] WITH STATUS = ON;
+   ALTER QUEUE [sb].[<queue_name>] WITH STATUS = ON;
    ```
    `/health/ready` and SQL receive workers automatically recover within seconds.
 

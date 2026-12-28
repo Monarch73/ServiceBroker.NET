@@ -28,6 +28,7 @@ public sealed class ScheduledMessageServiceTests
 {
     private const string ValidConnectionString = "Server=localhost;Database=sb_ut;Integrated Security=true;TrustServerCertificate=true;";
     private static readonly DateTimeOffset FixedNow = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+    private static readonly string[] ExpectedFirstSiblingSavepoint = ["sb_sched_0"];
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -515,7 +516,308 @@ public sealed class ScheduledMessageServiceTests
         Assert.HasCount(1, fixture.Dispatcher.Sent);
         Assert.AreEqual("pk-pool", fixture.Dispatcher.Sent[0].PartitionKey);
         CollectionAssert.Contains(fixture.Transport.EndedHandles, timerHandle);
+        Assert.IsTrue(fixture.TransactionFactory.EnsureXactAbortOffRequested);
+        Assert.HasCount(1, fixture.TransactionFactory.RolledBackSavepoints);
+        Assert.HasCount(1, fixture.Transport.Timers.Skip(1).ToList());
         Assert.IsFalse(fixture.Store.Inserted.Any(r => r.TokenId == scheduled.TokenId && r.Status == ScheduledMessageStatus.Failed));
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_TransientFailureMoreThanFiveTimes_CommitsZeroOuterRollbacksWithGrowingTimerDelays()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        fixture.Options.Value.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(500);
+        fixture.Options.Value.SqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult scheduled = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-6x",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        Guid timerHandle = fixture.Transport.Timers[0].Handle;
+        ScheduledMessageRecord originalRow = fixture.Store.Inserted.Single(r => r.TokenId == scheduled.TokenId);
+        fixture.TransactionFactory.OnRollbackToSavepoint = _ =>
+        {
+            if (!fixture.Store.Inserted.Any(r => r.TokenId == scheduled.TokenId))
+            {
+                fixture.Store.Inserted.Add(originalRow);
+            }
+        };
+
+        int sendAttempts = 0;
+        fixture.Dispatcher.OnSend = () =>
+        {
+            if (Interlocked.Increment(ref sendAttempts) <= 6)
+            {
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+        };
+
+        for (int i = 0; i < 7; i++)
+        {
+            fixture.Transport.EnqueueReceiveBatch(
+                [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(7, sendAttempts);
+        Assert.IsTrue(fixture.TransactionFactory.EnsureXactAbortOffRequested);
+        Assert.HasCount(6, fixture.TransactionFactory.RolledBackSavepoints);
+        Assert.AreEqual(0, fixture.TransactionFactory.RollbackCount, "Committable transient failures must cause zero outer rollbacks.");
+        Assert.AreEqual(8, fixture.TransactionFactory.CommitCount, "Expected 7 timer batch commits plus 1 final empty-receive commit.");
+        int[] retryDelays = [.. fixture.Transport.Timers.Skip(1).Select(static t => t.TimeoutSeconds)];
+        Assert.HasCount(6, retryDelays);
+        Assert.AreEqual(1, retryDelays[0]);
+        Assert.AreEqual(2, retryDelays[1]);
+        Assert.IsGreaterThanOrEqualTo(3, retryDelays[2]);
+        Assert.IsGreaterThanOrEqualTo(6, retryDelays[3]);
+        Assert.IsGreaterThanOrEqualTo(12, retryDelays[4]);
+        Assert.IsGreaterThanOrEqualTo(23, retryDelays[5]);
+        Assert.AreEqual(1, worker.DispatchedCount);
+        CollectionAssert.AreEqual(new[] { timerHandle }, fixture.Transport.EndedHandles);
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_TransientFailureInBatch_DoesNotAffectHealthySiblingInSameBatch()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        fixture.Options.Value.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(500);
+        fixture.Options.Value.SqlReconnectMaxDelay = TimeSpan.FromSeconds(5);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult failing = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-fail",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-ok",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        Guid failingHandle = fixture.Transport.Timers[0].Handle;
+        Guid healthyHandle = fixture.Transport.Timers[1].Handle;
+        ScheduledMessageRecord failingRow = fixture.Store.Inserted.Single(r => r.TokenId == failing.TokenId);
+        fixture.TransactionFactory.OnRollbackToSavepoint = _ =>
+        {
+            if (!fixture.Store.Inserted.Any(r => r.TokenId == failing.TokenId))
+            {
+                fixture.Store.Inserted.Add(failingRow);
+            }
+        };
+
+        int sendCall = 0;
+        fixture.Dispatcher.OnSend = () =>
+        {
+            if (Interlocked.Increment(ref sendCall) == 1)
+            {
+                throw new InvalidOperationException("Pool exhausted for first sibling.");
+            }
+        };
+
+        fixture.Transport.EnqueueReceiveBatch(
+        [
+            CreateTimerMessage(failingHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+            CreateTimerMessage(healthyHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri),
+        ]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(1, worker.DispatchedCount);
+        Assert.HasCount(1, fixture.Dispatcher.Sent);
+        Assert.AreEqual("pk-ok", fixture.Dispatcher.Sent[0].PartitionKey);
+        CollectionAssert.AreEqual(ExpectedFirstSiblingSavepoint, fixture.TransactionFactory.RolledBackSavepoints);
+        CollectionAssert.AreEqual(new[] { healthyHandle }, fixture.Transport.EndedHandles);
+        Assert.IsTrue(fixture.Transport.Timers.Skip(2).Any(t => t.Handle == failingHandle));
+        Assert.IsTrue(fixture.Store.Inserted.Any(r => r.TokenId == failing.TokenId && r.Status == ScheduledMessageStatus.Pending));
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_CancelledMessageAfterTransientFailure_StaysCancelled()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult scheduled = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-cancel",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        Guid timerHandle = fixture.Transport.Timers[0].Handle;
+        ScheduledMessageRecord originalRow = fixture.Store.Inserted.Single(r => r.TokenId == scheduled.TokenId);
+        fixture.TransactionFactory.OnRollbackToSavepoint = _ =>
+        {
+            if (!fixture.Store.Inserted.Any(r => r.TokenId == scheduled.TokenId))
+            {
+                fixture.Store.Inserted.Add(originalRow);
+            }
+        };
+
+        fixture.Dispatcher.OnSend = () => throw new InvalidOperationException("Temporary pool exhaustion.");
+
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.IsTrue(await fixture.Service.CancelAsync(scheduled.TokenId, TestContext.CancellationToken));
+        fixture.Dispatcher.OnSend = null;
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+
+        using var cts2 = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker2 = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts2.Cancel();
+        await worker2.StartAsync(cts2.Token);
+        await worker2.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker2.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(0, worker2.DispatchedCount);
+        Assert.IsEmpty(fixture.Dispatcher.Sent);
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, timerHandle);
+    }
+
+    [TestMethod]
+    public async Task ScheduledMessageWorker_DoomedTransactionDuringTransientFailure_FallsBackToOuterRollback()
+    {
+        using var fixture = new SchedulerTestFixture(deleteCompletedScheduledMessages: true);
+        fixture.Options.Value.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(1);
+        fixture.Options.Value.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(5);
+        ReadOnlyMemory<byte> envelopeBytes = fixture.CreateEnvelopeBytes();
+
+        ScheduledMessageResult scheduled = await fixture.Service.ScheduleAsync(
+            new ScheduleMessageCommand(
+                TokenId: Guid.Empty,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                EndpointName: "orders",
+                PartitionKey: "pk-doomed",
+                MessageTypes: [],
+                EnvelopeJsonUtf8: envelopeBytes,
+                ScheduledEnqueueTimeUtc: FixedNow.AddSeconds(10)),
+            TestContext.CancellationToken);
+
+        Guid timerHandle = fixture.Transport.Timers[0].Handle;
+        ScheduledMessageRecord originalRow = fixture.Store.Inserted.Single(r => r.TokenId == scheduled.TokenId);
+        fixture.TransactionFactory.CanRollbackToSavepoint = false;
+
+        int sendAttempts = 0;
+        fixture.Dispatcher.OnSend = () =>
+        {
+            if (Interlocked.Increment(ref sendAttempts) == 1)
+            {
+                fixture.Store.Inserted.Add(originalRow);
+                throw new InvalidOperationException("Doomed transaction failure.");
+            }
+        };
+
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+        fixture.Transport.EnqueueReceiveBatch(
+            [CreateTimerMessage(timerHandle, fixture.Model.SchedulerServiceUri, fixture.Model.SchedulerContractUri)]);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var worker = new ScheduledMessageWorker(
+            fixture.TopologyProvider,
+            fixture.Dispatcher,
+            fixture.Store,
+            fixture.TransactionFactory,
+            fixture.Transport,
+            fixture.Options,
+            new ServiceBrokerSystemMessageHandler(fixture.Transport),
+            NullLogger<ScheduledMessageWorker>.Instance,
+            fixture.TimeProvider);
+
+        fixture.Transport.OnEmptyReceive = () => cts.Cancel();
+        await worker.StartAsync(cts.Token);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.AreEqual(2, sendAttempts);
+        Assert.AreEqual(1, worker.DispatchedCount);
+        Assert.HasCount(1, fixture.Transport.Timers, "Doomed tx must NOT re-arm timer on the doomed transaction.");
+        Assert.AreEqual(2, fixture.TransactionFactory.CommitCount, "Expected commit only on attempt 2 and final empty receive.");
+        CollectionAssert.Contains(fixture.Transport.EndedHandles, timerHandle);
     }
 
     [TestMethod]
@@ -1193,22 +1495,48 @@ public sealed class ScheduledMessageServiceTests
         }
     }
 
-    private sealed class FakeBrokerTransactionContext : IBrokerTransactionContext
+    private sealed class FakeBrokerTransactionContext(FakeBrokerTransactionFactory? factory = null) : IBrokerTransactionContext
     {
-        public Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            factory?.RecordCommit();
+            return Task.CompletedTask;
+        }
+
+        public Task RollbackAsync(CancellationToken cancellationToken = default)
+        {
+            factory?.RecordRollback();
+            return Task.CompletedTask;
+        }
+
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            factory?.Savepoints.Add(savepointName);
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            if (factory is not null && !factory.CanRollbackToSavepoint)
+            {
+                return Task.FromResult(false);
+            }
+
+            factory?.RolledBackSavepoints.Add(savepointName);
+            factory?.OnRollbackToSavepoint?.Invoke(savepointName);
+            return Task.FromResult(true);
+        }
+
         public Task SafeRollbackAsync() => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class FakeBrokerConnectionSession : IBrokerConnectionSession
+    private sealed class FakeBrokerConnectionSession(FakeBrokerTransactionFactory? factory = null) : IBrokerConnectionSession
     {
         public bool IsOpen => true;
 
         public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext());
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(factory));
 
         public void ClearPoolOnTransientError(Exception exception)
         {
@@ -1220,17 +1548,36 @@ public sealed class ScheduledMessageServiceTests
     private sealed class FakeBrokerTransactionFactory : IBrokerTransactionFactory
     {
         private int _autonomousTransactionCount;
+        private int _commitCount;
+        private int _rollbackCount;
 
         public int AutonomousTransactionCount => Volatile.Read(ref _autonomousTransactionCount);
+        public int CommitCount => Volatile.Read(ref _commitCount);
+        public int RollbackCount => Volatile.Read(ref _rollbackCount);
+        public bool EnsureXactAbortOffRequested { get; private set; }
+        public bool CanRollbackToSavepoint { get; set; } = true;
+        public List<string> Savepoints { get; } = [];
+        public List<string> RolledBackSavepoints { get; } = [];
+        public Action<string>? OnRollbackToSavepoint { get; set; }
 
-        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession());
+        public void RecordCommit() => Interlocked.Increment(ref _commitCount);
+        public void RecordRollback() => Interlocked.Increment(ref _rollbackCount);
+
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default)
+        {
+            if (ensureXactAbortOff)
+            {
+                EnsureXactAbortOffRequested = true;
+            }
+
+            return ValueTask.FromResult<IBrokerConnectionSession>(new FakeBrokerConnectionSession(this));
+        }
 
         public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext());
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
 
         public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext());
+            ValueTask.FromResult<IBrokerTransactionContext>(new FakeBrokerTransactionContext(this));
 
         public async Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default)
         {

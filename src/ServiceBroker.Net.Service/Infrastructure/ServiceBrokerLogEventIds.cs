@@ -40,6 +40,8 @@ internal static class ServiceBrokerLogEventIds
     public const int RecurringScheduleOrphanTimersReconciled = 2016;
     public const int ScheduledMessageDispatchFailed = 2017;
     public const int RecurringScheduleDispatchFailed = 2018;
+    public const int ScheduledMessageDispatchDeferred = 2019;
+    public const int DelayedRetryDispatchDeferred = 2020;
 
     public const int MessageDeadLettered = 3001;
     public const int ServiceBrokerDialogError = 3002;
