@@ -75,7 +75,13 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         ITopologyModel? model = await SqlQueueReceiveLoop
-            .TryInitializeTopologyAsync(_topologyStateProvider, stoppingToken)
+            .TryInitializeTopologyAsync(
+                _topologyStateProvider,
+                _options,
+                _logger,
+                _timeProvider,
+                static (logger, delayMs, ex) => LogWorkerError(logger, delayMs, ex),
+                stoppingToken)
             .ConfigureAwait(false);
         if (model is null)
         {

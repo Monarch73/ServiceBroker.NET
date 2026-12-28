@@ -570,6 +570,114 @@ public sealed class ServiceTransportAndStoresUnitTests
     }
 
     [TestMethod]
+    public async Task DialogPoolManager_CallerTransactionFallback_CachesSlotOnlyAfterCommitAndDiscardsOnSavepointOrOuterRollback()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 10, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var store = new InMemoryDialogPoolStore();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SchemaName = "sb",
+            ProvisioningMode = ProvisioningMode.AutoCreate,
+            Endpoints = { new EndpointTopologyDefinition("orders") },
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
+        using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
+        string targetUri = model.Endpoints[0].ServiceUri;
+
+        // 1. Autonomous 2nd connection refused -> creates slot on caller tx, does NOT cache before commit, caches AFTER commit.
+        txFactory.ThrowOnAutonomous = new InvalidOperationException("Pool exhausted.");
+        await using (var tx1 = new HookedTransactionContext())
+        {
+            CachedDialogSlot fallbackSlot = await pool.AcquireSlotForTransactionAsync(model, tx1, targetUri, slotIndex: 0, cancellationToken: TestContext.CancellationToken);
+            Assert.HasCount(1, transport.BeginDialogCalls);
+
+            // Before commit, cache must still be empty so a concurrent/subsequent AcquireSlotAsync cannot see uncommitted dialog.
+            txFactory.ThrowOnAutonomous = new InvalidOperationException("Still exhausted.");
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+                pool.AcquireSlotAsync(model, targetUri, slotIndex: 0, cancellationToken: TestContext.CancellationToken));
+
+            await tx1.CommitAsync(TestContext.CancellationToken);
+
+            // After commit, cache holds fallbackSlot and hits without touching ExecuteAutonomousAsync.
+            CachedDialogSlot cached = await pool.AcquireSlotAsync(model, targetUri, slotIndex: 0, cancellationToken: TestContext.CancellationToken);
+            Assert.AreEqual(fallbackSlot.ConversationHandle, cached.ConversationHandle);
+        }
+
+        // 2. Outer rollback / dispose without commit MUST NOT cache the fallback slot.
+        txFactory.ThrowOnAutonomous = new InvalidOperationException("Pool exhausted.");
+        await using (var tx2 = new HookedTransactionContext())
+        {
+            CachedDialogSlot uncommitted = await pool.AcquireSlotForTransactionAsync(model, tx2, targetUri, slotIndex: 1, cancellationToken: TestContext.CancellationToken);
+            Assert.AreNotEqual(Guid.Empty, uncommitted.ConversationHandle);
+            await tx2.RollbackAsync(TestContext.CancellationToken);
+        }
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            pool.AcquireSlotAsync(model, targetUri, slotIndex: 1, cancellationToken: TestContext.CancellationToken));
+
+        // 3. Savepoint rollback MUST evict the slot from transaction pinned state AND NOT cache it on outer commit.
+        txFactory.ThrowOnAutonomous = new InvalidOperationException("Pool exhausted.");
+        await using (var tx3 = new HookedTransactionContext())
+        {
+            await tx3.SavepointAsync("sb_msg_0", TestContext.CancellationToken);
+            CachedDialogSlot rolledBackSlot = await pool.AcquireSlotForTransactionAsync(model, tx3, targetUri, slotIndex: 2, cancellationToken: TestContext.CancellationToken);
+            Assert.IsTrue(await tx3.TryRollbackToSavepointAsync("sb_msg_0", TestContext.CancellationToken));
+            await tx3.CommitAsync(TestContext.CancellationToken);
+
+            Assert.AreNotEqual(Guid.Empty, rolledBackSlot.ConversationHandle);
+        }
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            pool.AcquireSlotAsync(model, targetUri, slotIndex: 2, cancellationToken: TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task DialogPoolManager_ColdSlotInsertRace_ClosesUnusedDialogAndAdoptsWinner()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 11, 0, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var store = new InMemoryDialogPoolStore();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SchemaName = "sb",
+            ProvisioningMode = ProvisioningMode.AutoCreate,
+            Endpoints = { new EndpointTopologyDefinition("orders") },
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
+        string targetUri = model.Endpoints[0].ServiceUri;
+        Guid winnerHandle = Guid.NewGuid();
+        DateTimeOffset now = timeProvider.GetUtcNow();
+
+        store.OnBeforeTryInsert = key =>
+        {
+            // Simulate a competing worker/replica winning the INSERT race before our TryInsertSlotAsync lands.
+            store.UpsertSlotAsync(
+                new FakeBrokerTransactionContext(txFactory),
+                model.SchemaName,
+                key.Initiator,
+                key.Target,
+                key.Slot,
+                winnerHandle,
+                now.UtcDateTime,
+                now.Add(options.Value.MaxDialogAge).UtcDateTime,
+                messageCount: 0).GetAwaiter().GetResult();
+        };
+
+        using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
+        CachedDialogSlot adopted = await pool.AcquireSlotAsync(model, targetUri, slotIndex: 0, cancellationToken: TestContext.CancellationToken);
+
+        Assert.AreEqual(winnerHandle, adopted.ConversationHandle, "Losing racer must adopt the winner's conversation handle.");
+        Assert.HasCount(1, transport.BeginDialogCalls);
+        Assert.HasCount(1, transport.EndConversationCalls, "Losing racer must gracefully end its unused dialog.");
+        Assert.AreNotEqual(winnerHandle, transport.EndConversationCalls[0]);
+    }
+
+    [TestMethod]
     public async Task ReplyEndpointManager_DynamicReplyLifecycle_DelegatesCreateAndDropToTopologyStore()
     {
         var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 13, 19, 0, 0, TimeSpan.Zero));
@@ -889,6 +997,8 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public Exception? ThrowOnNextCommit { get; set; }
 
+        public Exception? ThrowOnAutonomous { get; set; }
+
         public ValueTask<IBrokerConnectionSession> OpenSessionAsync(
             bool ensureXactAbortOff = false,
             CancellationToken cancellationToken = default)
@@ -923,6 +1033,11 @@ public sealed class ServiceTransportAndStoresUnitTests
             CancellationToken cancellationToken = default)
         {
             AutonomousExecutions++;
+            if (ThrowOnAutonomous is not null)
+            {
+                throw ThrowOnAutonomous;
+            }
+
             await using var context = new FakeBrokerTransactionContext(this);
             try
             {
@@ -1079,6 +1194,44 @@ public sealed class ServiceTransportAndStoresUnitTests
             _slots.TryGetValue((initiatorService, targetService, slotIndex), out PersistedDialogSlot? slot);
             return Task.FromResult(slot);
         }
+
+        public Task<bool> TryInsertSlotAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            string initiatorService,
+            string targetService,
+            int slotIndex,
+            Guid conversationHandle,
+            DateTime createdAtUtc,
+            DateTime expiresAtUtc,
+            int messageCount,
+            CancellationToken cancellationToken = default)
+        {
+            var key = (initiatorService, targetService, slotIndex);
+            if (_slots.ContainsKey(key))
+            {
+                return Task.FromResult(false);
+            }
+
+            if (OnBeforeTryInsert is { } callback)
+            {
+                callback(key);
+                if (_slots.ContainsKey(key))
+                {
+                    return Task.FromResult(false);
+                }
+            }
+
+            _slots[key] = new PersistedDialogSlot(
+                conversationHandle,
+                new DateTimeOffset(DateTime.SpecifyKind(createdAtUtc, DateTimeKind.Utc)),
+                new DateTimeOffset(DateTime.SpecifyKind(expiresAtUtc, DateTimeKind.Utc)),
+                messageCount);
+            UpsertCount++;
+            return Task.FromResult(true);
+        }
+
+        public Action<(string Initiator, string Target, int Slot)>? OnBeforeTryInsert { get; set; }
 
         public Task UpsertSlotAsync(
             IBrokerTransactionContext transaction,
@@ -1238,6 +1391,12 @@ public sealed class ServiceTransportAndStoresUnitTests
                     r.MatchAllHeaders ? HeaderMatchMode.All : HeaderMatchMode.Any)),
             ]);
         }
+
+        public Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexOnTransactionAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            CancellationToken cancellationToken = default) =>
+            LoadSubscriptionIndexAsync(schemaName, cancellationToken);
     }
 
     private sealed class InMemoryDelayedRetryStore(List<string>? callLog = null) : IDelayedRetryStore
@@ -1314,6 +1473,68 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(new PublishDispatchResult(1, RoutedToAlternate: false));
+    }
+
+    private sealed class HookedTransactionContext : IBrokerTransactionContext, ITransactionLifecycleHooks
+    {
+        private readonly List<(Action OnCommitted, Action? OnSavepointRollback)> _hooks = [];
+        private readonly List<(string Name, int Count)> _markers = [];
+
+        public void RegisterSavepointScopedHook(Action onCommitted, Action? onSavepointRollback = null) =>
+            _hooks.Add((onCommitted, onSavepointRollback));
+
+        public Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            (Action OnCommitted, Action? OnSavepointRollback)[] snapshot = [.. _hooks];
+            _hooks.Clear();
+            _markers.Clear();
+            foreach ((Action onCommitted, _) in snapshot)
+            {
+                onCommitted();
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task RollbackAsync(CancellationToken cancellationToken = default)
+        {
+            _hooks.Clear();
+            _markers.Clear();
+            return Task.CompletedTask;
+        }
+
+        public Task SafeRollbackAsync() => RollbackAsync();
+
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            _markers.Add((savepointName, _hooks.Count));
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            int idx = _markers.FindLastIndex(m => string.Equals(m.Name, savepointName, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                int targetCount = _markers[idx].Count;
+                _markers.RemoveRange(idx, _markers.Count - idx);
+                for (int i = _hooks.Count - 1; i >= targetCount; i--)
+                {
+                    _hooks[i].OnSavepointRollback?.Invoke();
+                }
+
+                _hooks.RemoveRange(targetCount, _hooks.Count - targetCount);
+            }
+
+            return Task.FromResult(true);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _hooks.Clear();
+            _markers.Clear();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class FakeDynamicReplyTopologyStore : IDynamicReplyTopologyStore

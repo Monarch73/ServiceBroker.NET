@@ -28,6 +28,28 @@ internal static class SubscriptionRegistrationLock
     public static Task AcquireForReadAsync(SqlBrokerTransactionContext transaction, string tableName, CancellationToken cancellationToken) =>
         AcquireAsync(transaction, tableName, "Shared", cancellationToken);
 
+    /// <summary>
+    /// Releases the shared transaction-scoped registration lock immediately after a read on a caller transaction
+    /// when the transaction is still active and committable (<c>XACT_STATE() = 1</c>).
+    /// </summary>
+    public static async Task ReleaseAfterReadAsync(SqlBrokerTransactionContext transaction, string tableName, CancellationToken cancellationToken)
+    {
+        if (await SavepointTransactionManager.QueryXactStateAsync(transaction.Connection, transaction.Transaction, cancellationToken).ConfigureAwait(false) != 1)
+        {
+            return;
+        }
+
+        await using var cmd = new SqlCommand("sp_releaseapplock", transaction.Connection, transaction.Transaction)
+        {
+            CommandType = CommandType.StoredProcedure,
+            CommandTimeout = CommandTimeoutSeconds,
+        };
+        cmd.Parameters.Add(new SqlParameter("@Resource", SqlDbType.NVarChar, 255) { Value = TopologyModel.FormatSubscriptionRegistrationLockResource(tableName) });
+        cmd.Parameters.Add(new SqlParameter("@LockOwner", SqlDbType.VarChar, 32) { Value = "Transaction" });
+        cmd.Parameters.Add(new SqlParameter("@DbPrincipal", SqlDbType.NVarChar, 128) { Value = "public" });
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private static async Task AcquireAsync(
         SqlBrokerTransactionContext transaction,
         string tableName,

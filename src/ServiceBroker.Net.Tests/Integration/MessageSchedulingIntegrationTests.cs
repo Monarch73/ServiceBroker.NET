@@ -1299,7 +1299,7 @@ public sealed partial class MessageSchedulingIntegrationTests
         CancellationToken ct = TestContext.CancellationToken;
         await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
         var eventCapture = new EventIdCapturingLoggerProvider();
-        FaultInjectingBrokerTransactionFactory? faultFactory = null;
+        FaultInjectingDialogPool? faultPool = null;
 
         await using SchedulingTestServerHost server = await SchedulingTestServerHost.StartAsync(
             testDb.ConnectionString,
@@ -1313,13 +1313,13 @@ public sealed partial class MessageSchedulingIntegrationTests
             ct,
             configureServices: services =>
             {
-                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IBrokerTransactionFactory));
+                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IDialogPool));
                 services.Remove(existing);
-                services.AddSingleton<IBrokerTransactionFactory>(sp =>
+                services.AddSingleton<IDialogPool>(sp =>
                 {
-                    var inner = (IBrokerTransactionFactory)ActivatorUtilities.CreateInstance(sp, existing.ImplementationType!);
-                    faultFactory = new FaultInjectingBrokerTransactionFactory(inner);
-                    return faultFactory;
+                    var inner = sp.GetRequiredService<DialogPoolManager>();
+                    faultPool = new FaultInjectingDialogPool(inner);
+                    return faultPool;
                 });
             },
             configureLogging: logging => logging.AddProvider(eventCapture));
@@ -1344,19 +1344,19 @@ public sealed partial class MessageSchedulingIntegrationTests
                 cancellationToken: ct);
             Assert.AreNotEqual(Guid.Empty, handle.TokenId);
 
-            Assert.IsNotNull(faultFactory);
-            faultFactory.SetRemainingAutonomousFailures(7);
+            Assert.IsNotNull(faultPool);
+            faultPool.SetRemainingAcquireFailures(7);
 
             await WaitUntilAsync(
                 () => capture.GetCommandDeliveryCount("cmd-det-retry") == 1,
                 TimeSpan.FromSeconds(30),
-                "Scheduled message delivered after 7 consecutive autonomous transaction failures",
+                "Scheduled message delivered after 7 consecutive dialog pool dispatch failures",
                 ct);
 
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
 
             Assert.IsTrue(await IsQueueReceiveEnabledAsync(testDb.ConnectionString, SchedulerQueueName, ct), "q_scheduler must remain enabled.");
-            Assert.AreEqual(7, faultFactory.InjectedFailureCount);
+            Assert.AreEqual(7, faultPool.InjectedFailureCount);
             Assert.IsGreaterThanOrEqualTo(7, eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred));
             Assert.AreEqual(1, capture.GetCommandDeliveryCount("cmd-det-retry"));
             Assert.AreEqual(0L, await CountAllScheduledRowsAsync(testDb.ConnectionString, ct));
@@ -1579,15 +1579,38 @@ public sealed partial class MessageSchedulingIntegrationTests
                 }
 
                 var shortageTimer = Stopwatch.StartNew();
+                var deliveredDuringShortage = false;
+                while (shortageTimer.Elapsed < TimeSpan.FromSeconds(15) && !ct.IsCancellationRequested)
+                {
+                    if (capture.GetCommandDeliveryCount("cmd-real-pool") >= 1)
+                    {
+                        deliveredDuringShortage = true;
+                    }
+
+                    await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+                }
+
+                // Keep running up to 45s only if neither fallback nor >=6 deferrals has occurred yet.
                 while (shortageTimer.Elapsed < TimeSpan.FromSeconds(45) && !ct.IsCancellationRequested)
                 {
-                    if (eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred) >= 6)
+                    int deferred = eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred);
+                    int fallback = eventCapture.CountEventId(ServiceBrokerLogEventIds.DialogPoolCallerTransactionFallback);
+                    if (deferred >= 6 || fallback >= 1)
                     {
+                        if (capture.GetCommandDeliveryCount("cmd-real-pool") >= 1)
+                        {
+                            deliveredDuringShortage = true;
+                        }
+
                         break;
                     }
 
-                    await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+                    await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
                 }
+
+                Assert.IsTrue(
+                    deliveredDuringShortage || eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred) >= 6,
+                    "Expected scheduled message to either deliver during the prolonged shortage via caller-tx fallback or defer >= 6 times.");
             }
             finally
             {
@@ -1600,18 +1623,21 @@ public sealed partial class MessageSchedulingIntegrationTests
             }
 
             int deferredCount = eventCapture.CountEventId(ServiceBrokerLogEventIds.ScheduledMessageDispatchDeferred);
+            int fallbackCount = eventCapture.CountEventId(ServiceBrokerLogEventIds.DialogPoolCallerTransactionFallback);
             await WaitUntilAsync(
                 () => capture.GetCommandDeliveryCount("cmd-real-pool") == 1,
                 TimeSpan.FromSeconds(20),
-                "Scheduled command delivered once after real connection pool shortage ended",
+                "Scheduled command delivered once after prolonged real connection pool shortage",
                 ct);
 
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
 
             // Inspect queue state via a separate connection pool so pool recovery doesn't mask it.
             bool queueEnabled = await IsQueueReceiveEnabledAsync(testDb.ConnectionString, SchedulerQueueName, ct);
-            Assert.IsTrue(queueEnabled, $"q_scheduler must remain enabled after prolonged pool shortage (deferred={deferredCount}).");
-            Assert.IsGreaterThanOrEqualTo(6, deferredCount, "Expected at least 6 real pool-exhaustion deferrals (EventId 2019).");
+            Assert.IsTrue(queueEnabled, $"q_scheduler must remain enabled after prolonged pool shortage (deferred={deferredCount}, fallback={fallbackCount}).");
+            Assert.IsTrue(
+                deferredCount >= 6 || fallbackCount >= 1,
+                $"Expected either >= 6 deferrals (EventId 2019) or >= 1 caller-tx fallback (EventId 1020), got deferred={deferredCount}, fallback={fallbackCount}.");
             Assert.AreEqual(1, capture.GetCommandDeliveryCount("cmd-real-pool"));
         }
         finally
@@ -1663,50 +1689,6 @@ public sealed partial class MessageSchedulingIntegrationTests
                     counts.AddOrUpdate(eventId.Id, 1, static (_, c) => c + 1);
                 }
             }
-        }
-    }
-
-    private sealed class FaultInjectingBrokerTransactionFactory(IBrokerTransactionFactory inner) : IBrokerTransactionFactory
-    {
-        private int _remainingAutonomousFailures;
-        private int _injectedFailureCount;
-
-        public int InjectedFailureCount => Volatile.Read(ref _injectedFailureCount);
-
-        public void SetRemainingAutonomousFailures(int count) =>
-            Volatile.Write(ref _remainingAutonomousFailures, count);
-
-        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
-            inner.OpenSessionAsync(ensureXactAbortOff, cancellationToken);
-
-        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
-            inner.BeginTransactionAsync(cancellationToken);
-
-        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
-            inner.BeginAutonomousTransactionAsync(cancellationToken);
-
-        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default)
-        {
-            ThrowIfInjecting();
-            return inner.ExecuteAutonomousAsync(action, cancellationToken);
-        }
-
-        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default)
-        {
-            ThrowIfInjecting();
-            return inner.ExecuteAutonomousAsync(action, cancellationToken);
-        }
-
-        private void ThrowIfInjecting()
-        {
-            int remaining = Interlocked.Decrement(ref _remainingAutonomousFailures);
-            if (remaining >= 0)
-            {
-                Interlocked.Increment(ref _injectedFailureCount);
-                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
-            }
-
-            Interlocked.CompareExchange(ref _remainingAutonomousFailures, 0, remaining);
         }
     }
 

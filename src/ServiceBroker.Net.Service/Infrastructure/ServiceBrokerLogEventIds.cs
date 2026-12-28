@@ -22,6 +22,8 @@ internal static class ServiceBrokerLogEventIds
     public const int CorruptSubscriptionRow = 1017;
     public const int FilteredBindingsReplacedByUnfiltered = 1018;
     public const int CorruptSubscriptionRowListingFallback = 1019;
+    public const int DialogPoolCallerTransactionFallback = 1020;
+    public const int SubscriptionRegistryCallerTransactionFallback = 1021;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;

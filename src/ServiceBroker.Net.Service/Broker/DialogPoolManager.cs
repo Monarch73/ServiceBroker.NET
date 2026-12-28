@@ -31,6 +31,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     private readonly ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> _slots = new();
     private readonly ConcurrentDictionary<DialogSlotKey, SemaphoreSlim> _slotLocks = new();
     private readonly ConditionalWeakTable<IBrokerTransactionContext, ConcurrentDictionary<DialogSlotKey, CachedDialogSlot>> _transactionSlots = new();
+    private readonly ConditionalWeakTable<IBrokerTransactionContext, StrongBox<bool>> _fallbackTransactions = new();
     private readonly SemaphoreSlim _purgeGate = new(1, 1);
     private readonly Lock _brokerGuidLock = new();
 
@@ -165,12 +166,54 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
             return existing;
         }
 
-        CachedDialogSlot acquired = await AcquireSlotAsync(
-            model,
-            targetServiceUri,
-            slotIndex,
-            contractUri,
-            cancellationToken).ConfigureAwait(false);
+        // Fast-path warm cache hit avoids touching SQL or a second connection even on fallback transactions.
+        if (_slots.TryGetValue(key, out CachedDialogSlot? cached) && !NeedsRotation(cached, _timeProvider.GetUtcNow()))
+        {
+            pinned[key] = cached;
+            return cached;
+        }
+
+        CachedDialogSlot acquired;
+        if (_fallbackTransactions.TryGetValue(transaction, out StrongBox<bool>? inFallback) && inFallback.Value)
+        {
+            CachedDialogSlot? retiring = _slots.TryGetValue(key, out CachedDialogSlot? stale) ? stale : null;
+            acquired = await AcquireSlotOnCallerTransactionAsync(
+                model,
+                transaction,
+                pinned,
+                key,
+                retiring,
+                contractUri,
+                autonomousFailure: null,
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            try
+            {
+                acquired = await AcquireSlotAsync(
+                    model,
+                    targetServiceUri,
+                    slotIndex,
+                    contractUri,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsSecondConnectionAcquisitionFailure(ex, cancellationToken))
+            {
+                _fallbackTransactions.GetOrCreateValue(transaction).Value = true;
+                CachedDialogSlot? retiring = _slots.TryGetValue(key, out CachedDialogSlot? stale) ? stale : null;
+                acquired = await AcquireSlotOnCallerTransactionAsync(
+                    model,
+                    transaction,
+                    pinned,
+                    key,
+                    retiring,
+                    contractUri,
+                    ex,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         pinned[key] = acquired;
         return acquired;
     }
@@ -190,15 +233,62 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
         ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
 
-        CachedDialogSlot replacement = await RecoverBrokenSlotAsync(
-            model,
-            targetServiceUri,
-            slotIndex,
-            failedHandle,
-            contractUri,
-            cancellationToken).ConfigureAwait(false);
         var key = new DialogSlotKey(model.BusInitiatorServiceUri, targetServiceUri, slotIndex);
-        _transactionSlots.GetOrCreateValue(transaction)[key] = replacement;
+        ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> pinned = _transactionSlots.GetOrCreateValue(transaction);
+
+        CachedDialogSlot replacement;
+        if (_fallbackTransactions.TryGetValue(transaction, out StrongBox<bool>? inFallback) && inFallback.Value)
+        {
+            if (_slots.TryGetValue(key, out CachedDialogSlot? existing) && existing.ConversationHandle == failedHandle)
+            {
+                _slots.TryRemove(key, out _);
+            }
+
+            var retiringSlot = new CachedDialogSlot(failedHandle, DateTimeOffset.MinValue, DateTimeOffset.MinValue, 0);
+            replacement = await AcquireSlotOnCallerTransactionAsync(
+                model,
+                transaction,
+                pinned,
+                key,
+                retiringSlot,
+                contractUri,
+                autonomousFailure: null,
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            try
+            {
+                replacement = await RecoverBrokenSlotAsync(
+                    model,
+                    targetServiceUri,
+                    slotIndex,
+                    failedHandle,
+                    contractUri,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsSecondConnectionAcquisitionFailure(ex, cancellationToken))
+            {
+                _fallbackTransactions.GetOrCreateValue(transaction).Value = true;
+                if (_slots.TryGetValue(key, out CachedDialogSlot? existing) && existing.ConversationHandle == failedHandle)
+                {
+                    _slots.TryRemove(key, out _);
+                }
+
+                var retiringSlot = new CachedDialogSlot(failedHandle, DateTimeOffset.MinValue, DateTimeOffset.MinValue, 0);
+                replacement = await AcquireSlotOnCallerTransactionAsync(
+                    model,
+                    transaction,
+                    pinned,
+                    key,
+                    retiringSlot,
+                    contractUri,
+                    ex,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        pinned[key] = replacement;
         return replacement;
     }
 
@@ -410,51 +500,113 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
     {
         // Autonomous connection + transaction outside any caller SQL transaction (ADR-011 / SPEC-07)
         (CachedDialogSlot slot, bool rotated) = await _transactionFactory.ExecuteAutonomousAsync(
-            async (tx, ct) =>
-            {
-                DateTimeOffset now = _timeProvider.GetUtcNow();
+            (tx, ct) => ExecuteLoadOrCreateOrRotateAsync(model, tx, key, retiringSlot, contractUri, ct),
+            cancellationToken).ConfigureAwait(false);
 
-                PersistedDialogSlot? persisted = await _store.TryReadActiveSlotForUpdateAsync(
-                    tx,
-                    model.SchemaName,
-                    key.InitiatorService,
-                    key.TargetService,
-                    key.SlotIndex,
-                    ct).ConfigureAwait(false);
+        if (rotated)
+        {
+            Interlocked.Increment(ref _rotationCount);
+        }
 
-                // Adopt persisted handle if it exists, is not the retiring handle, and is still fresh
-                bool isRetiringPersisted = retiringSlot is not null
-                    && persisted is not null
-                    && persisted.ConversationHandle == retiringSlot.ConversationHandle;
-                if (persisted is not null
-                    && !isRetiringPersisted
-                    && now < persisted.ExpiresAtUtc
-                    && persisted.MessageCount < _options.MaxMessagesPerDialog)
+        _slots[key] = slot;
+        return slot;
+    }
+
+    private async Task<CachedDialogSlot> AcquireSlotOnCallerTransactionAsync(
+        ITopologyModel model,
+        IBrokerTransactionContext transaction,
+        ConcurrentDictionary<DialogSlotKey, CachedDialogSlot> pinned,
+        DialogSlotKey key,
+        CachedDialogSlot? retiringSlot,
+        string? contractUri,
+        Exception? autonomousFailure,
+        CancellationToken cancellationToken)
+    {
+        if (_logger is not null)
+        {
+            LogCallerTransactionFallback(_logger, key.TargetService, key.SlotIndex, autonomousFailure);
+        }
+
+        (CachedDialogSlot slot, bool rotated) = await ExecuteLoadOrCreateOrRotateAsync(
+            model,
+            transaction,
+            key,
+            retiringSlot,
+            contractUri,
+            cancellationToken).ConfigureAwait(false);
+
+        if (transaction is ITransactionLifecycleHooks hooks)
+        {
+            hooks.RegisterSavepointScopedHook(
+                onCommitted: () =>
                 {
-                    return (
-                        new CachedDialogSlot(
-                            persisted.ConversationHandle,
-                            persisted.CreatedAtUtc,
-                            persisted.ExpiresAtUtc,
-                            persisted.MessageCount),
-                        false);
-                }
+                    _slots.AddOrUpdate(key, slot, (_, existing) => existing.CreatedAtUtc > slot.CreatedAtUtc ? existing : slot);
+                    if (rotated)
+                    {
+                        Interlocked.Increment(ref _rotationCount);
+                    }
+                },
+                onSavepointRollback: () => pinned.TryRemove(key, out _));
+        }
 
-                // Create a brand-new independent dialog honoring any per-destination FR-044 routing/encryption options
-                EndpointRoutingOptions? route = _routingResolver.Resolve(key.TargetService);
-                Guid newHandle = await _transport.BeginDialogAsync(
-                    tx,
-                    key.InitiatorService,
-                    key.TargetService,
-                    contractUri ?? model.MessagingContractUri,
-                    enableEncryption: route?.EnableDialogEncryption ?? false,
-                    brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
-                    relatedConversationGroupId: route?.RelatedConversationGroupId,
-                    cancellationToken: ct).ConfigureAwait(false);
+        return slot;
+    }
 
-                DateTimeOffset expiresAt = now.Add(_options.MaxDialogAge);
+    private async Task<(CachedDialogSlot Slot, bool Rotated)> ExecuteLoadOrCreateOrRotateAsync(
+        ITopologyModel model,
+        IBrokerTransactionContext tx,
+        DialogSlotKey key,
+        CachedDialogSlot? retiringSlot,
+        string? contractUri,
+        CancellationToken ct)
+    {
+        for (int raceAttempt = 0; raceAttempt < 2; raceAttempt++)
+        {
+            DateTimeOffset now = _timeProvider.GetUtcNow();
 
-                await _store.UpsertSlotAsync(
+            PersistedDialogSlot? persisted = await _store.TryReadActiveSlotForUpdateAsync(
+                tx,
+                model.SchemaName,
+                key.InitiatorService,
+                key.TargetService,
+                key.SlotIndex,
+                ct).ConfigureAwait(false);
+
+            // Adopt persisted handle if it exists, is not the retiring handle, and is still fresh
+            bool isRetiringPersisted = retiringSlot is not null
+                && persisted is not null
+                && persisted.ConversationHandle == retiringSlot.ConversationHandle;
+            if (persisted is not null
+                && !isRetiringPersisted
+                && now < persisted.ExpiresAtUtc
+                && persisted.MessageCount < _options.MaxMessagesPerDialog)
+            {
+                return (
+                    new CachedDialogSlot(
+                        persisted.ConversationHandle,
+                        persisted.CreatedAtUtc,
+                        persisted.ExpiresAtUtc,
+                        persisted.MessageCount),
+                    false);
+            }
+
+            // Create a brand-new independent dialog honoring any per-destination FR-044 routing/encryption options
+            EndpointRoutingOptions? route = _routingResolver.Resolve(key.TargetService);
+            Guid newHandle = await _transport.BeginDialogAsync(
+                tx,
+                key.InitiatorService,
+                key.TargetService,
+                contractUri ?? model.MessagingContractUri,
+                enableEncryption: route?.EnableDialogEncryption ?? false,
+                brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
+                relatedConversationGroupId: route?.RelatedConversationGroupId,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            DateTimeOffset expiresAt = now.Add(_options.MaxDialogAge);
+
+            if (persisted is null)
+            {
+                bool inserted = await _store.TryInsertSlotAsync(
                     tx,
                     model.SchemaName,
                     key.InitiatorService,
@@ -466,28 +618,106 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
                     messageCount: 0,
                     cancellationToken: ct).ConfigureAwait(false);
 
-                // Gracefully retire old dialog using standard END CONVERSATION (never WITH CLEANUP; ADR-003)
-                bool didRotate = false;
-                Guid? handleToRetire = retiringSlot?.ConversationHandle ?? persisted?.ConversationHandle;
-                if (handleToRetire.HasValue && handleToRetire.Value != newHandle)
+                if (inserted)
                 {
-                    didRotate = await _transport
-                        .TryEndConversationIgnoringDialogErrorsAsync(tx, handleToRetire.Value, ct)
-                        .ConfigureAwait(false);
+                    bool retired = false;
+                    if (retiringSlot is not null && retiringSlot.ConversationHandle != newHandle)
+                    {
+                        retired = await _transport
+                            .TryEndConversationIgnoringDialogErrorsAsync(tx, retiringSlot.ConversationHandle, ct)
+                            .ConfigureAwait(false);
+                    }
+
+                    return (new CachedDialogSlot(newHandle, now, expiresAt, 0), retired);
                 }
 
-                return (new CachedDialogSlot(newHandle, now, expiresAt, 0), didRotate);
-            },
-            cancellationToken).ConfigureAwait(false);
+                // Another worker/replica won the cold-slot insert race; end our unused dialog and adopt the winner.
+                await _transport
+                    .TryEndConversationIgnoringDialogErrorsAsync(tx, newHandle, ct)
+                    .ConfigureAwait(false);
 
-        if (rotated)
-        {
-            Interlocked.Increment(ref _rotationCount);
+                PersistedDialogSlot? winner = await _store.TryReadActiveSlotForUpdateAsync(
+                    tx,
+                    model.SchemaName,
+                    key.InitiatorService,
+                    key.TargetService,
+                    key.SlotIndex,
+                    ct).ConfigureAwait(false);
+
+                if (winner is not null
+                    && now < winner.ExpiresAtUtc
+                    && winner.MessageCount < _options.MaxMessagesPerDialog
+                    && (retiringSlot is null || winner.ConversationHandle != retiringSlot.ConversationHandle))
+                {
+                    return (
+                        new CachedDialogSlot(
+                            winner.ConversationHandle,
+                            winner.CreatedAtUtc,
+                            winner.ExpiresAtUtc,
+                            winner.MessageCount),
+                        false);
+                }
+
+                continue;
+            }
+
+            await _store.UpsertSlotAsync(
+                tx,
+                model.SchemaName,
+                key.InitiatorService,
+                key.TargetService,
+                key.SlotIndex,
+                newHandle,
+                now.UtcDateTime,
+                expiresAt.UtcDateTime,
+                messageCount: 0,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            // Gracefully retire old dialog using standard END CONVERSATION (never WITH CLEANUP; ADR-003)
+            bool didRotate = false;
+            Guid? handleToRetire = retiringSlot?.ConversationHandle ?? persisted.ConversationHandle;
+            if (handleToRetire.HasValue && handleToRetire.Value != newHandle)
+            {
+                didRotate = await _transport
+                    .TryEndConversationIgnoringDialogErrorsAsync(tx, handleToRetire.Value, ct)
+                    .ConfigureAwait(false);
+            }
+
+            return (new CachedDialogSlot(newHandle, now, expiresAt, 0), didRotate);
         }
 
-        _slots[key] = slot;
-        return slot;
+        // Ultra-rare double concurrent delete/re-insert race fallback.
+        DateTimeOffset finalNow = _timeProvider.GetUtcNow();
+        EndpointRoutingOptions? finalRoute = _routingResolver.Resolve(key.TargetService);
+        Guid finalHandle = await _transport.BeginDialogAsync(
+            tx,
+            key.InitiatorService,
+            key.TargetService,
+            contractUri ?? model.MessagingContractUri,
+            enableEncryption: finalRoute?.EnableDialogEncryption ?? false,
+            brokerInstanceSpecifier: finalRoute?.RemoteBrokerInstanceGuid?.ToString("D"),
+            relatedConversationGroupId: finalRoute?.RelatedConversationGroupId,
+            cancellationToken: ct).ConfigureAwait(false);
+        DateTimeOffset finalExpiresAt = finalNow.Add(_options.MaxDialogAge);
+
+        await _store.UpsertSlotAsync(
+            tx,
+            model.SchemaName,
+            key.InitiatorService,
+            key.TargetService,
+            key.SlotIndex,
+            finalHandle,
+            finalNow.UtcDateTime,
+            finalExpiresAt.UtcDateTime,
+            messageCount: 0,
+            cancellationToken: ct).ConfigureAwait(false);
+
+        return (new CachedDialogSlot(finalHandle, finalNow, finalExpiresAt, 0), false);
     }
+
+    private static bool IsSecondConnectionAcquisitionFailure(Exception ex, CancellationToken cancellationToken) =>
+        !cancellationToken.IsCancellationRequested
+        && (ex is InvalidOperationException || SqlTransientErrorDetector.IsTransient(ex));
 
     private async Task<bool> CheckAndHandleNewBrokerAsync(ITopologyModel model, CancellationToken cancellationToken)
     {
@@ -594,6 +824,13 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         Level = LogLevel.Warning,
         Message = "SQL Server service_broker_guid changed from {PreviousGuid} to {CurrentGuid} (NEW_BROKER detected); purged DialogPool and rebuilding fresh dialogs.")]
     private static partial void LogNewBrokerDetected(ILogger logger, Guid previousGuid, Guid currentGuid);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.DialogPoolCallerTransactionFallback,
+        EventName = "DialogPoolCallerTransactionFallback",
+        Level = LogLevel.Warning,
+        Message = "Autonomous second connection was unavailable while acquiring dialog slot {SlotIndex} for '{TargetService}'; fell back to caller transaction and deferred caching until commit.")]
+    private static partial void LogCallerTransactionFallback(ILogger logger, string targetService, int slotIndex, Exception? exception);
 
     private readonly record struct DialogSlotKey(string InitiatorService, string TargetService, int SlotIndex);
 }

@@ -57,7 +57,7 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
         await using var selectCmd = new SqlCommand(
             $"""
              SELECT [ConversationHandle], [CreatedAtUtc], [ExpiresAtUtc], [MessageCount]
-             FROM {tableName} WITH (UPDLOCK, HOLDLOCK)
+             FROM {tableName} WITH (UPDLOCK, ROWLOCK)
              WHERE [InitiatorService] = @initiator
                AND [TargetService] = @target
                AND [SlotIndex] = @slotIndex
@@ -82,6 +82,62 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
             CreatedAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc)),
             ExpiresAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc)),
             MessageCount: reader.GetInt64(3));
+    }
+
+    public async Task<bool> TryInsertSlotAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        string initiatorService,
+        string targetService,
+        int slotIndex,
+        Guid conversationHandle,
+        DateTime createdAtUtc,
+        DateTime expiresAtUtc,
+        int messageCount,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(initiatorService);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetService);
+        ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
+        ArgumentOutOfRangeException.ThrowIfNegative(messageCount);
+
+        SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(transaction);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.DialogPoolTableName);
+
+        await using var insertCmd = new SqlCommand(
+            $"""
+             BEGIN TRY
+                 INSERT INTO {tableName}
+                     ([InitiatorService], [TargetService], [SlotIndex], [ConversationHandle], [CreatedAtUtc], [ExpiresAtUtc], [MessageCount], [State])
+                 VALUES
+                     (@initiator, @target, @slotIndex, @handle, @createdAt, @expiresAt, @messageCount, @activeState);
+                 SELECT CAST(1 AS BIT);
+             END TRY
+             BEGIN CATCH
+                 IF ERROR_NUMBER() IN ({SqlErrorNumbers.PrimaryKeyViolation}, {SqlErrorNumbers.UniqueIndexViolation}) AND XACT_STATE() = 1
+                 BEGIN
+                     SELECT CAST(0 AS BIT);
+                 END
+                 ELSE
+                 BEGIN
+                     THROW;
+                 END
+             END CATCH
+             """,
+            sqlTx.Connection,
+            sqlTx.Transaction);
+
+        insertCmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = initiatorService });
+        insertCmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = targetService });
+        insertCmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = slotIndex });
+        insertCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = conversationHandle });
+        insertCmd.Parameters.Add(new SqlParameter("@createdAt", SqlDbType.DateTime2, 3) { Value = createdAtUtc });
+        insertCmd.Parameters.Add(new SqlParameter("@expiresAt", SqlDbType.DateTime2, 3) { Value = expiresAtUtc });
+        insertCmd.Parameters.Add(new SqlParameter("@messageCount", SqlDbType.BigInt) { Value = (long)messageCount });
+        insertCmd.Parameters.Add(new SqlParameter("@activeState", SqlDbType.TinyInt) { Value = ActiveDialogState });
+
+        object? scalar = await insertCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return scalar is true;
     }
 
     public async Task UpsertSlotAsync(
@@ -300,9 +356,10 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
                 },
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (SqlException)
+        catch (Exception ex) when (ex is SqlException || (ex is InvalidOperationException && !cancellationToken.IsCancellationRequested))
         {
-            // Graceful least-privilege degradation if VIEW DATABASE STATE is not granted.
+            // Graceful least-privilege degradation if VIEW DATABASE STATE is not granted,
+            // or pool exhaustion prevents acquiring an autonomous probe connection.
             return new HashSet<Guid>();
         }
     }

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
@@ -12,26 +13,71 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 internal static class SqlQueueReceiveLoop
 {
+    public static Task<ITopologyModel?> TryInitializeTopologyAsync(
+        ITopologyStateProvider topologyStateProvider,
+        CancellationToken stoppingToken) =>
+        TryInitializeTopologyAsync(
+            topologyStateProvider,
+            new SqlServerTransportOptions(),
+            NullLogger.Instance,
+            TimeProvider.System,
+            static (_, _, _) => { },
+            stoppingToken);
+
     public static async Task<ITopologyModel?> TryInitializeTopologyAsync(
         ITopologyStateProvider topologyStateProvider,
+        SqlServerTransportOptions options,
+        ILogger logger,
+        TimeProvider timeProvider,
+        Action<ILogger, int, Exception> logError,
         CancellationToken stoppingToken)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logError);
 
-        try
+        int attempt = 0;
+        while (!stoppingToken.IsCancellationRequested)
         {
-            await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
-            return topologyStateProvider.CurrentModel;
+            try
+            {
+                await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
+                return topologyStateProvider.CurrentModel;
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
+            {
+                return null;
+            }
+            catch (Exception ex) when (IsTransientStartupConnectionFailure(ex))
+            {
+                TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
+                    attempt++,
+                    options.SqlReconnectMinDelay,
+                    options.SqlReconnectMaxDelay,
+                    SqlTransientErrorDetector.IsDeadlock(ex));
+                logError(logger, (int)delay.TotalMilliseconds, ex);
+                try
+                {
+                    await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+            }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            return null;
-        }
-        catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
-        {
-            return null;
-        }
+
+        return null;
     }
+
+    private static bool IsTransientStartupConnectionFailure(Exception ex) =>
+        ex is InvalidOperationException || SqlTransientErrorDetector.IsTransient(ex);
 
     public static Task RunAsync(
         IBrokerTransactionFactory transactionFactory,

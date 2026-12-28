@@ -66,7 +66,7 @@ public sealed partial class TemporaryEndpointReaperWorker : BackgroundService
                 {
                     break;
                 }
-                catch (Exception ex) when (SqlTransientErrorDetector.IsTransient(ex) || SqlTransientErrorDetector.IsSqlException(ex))
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     inOutage = true;
                     LogTransientOutage(_logger, (int)interval.TotalMilliseconds, ex);

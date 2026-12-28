@@ -219,6 +219,9 @@ public sealed class SubscriptionRegistryRoutingTests
 
         public Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexAsync(string schemaName, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<SubscriptionIndexEntry>>([.. Entries]);
+
+        public Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexOnTransactionAsync(ServiceBroker.Net.Service.Transport.IBrokerTransactionContext transaction, string schemaName, CancellationToken cancellationToken = default) =>
+            LoadSubscriptionIndexAsync(schemaName, cancellationToken);
     }
 
     private sealed class UnusedTransactionFactory : IBrokerTransactionFactory

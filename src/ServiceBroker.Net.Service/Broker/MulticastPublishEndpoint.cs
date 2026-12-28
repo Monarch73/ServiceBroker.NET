@@ -95,9 +95,13 @@ public sealed partial class MulticastPublishEndpoint
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(messageTypes);
 
-        IReadOnlyList<string> subscribers = await _subscriptionRegistry
-            .ResolveSubscriberServicesAsync(model.SchemaName, messageTypes, GetRoutingContext, cancellationToken)
-            .ConfigureAwait(false);
+        IReadOnlyList<string> subscribers = _subscriptionRegistry is ITransactionAwareSubscriptionRegistry txAware
+            ? await txAware
+                .ResolveSubscriberServicesAsync(model.SchemaName, messageTypes, GetRoutingContext, transaction, cancellationToken)
+                .ConfigureAwait(false)
+            : await _subscriptionRegistry
+                .ResolveSubscriberServicesAsync(model.SchemaName, messageTypes, GetRoutingContext, cancellationToken)
+                .ConfigureAwait(false);
 
         if (subscribers.Count == 0)
         {

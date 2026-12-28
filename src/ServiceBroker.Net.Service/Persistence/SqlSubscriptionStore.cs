@@ -193,47 +193,80 @@ internal sealed partial class SqlSubscriptionStore : ISubscriptionStore
         string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.SubscriptionsTableName);
 
         return _transactionFactory.ExecuteAutonomousAsync<IReadOnlyList<SubscriptionIndexEntry>>(
-            async (tx, ct) =>
+            (tx, ct) => LoadSubscriptionIndexCoreAsync(
+                SqlBrokerTransactionContext.Unwrap(tx),
+                tableName,
+                releaseAppLockAfterRead: false,
+                ct),
+            cancellationToken);
+    }
+
+    public Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexOnTransactionAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.SubscriptionsTableName);
+        return LoadSubscriptionIndexCoreAsync(
+            SqlBrokerTransactionContext.Unwrap(transaction),
+            tableName,
+            releaseAppLockAfterRead: true,
+            cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexCoreAsync(
+        SqlBrokerTransactionContext sqlTx,
+        string tableName,
+        bool releaseAppLockAfterRead,
+        CancellationToken ct)
+    {
+        await SubscriptionRegistrationLock.AcquireForReadAsync(sqlTx, tableName, ct).ConfigureAwait(false);
+        try
+        {
+            var entries = new List<SubscriptionIndexEntry>();
+
+            await using var cmd = new SqlCommand(
+                $"SELECT [MessageType], [SubscriberService], [BindingKey], [RoutingKeyPattern], [HeaderFiltersJson], [MatchAllHeaders] FROM {tableName};",
+                sqlTx.Connection,
+                sqlTx.Transaction);
+
+            await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
-                SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(tx);
-                await SubscriptionRegistrationLock.AcquireForReadAsync(sqlTx, tableName, ct).ConfigureAwait(false);
-                var entries = new List<SubscriptionIndexEntry>();
-
-                await using var cmd = new SqlCommand(
-                    $"SELECT [MessageType], [SubscriberService], [BindingKey], [RoutingKeyPattern], [HeaderFiltersJson], [MatchAllHeaders] FROM {tableName};",
-                    sqlTx.Connection,
-                    sqlTx.Transaction);
-
-                await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                IReadOnlyDictionary<string, string>? headerFilters = null;
+                Exception? corruptionException = null;
+                if (!reader.IsDBNull(4))
                 {
-                    IReadOnlyDictionary<string, string>? headerFilters = null;
-                    Exception? corruptionException = null;
-                    if (!reader.IsDBNull(4))
+                    try
                     {
-                        try
-                        {
-                            headerFilters = SubscriptionHeaderFiltersJson.Deserialize(reader.GetString(4));
-                        }
-                        catch (JsonException ex)
-                        {
-                            corruptionException = ex;
-                        }
+                        headerFilters = SubscriptionHeaderFiltersJson.Deserialize(reader.GetString(4));
                     }
-
-                    entries.Add(new SubscriptionIndexEntry(
-                        MessageType: reader.GetString(0),
-                        SubscriberService: reader.GetString(1),
-                        BindingKey: reader.GetString(2),
-                        RoutingKeyPattern: reader.IsDBNull(3) ? null : reader.GetString(3),
-                        HeaderFilters: headerFilters,
-                        HeaderMatchMode: reader.GetBoolean(5) ? HeaderMatchMode.All : HeaderMatchMode.Any,
-                        CorruptionException: corruptionException));
+                    catch (JsonException ex)
+                    {
+                        corruptionException = ex;
+                    }
                 }
 
-                return entries;
-            },
-            cancellationToken);
+                entries.Add(new SubscriptionIndexEntry(
+                    MessageType: reader.GetString(0),
+                    SubscriberService: reader.GetString(1),
+                    BindingKey: reader.GetString(2),
+                    RoutingKeyPattern: reader.IsDBNull(3) ? null : reader.GetString(3),
+                    HeaderFilters: headerFilters,
+                    HeaderMatchMode: reader.GetBoolean(5) ? HeaderMatchMode.All : HeaderMatchMode.Any,
+                    CorruptionException: corruptionException));
+            }
+
+            return entries;
+        }
+        finally
+        {
+            if (releaseAppLockAfterRead)
+            {
+                await SubscriptionRegistrationLock.ReleaseAfterReadAsync(sqlTx, tableName, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 
     private static async Task<int> DeleteStaleBindingsAsync(

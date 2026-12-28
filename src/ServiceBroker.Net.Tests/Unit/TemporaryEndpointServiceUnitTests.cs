@@ -1,9 +1,13 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using Grpc.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -658,6 +662,251 @@ public sealed class TemporaryEndpointServiceUnitTests
         Assert.AreEqual(ServiceLifetime.Singleton, mgrDesc.Lifetime);
         Assert.IsNotNull(reaperDesc);
         Assert.AreEqual(ServiceLifetime.Singleton, reaperDesc.Lifetime);
+    }
+
+    [TestMethod]
+    public async Task TemporaryEndpointReaperWorker_PoolTimeoutInvalidOperationException_KeepsHostRunningAndRecoversOnNextTick()
+    {
+        int reapCalls = 0;
+        var recoveredTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stubManager = new FaultingTemporaryEndpointManager(
+            onReap: () =>
+            {
+                int call = Interlocked.Increment(ref reapCalls);
+                if (call == 1)
+                {
+                    throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+                }
+
+                recoveredTcs.TrySetResult();
+                return 0;
+            });
+
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Services.AddSingleton<ITemporaryEndpointManager>(stubManager);
+        builder.Services.AddSingleton(Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb;Integrated Security=true;TrustServerCertificate=true;",
+            TemporaryEndpointReaperInterval = TimeSpan.FromSeconds(1),
+        }));
+        builder.Services.AddHostedService(sp => new TemporaryEndpointReaperWorker(
+            sp.GetRequiredService<ITemporaryEndpointManager>(),
+            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>(),
+            sp.GetRequiredService<ILogger<TemporaryEndpointReaperWorker>>()));
+
+        using IHost host = builder.Build();
+        IHostApplicationLifetime lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+        await host.StartAsync();
+        try
+        {
+            await recoveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsFalse(lifetime.ApplicationStopping.IsCancellationRequested, "Host must remain running after pool-timeout InvalidOperationException in TemporaryEndpointReaperWorker.");
+            Assert.IsGreaterThanOrEqualTo(2, Volatile.Read(ref reapCalls));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [TestMethod]
+    public async Task EndpointReceiveCoordinator_TemporaryLeaseRenewal_PoolTimeoutInvalidOperationException_KeepsLoopAndHeartbeatAlive()
+    {
+        int renewCalls = 0;
+        var thirdRenewSucceeded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tempEndpoint = TopologyModel.BuildTemporaryEndpointModel(ServicePrefix, TempSlug, enableDeadLetterQueue: false);
+        var model = TopologyModel.Build(new TopologyOptions());
+        var stubManager = new FaultingTemporaryEndpointManager(
+            activeEndpoint: (tempEndpoint, TimeSpan.FromSeconds(1)),
+            onRenew: () =>
+            {
+                int call = Interlocked.Increment(ref renewCalls);
+                if (call <= 2)
+                {
+                    throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+                }
+
+                thirdRenewSucceeded.TrySetResult();
+                return true;
+            });
+
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb;Integrated Security=true;TrustServerCertificate=true;",
+            DeliveryLeaseTimeout = TimeSpan.FromSeconds(5),
+        });
+        var transport = new IdleReceivingTransport();
+        var txFactory = new NoOpTransactionFactory();
+        var serializer = new SystemTextJsonMessageSerializer();
+        var sysHandler = new ServiceBrokerSystemMessageHandler(transport);
+        using var pipelineState = new ReceivePipelineState(options);
+        var dialogPool = new RecordingDialogPool();
+        var authorizer = new BrokerAuthorizer(new EndpointAclEvaluator(Options.Create(new BrokerSecurityOptions())), NullLogger<BrokerAuthorizer>.Instance);
+        var settlement = new MessageSettlementProcessor(
+            new StaticTopologyStateProvider(model),
+            transport,
+            new NoOpMessageDispatcher(),
+            new NoOpScheduledMessageService(),
+            options,
+            serializer,
+            new DeadLetterRouter(dialogPool),
+            new DelayedRetryScheduler(new NoOpDelayedRetryStore(), transport, serializer),
+            new PoisonMessageGuard(),
+            pipelineState,
+            authorizer,
+            NullLogger<MessageSettlementProcessor>.Instance);
+        var worker = new EndpointReceiveWorker(
+            new StaticTopologyStateProvider(model),
+            txFactory,
+            transport,
+            options,
+            serializer,
+            sysHandler,
+            new PoisonMessageGuard(),
+            settlement,
+            pipelineState,
+            NullLogger<EndpointReceiveWorker>.Instance);
+        var coordinator = new EndpointReceiveCoordinator(
+            new StaticTopologyStateProvider(model),
+            pipelineState,
+            worker,
+            options,
+            new StubHostApplicationLifetime(),
+            NullLogger<EndpointReceiveCoordinator>.Instance,
+            temporaryEndpointManager: stubManager);
+
+        using var session = new ChannelConsumeDeliverySession(new ConsumeSessionInit(
+            EndpointName: TempSlug,
+            ClientInstanceId: "client-temp-1",
+            ApplicationName: "ut-app",
+            InitialCredits: 4,
+            ReceiveBatchSize: 1,
+            IsTemporary: true));
+
+        using var streamCts = new CancellationTokenSource();
+        Task streamTask = coordinator.RunStreamSessionAsync(session, streamCts.Token);
+
+        // Give stream a moment to enter ReadClientEventsLoopAsync and RunTemporaryLeaseRenewalLoopAsync.
+        await Task.Delay(TimeSpan.FromMilliseconds(150));
+
+        // Send a Heartbeat event; call #2 throws pool timeout InvalidOperationException.
+        session.EnqueueEvent(new ConsumeClientEvent(ConsumeClientEventKind.Heartbeat, AdditionalCredits: 0, DeliveryId: "delivery-1"));
+
+        // Wait for timer renewal tick #3 to succeed while stream stays alive.
+        await thirdRenewSucceeded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(streamTask.IsCompleted, "Stream must stay alive after pool-timeout InvalidOperationException during lease renewal.");
+        Assert.IsGreaterThanOrEqualTo(3, Volatile.Read(ref renewCalls));
+
+        session.EnqueueEvent(new ConsumeClientEvent(ConsumeClientEventKind.Drain));
+        await streamTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private sealed class FaultingTemporaryEndpointManager(
+        (EndpointTopologyModel Endpoint, TimeSpan OrphanTtl)? activeEndpoint = null,
+        Func<int>? onReap = null,
+        Func<bool>? onRenew = null) : ITemporaryEndpointManager
+    {
+        public Task<EndpointTopologyModel> RegisterAsync(string endpointName, string clientInstanceId, string applicationName, int orphanTtlSeconds, bool enableNativePoisonHandling, bool enableDeadLetterQueue, BrokerPrincipal? principal, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<(bool Unregistered, bool DeferredDrop)> UnregisterAsync(string endpointName, string clientInstanceId, BrokerPrincipal? principal, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<(EndpointTopologyModel Endpoint, TimeSpan OrphanTtl)?> TryResolveActiveEndpointAsync(string endpointName, string clientInstanceId, BrokerPrincipal? principal, CancellationToken cancellationToken = default) =>
+            Task.FromResult(activeEndpoint);
+
+        public Task<bool> RenewLeaseAsync(string endpointName, string clientInstanceId, BrokerPrincipal? principal, TimeSpan orphanTtl, CancellationToken cancellationToken = default) =>
+            Task.FromResult(onRenew?.Invoke() ?? true);
+
+        public Task<int> ReapExpiredAndDrainingAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(onReap?.Invoke() ?? 0);
+    }
+
+    private sealed class StubHostApplicationLifetime : IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication()
+        {
+        }
+    }
+
+    private sealed class ChannelConsumeDeliverySession(ConsumeSessionInit init) : IConsumeDeliverySession
+    {
+        private readonly Channel<ConsumeClientEvent> _events = Channel.CreateUnbounded<ConsumeClientEvent>();
+
+        public ConsumeSessionInit Init { get; } = init;
+
+        public void EnqueueEvent(ConsumeClientEvent clientEvent) => _events.Writer.TryWrite(clientEvent);
+
+        public async IAsyncEnumerable<ConsumeClientEvent> ReadClientEventsAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (ConsumeClientEvent item in _events.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                yield return item;
+            }
+        }
+
+        public Task SendDeliveryAsync(DeliveredBrokerMessage delivery, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendLeaseExtendedAsync(string deliveryId, DateTimeOffset newLeaseExpiresAt, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task TrySendDrainingAsync(string reason, CancellationToken cancellationToken) => Task.CompletedTask;
+        public void Dispose() => _events.Writer.TryComplete();
+    }
+
+    private sealed class IdleReceivingTransport : IServiceBrokerTransport
+    {
+        public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string fromServiceUri, string toServiceUri, string contractUri, bool enableEncryption = false, int? lifetimeSeconds = null, string? brokerInstanceSpecifier = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            return [];
+        }
+        public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class NoOpTransactionFactory : IBrokerTransactionFactory
+    {
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerConnectionSession>(new NoOpConnectionSession());
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new NoOpTransactionContext());
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new NoOpTransactionContext());
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) =>
+            action(new NoOpTransactionContext(), cancellationToken);
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) =>
+            action(new NoOpTransactionContext(), cancellationToken);
+    }
+
+    private sealed class NoOpConnectionSession : IBrokerConnectionSession
+    {
+        public bool IsOpen => true;
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new NoOpTransactionContext());
+        public void ClearPoolOnTransientError(Exception exception)
+        {
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class NoOpMessageDispatcher : IBrokerMessageDispatcher
+    {
+        public Task SendAsync(string endpointName, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SendBatchAsync(IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SendOnTransactionAsync(IBrokerTransactionContext transaction, string targetServiceUri, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<PublishDispatchResult> PublishAsync(IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) => Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
+        public Task PublishBatchAsync(IReadOnlyList<PublishBatchItem> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<PublishDispatchResult> PublishOnTransactionAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> messageTypes, ReadOnlyMemory<byte> envelopeUtf8Bytes, string? partitionKey = null, MessageEnvelope? parsedEnvelope = null, CancellationToken cancellationToken = default) => Task.FromResult(new PublishDispatchResult(0, RoutedToAlternate: false));
     }
 
     private static SqlServerTransportOptions CreateValidOptions() => new()

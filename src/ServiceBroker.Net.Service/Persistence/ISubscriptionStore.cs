@@ -1,6 +1,7 @@
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Management;
 using ServiceBroker.Net.Protocol;
+using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Persistence;
 
@@ -75,6 +76,19 @@ public interface ISubscriptionStore
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>One entry per persisted binding.</returns>
     Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexAsync(
+        string schemaName,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Loads the routing-relevant columns of all rows in <c>[sb].[Subscriptions]</c> using the caller's active transaction,
+    /// releasing the shared registration lock immediately after the read.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>One entry per persisted binding.</returns>
+    Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexOnTransactionAsync(
+        IBrokerTransactionContext transaction,
         string schemaName,
         CancellationToken cancellationToken = default);
 }

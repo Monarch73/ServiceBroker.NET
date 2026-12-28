@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Client;
 using ServiceBroker.Net.Client.Configuration;
@@ -428,6 +429,192 @@ public sealed class Round3MinorPolishUnitTests
         Assert.IsNull(result);
     }
 
+    [TestMethod]
+    public async Task SqlQueueReceiveLoop_TryInitializeTopologyAsync_RetriesPoolTimeoutAndPropagatesConfigAndTopologyErrors()
+    {
+        var model = TopologyModel.Build(new TopologyOptions());
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SqlReconnectMinDelay = TimeSpan.FromMilliseconds(1),
+            SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(5),
+        };
+        int transientAttempts = 0;
+        var transientErrors = 0;
+        var transientProvider = new ScriptedTopologyStateProvider(
+            model,
+            () => Interlocked.Increment(ref transientAttempts) == 1
+                ? new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.")
+                : null);
+
+        ITopologyModel? resolved = await SqlQueueReceiveLoop.TryInitializeTopologyAsync(
+            transientProvider,
+            options,
+            NullLogger.Instance,
+            TimeProvider.System,
+            (_, _, _) => transientErrors++,
+            CancellationToken.None);
+
+        Assert.AreSame(model, resolved);
+        Assert.AreEqual(2, transientAttempts);
+        Assert.AreEqual(1, transientErrors);
+
+        int configAttempts = 0;
+        var configProvider = new ScriptedTopologyStateProvider(
+            model,
+            () =>
+            {
+                Interlocked.Increment(ref configAttempts);
+                return new ServiceBrokerConfigurationException("Bad config.");
+            });
+
+        await Assert.ThrowsExactlyAsync<ServiceBrokerConfigurationException>(() =>
+            SqlQueueReceiveLoop.TryInitializeTopologyAsync(
+                configProvider,
+                options,
+                NullLogger.Instance,
+                TimeProvider.System,
+                static (_, _, _) => { },
+                CancellationToken.None));
+        Assert.AreEqual(1, configAttempts, "Configuration errors must NOT be retried at startup.");
+
+        int topologyAttempts = 0;
+        var topologyProvider = new ScriptedTopologyStateProvider(
+            model,
+            () =>
+            {
+                Interlocked.Increment(ref topologyAttempts);
+                return new TopologyValidationException("Missing objects.", ["QUEUE:[sb].[q_orders]"]);
+            });
+
+        await Assert.ThrowsExactlyAsync<TopologyValidationException>(() =>
+            SqlQueueReceiveLoop.TryInitializeTopologyAsync(
+                topologyProvider,
+                options,
+                NullLogger.Instance,
+                TimeProvider.System,
+                static (_, _, _) => { },
+                CancellationToken.None));
+        Assert.AreEqual(1, topologyAttempts, "Topology validation errors must NOT be retried at startup.");
+    }
+
+    [TestMethod]
+    public async Task InitiatorBusCleanerWorker_StartupPoolTimeout_KeepsHostRunningAndRecovers()
+    {
+        var model = TopologyModel.Build(new TopologyOptions());
+        int attempts = 0;
+        var recoveredTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedTopologyStateProvider(
+            model,
+            () =>
+            {
+                if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    return new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+                }
+
+                recoveredTcs.TrySetResult();
+                return null;
+            });
+
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Services.AddSingleton<ITopologyStateProvider>(provider);
+        builder.Services.AddSingleton(Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SqlReconnectMinDelay = TimeSpan.FromMilliseconds(10),
+            SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(20),
+        }));
+        var dialogPool = new DialogPoolManager(
+            new NoOpDialogPoolStore(),
+            new IdleTransactionFactory(),
+            new NoOpBrokerTransport(),
+            Options.Create(new SqlServerTransportOptions { ConnectionString = "Server=localhost;Database=sb_ut;" }));
+        builder.Services.AddSingleton<IDialogPool>(dialogPool);
+        builder.Services.AddSingleton<IBrokerTransactionFactory, IdleTransactionFactory>();
+        builder.Services.AddSingleton<IServiceBrokerTransport, NoOpBrokerTransport>();
+        builder.Services.AddSingleton<ServiceBrokerSystemMessageHandler>();
+        builder.Services.AddHostedService<InitiatorBusCleanerWorker>();
+
+        using IHost host = builder.Build();
+        IHostApplicationLifetime lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+        await host.StartAsync();
+        try
+        {
+            await recoveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(lifetime.ApplicationStopping.IsCancellationRequested, "Host must stay running after startup pool timeout in InitiatorBusCleanerWorker.");
+            Assert.AreEqual(2, Volatile.Read(ref attempts));
+        }
+        finally
+        {
+            await host.StopAsync();
+            dialogPool.Dispose();
+        }
+    }
+
+    private sealed class ScriptedTopologyStateProvider(ITopologyModel model, Func<Exception?> onInitialize) : ITopologyStateProvider
+    {
+        public string ServiceInstanceId => "startup-retry-ut";
+        public ITopologyModel CurrentModel => model;
+        public Task InitializeAsync(CancellationToken cancellationToken = default)
+        {
+            if (onInitialize() is { } ex)
+            {
+                return Task.FromException(ex);
+            }
+
+            return Task.CompletedTask;
+        }
+        public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public string ResolveTargetServiceUri(string endpointName) => throw new NotSupportedException();
+        public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName) => TopologyModel.TryExtractEndpointSlugFromServiceUri(serviceUri, out endpointName);
+    }
+
+    private sealed class IdleTransactionFactory : IBrokerTransactionFactory
+    {
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerConnectionSession>(new NoOpConnectionSession());
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new NoOpTransactionContext());
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new NoOpTransactionContext());
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) =>
+            Task.FromResult(default(TResult)!);
+    }
+
+    private sealed class NoOpConnectionSession : IBrokerConnectionSession
+    {
+        public bool IsOpen => true;
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IBrokerTransactionContext>(new NoOpTransactionContext());
+        public void ClearPoolOnTransientError(Exception exception)
+        {
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class NoOpBrokerTransport : IServiceBrokerTransport
+    {
+        public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string fromServiceUri, string toServiceUri, string contractUri, bool enableEncryption = false, int? lifetimeSeconds = null, string? brokerInstanceSpecifier = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Guid.NewGuid());
+        public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            return [];
+        }
+        public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
     private static ServiceProvider BuildClientServiceProvider<TConsumer>(
         RecordingLoggerProvider loggerProvider,
         Action<IServiceCollection>? configureExtra = null,
@@ -824,6 +1011,7 @@ public sealed class Round3MinorPolishUnitTests
     {
         public Task DeleteByConversationHandleAsync(IBrokerTransactionContext transaction, string schemaName, Guid conversationHandle, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<PersistedDialogSlot?> TryReadActiveSlotForUpdateAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, CancellationToken cancellationToken = default) => Task.FromResult<PersistedDialogSlot?>(null);
+        public Task<bool> TryInsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => Task.FromResult(true);
         public Task UpsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task DeleteByInitiatorAsync(string schemaName, string initiatorService, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task DeleteSlotIfHandleMatchesAsync(string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, CancellationToken cancellationToken = default) => Task.CompletedTask;

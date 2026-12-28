@@ -21,6 +21,9 @@ using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Topology;
+using ServiceBroker.Net.Service.Transport;
 using ServiceBroker.Net.Tests.Fixtures;
 
 namespace ServiceBroker.Net.Tests.Integration;
@@ -38,6 +41,8 @@ namespace ServiceBroker.Net.Tests.Integration;
 [TestCategory(TestCategories.Integration)]
 public sealed class Phase9ReliabilityIntegrationTests
 {
+    private static readonly string[] ColdSubBuckets = ["cold-a-sub1", "cold-a-sub2", "cold-a-sub3"];
+
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
@@ -628,11 +633,13 @@ public sealed class Phase9ReliabilityIntegrationTests
         Uri grpcAddress,
         string appName,
         RelCapture capture,
-        Action<IServiceBrokerClientConfigurator> configureEndpoints)
+        Action<IServiceBrokerClientConfigurator> configureEndpoints,
+        Action<IServiceCollection>? extraServices = null)
     {
         HostApplicationBuilder builder = Host.CreateApplicationBuilder();
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Services.AddSingleton(capture);
+        extraServices?.Invoke(builder.Services);
         builder.Services.AddServiceBrokerClient(cfg =>
         {
             cfg.UseBrokerService(opt =>
@@ -877,7 +884,8 @@ public sealed class Phase9ReliabilityIntegrationTests
             Action<SqlServerTransportOptions> configure,
             CancellationToken cancellationToken,
             ILoggerProvider? extraLoggerProvider = null,
-            TimeSpan? hostShutdownTimeout = null)
+            TimeSpan? hostShutdownTimeout = null,
+            Action<IServiceCollection>? configureServices = null)
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.Logging.SetMinimumLevel(LogLevel.Warning);
@@ -902,6 +910,7 @@ public sealed class Phase9ReliabilityIntegrationTests
                 opt.ProvisioningMode = ProvisioningMode.AutoCreate;
                 configure(opt);
             });
+            configureServices?.Invoke(builder.Services);
 
             WebApplication app = builder.Build();
             app.MapServiceBrokerGrpc();
@@ -1058,6 +1067,793 @@ public sealed class Phase9ReliabilityIntegrationTests
             }
 
             capture.Record("rel4-healthy", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+        }
+    }
+
+    [TestMethod]
+    public async Task EndpointQueues_SecondConnectionRefusedBeyondFiveAttempts_StayEnabledAndForwardOrDeadLetterExactlyOnce()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+        var logCapture = new LogCaptureProvider();
+        AutonomousRefusalTransactionFactory? faultFactory = null;
+
+        await using BrokerServerHost server = await BrokerServerHost.StartAsync(
+            testDb.ConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(100);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(250);
+                opt.DeliveryLeaseTimeout = TimeSpan.FromSeconds(5);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("fwd-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("fwd-dst"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("pub-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("pub-dst"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("dlq-src"));
+            },
+            ct,
+            extraLoggerProvider: logCapture,
+            configureServices: services =>
+            {
+                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IBrokerTransactionFactory));
+                services.Remove(existing);
+                services.AddSingleton<IBrokerTransactionFactory>(sp =>
+                {
+                    var inner = (IBrokerTransactionFactory)ActivatorUtilities.CreateInstance(sp, existing.ImplementationType!);
+                    faultFactory = new AutonomousRefusalTransactionFactory(inner);
+                    return faultFactory;
+                });
+            });
+
+        var gate = new GateState();
+        var capture = new RelCapture();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-rel-cold-slot-fallback",
+            capture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("fwd-src", ep => ep.ConfigureConsumer<GatedForwardSendConsumer>());
+                cfg.ReceiveEndpoint("fwd-dst", ep => ep.ConfigureConsumer<SimpleCaptureConsumer>());
+                cfg.ReceiveEndpoint("pub-src", ep => ep.ConfigureConsumer<GatedForwardPublishConsumer>());
+                cfg.ReceiveEndpoint("pub-dst", ep => ep.ConfigureConsumer<ForwardedEventCaptureConsumer>());
+                cfg.ReceiveEndpoint("dlq-src", ep =>
+                {
+                    ep.ConfigureConsumer<GatedFailDlqConsumer>();
+                    ep.UseImmediateRetry(r => r.None());
+                });
+            },
+            extraServices: services => services.AddSingleton(gate));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            await (await bus.GetSendEndpointAsync("fwd-src", ct)).SendAsync(new RelWorkItem("FWD-1"), ct);
+            await (await bus.GetSendEndpointAsync("pub-src", ct)).SendAsync(new RelWorkItem("PUB-1"), ct);
+            await (await bus.GetSendEndpointAsync("dlq-src", ct)).SendAsync(new RelWorkItem("DLQ-1"), ct);
+
+            await gate.AllEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // Force cold subscription cache and refuse ALL 2nd connections (ExecuteAutonomousAsync).
+            server.Services.GetRequiredService<ISubscriptionRegistry>().InvalidateCache();
+            Assert.IsNotNull(faultFactory);
+            faultFactory.FailAllAutonomous = true;
+            gate.Release.TrySetResult();
+
+            var outcomesCompleted = false;
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(10) && !ct.IsCancellationRequested)
+            {
+                if (capture.GetItems("rel5-simple").Count >= 1
+                    && capture.GetItems("pub-dst").Count >= 1
+                    && await CountQueueMessagesAsync(testDb.ConnectionString, "q_dlq_src_dlq", ct) >= 1)
+                {
+                    outcomesCompleted = true;
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+            }
+
+            // Hold refusal long enough for unfixed queues to hit 5 consecutive rollbacks.
+            if (!outcomesCompleted)
+            {
+                faultFactory.FailAllAutonomous = false;
+            }
+            else
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+                faultFactory.FailAllAutonomous = false;
+            }
+
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_fwd_src", ct), "q_fwd_src must remain enabled.");
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_pub_src", ct), "q_pub_src must remain enabled.");
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_dlq_src", ct), "q_dlq_src must remain enabled.");
+            Assert.IsTrue(outcomesCompleted, "All three outcomes (send forward, publish forward, DLQ) must complete while 2nd connections are refused.");
+            Assert.AreEqual(1, capture.GetItems("rel5-simple").Count, "fwd-dst must receive the forwarded message exactly once.");
+            Assert.AreEqual(1, capture.GetItems("pub-dst").Count, "pub-dst must receive the published event exactly once.");
+            Assert.AreEqual(1L, await CountQueueMessagesAsync(testDb.ConnectionString, "q_dlq_src_dlq", ct), "q_dlq_src_dlq must contain exactly 1 dead-lettered message.");
+            Assert.IsGreaterThanOrEqualTo(3, faultFactory.InjectedFailureCount, "Expected ExecuteAutonomousAsync to be refused for all three cold paths.");
+            int fallbackLogs = logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.DialogPoolCallerTransactionFallback);
+            Assert.IsGreaterThanOrEqualTo(3, fallbackLogs, "Expected EventId 1020 caller-tx fallback logs for all three cold dialog slots.");
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task EndpointQueue_ColdSlotConcurrentPublishUnderRealPoolShortage_NoDeadlocksAndAllEventsDeliveredOnce()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var constrainedBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString)
+        {
+            MaxPoolSize = 25,
+            ConnectTimeout = 2,
+            Pooling = true,
+        };
+        string constrainedConnectionString = constrainedBuilder.ConnectionString;
+        var logCapture = new LogCaptureProvider();
+
+        await using BrokerServerHost server = await BrokerServerHost.StartAsync(
+            constrainedConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(100);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(250);
+                opt.MaxTotalSqlReceiveWorkers = 16;
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-a-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-a-sub1"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-a-sub2"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-a-sub3"));
+            },
+            ct,
+            extraLoggerProvider: logCapture);
+
+        var capture = new RelCapture();
+        var fanoutGate = new FanoutGateState();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-rel-cold-a",
+            capture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("rel-cold-a-src", ep =>
+                {
+                    ep.ConcurrencyLimit = 8;
+                    ep.ConfigureConsumer<GatedColdPublishAConsumer>();
+                });
+                cfg.ReceiveEndpoint("rel-cold-a-sub1", ep => ep.ConfigureConsumer<ColdEventSub1Consumer>());
+                cfg.ReceiveEndpoint("rel-cold-a-sub2", ep => ep.ConfigureConsumer<ColdEventSub2Consumer>());
+                cfg.ReceiveEndpoint("rel-cold-a-sub3", ep => ep.ConfigureConsumer<ColdEventSub3Consumer>());
+            },
+            extraServices: services => services.AddSingleton(fanoutGate));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            // Confirm zero DialogPool rows exist for the 3 subscribers before the burst.
+            await using (var conn = new SqlConnection(testDb.ConnectionString))
+            {
+                await conn.OpenAsync(ct);
+                await using var checkCmd = new SqlCommand(
+                    "SELECT COUNT_BIG(*) FROM [sb].[DialogPool] WHERE [TargetService] LIKE N'%rel-cold-a-sub%';",
+                    conn);
+                Assert.AreEqual(0L, Convert.ToInt64(await checkCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture));
+            }
+
+            // Seed 30 messages while consumers pause on the gate so seeding never competes with pool saturation.
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            ISendEndpoint src = await bus.GetSendEndpointAsync("rel-cold-a-src", ct);
+            for (int i = 0; i < 30; i++)
+            {
+                await src.SendAsync(new RelWorkItem($"COLD-A-{i:D2}"), ct);
+            }
+
+            await fanoutGate.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            // Let all 8 concurrent workers pick up messages and hold receive transactions open.
+            await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+
+            using var shortageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            shortageCts.CancelAfter(TimeSpan.FromSeconds(12));
+            var heldConnections = new ConcurrentBag<SqlConnection>();
+            var competitors = new List<Task>(6);
+            try
+            {
+                while (!shortageCts.IsCancellationRequested)
+                {
+                    var conn = new SqlConnection(constrainedConnectionString);
+                    try
+                    {
+                        await conn.OpenAsync(shortageCts.Token);
+                        heldConnections.Add(conn);
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or SqlException or OperationCanceledException)
+                    {
+                        await conn.DisposeAsync();
+                        break;
+                    }
+                }
+
+                for (int i = 0; i < 6; i++)
+                {
+                    competitors.Add(Task.Run(async () =>
+                    {
+                        while (!shortageCts.IsCancellationRequested)
+                        {
+                            var conn = new SqlConnection(constrainedConnectionString);
+                            try
+                            {
+                                await conn.OpenAsync(shortageCts.Token);
+                                await Task.Delay(TimeSpan.FromMilliseconds(150), shortageCts.Token);
+                            }
+                            catch (Exception ex) when (ex is InvalidOperationException or SqlException or OperationCanceledException)
+                            {
+                            }
+                            finally
+                            {
+                                await conn.DisposeAsync();
+                            }
+                        }
+                    }, CancellationToken.None));
+                }
+
+                // Release all 8 concurrent publishers into the saturated pool, then let the pool recover midway.
+                fanoutGate.Release.TrySetResult();
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(10), shortageCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+            finally
+            {
+                shortageCts.Cancel();
+                await Task.WhenAll(competitors);
+                while (heldConnections.TryTake(out SqlConnection? conn))
+                {
+                    await conn.DisposeAsync();
+                }
+            }
+
+            await Task.WhenAll(
+                capture.WaitForCountAsync("cold-a-sub1", 30, TimeSpan.FromSeconds(30), ct),
+                capture.WaitForCountAsync("cold-a-sub2", 30, TimeSpan.FromSeconds(30), ct),
+                capture.WaitForCountAsync("cold-a-sub3", 30, TimeSpan.FromSeconds(30), ct));
+
+            await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_rel_cold_a_src", ct), "q_rel_cold_a_src must stay enabled.");
+            Assert.AreEqual(0, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.QueueDisabledDetected), "Zero EventId 5001 alerts expected.");
+
+            foreach (string bucket in ColdSubBuckets)
+            {
+                IReadOnlyList<CapturedRelItem> items = capture.GetItems(bucket);
+                Assert.AreEqual(30, items.Count, $"{bucket} must receive exactly 30 events.");
+                Assert.AreEqual(30, items.Select(static i => i.Value).Distinct(StringComparer.Ordinal).Count(), $"{bucket} must have zero duplicate keys.");
+            }
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task EndpointQueue_ColdSlotPublishPoolRecoversMidway_DoesNotSelfBlockForCommandTimeout()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+        var logCapture = new LogCaptureProvider();
+        AutonomousRefusalTransactionFactory? faultFactory = null;
+
+        await using BrokerServerHost server = await BrokerServerHost.StartAsync(
+            testDb.ConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(100);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(250);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-b-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-b-sub1"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-b-sub2"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-b-sub3"));
+            },
+            ct,
+            extraLoggerProvider: logCapture,
+            configureServices: services =>
+            {
+                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IBrokerTransactionFactory));
+                services.Remove(existing);
+                services.AddSingleton<IBrokerTransactionFactory>(sp =>
+                {
+                    var inner = (IBrokerTransactionFactory)ActivatorUtilities.CreateInstance(sp, existing.ImplementationType!);
+                    faultFactory = new AutonomousRefusalTransactionFactory(inner);
+                    return faultFactory;
+                });
+            });
+
+        var capture = new RelCapture();
+        var fanoutGate = new FanoutGateState();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-rel-cold-b",
+            capture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("rel-cold-b-src", ep => ep.ConfigureConsumer<GatedColdPublishAConsumer>());
+                cfg.ReceiveEndpoint("rel-cold-b-sub1", ep => ep.ConfigureConsumer<ColdEventSub1Consumer>());
+                cfg.ReceiveEndpoint("rel-cold-b-sub2", ep => ep.ConfigureConsumer<ColdEventSub2Consumer>());
+                cfg.ReceiveEndpoint("rel-cold-b-sub3", ep => ep.ConfigureConsumer<ColdEventSub3Consumer>());
+            },
+            extraServices: services => services.AddSingleton(fanoutGate));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            // Warm SubscriptionRegistry cache so the single refused autonomous call hits DialogPoolManager (subscriber 1).
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            await bus.PublishAsync(new WarmupUnboundEvent("warm"), ct);
+
+            ISendEndpoint src = await bus.GetSendEndpointAsync("rel-cold-b-src", ct);
+            await src.SendAsync(new RelWorkItem("COLD-B-1"), ct);
+            await fanoutGate.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.IsNotNull(faultFactory);
+            faultFactory.SetRemainingAutonomousFailures(1);
+
+            var sw = Stopwatch.StartNew();
+            fanoutGate.Release.TrySetResult();
+
+            await Task.WhenAll(
+                capture.WaitForCountAsync("cold-a-sub1", 1, TimeSpan.FromSeconds(15), ct),
+                capture.WaitForCountAsync("cold-a-sub2", 1, TimeSpan.FromSeconds(15), ct),
+                capture.WaitForCountAsync("cold-a-sub3", 1, TimeSpan.FromSeconds(15), ct));
+            sw.Stop();
+
+            Assert.IsLessThan(TimeSpan.FromSeconds(10), sw.Elapsed, $"Cold-slot publish self-blocked for {sw.Elapsed.TotalSeconds:F1}s.");
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_rel_cold_b_src", ct), "q_rel_cold_b_src must stay enabled.");
+            Assert.AreEqual(1, faultFactory.InjectedFailureCount);
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task EndpointQueue_SlowBatchWithColdSlotFallback_DoesNotBlockUnrelatedEndpoints()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var shortTimeoutBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString)
+        {
+            CommandTimeout = 4,
+            Pooling = true,
+        };
+        var logCapture = new LogCaptureProvider();
+        AutonomousRefusalTransactionFactory? faultFactory = null;
+
+        await using BrokerServerHost server = await BrokerServerHost.StartAsync(
+            shortTimeoutBuilder.ConnectionString,
+            opt =>
+            {
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+                opt.DeliveryLeaseTimeout = TimeSpan.FromSeconds(15);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-c-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-c-dst1"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-c-other"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("rel-cold-c-dst2"));
+            },
+            ct,
+            extraLoggerProvider: logCapture,
+            configureServices: services =>
+            {
+                ServiceDescriptor existing = services.Single(static d => d.ServiceType == typeof(IBrokerTransactionFactory));
+                services.Remove(existing);
+                services.AddSingleton<IBrokerTransactionFactory>(sp =>
+                {
+                    var inner = (IBrokerTransactionFactory)ActivatorUtilities.CreateInstance(sp, existing.ImplementationType!);
+                    faultFactory = new AutonomousRefusalTransactionFactory(inner);
+                    return faultFactory;
+                });
+            });
+
+        var capture = new RelCapture();
+        var batchState = new SlowBatchGateState();
+        using IHost clientHost = BuildClientHost(
+            server.GrpcAddress,
+            "it-rel-cold-c",
+            capture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("rel-cold-c-src", ep =>
+                {
+                    ep.ConcurrencyLimit = 2;
+                    ep.ReceiveBatchSize = 2;
+                    ep.ConfigureConsumer<SlowBatchFallbackConsumer>();
+                });
+                cfg.ReceiveEndpoint("rel-cold-c-dst1", ep => ep.ConfigureConsumer<Dst1CaptureConsumer>());
+                cfg.ReceiveEndpoint("rel-cold-c-other", ep => ep.ConfigureConsumer<UnrelatedForwardConsumer>());
+                cfg.ReceiveEndpoint("rel-cold-c-dst2", ep => ep.ConfigureConsumer<Dst2CaptureConsumer>());
+            },
+            extraServices: services => services.AddSingleton(batchState));
+
+        await clientHost.StartAsync(ct);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+
+            IBus bus = clientHost.Services.GetRequiredService<IBus>();
+            ISendEndpoint src = await bus.GetSendEndpointAsync("rel-cold-c-src", ct);
+            await src.SendBatchAsync([new RelWorkItem("FAST-FALLBACK"), new RelWorkItem("SLOW-HOLD")], cancellationToken: ct);
+
+            await batchState.FastEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.IsNotNull(faultFactory);
+            // Refuse the 1st autonomous call so FAST-FALLBACK takes the caller-tx fallback path,
+            // then SLOW-HOLD runs inside the same still-open batch transaction for ~7s.
+            faultFactory.SetRemainingAutonomousFailures(1);
+            batchState.ReleaseFast.TrySetResult();
+
+            await batchState.SlowEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // While SLOW-HOLD keeps tx1 open with the fallback slot inserted, an unrelated cold endpoint MUST proceed immediately.
+            var unrelatedSw = Stopwatch.StartNew();
+            ISendEndpoint other = await bus.GetSendEndpointAsync("rel-cold-c-other", ct);
+            await other.SendAsync(new RelWorkItem("UNRELATED-OK"), ct);
+            await capture.WaitForCountAsync("cold-c-dst2", 1, TimeSpan.FromSeconds(5), ct);
+            unrelatedSw.Stop();
+
+            Assert.IsLessThan(TimeSpan.FromSeconds(3.5), unrelatedSw.Elapsed, $"Unrelated cold endpoint blocked for {unrelatedSw.Elapsed.TotalSeconds:F2}s.");
+
+            await Task.WhenAll(
+                capture.WaitForCountAsync("cold-c-dst1", 1, TimeSpan.FromSeconds(15), ct),
+                capture.WaitForCountAsync("cold-c-dst2", 1, TimeSpan.FromSeconds(5), ct));
+
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_rel_cold_c_src", ct), "q_rel_cold_c_src must stay enabled.");
+            Assert.IsTrue(await IsQueueEnabledAsync(testDb.ConnectionString, "q_rel_cold_c_other", ct), "q_rel_cold_c_other must stay enabled.");
+            Assert.AreEqual(1, capture.GetItems("cold-c-dst1").Count);
+            Assert.AreEqual(1, capture.GetItems("cold-c-dst2").Count);
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task SqlBrokerTransactionContext_DialogPoolFallbackHooks_RespectSavepointAndOuterRollback()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var topoOptions = new TopologyOptions { ProvisioningMode = ProvisioningMode.AutoCreate };
+        topoOptions.Endpoints.Add(new EndpointTopologyDefinition("sp-hook-dst"));
+        TopologyModel model = TopologyModel.Build(topoOptions);
+        string targetUri = model.Endpoints[0].ServiceUri;
+
+        SqlConnectionFactory sqlFactory = testDb.CreateConnectionFactory();
+        var provisioner = new TopologyProvisioner(sqlFactory);
+        await provisioner.ProvisionAsync(model, topoOptions, ct);
+
+        var realTxFactory = new SqlBrokerTransactionFactory(sqlFactory);
+        var refusingTxFactory = new AutonomousRefusalTransactionFactory(realTxFactory) { FailAllAutonomous = true };
+        var transport = new SqlServiceBrokerTransport();
+        var store = new SqlDialogPoolStore(refusingTxFactory);
+        var options = Microsoft.Extensions.Options.Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = testDb.ConnectionString,
+            SchemaName = "sb",
+            ProvisioningMode = ProvisioningMode.AutoCreate,
+            Endpoints = { new EndpointTopologyDefinition("sp-hook-dst") },
+        });
+        using var pool = new DialogPoolManager(store, refusingTxFactory, transport, options);
+
+        // 1. Savepoint rollback discards slot 0 from DB AND memory cache on outer commit.
+        await using (IBrokerTransactionContext tx1 = await realTxFactory.BeginTransactionAsync(ct))
+        {
+            await tx1.SavepointAsync("sb_msg_0", ct);
+            CachedDialogSlot slot0 = await pool.AcquireSlotForTransactionAsync(model, tx1, targetUri, slotIndex: 0, cancellationToken: ct);
+            Assert.IsTrue(await tx1.TryRollbackToSavepointAsync("sb_msg_0", ct));
+            await tx1.CommitAsync(ct);
+            Assert.AreNotEqual(Guid.Empty, slot0.ConversationHandle);
+        }
+
+        Assert.AreEqual(0L, await CountDialogPoolSlotAsync(testDb.ConnectionString, targetUri, 0, ct));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            pool.AcquireSlotAsync(model, targetUri, slotIndex: 0, cancellationToken: ct));
+
+        // 2. Nested savepoints: rollback inner sb_msg_1 keeps slot 1 committed & cached while discarding slot 2.
+        Guid keptHandle;
+        await using (IBrokerTransactionContext tx2 = await realTxFactory.BeginTransactionAsync(ct))
+        {
+            await tx2.SavepointAsync("sb_msg_0", ct);
+            CachedDialogSlot slot1 = await pool.AcquireSlotForTransactionAsync(model, tx2, targetUri, slotIndex: 1, cancellationToken: ct);
+            keptHandle = slot1.ConversationHandle;
+
+            await tx2.SavepointAsync("sb_msg_1", ct);
+            _ = await pool.AcquireSlotForTransactionAsync(model, tx2, targetUri, slotIndex: 2, cancellationToken: ct);
+            Assert.IsTrue(await tx2.TryRollbackToSavepointAsync("sb_msg_1", ct));
+            await tx2.CommitAsync(ct);
+        }
+
+        Assert.AreEqual(1L, await CountDialogPoolSlotAsync(testDb.ConnectionString, targetUri, 1, ct));
+        Assert.AreEqual(0L, await CountDialogPoolSlotAsync(testDb.ConnectionString, targetUri, 2, ct));
+        CachedDialogSlot cachedSlot1 = await pool.AcquireSlotAsync(model, targetUri, slotIndex: 1, cancellationToken: ct);
+        Assert.AreEqual(keptHandle, cachedSlot1.ConversationHandle);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            pool.AcquireSlotAsync(model, targetUri, slotIndex: 2, cancellationToken: ct));
+
+        // 3. Outer rollback discards slot 3 from DB AND memory cache.
+        await using (IBrokerTransactionContext tx3 = await realTxFactory.BeginTransactionAsync(ct))
+        {
+            _ = await pool.AcquireSlotForTransactionAsync(model, tx3, targetUri, slotIndex: 3, cancellationToken: ct);
+            await tx3.RollbackAsync(ct);
+        }
+
+        Assert.AreEqual(0L, await CountDialogPoolSlotAsync(testDb.ConnectionString, targetUri, 3, ct));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            pool.AcquireSlotAsync(model, targetUri, slotIndex: 3, cancellationToken: ct));
+    }
+
+    private static async Task<long> CountDialogPoolSlotAsync(string connectionString, string targetServiceUri, int slotIndex, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(
+            "SELECT COUNT_BIG(*) FROM [sb].[DialogPool] WHERE [TargetService] = @target AND [SlotIndex] = @slot;",
+            conn);
+        cmd.Parameters.AddWithValue("@target", targetServiceUri);
+        cmd.Parameters.AddWithValue("@slot", slotIndex);
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<bool> IsQueueEnabledAsync(string connectionString, string queueName, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand("SELECT is_receive_enabled FROM sys.service_queues WHERE name = @q;", conn);
+        cmd.Parameters.AddWithValue("@q", queueName);
+        return await cmd.ExecuteScalarAsync(ct) is true;
+    }
+
+    private static async Task<long> CountQueueMessagesAsync(string connectionString, string queueName, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        string escaped = SqlIdentifierValidator.EscapeBracketIdentifier(queueName);
+        await using var cmd = new SqlCommand($"SELECT COUNT_BIG(*) FROM [sb].{escaped};", conn);
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+    }
+
+    private sealed class AutonomousRefusalTransactionFactory(IBrokerTransactionFactory inner) : IBrokerTransactionFactory
+    {
+        private int _injectedFailures;
+        private int _failAllAutonomous;
+        private int _remainingAutonomousFailures;
+
+        public bool FailAllAutonomous
+        {
+            get => Volatile.Read(ref _failAllAutonomous) == 1;
+            set => Volatile.Write(ref _failAllAutonomous, value ? 1 : 0);
+        }
+
+        public int InjectedFailureCount => Volatile.Read(ref _injectedFailures);
+
+        public void SetRemainingAutonomousFailures(int count) =>
+            Volatile.Write(ref _remainingAutonomousFailures, count);
+
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
+            inner.OpenSessionAsync(ensureXactAbortOff, cancellationToken);
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            inner.BeginTransactionAsync(cancellationToken);
+
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            inner.BeginAutonomousTransactionAsync(cancellationToken);
+
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default)
+        {
+            ThrowIfRefusing();
+            return inner.ExecuteAutonomousAsync(action, cancellationToken);
+        }
+
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default)
+        {
+            ThrowIfRefusing();
+            return inner.ExecuteAutonomousAsync(action, cancellationToken);
+        }
+
+        private void ThrowIfRefusing()
+        {
+            if (FailAllAutonomous)
+            {
+                Interlocked.Increment(ref _injectedFailures);
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+
+            int remaining = Interlocked.Decrement(ref _remainingAutonomousFailures);
+            if (remaining >= 0)
+            {
+                Interlocked.Increment(ref _injectedFailures);
+                throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+            }
+
+            Interlocked.CompareExchange(ref _remainingAutonomousFailures, 0, remaining);
+        }
+    }
+
+    [MessageType("urn:message:it9:cold-publish-event:v1")]
+    private sealed record ColdPublishEvent(string Value);
+
+    [MessageType("urn:message:it9:warmup-unbound-event:v1")]
+    private sealed record WarmupUnboundEvent(string Value);
+
+    private sealed class FanoutGateState
+    {
+        public TaskCompletionSource FirstEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class GatedColdPublishAConsumer(FanoutGateState gate) : IConsumer<RelWorkItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            gate.FirstEntered.TrySetResult();
+            await gate.Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await context.PublishAsync(new ColdPublishEvent(context.Message.Value), cancellationToken);
+        }
+    }
+
+    private sealed class ColdEventSub1Consumer(RelCapture capture) : IConsumer<ColdPublishEvent>
+    {
+        public Task ConsumeAsync(ConsumeContext<ColdPublishEvent> context, CancellationToken cancellationToken = default)
+        {
+            capture.Record("cold-a-sub1", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ColdEventSub2Consumer(RelCapture capture) : IConsumer<ColdPublishEvent>
+    {
+        public Task ConsumeAsync(ConsumeContext<ColdPublishEvent> context, CancellationToken cancellationToken = default)
+        {
+            capture.Record("cold-a-sub2", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ColdEventSub3Consumer(RelCapture capture) : IConsumer<ColdPublishEvent>
+    {
+        public Task ConsumeAsync(ConsumeContext<ColdPublishEvent> context, CancellationToken cancellationToken = default)
+        {
+            capture.Record("cold-a-sub3", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SlowBatchGateState
+    {
+        public TaskCompletionSource FastEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SlowEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFast { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class SlowBatchFallbackConsumer(SlowBatchGateState state) : IConsumer<RelWorkItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            if (string.Equals(context.Message.Value, "FAST-FALLBACK", StringComparison.Ordinal))
+            {
+                state.FastEntered.TrySetResult();
+                await state.ReleaseFast.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                ISendEndpoint dst1 = await context.GetSendEndpointAsync("rel-cold-c-dst1", cancellationToken);
+                await dst1.SendAsync(new RelWorkItem(context.Message.Value), cancellationToken);
+                return;
+            }
+
+            state.SlowEntered.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(7), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class UnrelatedForwardConsumer : IConsumer<RelWorkItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            ISendEndpoint dst2 = await context.GetSendEndpointAsync("rel-cold-c-dst2", cancellationToken);
+            await dst2.SendAsync(new RelWorkItem(context.Message.Value), cancellationToken);
+        }
+    }
+
+    private sealed class Dst1CaptureConsumer(RelCapture capture) : IConsumer<RelWorkItem>
+    {
+        public Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            capture.Record("cold-c-dst1", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class Dst2CaptureConsumer(RelCapture capture) : IConsumer<RelWorkItem>
+    {
+        public Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            capture.Record("cold-c-dst2", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+            return Task.CompletedTask;
+        }
+    }
+
+    [MessageType("urn:message:it9:forwarded-event:v1")]
+    private sealed record ForwardedEvent(string Value);
+
+    private sealed class GateState
+    {
+        private int _entered;
+        public TaskCompletionSource AllEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task EnterAndWaitAsync(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref _entered) >= 3)
+            {
+                AllEntered.TrySetResult();
+            }
+
+            await Release.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class GatedForwardSendConsumer(GateState gate) : IConsumer<RelWorkItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            await gate.EnterAndWaitAsync(cancellationToken);
+            ISendEndpoint dst = await context.GetSendEndpointAsync("fwd-dst", cancellationToken);
+            await dst.SendAsync(new RelWorkItem(context.Message.Value), cancellationToken);
+        }
+    }
+
+    private sealed class GatedForwardPublishConsumer(GateState gate) : IConsumer<RelWorkItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            await gate.EnterAndWaitAsync(cancellationToken);
+            await context.PublishAsync(new ForwardedEvent(context.Message.Value), cancellationToken);
+        }
+    }
+
+    private sealed class ForwardedEventCaptureConsumer(RelCapture capture) : IConsumer<ForwardedEvent>
+    {
+        public Task ConsumeAsync(ConsumeContext<ForwardedEvent> context, CancellationToken cancellationToken = default)
+        {
+            capture.Record("pub-dst", new CapturedRelItem(context.Message.Value, context.BrokerInfo.RetryAttempt, context.BrokerInfo.RedeliveryAttempt));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class GatedFailDlqConsumer(GateState gate) : IConsumer<RelWorkItem>
+    {
+        public async Task ConsumeAsync(ConsumeContext<RelWorkItem> context, CancellationToken cancellationToken = default)
+        {
+            await gate.EnterAndWaitAsync(cancellationToken);
+            throw new InvalidOperationException("Simulated terminal consumer fault.");
         }
     }
 

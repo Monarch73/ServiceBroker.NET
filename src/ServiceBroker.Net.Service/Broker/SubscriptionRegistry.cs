@@ -5,6 +5,7 @@ using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
+using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Broker;
 
@@ -12,7 +13,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Manages the durable <c>[sb].[Subscriptions]</c> registry with TTL-cached polymorphic subscriber lookup,
 /// topic and header routing, per-service deduplication, and idempotent startup upserts (<c>FR-026</c>, <c>FR-028</c>, <c>ADR-007</c>).
 /// </summary>
-public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDisposable
+public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, ITransactionAwareSubscriptionRegistry, IDisposable
 {
     private readonly ISubscriptionStore _store;
     private readonly SqlServerTransportOptions _options;
@@ -94,11 +95,28 @@ public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDispo
     /// deduplicated per subscriber service so polymorphic hierarchies never double-deliver to the same endpoint (<c>FR-028</c>, <c>ADR-007</c>).
     /// </summary>
     /// <exception cref="CorruptSubscriptionException">Thrown when a stored binding of one of the message types is unusable.</exception>
-    public async Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
+    public Task<IReadOnlyList<string>> ResolveSubscriberServicesAsync(
         string schemaName,
         IReadOnlyList<string> messageTypes,
         Func<MessageRoutingContext> getRoutingContext,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ResolveSubscriberServicesCoreAsync(schemaName, messageTypes, getRoutingContext, fallbackTransaction: null, cancellationToken);
+
+    /// <inheritdoc />
+    Task<IReadOnlyList<string>> ITransactionAwareSubscriptionRegistry.ResolveSubscriberServicesAsync(
+        string schemaName,
+        IReadOnlyList<string> messageTypes,
+        Func<MessageRoutingContext> getRoutingContext,
+        IBrokerTransactionContext fallbackTransaction,
+        CancellationToken cancellationToken) =>
+        ResolveSubscriberServicesCoreAsync(schemaName, messageTypes, getRoutingContext, fallbackTransaction, cancellationToken);
+
+    private async Task<IReadOnlyList<string>> ResolveSubscriberServicesCoreAsync(
+        string schemaName,
+        IReadOnlyList<string> messageTypes,
+        Func<MessageRoutingContext> getRoutingContext,
+        IBrokerTransactionContext? fallbackTransaction,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(messageTypes);
         ArgumentNullException.ThrowIfNull(getRoutingContext);
@@ -107,7 +125,7 @@ public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDispo
             return [];
         }
 
-        CachedSnapshot snapshot = await GetOrRefreshSnapshotAsync(schemaName, cancellationToken).ConfigureAwait(false);
+        CachedSnapshot snapshot = await GetOrRefreshSnapshotAsync(schemaName, fallbackTransaction, cancellationToken).ConfigureAwait(false);
         return snapshot.Index.Resolve(messageTypes, getRoutingContext);
     }
 
@@ -176,7 +194,10 @@ public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDispo
         return deletedCount;
     }
 
-    private async Task<CachedSnapshot> GetOrRefreshSnapshotAsync(string schemaName, CancellationToken cancellationToken)
+    private async Task<CachedSnapshot> GetOrRefreshSnapshotAsync(
+        string schemaName,
+        IBrokerTransactionContext? fallbackTransaction,
+        CancellationToken cancellationToken)
     {
         DateTimeOffset now = _timeProvider.GetUtcNow();
         CachedSnapshot? current = _snapshot;
@@ -195,9 +216,27 @@ public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDispo
                 return current;
             }
 
-            IReadOnlyList<SubscriptionIndexEntry> entries = await _store
-                .LoadSubscriptionIndexAsync(schemaName, cancellationToken)
-                .ConfigureAwait(false);
+            IReadOnlyList<SubscriptionIndexEntry> entries;
+            try
+            {
+                entries = await _store
+                    .LoadSubscriptionIndexAsync(schemaName, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (
+                fallbackTransaction is not null
+                && !cancellationToken.IsCancellationRequested
+                && (ex is InvalidOperationException || SqlTransientErrorDetector.IsTransient(ex)))
+            {
+                if (_logger is not null)
+                {
+                    LogCallerTransactionFallback(_logger, schemaName, ex);
+                }
+
+                entries = await _store
+                    .LoadSubscriptionIndexOnTransactionAsync(fallbackTransaction, schemaName, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             var refreshed = new CachedSnapshot(SubscriptionIndex.Build(entries, ReportCorruptRow), now.Add(_options.SubscriptionCacheTtl));
             _snapshot = refreshed;
@@ -236,6 +275,13 @@ public sealed partial class SubscriptionRegistry : ISubscriptionRegistry, IDispo
         Level = LogLevel.Warning,
         Message = "Endpoint '{EndpointName}' registered '{MessageType}' without filters, which removed {RemovedCount} filtered binding(s); it now receives every event of this type. An instance with an older client may be running.")]
     private static partial void LogFilteredBindingsReplaced(ILogger logger, string endpointName, string messageType, int removedCount);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.SubscriptionRegistryCallerTransactionFallback,
+        EventName = "SubscriptionRegistryCallerTransactionFallback",
+        Level = LogLevel.Warning,
+        Message = "Autonomous second connection was unavailable while refreshing subscription index for schema '{SchemaName}'; fell back to caller transaction and released the shared registration lock after reading.")]
+    private static partial void LogCallerTransactionFallback(ILogger logger, string schemaName, Exception exception);
 
     private sealed record CachedSnapshot(SubscriptionIndex Index, DateTimeOffset ExpiresAtUtc);
 }

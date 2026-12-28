@@ -22,7 +22,8 @@ public interface IDialogPoolStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Reads an active persisted dialog slot using <c>UPDLOCK, HOLDLOCK</c> inside the caller's transaction.
+    /// Reads an active persisted dialog slot using <c>UPDLOCK, ROWLOCK</c> inside the caller's transaction
+    /// without taking key-range locks on missing rows.
     /// </summary>
     /// <param name="transaction">The active broker transaction.</param>
     /// <param name="schemaName">The target SQL schema name.</param>
@@ -37,6 +38,34 @@ public interface IDialogPoolStore
         string initiatorService,
         string targetService,
         int slotIndex,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Attempts to insert a new dialog slot row inside the caller's transaction without overwriting an existing row.
+    /// Returns <see langword="false"/> if a concurrent writer already inserted the same key (SQL errors 2627/2601)
+    /// while the transaction remains committable (<c>XACT_STATE() = 1</c>).
+    /// </summary>
+    /// <param name="transaction">The active broker transaction.</param>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="initiatorService">The initiator Service Broker service URI.</param>
+    /// <param name="targetService">The target Service Broker service URI.</param>
+    /// <param name="slotIndex">The zero-based dialog pool slot index.</param>
+    /// <param name="conversationHandle">The newly assigned conversation handle.</param>
+    /// <param name="createdAtUtc">The UTC creation timestamp.</param>
+    /// <param name="expiresAtUtc">The UTC expiration timestamp.</param>
+    /// <param name="messageCount">The initial message count to persist.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns><see langword="true"/> if the row was inserted; <see langword="false"/> on a duplicate-key race.</returns>
+    Task<bool> TryInsertSlotAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        string initiatorService,
+        string targetService,
+        int slotIndex,
+        Guid conversationHandle,
+        DateTime createdAtUtc,
+        DateTime expiresAtUtc,
+        int messageCount,
         CancellationToken cancellationToken = default);
 
     /// <summary>

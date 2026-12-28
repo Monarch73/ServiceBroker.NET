@@ -324,6 +324,8 @@ public sealed class MulticastAlternateRoutingTests
                 .. bindings.Select(static b => new SubscriptionIndexEntry(
                     b.MessageTypeUrn, "//servicebroker.net/services/subscriber", b.BindingKey, b.RoutingKeyPattern, b.HeaderFilters, b.HeaderMatchMode)),
             ]);
+        public Task<IReadOnlyList<SubscriptionIndexEntry>> LoadSubscriptionIndexOnTransactionAsync(IBrokerTransactionContext transaction, string schemaName, CancellationToken cancellationToken = default) =>
+            LoadSubscriptionIndexAsync(schemaName, cancellationToken);
     }
 
     private sealed class RecordingDialogPool : IDialogPool
@@ -391,6 +393,7 @@ public sealed class MulticastAlternateRoutingTests
     {
         public Task DeleteByConversationHandleAsync(IBrokerTransactionContext transaction, string schemaName, Guid conversationHandle, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PersistedDialogSlot?> TryReadActiveSlotForUpdateAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> TryInsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task UpsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task DeleteByInitiatorAsync(string schemaName, string initiatorService, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task DeleteSlotIfHandleMatchesAsync(string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, CancellationToken cancellationToken = default) => throw new NotSupportedException();

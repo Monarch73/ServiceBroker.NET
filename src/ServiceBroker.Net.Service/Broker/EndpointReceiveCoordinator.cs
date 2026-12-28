@@ -490,7 +490,7 @@ internal sealed partial class EndpointReceiveCoordinator : IEndpointReceiveCoord
             {
                 // Stream closing.
             }
-            catch (Exception ex) when (SqlTransientErrorDetector.IsTransient(ex) || SqlTransientErrorDetector.IsSqlException(ex))
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Best-effort lease renewal; next timer tick will retry.
             }
