@@ -86,7 +86,96 @@ public sealed class StartupSqlResilienceUnitTests
         RpcException? rpcEx = BrokerGrpcService.MapToRpcException(ex);
         Assert.IsNotNull(rpcEx);
         Assert.AreEqual(StatusCode.Unavailable, rpcEx.StatusCode);
+        Assert.AreEqual(SqlTransientErrorDetector.SqlUnavailableClientMessage, rpcEx.Status.Detail);
         Assert.DoesNotContain("SecretValue123", rpcEx.Status.Detail, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow(-2146893054)] // 0x80090302 SEC_E_UNSUPPORTED_FUNCTION
+    [DataRow(-2146893042)] // 0x8009030E SEC_E_NO_CREDENTIALS
+    [DataRow(-2146893022)] // 0x80090322 SEC_E_WRONG_PRINCIPAL
+    [DataRow(-2146893019)] // 0x80090325 SEC_E_UNTRUSTED_ROOT
+    [DataRow(-2146893018)] // 0x80090326 SEC_E_ILLEGAL_MESSAGE
+    [DataRow(-2146893017)] // 0x80090327 SEC_E_CERT_UNKNOWN
+    [DataRow(-2146893016)] // 0x80090328 SEC_E_CERT_EXPIRED
+    [DataRow(-2146893007)] // 0x80090331 SEC_E_ALGORITHM_MISMATCH
+    [DataRow(-2146762495)] // 0x800B0101 CERT_E_EXPIRED
+    [DataRow(-2146762487)] // 0x800B0109 CERT_E_UNTRUSTEDROOT
+    [DataRow(-2146762486)] // 0x800B010A CERT_E_CHAINING
+    [DataRow(-2146762484)] // 0x800B010C CERT_E_REVOKED
+    [DataRow(-2146762481)] // 0x800B010F CERT_E_CN_NO_MATCH
+    [DataRow(-2146762480)] // 0x800B0110 CERT_E_WRONG_USAGE
+    public void CertificateAndTlsErrors_EvenWithClass20_AreBoundedAndMapToNeutralUnavailable(int sqlErrorNumber)
+    {
+        SqlException sqlEx = CreateSqlException(sqlErrorNumber, errorClass: 20, $"TLS failure {sqlErrorNumber} for server.internal");
+
+        Assert.IsTrue(SqlTransientErrorDetector.IsCertificateOrTlsError(sqlEx));
+        Assert.IsFalse(SqlTransientErrorDetector.IsTransient(sqlEx), "TLS/cert errors must NOT be classified as unbounded transient even at Class 20.");
+        Assert.AreEqual(SqlStartupErrorCategory.AmbiguousLogin, SqlTransientErrorDetector.ClassifyStartupError(sqlEx));
+        Assert.IsTrue(SqlTransientErrorDetector.ShouldClearConnectionPool(sqlEx));
+
+        RpcException? rpcEx = BrokerGrpcService.MapToRpcException(sqlEx);
+        Assert.IsNotNull(rpcEx);
+        Assert.AreEqual(StatusCode.Unavailable, rpcEx.StatusCode);
+        Assert.AreEqual(SqlTransientErrorDetector.SqlUnavailableClientMessage, rpcEx.Status.Detail);
+        Assert.DoesNotContain("server.internal", rpcEx.Status.Detail, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void AuthenticationExceptionInnerException_IsTreatedAsCertificateOrTlsError()
+    {
+        var ex = new InvalidOperationException("Login failed", new System.Security.Authentication.AuthenticationException("Remote cert invalid"));
+
+        Assert.IsTrue(SqlTransientErrorDetector.IsCertificateOrTlsError(ex));
+        Assert.IsFalse(SqlTransientErrorDetector.IsTransient(ex));
+        Assert.AreEqual(SqlStartupErrorCategory.AmbiguousLogin, SqlTransientErrorDetector.ClassifyStartupError(ex));
+    }
+
+    [TestMethod]
+    public async Task NotifyTopologyInitialized_WakesWaitingStartupCoordinatorImmediately()
+    {
+        var model = TopologyModel.Build(new TopologyOptions());
+        var options = new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SqlReconnectMinDelay = TimeSpan.FromSeconds(15),
+            SqlReconnectMaxDelay = TimeSpan.FromSeconds(30),
+        };
+        var waitingEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new ScriptedStartupProvider(model, () =>
+        {
+            waitingEntered.TrySetResult();
+            return new FakeSqlCodeException(10061, "Connection refused");
+        });
+        var logCapture = new RecordingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Information).AddProvider(logCapture));
+
+        Task<ITopologyModel?> initTask = SqlQueueReceiveLoop.TryInitializeTopologyAsync(
+            provider,
+            options,
+            loggerFactory.CreateLogger("WakeTest"),
+            TimeProvider.System,
+            TestContext.CancellationToken);
+
+        await waitingEntered.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.CancellationToken);
+        await Task.Delay(TimeSpan.FromMilliseconds(100), TestContext.CancellationToken);
+        Assert.IsTrue(SqlQueueReceiveLoop.IsStartupWaitingForSql(provider));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        SqlQueueReceiveLoop.NotifyTopologyInitialized(provider);
+        ITopologyModel? resolved = await initTask.WaitAsync(TimeSpan.FromSeconds(2), TestContext.CancellationToken);
+        sw.Stop();
+
+        Assert.AreSame(model, resolved);
+        Assert.IsFalse(SqlQueueReceiveLoop.IsStartupWaitingForSql(provider));
+        Assert.IsLessThan(1_000, sw.ElapsedMilliseconds, $"Expected immediate wakeup on NotifyTopologyInitialized (took {sw.ElapsedMilliseconds} ms).");
+        Assert.IsTrue(logCapture.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupSqlReady));
+    }
+
+    [TestMethod]
+    public void StartupBackoff_IsCappedAtFiveSecondsEvenWhenSqlReconnectMaxDelayIsHigher()
+    {
+        Assert.AreEqual(TimeSpan.FromSeconds(5), SqlQueueReceiveLoop.MaxStartupRetryDelay);
     }
 
     [TestMethod]

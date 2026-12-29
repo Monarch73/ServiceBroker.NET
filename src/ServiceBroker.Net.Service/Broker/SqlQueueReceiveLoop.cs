@@ -16,7 +16,44 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 internal static partial class SqlQueueReceiveLoop
 {
+    /// <summary>Upper bound on startup backoff delay so readiness recovers quickly after SQL Server comes online.</summary>
+    internal static readonly TimeSpan MaxStartupRetryDelay = TimeSpan.FromSeconds(5);
+
     private static readonly ConditionalWeakTable<ITopologyStateProvider, StartupCoordinatorState> StartupStates = new();
+    private static readonly AsyncLocal<bool> IsStartupCoordinatorFlow = new();
+
+    internal static bool IsCurrentFlowStartupCoordinator => IsStartupCoordinatorFlow.Value;
+
+    internal static bool IsStartupWaitingForSql(ITopologyStateProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        return !provider.IsInitialized
+            && StartupStates.TryGetValue(provider, out StartupCoordinatorState? state)
+            && state.WaitingForSql;
+    }
+
+    internal static void RecordStartupAttemptFailureIfActive(ITopologyStateProvider provider, Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentNullException.ThrowIfNull(exception);
+        if (IsStartupCoordinatorFlow.Value
+            && StartupStates.TryGetValue(provider, out StartupCoordinatorState? state)
+            && SqlTransientErrorDetector.ClassifyStartupError(exception) != SqlStartupErrorCategory.Permanent)
+        {
+            state.WaitingForSql = true;
+        }
+    }
+
+    internal static void NotifyTopologyInitialized(ITopologyStateProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        if (StartupStates.TryGetValue(provider, out StartupCoordinatorState? state))
+        {
+            state.WaitingForSql = false;
+            state.Completed = true;
+            state.InitializedSignal.TrySetResult();
+        }
+    }
 
     public static Task<ITopologyModel?> TryInitializeTopologyAsync(
         ITopologyStateProvider topologyStateProvider,
@@ -89,7 +126,9 @@ internal static partial class SqlQueueReceiveLoop
         {
             if (state.Completed || topologyStateProvider.IsInitialized)
             {
+                state.WaitingForSql = false;
                 state.Completed = true;
+                state.InitializedSignal.TrySetResult();
                 return topologyStateProvider.CurrentModel;
             }
 
@@ -99,8 +138,20 @@ internal static partial class SqlQueueReceiveLoop
             {
                 try
                 {
-                    await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
+                    bool previousFlow = IsStartupCoordinatorFlow.Value;
+                    IsStartupCoordinatorFlow.Value = true;
+                    try
+                    {
+                        await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        IsStartupCoordinatorFlow.Value = previousFlow;
+                    }
+
+                    state.WaitingForSql = false;
                     state.Completed = true;
+                    state.InitializedSignal.TrySetResult();
 
                     if (state.WaitingLogged && !state.ReadyAfterWaitLogged)
                     {
@@ -134,16 +185,23 @@ internal static partial class SqlQueueReceiveLoop
                     SqlStartupErrorCategory category = SqlTransientErrorDetector.ClassifyStartupError(ex);
                     if (category == SqlStartupErrorCategory.Permanent)
                     {
+                        state.WaitingForSql = false;
                         state.TerminalFailure = ExceptionDispatchInfo.Capture(ex);
                         throw;
                     }
 
                     long nowTs = timeProvider.GetTimestamp();
                     string summary = SqlTransientErrorDetector.FormatSafeSummary(ex);
+                    TimeSpan startupMaxDelay = options.SqlReconnectMaxDelay < MaxStartupRetryDelay
+                        ? options.SqlReconnectMaxDelay
+                        : MaxStartupRetryDelay;
+                    TimeSpan startupMinDelay = options.SqlReconnectMinDelay <= startupMaxDelay
+                        ? options.SqlReconnectMinDelay
+                        : startupMaxDelay;
                     TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
                         state.Attempt++,
-                        options.SqlReconnectMinDelay,
-                        options.SqlReconnectMaxDelay,
+                        startupMinDelay,
+                        startupMaxDelay,
                         SqlTransientErrorDetector.IsDeadlock(ex));
 
                     if (category == SqlStartupErrorCategory.AmbiguousLogin)
@@ -155,8 +213,9 @@ internal static partial class SqlQueueReceiveLoop
 
                         if (loginElapsed >= loginTimeout)
                         {
+                            state.WaitingForSql = false;
                             var terminalEx = new ServiceBrokerConfigurationException(
-                                $"SQL Server startup login/database check failed after {loginElapsed.TotalSeconds:F1}s " +
+                                $"SQL Server startup login/database/TLS check failed after {loginElapsed.TotalSeconds:F1}s " +
                                 $"(SqlStartupLoginRetryTimeout={loginTimeout.TotalSeconds:F1}s). {summary}",
                                 ex);
                             state.TerminalFailure = ExceptionDispatchInfo.Capture(terminalEx);
@@ -169,6 +228,7 @@ internal static partial class SqlQueueReceiveLoop
                             delay = remaining;
                         }
 
+                        state.WaitingForSql = true;
                         if (!state.AmbiguousLoginWarningLogged)
                         {
                             state.WaitingLogged = true;
@@ -185,6 +245,7 @@ internal static partial class SqlQueueReceiveLoop
                         state.AmbiguousLoginStartedTimestamp = null;
                         state.AmbiguousLoginWarningLogged = false;
                         state.WaitStartedTimestamp ??= nowTs;
+                        state.WaitingForSql = true;
 
                         if (!state.WaitingLogged)
                         {
@@ -199,11 +260,29 @@ internal static partial class SqlQueueReceiveLoop
 
                     logError?.Invoke(logger, (int)delay.TotalMilliseconds, ex);
 
-                    try
+                    bool wokeForInit = await WaitForRetryDelayOrInitializedAsync(state, delay, timeProvider, stoppingToken)
+                        .ConfigureAwait(false);
+                    if (wokeForInit)
                     {
-                        await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
+                        state.WaitingForSql = false;
+                        state.Completed = true;
+                        if (state.WaitingLogged && !state.ReadyAfterWaitLogged)
+                        {
+                            state.ReadyAfterWaitLogged = true;
+                            if (logger.IsEnabled(LogLevel.Information))
+                            {
+                                TimeSpan totalElapsed = state.WaitStartedTimestamp.HasValue
+                                    ? timeProvider.GetElapsedTime(state.WaitStartedTimestamp.Value)
+                                    : TimeSpan.Zero;
+                                double elapsedSeconds = Math.Round(totalElapsed.TotalSeconds, 1);
+                                LogStartupSqlReady(logger, elapsedSeconds, state.Attempt);
+                            }
+                        }
+
+                        return topologyStateProvider.CurrentModel;
                     }
-                    catch (OperationCanceledException)
+
+                    if (stoppingToken.IsCancellationRequested)
                     {
                         return null;
                     }
@@ -239,9 +318,43 @@ internal static partial class SqlQueueReceiveLoop
         Message = "Startup SQL Server retry attempt {Attempt} failed; next retry in {DelayMs} ms. Cause: {Summary}")]
     private static partial void LogStartupRetryAttempt(ILogger logger, int attempt, int delayMs, string summary);
 
+    private static async Task<bool> WaitForRetryDelayOrInitializedAsync(
+        StartupCoordinatorState state,
+        TimeSpan delay,
+        TimeProvider timeProvider,
+        CancellationToken stoppingToken)
+    {
+        if (state.InitializedSignal.Task.IsCompleted)
+        {
+            return true;
+        }
+
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        Task delayTask = Task.Delay(delay, timeProvider, delayCts.Token);
+        Task finished = await Task.WhenAny(delayTask, state.InitializedSignal.Task).ConfigureAwait(false);
+        await delayCts.CancelAsync().ConfigureAwait(false);
+        if (finished == state.InitializedSignal.Task)
+        {
+            return true;
+        }
+
+        try
+        {
+            await delayTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+
+        return state.InitializedSignal.Task.IsCompleted;
+    }
+
     private sealed class StartupCoordinatorState
     {
         public SemaphoreSlim Gate { get; } = new(1, 1);
+        public TaskCompletionSource InitializedSignal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public volatile bool WaitingForSql;
         public bool Completed { get; set; }
         public ExceptionDispatchInfo? TerminalFailure { get; set; }
         public bool WaitingLogged { get; set; }

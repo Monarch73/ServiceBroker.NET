@@ -31,6 +31,7 @@ internal static class ServiceBrokerLogEventIds
     public const int BrokerStartupWaitingForSql = 1026;
     public const int BrokerStartupSqlReady = 1027;
     public const int BrokerStartupRetryAttempt = 1028;
+    public const int GrpcSqlUnavailable = 1029;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;

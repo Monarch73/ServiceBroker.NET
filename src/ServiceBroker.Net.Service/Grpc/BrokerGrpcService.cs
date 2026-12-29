@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using Grpc.Core;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -17,7 +18,7 @@ namespace ServiceBroker.Net.Service.Grpc;
 /// <summary>
 /// gRPC server implementation of <c>servicebroker.v1.BrokerService</c> (<c>ADR-011</c>, <c>SPEC-05</c> Section 8).
 /// </summary>
-internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
+internal sealed partial class BrokerGrpcService : BrokerService.BrokerServiceBase
 {
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerMessageDispatcher _dispatcher;
@@ -30,6 +31,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
     private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly TimeProvider _timeProvider;
+    private readonly ILogger<BrokerGrpcService>? _logger;
 
     public BrokerGrpcService(
         ITopologyStateProvider topologyStateProvider,
@@ -42,7 +44,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IMessageSerializer serializer,
         TimeProvider? timeProvider = null,
         ITemporaryEndpointManager? temporaryEndpointManager = null,
-        IRecurringScheduleService? recurringScheduleService = null)
+        IRecurringScheduleService? recurringScheduleService = null,
+        ILogger<BrokerGrpcService>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -64,12 +67,14 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         _timeProvider = timeProvider ?? TimeProvider.System;
         _temporaryEndpointManager = temporaryEndpointManager;
         _recurringScheduleService = recurringScheduleService;
+        _logger = logger;
     }
 
     public override async Task<RegisterEndpointResponse> RegisterEndpoint(
         RegisterEndpointRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         try
         {
             // Validated first so that an invalid binding does not leave a provisioned endpoint behind.
@@ -118,7 +123,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ServiceInstanceId = _topologyStateProvider.ServiceInstanceId,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -128,6 +133,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         UnregisterEndpointRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         try
         {
             if (_temporaryEndpointManager is null)
@@ -147,7 +153,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 DeferredDrop = deferredDrop,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -155,6 +161,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
     public override async Task<SendResponse> Send(SendRequest request, ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         if (request.Message is null)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "SendRequest.Message is required."));
@@ -188,7 +195,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ServiceBrokerDiagnostics.Components.Service);
             return new SendResponse { MessageId = envelope.MessageId.ToString("D") };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -196,6 +203,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
     public override async Task<SendBatchResponse> SendBatch(SendBatchRequest request, ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         try
         {
             var items = new List<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)>(request.Messages.Count);
@@ -220,7 +228,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
             return response;
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -228,6 +236,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
     public override async Task<PublishResponse> Publish(PublishRequest request, ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         if (request.Message is null)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "PublishRequest.Message is required."));
@@ -269,7 +278,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 RoutedToAlternate = result.RoutedToAlternate,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -277,6 +286,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
     public override async Task<PublishBatchResponse> PublishBatch(PublishBatchRequest request, ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         try
         {
             var items = new List<PublishBatchItem>(request.Messages.Count);
@@ -301,7 +311,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
             return response;
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -309,6 +319,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
 
     public override async Task<BrokerResponseMessage> Request(BrokerRequestMessage request, ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         if (request.EnvelopeJsonUtf8.IsEmpty)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "BrokerRequestMessage.EnvelopeJsonUtf8 is required."));
@@ -359,7 +370,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 EnvelopeJsonUtf8 = Google.Protobuf.UnsafeByteOperations.UnsafeWrap(faultResult.EnvelopeJsonUtf8),
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -369,6 +380,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         ScheduleMessageRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         DownstreamScheduleItem item = GrpcConsumeStreamSession.MapScheduledOutgoingMessage(request.ScheduledMessage, _serializer);
 
         try
@@ -407,7 +419,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 ScheduledEnqueueUnixMs = result.ScheduledEnqueueTimeUtc.ToUnixTimeMilliseconds(),
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -417,6 +429,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         CancelScheduledMessageRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         if (!Guid.TryParse(request.TokenId, out Guid tokenId) || tokenId == Guid.Empty)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "CancelScheduledMessageRequest.TokenId must be a valid non-empty GUID."));
@@ -429,7 +442,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 .ConfigureAwait(false);
             return new CancelScheduledMessageResponse { Cancelled = cancelled };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -439,6 +452,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         UpsertRecurringScheduleRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         if (request.Message is null)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "UpsertRecurringScheduleRequest.Message is required."));
@@ -513,7 +527,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 IsPaused = outcome.IsPaused,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -523,6 +537,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         RecurringScheduleKeyRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         IRecurringScheduleService recurringService = RequireRecurringScheduleService();
         try
         {
@@ -544,7 +559,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 Changed = outcome.Changed,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -554,6 +569,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         RecurringScheduleKeyRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         IRecurringScheduleService recurringService = RequireRecurringScheduleService();
         try
         {
@@ -575,7 +591,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 Changed = outcome.Changed,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -585,6 +601,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         RecurringScheduleKeyRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         IRecurringScheduleService recurringService = RequireRecurringScheduleService();
         try
         {
@@ -604,7 +621,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 TriggeredAtUnixMs = outcome.TriggeredAtUtc?.ToUniversalTime().ToUnixTimeMilliseconds() ?? 0,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -614,6 +631,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         RecurringScheduleKeyRequest request,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         IRecurringScheduleService recurringService = RequireRecurringScheduleService();
         try
         {
@@ -631,7 +649,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 Deleted = deleted,
             };
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -642,6 +660,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         IServerStreamWriter<ConsumeServerFrame> responseStream,
         ServerCallContext context)
     {
+        ThrowIfStartupWaitingForSql();
         try
         {
             using GrpcConsumeStreamSession? session = await GrpcConsumeStreamSession
@@ -668,7 +687,7 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
                 .RunStreamSessionAsync(session, context.CancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (TryMapToRpcException(ex, out RpcException? rpcEx))
+        catch (Exception ex) when (TryMapToRpcException(ex, context, out RpcException? rpcEx))
         {
             throw rpcEx;
         }
@@ -689,8 +708,9 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             new RpcException(new Status(StatusCode.FailedPrecondition, exception.Message)),
         BrokerUnavailableException => new RpcException(new Status(StatusCode.Unavailable, exception.Message)),
         Exception transientEx when SqlTransientErrorDetector.IsTransient(transientEx)
-            || SqlTransientErrorDetector.IsAmbiguousLoginError(transientEx) =>
-            new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(transientEx.Message))),
+            || SqlTransientErrorDetector.IsAmbiguousLoginError(transientEx)
+            || SqlTransientErrorDetector.IsCertificateOrTlsError(transientEx) =>
+            new RpcException(new Status(StatusCode.Unavailable, SqlTransientErrorDetector.SqlUnavailableClientMessage)),
         _ => null,
     };
 
@@ -732,11 +752,36 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
             destination,
             destination.StartsWith(ServiceBrokerServiceDefaults.TemporaryEndpointPrefix, StringComparison.OrdinalIgnoreCase));
 
-    private static bool TryMapToRpcException(Exception exception, [NotNullWhen(true)] out RpcException? rpcException)
+    private void ThrowIfStartupWaitingForSql()
+    {
+        if (!_topologyStateProvider.IsInitialized && SqlQueueReceiveLoop.IsStartupWaitingForSql(_topologyStateProvider))
+        {
+            throw new RpcException(new Status(StatusCode.Unavailable, SqlTransientErrorDetector.SqlUnavailableClientMessage));
+        }
+    }
+
+    private bool TryMapToRpcException(Exception exception, ServerCallContext context, [NotNullWhen(true)] out RpcException? rpcException)
     {
         rpcException = MapToRpcException(exception);
+        if (rpcException is not null
+            && rpcException.StatusCode == StatusCode.Unavailable
+            && SqlTransientErrorDetector.IsSqlException(exception)
+            && _logger is not null
+            && _logger.IsEnabled(LogLevel.Warning))
+        {
+            string summary = SqlTransientErrorDetector.FormatSafeSummary(exception);
+            LogGrpcSqlUnavailable(_logger, context.Method, summary);
+        }
+
         return rpcException is not null;
     }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.GrpcSqlUnavailable,
+        EventName = "GrpcSqlUnavailable",
+        Level = LogLevel.Warning,
+        Message = "gRPC call '{Method}' failed because SQL Server is unavailable. Returned neutral Unavailable status to client. Cause: {Summary}")]
+    private static partial void LogGrpcSqlUnavailable(ILogger logger, string method, string summary);
 
     private static ActivityContext? ExtractGrpcTraceContext(Metadata? headers)
     {

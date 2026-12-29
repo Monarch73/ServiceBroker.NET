@@ -943,9 +943,7 @@ public sealed class PoisonHandlingAndLockResilienceIntegrationTests
             // Wait for the 12 s consumer to finish, then verify background worker alters q_ph_ru_src to OFF.
             await busyConsumerState.Exited.Task.WaitAsync(TimeSpan.FromSeconds(20), ct);
             await WaitForPoisonHandlingStateAsync(testDb.ConnectionString, "q_ph_ru_src", expected: false, TimeSpan.FromSeconds(25), ct);
-            Assert.IsTrue(
-                logCapture2.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.QueuePoisonMessageHandlingAltered && e.Level == LogLevel.Information),
-                "Expected Information EventId 1024 once deferred q_ph_ru_src update succeeded.");
+            await WaitForLogEventAsync(logCapture2, ServiceBrokerLogEventIds.QueuePoisonMessageHandlingAltered, TimeSpan.FromSeconds(5), ct);
 
             await producerCts.CancelAsync();
             await producerTask;
@@ -1034,9 +1032,7 @@ public sealed class PoisonHandlingAndLockResilienceIntegrationTests
 
             await busyConsumerState.Exited.Task.WaitAsync(TimeSpan.FromSeconds(20), ct);
             await WaitForPoisonHandlingStateAsync(testDb.ConnectionString, "q_ph_reg_busy", expected: false, TimeSpan.FromSeconds(25), ct);
-            Assert.IsTrue(
-                logCapture2.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.QueuePoisonMessageHandlingAltered && e.Level == LogLevel.Information),
-                "Expected Information EventId 1024 once background worker altered q_ph_reg_busy.");
+            await WaitForLogEventAsync(logCapture2, ServiceBrokerLogEventIds.QueuePoisonMessageHandlingAltered, TimeSpan.FromSeconds(5), ct);
         }
         finally
         {
@@ -1251,9 +1247,7 @@ public sealed class PoisonHandlingAndLockResilienceIntegrationTests
             }
 
             await WaitForLogEventAsync(logCapture, ServiceBrokerLogEventIds.QueuePoisonReconcilerRecovered, TimeSpan.FromSeconds(5), ct);
-            Assert.IsTrue(
-                logCapture.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.QueuePoisonMessageHandlingAltered && e.Level == LogLevel.Information),
-                "Expected EventId 1024 once deferred background updates completed.");
+            await WaitForLogEventAsync(logCapture, ServiceBrokerLogEventIds.QueuePoisonMessageHandlingAltered, TimeSpan.FromSeconds(5), ct);
         }
         finally
         {

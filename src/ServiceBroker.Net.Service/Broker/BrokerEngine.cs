@@ -94,6 +94,11 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
             return;
         }
 
+        if (!SqlQueueReceiveLoop.IsCurrentFlowStartupCoordinator && SqlQueueReceiveLoop.IsStartupWaitingForSql(this))
+        {
+            throw new BrokerUnavailableException(SqlTransientErrorDetector.SqlUnavailableClientMessage);
+        }
+
         await _topologyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -102,12 +107,18 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
                 return;
             }
 
+            if (!SqlQueueReceiveLoop.IsCurrentFlowStartupCoordinator && SqlQueueReceiveLoop.IsStartupWaitingForSql(this))
+            {
+                throw new BrokerUnavailableException(SqlTransientErrorDetector.SqlUnavailableClientMessage);
+            }
+
             TopologyOptions topoOptions = _options.ToTopologyOptions(_registeredEndpoints.Values);
             TopologyModel model = TopologyModel.Build(topoOptions);
             await _provisioner.ProvisionAsync(model, topoOptions, cancellationToken).ConfigureAwait(false);
             await _dialogPool.CaptureServiceBrokerGuidAsync(cancellationToken).ConfigureAwait(false);
             _currentModel = model;
             _initialized = true;
+            SqlQueueReceiveLoop.NotifyTopologyInitialized(this);
 
             if (_logger is not null)
             {
@@ -128,6 +139,11 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
                         _options.MaxTotalSqlReceiveWorkers);
                 }
             }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            SqlQueueReceiveLoop.RecordStartupAttemptFailureIfActive(this, ex);
+            throw;
         }
         finally
         {

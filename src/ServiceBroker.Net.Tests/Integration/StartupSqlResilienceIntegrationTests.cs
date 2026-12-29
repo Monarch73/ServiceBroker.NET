@@ -166,6 +166,11 @@ public sealed class StartupSqlResilienceIntegrationTests
         TestContext.WriteLine($"[STARTUP-RECOVERY staticReply={useStaticReplyEndpoint}] ready_ms={readySw.ElapsedMilliseconds}");
 
         Assert.AreEqual(1, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupWaitingForSql), "Expected exactly one EventId 1026 wait warning across all workers.");
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupSqlReady,
+            TimeSpan.FromSeconds(3),
+            ct);
         Assert.AreEqual(1, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupSqlReady), "Expected exactly one EventId 1027 ready information log on recovery.");
 
         var capture = new MessageCapture();
@@ -267,15 +272,276 @@ public sealed class StartupSqlResilienceIntegrationTests
 
         TestContext.WriteLine($"[STARTUP-LOGIN-TIMEOUT scenario={scenario}] stopped_ms={sw.ElapsedMilliseconds}");
         Assert.IsGreaterThanOrEqualTo(1_500, sw.ElapsedMilliseconds, $"Host should wait roughly SqlStartupLoginRetryTimeout before failing '{scenario}' (stopped in {sw.ElapsedMilliseconds} ms).");
+        await WaitForLogPredicateAsync(
+            logCapture,
+            e =>
+                (e.Message.Contains("SqlStartupLoginRetryTimeout", StringComparison.Ordinal)
+                    && e.Message.Contains(expectedSqlError.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                || (e.Exception is ServiceBrokerConfigurationException cfgEx
+                    && cfgEx.Message.Contains("SqlStartupLoginRetryTimeout", StringComparison.Ordinal)
+                    && cfgEx.Message.Contains(expectedSqlError.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)),
+            TimeSpan.FromSeconds(2),
+            ct);
+    }
+
+    [TestMethod]
+    public async Task Startup_UntrustedServerCertificate_StopsHostAfterLoginRetryTimeout()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var builder = new SqlConnectionStringBuilder(testDb.ConnectionString)
+        {
+            Encrypt = SqlConnectionEncryptOption.Mandatory,
+            TrustServerCertificate = false,
+            ConnectTimeout = 2,
+        };
+
+        using var logCapture = new LogCaptureProvider();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await using StartupHost host = await StartupHost.StartAsync(
+            builder.ConnectionString,
+            opt =>
+            {
+                opt.ProvisioningMode = ProvisioningMode.AutoCreate;
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(150);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(300);
+                opt.SqlStartupLoginRetryTimeout = TimeSpan.FromSeconds(2);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("tls-ep"));
+            },
+            logCapture,
+            ct);
+
+        var stoppingTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration reg = host.Lifetime.ApplicationStopping.Register(() => stoppingTcs.TrySetResult());
+        await stoppingTcs.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        sw.Stop();
+
+        TestContext.WriteLine($"[STARTUP-TLS-TIMEOUT] stopped_ms={sw.ElapsedMilliseconds}");
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e =>
+                (e.Message.Contains("SqlStartupLoginRetryTimeout", StringComparison.Ordinal)
+                    && e.Message.Contains("-2146893019", StringComparison.Ordinal))
+                || (e.Exception is ServiceBrokerConfigurationException cfgEx
+                    && cfgEx.Message.Contains("SqlStartupLoginRetryTimeout", StringComparison.Ordinal)
+                    && cfgEx.Message.Contains("-2146893019", StringComparison.Ordinal)),
+            TimeSpan.FromSeconds(2),
+            ct);
+    }
+
+    [TestMethod]
+    public async Task GrpcClient_SqlUnavailableError_ReceivesNeutralTextWhileServerLogsDetails()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        const string secretMissingDb = "sb_secret_missing_db_777";
+        var builder = new SqlConnectionStringBuilder(testDb.ConnectionString)
+        {
+            InitialCatalog = secretMissingDb,
+            ConnectTimeout = 2,
+        };
+
+        using var logCapture = new LogCaptureProvider();
+        await using StartupHost host = await StartupHost.StartAsync(
+            builder.ConnectionString,
+            opt =>
+            {
+                opt.ProvisioningMode = ProvisioningMode.AutoCreate;
+                opt.SqlReconnectMinDelay = TimeSpan.FromSeconds(10);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromSeconds(10);
+                opt.SqlStartupLoginRetryTimeout = TimeSpan.FromSeconds(30);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("neutral-ep"));
+            },
+            logCapture,
+            ct);
+
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupWaitingForSql,
+            TimeSpan.FromSeconds(10),
+            ct);
+
+        var serializer = new SystemTextJsonMessageSerializer();
+        Guid msgId = Guid.CreateVersion7();
+        ReadOnlyMemory<byte> envBytes = serializer.SerializeEnvelope(new MessageEnvelope
+        {
+            EnvelopeVersion = MessageEnvelope.CurrentVersion,
+            MessageId = msgId,
+            MessageType = "urn:message:it-startup:ping:v1",
+            MessageTypes = ["urn:message:it-startup:ping:v1"],
+            SentAt = DateTimeOffset.UtcNow,
+            SourceService = "//servicebroker.net/services/broker/bus",
+            ContentType = serializer.ContentType,
+            Payload = serializer.SerializePayload(new StartupPing("neutral"), typeof(StartupPing)),
+        });
+
+        using var transport = new ServiceBroker.Net.Client.Transport.GrpcBrokerTransport(new ServiceBrokerClientOptions
+        {
+            ServiceAddress = host.GrpcAddress,
+        });
+        BrokerUnavailableException ex = await Assert.ThrowsExactlyAsync<BrokerUnavailableException>(async () =>
+            await transport.SendAsync(
+                new ServiceBroker.Net.Client.Transport.OutgoingTransportMessage(
+                    "neutral-ep",
+                    PartitionKey: null,
+                    ["urn:message:it-startup:ping:v1"],
+                    envBytes),
+                ct));
+
+        Assert.IsInstanceOfType<RpcException>(ex.InnerException);
+        var rpcEx = (RpcException)ex.InnerException;
+        Assert.AreEqual(StatusCode.Unavailable, rpcEx.StatusCode);
+        Assert.DoesNotContain(secretMissingDb, rpcEx.Status.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Cannot open database", rpcEx.Status.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Login failed", rpcEx.Status.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("'sa'", rpcEx.Status.Detail, StringComparison.OrdinalIgnoreCase);
         Assert.IsTrue(
-            logCapture.Entries.Any(e =>
-                e.Message.Contains("SqlStartupLoginRetryTimeout", StringComparison.Ordinal)
-                && e.Message.Contains(expectedSqlError.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
-            || logCapture.Entries.Any(e =>
-                e.Exception is ServiceBrokerConfigurationException cfgEx
-                && cfgEx.Message.Contains("SqlStartupLoginRetryTimeout", StringComparison.Ordinal)
-                && cfgEx.Message.Contains(expectedSqlError.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)),
-            $"Expected clear terminal ServiceBrokerConfigurationException mentioning SqlStartupLoginRetryTimeout and SQL error {expectedSqlError} for '{scenario}'.");
+            logCapture.Entries.Any(static e => e.Message.Contains("4060", StringComparison.Ordinal) || e.Message.Contains(secretMissingDb, StringComparison.Ordinal)),
+            "Expected server logs to contain the actual redacted SQL error details.");
+    }
+
+    [TestMethod]
+    public async Task Startup_ParallelClientSendsDuringOutage_FailFastWithUnavailableWithoutQueueing()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        using TcpListener silentListener = StartSilentTcpListener();
+        string connectionString = BuildConnectionString($"127.0.0.1,{((IPEndPoint)silentListener.LocalEndpoint).Port}", connectTimeoutSeconds: 5);
+
+        using var logCapture = new LogCaptureProvider();
+        await using StartupHost host = await StartupHost.StartAsync(
+            connectionString,
+            opt =>
+            {
+                opt.ProvisioningMode = ProvisioningMode.AutoCreate;
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(200);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(500);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("fastfail-ep"));
+            },
+            logCapture,
+            ct);
+
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupWaitingForSql,
+            TimeSpan.FromSeconds(10),
+            ct);
+
+        var serializer = new SystemTextJsonMessageSerializer();
+        using var transport = new ServiceBroker.Net.Client.Transport.GrpcBrokerTransport(new ServiceBrokerClientOptions
+        {
+            ServiceAddress = host.GrpcAddress,
+        });
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Task<BrokerUnavailableException>[] sends = Enumerable.Range(0, 8).Select(async i =>
+        {
+            Guid msgId = Guid.CreateVersion7();
+            ReadOnlyMemory<byte> envBytes = serializer.SerializeEnvelope(new MessageEnvelope
+            {
+                EnvelopeVersion = MessageEnvelope.CurrentVersion,
+                MessageId = msgId,
+                MessageType = "urn:message:it-startup:ping:v1",
+                MessageTypes = ["urn:message:it-startup:ping:v1"],
+                SentAt = DateTimeOffset.UtcNow,
+                SourceService = "//servicebroker.net/services/broker/bus",
+                ContentType = serializer.ContentType,
+                Payload = serializer.SerializePayload(new StartupPing($"ff-{i}"), typeof(StartupPing)),
+            });
+            return await Assert.ThrowsExactlyAsync<BrokerUnavailableException>(async () =>
+                await transport.SendAsync(
+                    new ServiceBroker.Net.Client.Transport.OutgoingTransportMessage(
+                        "fastfail-ep",
+                        PartitionKey: null,
+                        ["urn:message:it-startup:ping:v1"],
+                        envBytes),
+                    ct));
+        }).ToArray();
+
+        BrokerUnavailableException[] results = await Task.WhenAll(sends);
+        sw.Stop();
+        TestContext.WriteLine($"[STARTUP-FASTFAIL-8] elapsed_ms={sw.ElapsedMilliseconds}");
+
+        Assert.IsLessThan(2_000, sw.ElapsedMilliseconds, $"8 parallel sends must fail fast without queueing (took {sw.ElapsedMilliseconds} ms).");
+        foreach (BrokerUnavailableException ex in results)
+        {
+            Assert.IsInstanceOfType<RpcException>(ex.InnerException);
+            Assert.AreEqual(StatusCode.Unavailable, ((RpcException)ex.InnerException).StatusCode);
+        }
+    }
+
+    [TestMethod]
+    public async Task Startup_BackoffCappedAtFiveSeconds_BecomesReadyPromptlyAfterOutage()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        var realBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString);
+        (string realHost, int realPort) = ParseDataSource(realBuilder.DataSource);
+        int proxyPort = GetUnusedLoopbackPort();
+        var proxyBuilder = new SqlConnectionStringBuilder(testDb.ConnectionString)
+        {
+            DataSource = $"127.0.0.1,{proxyPort}",
+            ConnectTimeout = 2,
+        };
+
+        using var logCapture = new LogCaptureProvider();
+        using var proxy = new ControllableTcpProxy(proxyPort, realHost, realPort);
+
+        await using StartupHost host = await StartupHost.StartAsync(
+            proxyBuilder.ConnectionString,
+            opt =>
+            {
+                opt.ProvisioningMode = ProvisioningMode.AutoCreate;
+                opt.SqlReconnectMinDelay = TimeSpan.FromSeconds(15);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
+                opt.ReplyEndpointName = "wake-rep";
+                opt.Endpoints.Add(new EndpointTopologyDefinition("wake-ep"));
+            },
+            logCapture,
+            ct);
+
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupWaitingForSql,
+            TimeSpan.FromSeconds(10),
+            ct);
+
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, await host.GetStatusAsync("/health/ready", ct));
+
+        // Open SQL proxy while workers sleep in backoff; with the 5s startup cap, /health/ready must recover in <= 8s (vs 15-30s before).
+        proxy.Start();
+
+        var readySw = System.Diagnostics.Stopwatch.StartNew();
+        await host.WaitForReadyAsync(TimeSpan.FromSeconds(8), ct);
+        readySw.Stop();
+        TestContext.WriteLine($"[STARTUP-CAP5S] ready_ms={readySw.ElapsedMilliseconds}");
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupSqlReady,
+            TimeSpan.FromSeconds(2),
+            ct);
+    }
+
+    private static async Task WaitForLogPredicateAsync(
+        LogCaptureProvider logCapture,
+        Func<(LogLevel Level, int EventId, string Message, Exception? Exception), bool> predicate,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow.Add(timeout);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (logCapture.Entries.Any(predicate))
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50), ct).ConfigureAwait(false);
+        }
+
+        Assert.Fail($"Expected log entry was not observed within {timeout.TotalSeconds:F1}s.");
     }
 
     private static string BuildConnectionString(string dataSource, int connectTimeoutSeconds) =>

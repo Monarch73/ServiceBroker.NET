@@ -1,3 +1,6 @@
+using System.ComponentModel;
+using System.Security.Authentication;
+using System.Security.Cryptography;
 using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
@@ -15,6 +18,9 @@ public static class SqlTransientErrorDetector
 
     /// <summary>SQL Server queue disabled error number (<c>FR-039</c>).</summary>
     public const int QueueDisabledErrorNumber = SqlErrorNumbers.QueueDisabled;
+
+    /// <summary>Neutral client-facing message returned over gRPC when SQL Server is unavailable (never leaks DB, login, or host names).</summary>
+    public const string SqlUnavailableClientMessage = "SQL Server backend is temporarily unavailable. Retry shortly.";
 
     private const byte FatalConnectionErrorClass = 20;
     private const double DeadlockMinBackoffMs = 50.0;
@@ -140,11 +146,71 @@ public static class SqlTransientErrorDetector
         MatchesSqlErrorNumber(exception, IsAmbiguousLoginErrorNumber);
 
     /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="sqlErrorNumber"/> is an SSPI/Schannel or CryptoAPI
+    /// TLS/certificate validation error (for example untrusted root <c>-2146893019</c>, wrong principal <c>-2146893022</c>,
+    /// or expired certificate <c>-2146893016</c>).
+    /// </summary>
+    public static bool IsCertificateOrTlsErrorNumber(int sqlErrorNumber) =>
+        sqlErrorNumber is SqlErrorNumbers.SspiUnsupportedFunction
+            or SqlErrorNumbers.SspiNoCredentials
+            or SqlErrorNumbers.SspiWrongPrincipal
+            or SqlErrorNumbers.SspiUntrustedRoot
+            or SqlErrorNumbers.SspiIllegalMessage
+            or SqlErrorNumbers.SspiCertUnknown
+            or SqlErrorNumbers.SspiCertExpired
+            or SqlErrorNumbers.SspiAlgorithmMismatch
+            or SqlErrorNumbers.CertExpired
+            or SqlErrorNumbers.CertUntrustedRoot
+            or SqlErrorNumbers.CertChaining
+            or SqlErrorNumbers.CertRevoked
+            or SqlErrorNumbers.CertCnNoMatch
+            or SqlErrorNumbers.CertWrongUsage;
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a TLS handshake or certificate validation error.
+    /// </summary>
+    public static bool IsCertificateOrTlsError(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (MatchesSqlErrorNumber(exception, IsCertificateOrTlsErrorNumber))
+        {
+            return true;
+        }
+
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is AuthenticationException or CryptographicException)
+            {
+                return true;
+            }
+
+            if (current is Win32Exception win32 && IsCertificateOrTlsErrorNumber(win32.NativeErrorCode))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> indicates a TLS handshake or certificate validation error.
+    /// </summary>
+    public static bool IsCertificateOrTlsError(SqlException exception) =>
+        IsCertificateOrTlsError((Exception)exception);
+
+    /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> represents a transient SQL error.
     /// </summary>
     public static bool IsTransient(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
+        // TLS/certificate errors also report Class 20; check them BEFORE the fatal-class fallback so they stay bounded.
+        if (IsCertificateOrTlsError(exception))
+        {
+            return false;
+        }
+
         if (exception is SqlException sqlEx && HasFatalConnectionClass(sqlEx))
         {
             return true;
@@ -159,12 +225,17 @@ public static class SqlTransientErrorDetector
     public static bool IsTransient(SqlException exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
+        if (IsCertificateOrTlsError(exception))
+        {
+            return false;
+        }
+
         return HasFatalConnectionClass(exception) || MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
     }
 
     /// <summary>
     /// Classifies a startup SQL/initialization exception into permanent failure, indefinite transient connection retry,
-    /// or bounded ambiguous-login retry.
+    /// or bounded ambiguous-login/TLS retry.
     /// </summary>
     public static SqlStartupErrorCategory ClassifyStartupError(Exception exception)
     {
@@ -179,8 +250,8 @@ public static class SqlTransientErrorDetector
             return SqlStartupErrorCategory.Permanent;
         }
 
-        // Check ambiguous login errors before IsTransient so 4060/4064/18456 are always bounded by SqlStartupLoginRetryTimeout.
-        if (IsAmbiguousLoginError(exception))
+        // Check ambiguous login and TLS/certificate errors before IsTransient so they are always bounded by SqlStartupLoginRetryTimeout.
+        if (IsAmbiguousLoginError(exception) || IsCertificateOrTlsError(exception))
         {
             return SqlStartupErrorCategory.AmbiguousLogin;
         }
@@ -244,7 +315,9 @@ public static class SqlTransientErrorDetector
     public static bool ShouldClearConnectionPool(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return (IsTransient(exception) && !IsDeadlock(exception)) || IsAmbiguousLoginError(exception);
+        return (IsTransient(exception) && !IsDeadlock(exception))
+            || IsAmbiguousLoginError(exception)
+            || IsCertificateOrTlsError(exception);
     }
 
     /// <summary>

@@ -69,6 +69,12 @@ internal sealed partial class BrokerAuthorizationInterceptor(
         }
         catch (Exception ex) when (BrokerGrpcService.MapToRpcException(ex) is { } rpcEx)
         {
+            if (rpcEx.StatusCode == StatusCode.Unavailable && SqlTransientErrorDetector.IsSqlException(ex) && _logger.IsEnabled(LogLevel.Warning))
+            {
+                string summary = SqlTransientErrorDetector.FormatSafeSummary(ex);
+                LogGrpcSqlUnavailable(_logger, context.Method, summary);
+            }
+
             throw rpcEx;
         }
 
@@ -346,6 +352,13 @@ internal sealed partial class BrokerAuthorizationInterceptor(
         MessageEnvelope? envelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, envelopeJsonUtf8);
         return envelope?.MessageTypes ?? [];
     }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.GrpcSqlUnavailable,
+        EventName = "GrpcSqlUnavailable",
+        Level = LogLevel.Warning,
+        Message = "gRPC call '{Method}' failed because SQL Server is unavailable. Returned neutral Unavailable status to client. Cause: {Summary}")]
+    private static partial void LogGrpcSqlUnavailable(ILogger logger, string method, string summary);
 
     [LoggerMessage(
         EventId = ServiceBrokerLogEventIds.GrpcAuthenticationSucceeded,
