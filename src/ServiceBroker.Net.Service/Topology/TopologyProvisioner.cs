@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Exceptions;
@@ -12,7 +13,7 @@ namespace ServiceBroker.Net.Service.Topology;
 /// <see cref="ProvisioningMode.ValidateOnly"/>, or <see cref="ProvisioningMode.None"/> against SQL Server
 /// (<c>FR-006</c>–<c>FR-009</c>, <c>NFR-009</c>, <c>ADR-006</c>).
 /// </summary>
-public sealed class TopologyProvisioner
+public sealed partial class TopologyProvisioner
 {
     private const int MaxIdentifierLength = 128;
     private const int MaxLockResourceLength = 255;
@@ -48,7 +49,8 @@ public sealed class TopologyProvisioner
     private const string ContractExistsSql = "SELECT 1 FROM sys.service_contracts WHERE name = @Name;";
     private const string TableExistsSql = "SELECT 1 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Name;";
     private const string IndexExistsSql = "SELECT 1 FROM sys.indexes AS i INNER JOIN sys.tables AS t ON i.object_id = t.object_id INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id WHERE s.name = @Schema AND t.name = @Table AND i.name = @Name;";
-    private const string QueueExistsSql = "SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = @Schema AND q.name = @Name;";
+    private const string QueuePoisonStateSql =
+        "SELECT q.is_poison_message_handling_enabled FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = @Schema AND q.name = @Name;";
     private const string ServiceExistsSql = "SELECT 1 FROM sys.services WHERE name = @Name;";
     private const string ProcedureExistsSql = "SELECT 1 FROM sys.procedures AS p INNER JOIN sys.schemas AS s ON p.schema_id = s.schema_id WHERE s.name = @Schema AND p.name = @Name;";
 
@@ -60,6 +62,7 @@ public sealed class TopologyProvisioner
     private static readonly string[] RoutingColumnNames = [BindingKeyColumnName, "RoutingKeyPattern", "HeaderFiltersJson", "MatchAllHeaders"];
 
     private readonly ISqlConnectionFactory _connectionFactory;
+    private readonly QueuePoisonHandlingReconciler _reconciler;
     private readonly ILogger<TopologyProvisioner>? _logger;
 
     /// <summary>
@@ -70,9 +73,22 @@ public sealed class TopologyProvisioner
     public TopologyProvisioner(
         ISqlConnectionFactory connectionFactory,
         ILogger<TopologyProvisioner>? logger = null)
+        : this(
+            connectionFactory,
+            new QueuePoisonHandlingReconciler(connectionFactory, (ILogger?)logger),
+            logger)
+    {
+    }
+
+    internal TopologyProvisioner(
+        ISqlConnectionFactory connectionFactory,
+        QueuePoisonHandlingReconciler reconciler,
+        ILogger<TopologyProvisioner>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(reconciler);
         _connectionFactory = connectionFactory;
+        _reconciler = reconciler;
         _logger = logger;
     }
 
@@ -165,7 +181,7 @@ public sealed class TopologyProvisioner
             CompatibilityLevel: reader.IsDBNull(5) ? null : reader.GetInt32(5));
     }
 
-    private static async Task<TopologyProvisioningResult> ValidateOnlyAsync(
+    private async Task<TopologyProvisioningResult> ValidateOnlyAsync(
         SqlConnection connection,
         ITopologyModel model,
         BrokerReadinessInfo readiness,
@@ -195,7 +211,7 @@ public sealed class TopologyProvisioner
             BrokerGuidChanged: false);
     }
 
-    private static async Task<bool> ValidateRequiredObjectsAsync(
+    private async Task<bool> ValidateRequiredObjectsAsync(
         SqlConnection connection,
         ITopologyModel model,
         List<string> missing,
@@ -385,7 +401,7 @@ public sealed class TopologyProvisioner
         }
     }
 
-    private static async Task ValidateQueuesAsync(
+    private async Task ValidateQueuesAsync(
         SqlConnection connection,
         ITopologyModel model,
         List<string> missing,
@@ -393,15 +409,25 @@ public sealed class TopologyProvisioner
     {
         foreach (ServiceBrokerQueueDefinition queue in model.Queues)
         {
-            if (!await SchemaObjectExistsAsync(
-                    connection,
-                    null,
-                    QueueExistsSql,
-                    queue.SchemaName,
-                    queue.QueueName,
-                    cancellationToken).ConfigureAwait(false))
+            await using var cmd = new SqlCommand(QueuePoisonStateSql, connection);
+            cmd.Parameters.Add("@Schema", SqlDbType.NVarChar, MaxIdentifierLength).Value = queue.SchemaName;
+            cmd.Parameters.Add("@Name", SqlDbType.NVarChar, MaxIdentifierLength).Value = queue.QueueName;
+            object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+
+            if (scalar is null or DBNull)
             {
                 missing.Add($"QUEUE:[{queue.SchemaName}].[{queue.QueueName}]");
+                continue;
+            }
+
+            bool actualEnabled = Convert.ToBoolean(scalar, CultureInfo.InvariantCulture);
+            if (actualEnabled != queue.EnableNativePoisonMessageHandling && _logger is not null)
+            {
+                string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(queue.SchemaName, queue.QueueName);
+                string actualStatus = actualEnabled ? "ON" : "OFF";
+                string expectedStatus = queue.EnableNativePoisonMessageHandling ? "ON" : "OFF";
+                string remediationSql = $"ALTER QUEUE {qualifiedQueue} WITH POISON_MESSAGE_HANDLING (STATUS = {expectedStatus});";
+                LogQueuePoisonMessageHandlingMismatch(_logger, qualifiedQueue, actualStatus, expectedStatus, remediationSql);
             }
         }
     }
@@ -428,7 +454,7 @@ public sealed class TopologyProvisioner
         return appliedVersion;
     }
 
-    private static async Task<TopologyProvisioningResult> AutoCreateAsync(
+    private async Task<TopologyProvisioningResult> AutoCreateAsync(
         SqlConnection connection,
         ITopologyModel model,
         BrokerReadinessInfo readiness,
@@ -440,49 +466,59 @@ public sealed class TopologyProvisioner
             throw new ServiceBrokerConfigurationException("ProvisioningLockTimeoutMs must be greater than zero.");
         }
 
-        await using var transaction = (SqlTransaction)await connection
+        bool brokerGuidChanged;
+        await using (var transaction = (SqlTransaction)await connection
             .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
-            .ConfigureAwait(false);
-
-        try
+            .ConfigureAwait(false))
         {
-            await AcquireProvisioningLockAsync(connection, transaction, model.SchemaName, lockTimeoutMs, cancellationToken)
-                .ConfigureAwait(false);
-
-            await VerifyExistingSchemaCompatibilityAsync(connection, transaction, model.SchemaName, cancellationToken)
-                .ConfigureAwait(false);
-
-            await ExecuteProvisioningDdlAsync(connection, transaction, model, cancellationToken)
-                .ConfigureAwait(false);
-
-            bool brokerGuidChanged = await UpsertSchemaVersionAsync(
-                connection,
-                transaction,
-                model.SchemaName,
-                readiness.ServiceBrokerGuid,
-                cancellationToken).ConfigureAwait(false);
-
-            if (brokerGuidChanged)
+            try
             {
-                await PurgeBrokerStateTablesAsync(connection, transaction, model.SchemaName, cancellationToken)
+                await AcquireProvisioningLockAsync(connection, transaction, model.SchemaName, lockTimeoutMs, cancellationToken)
                     .ConfigureAwait(false);
+
+                await VerifyExistingSchemaCompatibilityAsync(connection, transaction, model.SchemaName, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await ExecuteProvisioningDdlAsync(connection, transaction, model, cancellationToken)
+                    .ConfigureAwait(false);
+
+                brokerGuidChanged = await UpsertSchemaVersionAsync(
+                    connection,
+                    transaction,
+                    model.SchemaName,
+                    readiness.ServiceBrokerGuid,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (brokerGuidChanged)
+                {
+                    await PurgeBrokerStateTablesAsync(connection, transaction, model.SchemaName, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
-
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-
-            return new TopologyProvisioningResult(
-                ProvisioningMode.AutoCreate,
-                readiness.DatabaseName,
-                readiness.EngineEdition,
-                readiness.ServiceBrokerGuid,
-                TopologyModel.CurrentSchemaVersion,
-                brokerGuidChanged);
+            catch
+            {
+                await SafeRollbackAsync(transaction).ConfigureAwait(false);
+                throw;
+            }
         }
-        catch
-        {
-            await SafeRollbackAsync(transaction).ConfigureAwait(false);
-            throw;
-        }
+
+        // Reconcile existing queue POISON_MESSAGE_HANDLING outside the provisioning transaction and applock.
+        await _reconciler.ReconcileModelAsync(
+            connection,
+            model,
+            QueuePoisonHandlingReconciler.DefaultStartupTimeBudget,
+            isBackgroundPass: false,
+            cancellationToken).ConfigureAwait(false);
+
+        return new TopologyProvisioningResult(
+            ProvisioningMode.AutoCreate,
+            readiness.DatabaseName,
+            readiness.EngineEdition,
+            readiness.ServiceBrokerGuid,
+            TopologyModel.CurrentSchemaVersion,
+            brokerGuidChanged);
     }
 
     private static async Task VerifyExistingSchemaCompatibilityAsync(
@@ -709,6 +745,18 @@ public sealed class TopologyProvisioner
         object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return scalar is not null and not DBNull;
     }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.QueuePoisonMessageHandlingMismatch,
+        EventName = "QueuePoisonMessageHandlingMismatch",
+        Level = LogLevel.Warning,
+        Message = "Service Broker queue '{QueueName}' has POISON_MESSAGE_HANDLING={ActualStatus} but topology expects {ExpectedStatus} (ValidateOnly mode will not alter the queue). Run: {RemediationSql}")]
+    private static partial void LogQueuePoisonMessageHandlingMismatch(
+        ILogger logger,
+        string queueName,
+        string actualStatus,
+        string expectedStatus,
+        string remediationSql);
 
     private sealed record BrokerReadinessInfo(
         int EngineEdition,

@@ -21,6 +21,7 @@ namespace ServiceBroker.Net.Service.Broker;
 internal sealed partial class EndpointReceiveWorker
 {
     private const string SavepointNamePrefix = "sb_msg_";
+    private const string BatchPlanSavepointName = "sb_batch_plan";
 
     private readonly ITopologyStateProvider _topologyStateProvider;
     private readonly IBrokerTransactionFactory _transactionFactory;
@@ -331,15 +332,16 @@ internal sealed partial class EndpointReceiveWorker
             }
 
             _pipelineState.ClearQueueDisabledState(workerContext.Endpoint.EndpointName);
-            if (outageAttempt > 0)
-            {
-                outageAttempt = 0;
-                LogConnectivityRecovered(_logger, workerContext.Endpoint.EndpointName);
-            }
 
             if (batch.Count == 0)
             {
                 await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                if (outageAttempt > 0)
+                {
+                    outageAttempt = 0;
+                    LogConnectivityRecovered(_logger, workerContext.Endpoint.EndpointName);
+                }
+
                 return new ReceiveIterationOutcome(ShouldBreak: false, outageAttempt);
             }
 
@@ -350,6 +352,12 @@ internal sealed partial class EndpointReceiveWorker
                 batch,
                 acquiredCredits,
                 abortToken).ConfigureAwait(false);
+            if (outageAttempt > 0)
+            {
+                outageAttempt = 0;
+                LogConnectivityRecovered(_logger, workerContext.Endpoint.EndpointName);
+            }
+
             return new ReceiveIterationOutcome(ShouldBreak: false, outageAttempt);
         }
         finally
@@ -419,7 +427,9 @@ internal sealed partial class EndpointReceiveWorker
             bool shouldRollbackOuter = false;
             int poisonThreshold = _pipelineState.GetPoisonRollbackThreshold(workerContext.Endpoint.EndpointName);
             var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
+            var batchAppMessages = new List<ReceivedBrokerMessage>(batch.Count);
             var endedHandles = new HashSet<Guid>();
+            var batchPlan = new BatchSettlementPlan();
             int appMessageIndex = 0;
 
             foreach (ReceivedBrokerMessage message in batch)
@@ -438,15 +448,15 @@ internal sealed partial class EndpointReceiveWorker
                 MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, message.MessageBody);
                 int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
 
-                if (await TryQuarantinePoisonMessageAsync(
+                if (TryPreparePoisonQuarantine(
                         workerContext,
-                        transaction,
                         message,
                         parsedEnvelope,
                         poisonThreshold,
                         redeliveryAttempt,
-                        abortToken).ConfigureAwait(false))
+                        batchPlan))
                 {
+                    batchAppMessages.Add(message);
                     committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                     continue;
                 }
@@ -457,6 +467,7 @@ internal sealed partial class EndpointReceiveWorker
 
                 deliveredAppMessages++;
                 workerContext.CreditWindow.MarkDelivered();
+                batchAppMessages.Add(message);
 
                 SettlementOutcome outcome = await ProcessApplicationMessageAsync(
                     workerContext,
@@ -465,7 +476,7 @@ internal sealed partial class EndpointReceiveWorker
                     parsedEnvelope,
                     redeliveryAttempt,
                     savepointName,
-                    endedHandles,
+                    batchPlan,
                     abortToken).ConfigureAwait(false);
 
                 if (outcome.CommitMessage)
@@ -480,7 +491,21 @@ internal sealed partial class EndpointReceiveWorker
                 }
             }
 
-            await FinalizeBatchTransactionAsync(transaction, shouldRollbackOuter, committedMessageKeys).ConfigureAwait(false);
+            if (shouldRollbackOuter)
+            {
+                await transaction.SafeRollbackAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await ExecuteBatchPlanAndCommitAsync(
+                    workerContext.Endpoint,
+                    transaction,
+                    batchPlan,
+                    endedHandles,
+                    committedMessageKeys,
+                    batchAppMessages,
+                    abortToken).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -508,7 +533,9 @@ internal sealed partial class EndpointReceiveWorker
             ServiceBrokerMetrics.RecordSqlReceiveBatchSize(workerContext.Endpoint.MetricEndpointName, batch.Count);
 
             var committedMessageKeys = new List<(Guid Handle, long Seq)>(batch.Count);
+            var batchAppMessages = new List<ReceivedBrokerMessage>(batch.Count);
             var endedHandles = new HashSet<Guid>();
+            var batchPlan = new BatchSettlementPlan();
 
             await PipelineOutboundDeliveriesAsync(
                 workerContext,
@@ -516,7 +543,9 @@ internal sealed partial class EndpointReceiveWorker
                 batch,
                 progress,
                 committedMessageKeys,
+                batchAppMessages,
                 endedHandles,
+                batchPlan,
                 abortToken).ConfigureAwait(false);
 
             // Immediately return unused credits once the send pipeline finishes so sibling workers pull right away.
@@ -533,10 +562,24 @@ internal sealed partial class EndpointReceiveWorker
                 transaction,
                 progress,
                 committedMessageKeys,
-                endedHandles,
+                batchPlan,
                 abortToken).ConfigureAwait(false);
 
-            await FinalizeBatchTransactionAsync(transaction, shouldRollbackOuter, committedMessageKeys).ConfigureAwait(false);
+            if (shouldRollbackOuter)
+            {
+                await transaction.SafeRollbackAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await ExecuteBatchPlanAndCommitAsync(
+                    workerContext.Endpoint,
+                    transaction,
+                    batchPlan,
+                    endedHandles,
+                    committedMessageKeys,
+                    batchAppMessages,
+                    abortToken).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -566,7 +609,9 @@ internal sealed partial class EndpointReceiveWorker
         IReadOnlyList<ReceivedBrokerMessage> batch,
         PipelinedBatchProgress progress,
         List<(Guid Handle, long Seq)> committedMessageKeys,
+        List<ReceivedBrokerMessage> batchAppMessages,
         HashSet<Guid> endedHandles,
+        BatchSettlementPlan batchPlan,
         CancellationToken abortToken)
     {
         EndpointTopologyModel endpoint = workerContext.Endpoint;
@@ -589,15 +634,15 @@ internal sealed partial class EndpointReceiveWorker
             MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, message.MessageBody);
             int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
 
-            if (await TryQuarantinePoisonMessageAsync(
+            if (TryPreparePoisonQuarantine(
                     workerContext,
-                    transaction,
                     message,
                     parsedEnvelope,
                     poisonThreshold,
                     redeliveryAttempt,
-                    abortToken).ConfigureAwait(false))
+                    batchPlan))
             {
+                batchAppMessages.Add(message);
                 committedMessageKeys.Add((message.ConversationHandle, message.MessageSequenceNumber));
                 continue;
             }
@@ -619,6 +664,7 @@ internal sealed partial class EndpointReceiveWorker
             workerContext.Pending[deliveryId] = delivery;
             progress.DeliveredAppMessages++;
             workerContext.CreditWindow.MarkDelivered();
+            batchAppMessages.Add(message);
 
             DeliveredBrokerMessage outboundDelivery = CreateOutboundDelivery(
                 deliveryId,
@@ -658,7 +704,7 @@ internal sealed partial class EndpointReceiveWorker
         IBrokerTransactionContext transaction,
         PipelinedBatchProgress progress,
         List<(Guid Handle, long Seq)> committedMessageKeys,
-        HashSet<Guid> endedHandles,
+        BatchSettlementPlan batchPlan,
         CancellationToken abortToken)
     {
         EndpointTopologyModel endpoint = workerContext.Endpoint;
@@ -680,7 +726,7 @@ internal sealed partial class EndpointReceiveWorker
                 string savepointName = string.Create(CultureInfo.InvariantCulture, $"{SavepointNamePrefix}{i}");
                 await transaction.SavepointAsync(savepointName, abortToken).ConfigureAwait(false);
 
-                Task<SettlementOutcome> settlementTask = _settlementProcessor.ProcessSettlementAsync(
+                Task<SettlementOutcome> settlementTask = _settlementProcessor.PrepareSettlementAsync(
                     endpoint,
                     transaction,
                     item.Message,
@@ -691,7 +737,7 @@ internal sealed partial class EndpointReceiveWorker
                     item.ExpectsResponse,
                     settlement,
                     workerContext.CreditWindow,
-                    endedHandles,
+                    batchPlan,
                     abortToken,
                     principal: principal,
                     suppressPoisonRecording: workerContext.IsAuthFaulted);
@@ -782,14 +828,13 @@ internal sealed partial class EndpointReceiveWorker
         return true;
     }
 
-    private async Task<bool> TryQuarantinePoisonMessageAsync(
+    private bool TryPreparePoisonQuarantine(
         ReceiveWorkerContext workerContext,
-        IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
         MessageEnvelope? parsedEnvelope,
         int poisonThreshold,
         int redeliveryAttempt,
-        CancellationToken abortToken)
+        BatchSettlementPlan batchPlan)
     {
         // Tier 3: Pre-dispatch PoisonMessageGuard check (quarantines at threshold 3 < 5 before SQL disables queue; FR-039)
         if (!_poisonGuard.ShouldQuarantine(
@@ -802,34 +847,159 @@ internal sealed partial class EndpointReceiveWorker
             return false;
         }
 
-        await _settlementProcessor.QuarantinePoisonMessageAsync(
+        _settlementProcessor.PreparePoisonQuarantine(
             workerContext.Endpoint,
-            transaction,
             message,
             parsedEnvelope,
             rollbackCount,
             poisonReason,
             redeliveryAttempt,
-            abortToken).ConfigureAwait(false);
+            batchPlan);
         return true;
     }
 
-    private async Task FinalizeBatchTransactionAsync(
+    private async Task ExecuteBatchPlanAndCommitAsync(
+        EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
-        bool shouldRollbackOuter,
-        IReadOnlyList<(Guid Handle, long Seq)> committedMessageKeys)
+        BatchSettlementPlan batchPlan,
+        ISet<Guid> endedHandles,
+        List<(Guid Handle, long Seq)> committedMessageKeys,
+        List<ReceivedBrokerMessage> batchAppMessages,
+        CancellationToken abortToken)
     {
-        if (shouldRollbackOuter)
+        EndpointDeadlockRecoveryGate deadlockGate = _pipelineState.GetDeadlockRecoveryGate(endpoint.EndpointName);
+        bool enteredSingleFlight = false;
+        if (deadlockGate.IsRecovering)
         {
-            await transaction.SafeRollbackAsync().ConfigureAwait(false);
-            return;
+            await deadlockGate.WaitSingleFlightAsync(abortToken).ConfigureAwait(false);
+            enteredSingleFlight = true;
         }
 
-        await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-        foreach ((Guid handle, long seq) in committedMessageKeys)
+        try
         {
-            _poisonGuard.Clear(handle, seq);
+            bool useSavepoint = batchPlan.HasOperations;
+            HashSet<(Guid Handle, long Seq)>? quarantinedOwners = null;
+
+            while (true)
+            {
+                if (useSavepoint)
+                {
+                    await transaction.SavepointAsync(BatchPlanSavepointName, abortToken).ConfigureAwait(false);
+                }
+
+                var attemptEndedHandles = new HashSet<Guid>(endedHandles);
+                try
+                {
+                    await _settlementProcessor
+                        .ExecuteBatchPlanAsync(transaction, batchPlan, attemptEndedHandles, abortToken)
+                        .ConfigureAwait(false);
+                    break;
+                }
+                catch (MessageTooLargeException ex) when (useSavepoint && batchPlan.FailingOwnerMessage is { } failingOwner)
+                {
+                    var ownerKey = (failingOwner.ConversationHandle, failingOwner.MessageSequenceNumber);
+                    quarantinedOwners ??= new HashSet<(Guid Handle, long Seq)>();
+
+                    if (!quarantinedOwners.Add(ownerKey) || !batchPlan.TryRemoveOwnerOperations(failingOwner))
+                    {
+                        throw;
+                    }
+
+                    bool rolledBack = await transaction
+                        .TryRollbackToSavepointAsync(BatchPlanSavepointName, abortToken)
+                        .ConfigureAwait(false);
+                    if (!rolledBack)
+                    {
+                        throw;
+                    }
+
+                    batchPlan.FailingOwnerMessage = null;
+                    MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, failingOwner.MessageBody);
+                    int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
+                    _settlementProcessor.PreparePoisonQuarantine(
+                        endpoint,
+                        failingOwner,
+                        parsedEnvelope,
+                        rollbackCount: 1,
+                        poisonReason: $"{ex.GetType().Name}: {ex.Message}",
+                        redeliveryAttempt,
+                        batchPlan);
+                }
+            }
+
+            await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            foreach ((Guid handle, long seq) in committedMessageKeys)
+            {
+                _poisonGuard.Clear(handle, seq);
+            }
+
+            if (committedMessageKeys.Count > 0)
+            {
+                deadlockGate.NotifyCommitSucceeded();
+            }
         }
+        catch (Exception ex) when (
+            SqlTransientErrorDetector.TryGetSqlErrorNumber(ex, out _)
+            || (ex is not OutOfMemoryException and not OperationCanceledException and not BrokerAuthorizationException))
+        {
+            if (batchPlan.FailingOwnerMessage is { } failingMessage)
+            {
+                RecordPoisonFailure(failingMessage, ex);
+            }
+            else
+            {
+                for (int i = 0; i < batchAppMessages.Count; i++)
+                {
+                    RecordPoisonFailure(batchAppMessages[i], ex);
+                }
+            }
+
+            if (SqlTransientErrorDetector.IsDeadlock(ex))
+            {
+                int consecutive = deadlockGate.NotifyDeadlock();
+                await transaction.SafeRollbackAsync().ConfigureAwait(false);
+
+                if (enteredSingleFlight)
+                {
+                    TimeSpan cooldown = ComputeDeadlockBackoffDelay(consecutive - 1);
+                    try
+                    {
+                        await Task.Delay(cooldown, _timeProvider, abortToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Stream or host is aborting.
+                    }
+                }
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (enteredSingleFlight)
+            {
+                deadlockGate.ReleaseSingleFlight();
+            }
+        }
+    }
+
+    private TimeSpan ComputeDeadlockBackoffDelay(int attempt)
+    {
+        TimeSpan baseDelay = SqlTransientErrorDetector.ComputeBackoffDelay(
+            attempt,
+            _options.SqlReconnectMinDelay,
+            _options.SqlReconnectMaxDelay,
+            isDeadlock: true);
+        if (attempt <= 0)
+        {
+            return baseDelay;
+        }
+
+        int multiplier = 1 << Math.Min(attempt, 3);
+        TimeSpan scaled = TimeSpan.FromTicks(baseDelay.Ticks * multiplier);
+        TimeSpan cap = baseDelay > _options.SqlReconnectMaxDelay ? baseDelay : _options.SqlReconnectMaxDelay;
+        return scaled > cap ? cap : scaled;
     }
 
     private async Task<SettlementOutcome> ProcessApplicationMessageAsync(
@@ -839,7 +1009,7 @@ internal sealed partial class EndpointReceiveWorker
         MessageEnvelope? parsedEnvelope,
         int redeliveryAttempt,
         string savepointName,
-        ISet<Guid> endedHandles,
+        BatchSettlementPlan batchPlan,
         CancellationToken abortToken)
     {
         EndpointTopologyModel endpoint = workerContext.Endpoint;
@@ -888,7 +1058,7 @@ internal sealed partial class EndpointReceiveWorker
 
             LogIfSlowConsumer(endpoint, deliveryId, settlement, deliveryStartedTimestamp);
 
-            return await _settlementProcessor.ProcessSettlementAsync(
+            return await _settlementProcessor.PrepareSettlementAsync(
                 endpoint,
                 transaction,
                 message,
@@ -899,7 +1069,7 @@ internal sealed partial class EndpointReceiveWorker
                 expectsResponse,
                 settlement,
                 workerContext.CreditWindow,
-                endedHandles,
+                batchPlan,
                 abortToken,
                 principal: workerContext.Session.Init.Principal ?? BrokerPrincipal.Anonymous,
                 suppressPoisonRecording: workerContext.IsAuthFaulted).ConfigureAwait(false);
@@ -962,6 +1132,11 @@ internal sealed partial class EndpointReceiveWorker
             LogQueueDisabledDetected(_logger, endpoint.EndpointName, endpoint.QueueName);
         }
 
+        if (isDeadlock)
+        {
+            _pipelineState.GetDeadlockRecoveryGate(endpoint.EndpointName).EnsureRecovering();
+        }
+
         if (session is not null)
         {
             session.ClearPoolOnTransientError(ex);
@@ -969,11 +1144,13 @@ internal sealed partial class EndpointReceiveWorker
             session = null;
         }
 
-        TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
-            outageAttempt,
-            _options.SqlReconnectMinDelay,
-            _options.SqlReconnectMaxDelay,
-            isDeadlock);
+        TimeSpan delay = isDeadlock
+            ? ComputeDeadlockBackoffDelay(outageAttempt)
+            : SqlTransientErrorDetector.ComputeBackoffDelay(
+                outageAttempt,
+                _options.SqlReconnectMinDelay,
+                _options.SqlReconnectMaxDelay,
+                isDeadlock: false);
         outageAttempt++;
 
         if (!isQueueDisabled)

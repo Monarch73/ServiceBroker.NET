@@ -95,27 +95,29 @@ For longer backoff windows (10 seconds, 1 minute, 15 minutes, 1 hour) where hold
 ## 4. Tier 3: Native `POISON_MESSAGE_HANDLING` vs. `Service` Poison Defense
 
 ### 4.1 Native SQL Server `POISON_MESSAGE_HANDLING` Reality
-SQL Server Service Broker ships with built-in poison message detection (`CREATE QUEUE [sb].[q_orders] WITH POISON_MESSAGE_HANDLING (STATUS = ON)`):
-- Whenever transactions containing `RECEIVE` on a queue roll back **5 consecutive times** at the queue level, SQL Server automatically sets `STATUS = OFF` (`is_receive_enabled = 0`) on the **entire queue**, halting ALL healthy messages until `ALTER QUEUE [sb].[q_orders] WITH STATUS = ON` is run.
+SQL Server Service Broker ships with built-in poison message detection (`POISON_MESSAGE_HANDLING (STATUS = ON)`):
+- Whenever transactions containing `RECEIVE` on a queue roll back **5 consecutive times** at the queue level (across all workers and service replicas combined), SQL Server automatically sets `STATUS = OFF` (`is_receive_enabled = 0`) on the **entire queue**, halting ALL healthy messages until `ALTER QUEUE [sb].[q_orders] WITH STATUS = ON` is run.
 
 ### 4.2 Side-by-Side: Native `POISON_MESSAGE_HANDLING` vs. ServiceBroker.NET Managed Defense
 
 | Dimension | Native `POISON_MESSAGE_HANDLING (STATUS = ON)` | ServiceBroker.NET Managed Retries, Guard & Native DLQ |
 | :--- | :--- | :--- |
-| **Trigger** | 5 consecutive outer `RECEIVE` SQL rollbacks on the queue | Client `NACK` (retry/DLQ), deserialization failure, or `PoisonMessageGuard` rollback count `>= 3` (covering doomed SQL tx AND repeated client crashes/lease timeouts!) |
+| **Trigger** | 5 consecutive outer `RECEIVE` SQL rollbacks on the queue (across all replicas) | Client `NACK` (retry/DLQ), deserialization failure, savepoint-isolated `MessageTooLargeException`, or `PoisonMessageGuard` rollback count `>= 3` (covering doomed SQL tx AND repeated client crashes/lease timeouts!) |
 | **Counter Tracking** | Opaque SQL Server per-queue consecutive rollback counter | Explicit per-message counters: `RetryAttempt`, `sb-redelivery-count`, and `(Handle, Seq)` rollback tracker in `Service` |
 | **Blast Radius** | **Entire queue disabled** (`is_receive_enabled = 0`) | **Single message isolated** to `[sb].[q_{endpoint}_dlq]`; queue stays `ON` and healthy messages continue |
-| **Crash-Loop Immunity (`SIGKILL`/OOM)** | **Yes** — survives even `Service` process crashes inside SQL Server | Protects `Service` against repeated `Client` crashes (since `Service` stays alive and tracks `PoisonMessageGuard`!); native SQL safety net covers `Service` crash loops |
-| **Role in ServiceBroker.NET** | **Retained (`STATUS = ON`, default) as last-resort circuit breaker** | **Primary error-handling path** — keeps SQL rollback count at `0` for all normal exceptions |
+| **Crash-Loop Immunity (`SIGKILL`/OOM)** | **Yes** — survives even `Service` process crashes inside SQL Server | Protects against repeated `Client` crashes (since `Service` stays alive and tracks `PoisonMessageGuard`!). Does **not** survive repeated `Service` process crashes (in-memory counter resets). |
+| **Role in ServiceBroker.NET** | **`OFF` by default on endpoint queues** (opt-in `true`); **`ON` on DLQ & system queues** | **Primary error-handling path** — keeps SQL rollback count at `0` for all normal exceptions |
 
 ### 4.3 Layered Poison Defense (Inside `ServiceBroker.Net.Service`)
-1. **Layer A — Savepoint Isolation & Explicit `NACK`:** Normal consumer exceptions never roll back the outer SQL `RECEIVE` transaction; `Client` sends `NACK(DelayedRedelivery | DeadLetter | Fault)` and `Service` rolls back only `SAVE TRANSACTION sb_msg_i`, routes cleanly, and **`COMMIT`s** (`0` SQL rollbacks).
+1. **Layer A — Savepoint Isolation & Explicit `NACK`:** Normal consumer exceptions never roll back the outer SQL `RECEIVE` transaction; `Client` sends `NACK(DelayedRedelivery | DeadLetter | Fault)` and `Service` rolls back only `SAVE TRANSACTION sb_msg_i`, routes cleanly, and **`COMMIT`s** (`0` SQL rollbacks). Similarly, deterministic `MessageTooLargeException` errors during batch settlement roll back only the `sb_batch_plan` savepoint, strip the failing message's operations and post-commit callbacks, quarantine that message to DLQ, and commit the healthy messages in the same transaction.
 2. **Layer B — In-Process `PoisonMessageGuard` (Catches Client Crash-Loops, Lease Timeouts & `XACT_STATE() = -1`):**
    - Tracks consecutive outer rollbacks keyed by `(ConversationHandle, MessageSequenceNumber)` in a bounded in-memory LRU cache (`MaxEntries = 10,000`) inside `ServiceBroker.Net.Service`.
-   - Crucially, if a poison message causes a **`Client` process to crash (`SIGKILL` / OOM)** repeatedly, `ServiceBroker.Net.Service` remains alive, counts each stream-abort rollback, and at `PoisonRollbackThreshold` (default **`3`**, strictly `< 5` SQL Server threshold!) immediately quarantines the raw message to `[sb].[q_{endpoint}_dlq]` (`reason: "PoisonMessageQuarantined"`) and `COMMIT`s on the next `RECEIVE` **before** dispatching it to any client again—resetting SQL Server's rollback counter to `0`!
+   - Crucially, if a poison message causes a **`Client` process to crash (`SIGKILL` / OOM)** repeatedly, `ServiceBroker.Net.Service` remains alive, counts each stream-abort rollback, and at `PoisonRollbackThreshold` (default **`3`**, strictly `< 5`!) immediately quarantines the raw message to `[sb].[q_{endpoint}_dlq]` (`reason: "PoisonMessageQuarantined"`) and `COMMIT`s on the next `RECEIVE` **before** dispatching it to any client again.
    - **Deadlocks (`1205`):** Transient SQL deadlocks increment a separate deadlock counter (default limit `4` before quarantine) with randomized backoff (`50ms–500ms`) so transient deadlocks don't prematurely dead-letter valid messages.
-3. **Layer C — Native `POISON_MESSAGE_HANDLING (STATUS = ON)` (Hard `Service` Crash Circuit Breaker):**
-   - If a message triggers a catastrophic crash inside `ServiceBroker.Net.Service` itself where in-memory guard state is lost, SQL Server's 5-rollback detector safely disables the queue.
+3. **Layer C — Native `POISON_MESSAGE_HANDLING` (DLQ/System Safety Net & Endpoint Opt-In):**
+   - Endpoint queues default to `POISON_MESSAGE_HANDLING (STATUS = OFF)` (`EnableNativePoisonMessageHandling = false`) so multi-replica deployments (e.g., Helm default `replicaCount: 2`) and high-concurrency receive workers do not trip a queue-wide shutdown before `PoisonMessageGuard` quarantines a bad message or hanging consumer.
+   - **Service-process crash-loop trade-off:** Because `PoisonMessageGuard` counts are in-memory per replica, if a message crashes `ServiceBroker.Net.Service` itself repeatedly, SQL Server no longer disables an endpoint queue by default. Operators can monitor process restart loops or opt into `EnableNativePoisonMessageHandling = true` on endpoints where halting the queue is preferred.
+   - All DLQ queues (`q_*_dlq`) and system queues (`q_<broker>_bus`, `q_retry`, `q_scheduler`, `q_tsql_initiator`, `q_reply_*`) keep `POISON_MESSAGE_HANDLING (STATUS = ON)`.
    - `Service` monitors SQL error `9617` and `sys.service_queues.is_receive_enabled = 0`: logs Critical alert (`EventId = 5001`), increments `servicebroker.queue.disabled`, highlights the disabled queue prominently in the **Monitoring WebUI**, and transitions `/health/ready` to **`Unhealthy`**.
 
 ---

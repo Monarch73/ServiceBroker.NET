@@ -1278,6 +1278,12 @@ public sealed class GrpcSecurityKestrelE2ETests
         public Task DrainAndEndConversationsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
+        public Task<bool?> TryGetQueuePoisonHandlingAsync(string schemaName, string queueName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<bool?>(null);
+
+        public Task<bool> TryReconcileQueuePoisonHandlingAsync(string schemaName, string queueName, bool expectedEnabled, Action<bool>? onDeferredAltered = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(expectedEnabled);
+
         public Task<bool> TryDropObjectsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);
     }

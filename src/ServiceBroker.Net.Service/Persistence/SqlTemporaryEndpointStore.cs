@@ -48,16 +48,20 @@ internal sealed class SqlTemporaryEndpointStore : ITemporaryEndpointStore
 
     private readonly IBrokerTransactionFactory _transactionFactory;
     private readonly IServiceBrokerTransport _transport;
+    private readonly QueuePoisonHandlingReconciler _poisonReconciler;
 
     public SqlTemporaryEndpointStore(
         IBrokerTransactionFactory transactionFactory,
-        IServiceBrokerTransport transport)
+        IServiceBrokerTransport transport,
+        QueuePoisonHandlingReconciler poisonReconciler)
     {
         ArgumentNullException.ThrowIfNull(transactionFactory);
         ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(poisonReconciler);
 
         _transactionFactory = transactionFactory;
         _transport = transport;
+        _poisonReconciler = poisonReconciler;
     }
 
     public Task<TemporaryEndpointRegistrationResult> RegisterOrRenewAsync(
@@ -423,6 +427,25 @@ internal sealed class SqlTemporaryEndpointStore : ITemporaryEndpointStore
                 cancellationToken).ConfigureAwait(false);
         }
     }
+
+    public Task<bool?> TryGetQueuePoisonHandlingAsync(
+        string schemaName,
+        string queueName,
+        CancellationToken cancellationToken = default) =>
+        _poisonReconciler.TryGetQueuePoisonHandlingAsync(schemaName, queueName, cancellationToken);
+
+    public Task<bool> TryReconcileQueuePoisonHandlingAsync(
+        string schemaName,
+        string queueName,
+        bool expectedEnabled,
+        Action<bool>? onDeferredAltered = null,
+        CancellationToken cancellationToken = default) =>
+        _poisonReconciler.ReconcileSingleQueueAsync(
+            schemaName,
+            queueName,
+            expectedEnabled,
+            onDeferredAltered,
+            cancellationToken);
 
     public async Task<bool> TryDropObjectsAsync(
         string schemaName,

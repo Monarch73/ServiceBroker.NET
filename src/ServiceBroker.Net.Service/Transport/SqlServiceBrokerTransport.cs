@@ -1,6 +1,8 @@
 using System.Data;
+using System.Data.SqlTypes;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
@@ -25,7 +27,33 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
     private const int InitialReceiveListCapacityCap = 16;
     private const int MillisecondsPerSecond = 1_000;
     private const int MaxEndConversationErrorDescriptionLength = 3_000;
+    private const int UnrolledLockThreshold = 16;
     private const string BeginConversationTimerSql = "BEGIN CONVERSATION TIMER (@Handle) TIMEOUT = @TimeoutSeconds;";
+    private const string LockConversationsCursorSql = """
+        DECLARE @h UNIQUEIDENTIFIER, @g UNIQUEIDENTIFIER;
+        DECLARE sb_lock_cursor CURSOR LOCAL FAST_FORWARD FOR
+            SELECT ce.[conversation_handle], ce.[conversation_group_id]
+            FROM OPENJSON(@HandlesJson) AS j
+            INNER JOIN sys.conversation_endpoints AS ce WITH (NOLOCK)
+                ON ce.[conversation_handle] = TRY_CAST(j.[value] AS UNIQUEIDENTIFIER)
+            WHERE ce.[state] IN ('SO', 'CO')
+            ORDER BY CAST(j.[key] AS INT);
+        OPEN sb_lock_cursor;
+        FETCH NEXT FROM sb_lock_cursor INTO @h, @g;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            BEGIN TRY
+                MOVE CONVERSATION @h TO @g;
+            END TRY
+            BEGIN CATCH
+                IF ERROR_NUMBER() NOT IN (8426, 8429, 8462) OR XACT_STATE() = -1
+                    THROW;
+            END CATCH;
+            FETCH NEXT FROM sb_lock_cursor INTO @h, @g;
+        END
+        CLOSE sb_lock_cursor;
+        DEALLOCATE sb_lock_cursor;
+        """;
 
     /// <inheritdoc />
     public async Task<Guid> BeginDialogAsync(
@@ -167,6 +195,87 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 
         command.Parameters.Add("@Body", SqlDbType.VarBinary, -1).Value = messageBody.ToArray();
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task LockConversationsAsync(
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<Guid> conversationHandles,
+        CancellationToken cancellationToken = default)
+    {
+        SqlBrokerTransactionContext sqlContext = UnwrapContext(transaction);
+        ArgumentNullException.ThrowIfNull(conversationHandles);
+
+        Guid[] sortedHandles = SortHandlesForSqlLocking(conversationHandles);
+        if (sortedHandles.Length == 0)
+        {
+            return;
+        }
+
+        if (sortedHandles.Length <= UnrolledLockThreshold)
+        {
+            var sql = new StringBuilder(capacity: 40 + (sortedHandles.Length * 260));
+            sql.AppendLine("DECLARE @g UNIQUEIDENTIFIER;");
+            for (int i = 0; i < sortedHandles.Length; i++)
+            {
+                sql.AppendLine(
+                    CultureInfo.InvariantCulture,
+                    $"SET @g = NULL; SELECT @g = [conversation_group_id] FROM sys.conversation_endpoints WITH (NOLOCK) WHERE [conversation_handle] = @h{i} AND [state] IN ('SO', 'CO'); IF @g IS NOT NULL BEGIN TRY MOVE CONVERSATION @h{i} TO @g; END TRY BEGIN CATCH IF ERROR_NUMBER() NOT IN (8426, 8429, 8462) OR XACT_STATE() = -1 THROW; END CATCH;");
+            }
+
+            await using var command = new SqlCommand(sql.ToString(), sqlContext.Connection, sqlContext.Transaction);
+            for (int i = 0; i < sortedHandles.Length; i++)
+            {
+                command.Parameters.Add(string.Create(CultureInfo.InvariantCulture, $"@h{i}"), SqlDbType.UniqueIdentifier).Value =
+                    sortedHandles[i];
+            }
+
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Fixed-plan OPENJSON cursor path avoids recompiling large ad-hoc batches and removes any SQL parameter limit.
+        string handlesJson = JsonSerializer.Serialize(sortedHandles);
+        await using var cursorCommand = new SqlCommand(LockConversationsCursorSql, sqlContext.Connection, sqlContext.Transaction);
+        cursorCommand.Parameters.Add("@HandlesJson", SqlDbType.NVarChar, -1).Value = handlesJson;
+        await cursorCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deduplicates non-empty conversation handles and sorts them ascending using SQL Server's
+    /// <c>UNIQUEIDENTIFIER</c> comparison semantics (<see cref="SqlGuid"/>).
+    /// </summary>
+    internal static Guid[] SortHandlesForSqlLocking(IReadOnlyList<Guid> conversationHandles)
+    {
+        ArgumentNullException.ThrowIfNull(conversationHandles);
+
+        if (conversationHandles.Count == 0)
+        {
+            return [];
+        }
+
+        var unique = new HashSet<Guid>(conversationHandles.Count);
+        for (int i = 0; i < conversationHandles.Count; i++)
+        {
+            Guid handle = conversationHandles[i];
+            if (handle != Guid.Empty)
+            {
+                unique.Add(handle);
+            }
+        }
+
+        if (unique.Count == 0)
+        {
+            return [];
+        }
+
+        Guid[] sorted = [.. unique];
+        if (sorted.Length > 1)
+        {
+            Array.Sort(sorted, static (left, right) => new SqlGuid(left).CompareTo(new SqlGuid(right)));
+        }
+
+        return sorted;
     }
 
     /// <inheritdoc />

@@ -152,9 +152,29 @@ internal sealed partial class TemporaryEndpointManager : ITemporaryEndpointManag
 
             case TemporaryEndpointRegistrationOutcome.Renewed:
                 TemporaryEndpointRecord renewedRecord = registration.Record ?? candidateRecord;
+                bool effectivePoisonHandling = await _store
+                    .TryReconcileQueuePoisonHandlingAsync(
+                        model.SchemaName,
+                        renewedRecord.QueueName,
+                        enableNativePoisonHandling,
+                        onDeferredAltered: updated => UpdateCachedPoisonHandling(validEndpoint, updated),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (renewedRecord.HasDeadLetterQueue)
+                {
+                    await _store
+                        .TryReconcileQueuePoisonHandlingAsync(
+                            model.SchemaName,
+                            renewedRecord.DeadLetterQueueName!,
+                            expectedEnabled: true,
+                            onDeferredAltered: null,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 EndpointTopologyModel renewedModel = BuildModelFromRecord(
                     renewedRecord,
-                    enableNativePoisonHandling);
+                    effectivePoisonHandling);
                 CacheEndpoint(
                     renewedModel,
                     renewedRecord.OwnerInstanceId,
@@ -245,7 +265,10 @@ internal sealed partial class TemporaryEndpointManager : ITemporaryEndpointManag
             throw new BrokerAuthorizationException(BrokerAuthorizer.GenericDeniedMessage);
         }
 
-        EndpointTopologyModel endpointModel = BuildModelFromRecord(record, enableNativePoisonMessageHandling: true);
+        bool actualPoisonHandling = await _store
+            .TryGetQueuePoisonHandlingAsync(model.SchemaName, record.QueueName, cancellationToken)
+            .ConfigureAwait(false) ?? false;
+        EndpointTopologyModel endpointModel = BuildModelFromRecord(record, actualPoisonHandling);
         TimeSpan orphanTtl = TimeSpan.FromSeconds(ClampTtlSeconds(record.OrphanTtlSeconds));
         CacheEndpoint(endpointModel, record.OwnerInstanceId, record.OwnerPrincipalId, orphanTtl);
         return (endpointModel, orphanTtl);
@@ -427,6 +450,19 @@ internal sealed partial class TemporaryEndpointManager : ITemporaryEndpointManag
         string? ownerPrincipalId,
         TimeSpan orphanTtl) =>
         _cache[endpoint.EndpointName] = new CachedTemporaryEndpoint(endpoint, ownerInstanceId, ownerPrincipalId, orphanTtl);
+
+    private void UpdateCachedPoisonHandling(string endpointName, bool updatedValue)
+    {
+        if (_cache.TryGetValue(endpointName, out CachedTemporaryEndpoint? existing)
+            && existing.Endpoint.EnableNativePoisonMessageHandling != updatedValue)
+        {
+            var updated = existing with
+            {
+                Endpoint = existing.Endpoint with { EnableNativePoisonMessageHandling = updatedValue },
+            };
+            _cache.TryUpdate(endpointName, updated, existing);
+        }
+    }
 
     private async Task CleanupAfterProvisioningFailureAsync(string schemaName, TemporaryEndpointRecord record)
     {

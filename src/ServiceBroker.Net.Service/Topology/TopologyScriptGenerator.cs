@@ -43,7 +43,9 @@ public static class TopologyScriptGenerator
         sb.AppendLine("SET NOCOUNT ON;");
         sb.AppendLine();
 
-        IReadOnlyList<SqlBatchStatement> statements = BuildProvisioningBatchStatements(model);
+        IReadOnlyList<SqlBatchStatement> statements = BuildProvisioningBatchStatements(
+            model,
+            includeExistingQueuePoisonAlter: true);
         bool lastEndedWithGo = false;
         for (int i = 0; i < statements.Count; i++)
         {
@@ -222,8 +224,9 @@ public static class TopologyScriptGenerator
     }
 
     /// <summary>
-    /// Returns the ordered sequence of idempotent DDL statements shared by both
-    /// <see cref="GenerateProvisioningScript"/> and <see cref="TopologyProvisioner"/> (<c>ADR-006</c>).
+    /// Returns the ordered sequence of idempotent DDL statements executed by <see cref="TopologyProvisioner"/>
+    /// inside its provisioning transaction (<c>ADR-006</c>). Existing queue <c>POISON_MESSAGE_HANDLING</c>
+    /// changes are intentionally excluded so <c>AutoCreate</c> reconciles them out-of-transaction with a short lock timeout.
     /// </summary>
     /// <param name="model">The validated topology model.</param>
     /// <returns>An ordered list of idempotent T-SQL DDL statements.</returns>
@@ -231,12 +234,32 @@ public static class TopologyScriptGenerator
     {
         ArgumentNullException.ThrowIfNull(model);
 
-        return BuildProvisioningBatchStatements(model)
+        return BuildProvisioningBatchStatements(model, includeExistingQueuePoisonAlter: false)
             .Select(static s => s.Sql)
             .ToArray();
     }
 
-    private static List<SqlBatchStatement> BuildProvisioningBatchStatements(ITopologyModel model)
+    /// <summary>
+    /// Builds an idempotent <c>ALTER QUEUE</c> statement that updates only <c>POISON_MESSAGE_HANDLING</c>
+    /// without altering queue <c>STATUS</c> (so a disabled queue stays disabled).
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="queueName">The target queue object name.</param>
+    /// <param name="enableNativePoisonMessageHandling">Desired native poison-message handling setting.</param>
+    /// <returns>A validated T-SQL <c>ALTER QUEUE</c> statement.</returns>
+    public static string BuildAlterQueuePoisonMessageHandlingStatement(
+        string schemaName,
+        string queueName,
+        bool enableNativePoisonMessageHandling)
+    {
+        string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, queueName);
+        string poisonStatus = enableNativePoisonMessageHandling ? PoisonStatusOn : PoisonStatusOff;
+        return $"ALTER QUEUE {qualifiedQueue} WITH POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});";
+    }
+
+    private static List<SqlBatchStatement> BuildProvisioningBatchStatements(
+        ITopologyModel model,
+        bool includeExistingQueuePoisonAlter)
     {
         var statements = new List<SqlBatchStatement>();
         string schemaLiteral = EscapeSqlStringLiteral(model.SchemaName);
@@ -290,10 +313,17 @@ public static class TopologyScriptGenerator
             string queueNameLiteral = EscapeSqlStringLiteral(queue.QueueName);
             string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(queue.SchemaName, queue.QueueName);
             string poisonStatus = queue.EnableNativePoisonMessageHandling ? PoisonStatusOn : PoisonStatusOff;
+            int expectedPoisonBit = queue.EnableNativePoisonMessageHandling ? 1 : 0;
+            string createStatement =
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});";
 
-            statements.Add(new SqlBatchStatement(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});",
-                RequiresOwnBatch: false));
+            string queueSql = includeExistingQueuePoisonAlter
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{createStatement}\nELSE IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{queueSchemaLiteral}' AND q.name = N'{queueNameLiteral}' AND q.is_poison_message_handling_enabled <> {expectedPoisonBit})\n    {BuildAlterQueuePoisonMessageHandlingStatement(queue.SchemaName, queue.QueueName, queue.EnableNativePoisonMessageHandling)}")
+                : createStatement;
+
+            statements.Add(new SqlBatchStatement(queueSql, RequiresOwnBatch: false));
         }
 
         // 6. Native Service Broker Services
@@ -390,13 +420,16 @@ public static class TopologyScriptGenerator
         string queueNameLiteral = EscapeSqlStringLiteral(endpoint.QueueName);
         string qualifiedQueue = SqlIdentifierValidator.FormatSchemaQualifiedObject(model.SchemaName, endpoint.QueueName);
         string poisonStatus = endpoint.EnableNativePoisonMessageHandling ? PoisonStatusOn : PoisonStatusOff;
+        int expectedPoisonBit = endpoint.EnableNativePoisonMessageHandling ? 1 : 0;
         string serviceUriLiteral = EscapeSqlStringLiteral(endpoint.ServiceUri);
         string escapedServiceUri = SqlIdentifierValidator.EscapeBracketIdentifier(endpoint.ServiceUri);
         string escapedMessagingContract = SqlIdentifierValidator.EscapeBracketIdentifier(model.MessagingContractUri);
 
         var statements = new List<string>(4)
         {
-            $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{queueNameLiteral}')\n    CREATE QUEUE {qualifiedQueue} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});\nELSE IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{queueNameLiteral}' AND q.is_poison_message_handling_enabled <> {expectedPoisonBit})\n    ALTER QUEUE {qualifiedQueue} WITH POISON_MESSAGE_HANDLING (STATUS = {poisonStatus});"),
             $"IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'{serviceUriLiteral}')\n    CREATE SERVICE {escapedServiceUri} ON QUEUE {qualifiedQueue} ({escapedMessagingContract});",
         };
 
@@ -409,7 +442,7 @@ public static class TopologyScriptGenerator
             string escapedDlqContract = SqlIdentifierValidator.EscapeBracketIdentifier(model.DlqContractUri);
 
             statements.Add(
-                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{dlqNameLiteral}')\n    CREATE QUEUE {qualifiedDlq} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = ON);");
+                $"IF NOT EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{dlqNameLiteral}')\n    CREATE QUEUE {qualifiedDlq} WITH STATUS = ON, RETENTION = OFF, POISON_MESSAGE_HANDLING (STATUS = ON);\nELSE IF EXISTS (SELECT 1 FROM sys.service_queues AS q INNER JOIN sys.schemas AS s ON q.schema_id = s.schema_id WHERE s.name = N'{schemaLiteral}' AND q.name = N'{dlqNameLiteral}' AND q.is_poison_message_handling_enabled <> 1)\n    ALTER QUEUE {qualifiedDlq} WITH POISON_MESSAGE_HANDLING (STATUS = ON);");
             statements.Add(
                 $"IF NOT EXISTS (SELECT 1 FROM sys.services WHERE name = N'{dlqServiceLiteral}')\n    CREATE SERVICE {escapedDlqService} ON QUEUE {qualifiedDlq} ({escapedDlqContract});");
         }

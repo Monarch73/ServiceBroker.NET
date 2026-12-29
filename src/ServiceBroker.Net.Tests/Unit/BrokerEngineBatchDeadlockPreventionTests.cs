@@ -19,7 +19,7 @@ namespace ServiceBroker.Net.Tests.Unit;
 [TestCategory(TestCategories.Unit)]
 public sealed class BrokerEngineBatchDeadlockPreventionTests
 {
-    private static readonly string[] ExpectedCanonicalOrder = ["a-1-a", "a-1-b", "a-5-a", "z-1-a", "z-5-a", "z-5-b"];
+    private static readonly string[] ExpectedOriginalOrder = ["z-5-a", "a-5-a", "a-1-a", "z-1-a", "a-1-b", "z-5-b"];
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -48,8 +48,9 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
     }
 
     [TestMethod]
-    public async Task SendBatchAsync_MultiEndpointAndMultiPartition_SendsInCanonicalOrderPreservingPerSlotFifo()
+    public async Task SendBatchAsync_MultiEndpointAndMultiPartition_PreLocksAllDialogsAndSendsInOriginalOrder()
     {
+        var trace = new List<string>();
         var dialogPool = new RecordingDialogPool
         {
             SlotResolver = static (partitionKey, _) => partitionKey switch
@@ -58,9 +59,11 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
                 "p-low" => 1,
                 _ => 0,
             },
+            Trace = trace,
         };
+        var transport = new UnusedServiceBrokerTransport { Trace = trace };
         var txFactory = new FakeTransactionFactory();
-        using BrokerEngine engine = CreateEngine(dialogPool, txFactory);
+        using BrokerEngine engine = CreateEngine(dialogPool, txFactory, transport: transport);
 
         (string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)[] batch =
         [
@@ -74,8 +77,11 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
 
         await engine.SendBatchAsync(batch, TestContext.CancellationToken);
 
+        Assert.AreEqual(1, transport.LockCallCount, "Multi-dialog batch must pre-lock all distinct dialogs once before the first send.");
+        Assert.AreEqual(4, transport.LastLockedHandles.Count, "Expected exactly 4 distinct dialog handles locked.");
+        Assert.IsTrue(trace[0].StartsWith("lock:", StringComparison.Ordinal), "LockConversationsAsync must execute before the first SEND.");
         CollectionAssert.AreEqual(
-            ExpectedCanonicalOrder,
+            ExpectedOriginalOrder,
             dialogPool.SentItems.Select(static item => Encoding.UTF8.GetString(item.Body.Span)).ToArray());
         Assert.AreEqual(1, txFactory.CommitCount);
         Assert.AreEqual(0, txFactory.RollbackCount);
@@ -125,7 +131,8 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
     private static BrokerEngine CreateEngine(
         RecordingDialogPool dialogPool,
         FakeTransactionFactory txFactory,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        UnusedServiceBrokerTransport? transport = null)
     {
         var options = Options.Create(new SqlServerTransportOptions
         {
@@ -139,7 +146,7 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
         var provisioner = new TopologyProvisioner(sqlFactory);
         var multicast = new MulticastPublishEndpoint(
             new UnusedDialogPoolStore(),
-            new UnusedServiceBrokerTransport(),
+            transport ?? new UnusedServiceBrokerTransport(),
             new UnusedSubscriptionRegistry(),
             dialogPool,
             options,
@@ -174,11 +181,13 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
     {
         private int _nextSlot;
         private int _sendAttempts;
+        private readonly Dictionary<(string Target, int Slot), Guid> _handleMap = [];
 
         public long RotationCount => 0;
         public long NewBrokerRecoveryCount => 0;
         public int FailWithDeadlockAttempts { get; set; }
         public Func<string?, string?, int>? SlotResolver { get; set; }
+        public List<string>? Trace { get; set; }
         public List<(string? PartitionKey, string? Target)> SelectSlotCalls { get; } = [];
         public List<(string TargetServiceUri, int SlotIndex, ReadOnlyMemory<byte> Body)> SentItems { get; } = [];
 
@@ -197,8 +206,16 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
             string targetServiceUri,
             int slotIndex,
             string? contractUri = null,
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            CancellationToken cancellationToken = default)
+        {
+            if (!_handleMap.TryGetValue((targetServiceUri, slotIndex), out Guid handle))
+            {
+                handle = Guid.NewGuid();
+                _handleMap[(targetServiceUri, slotIndex)] = handle;
+            }
+
+            return Task.FromResult(new CachedDialogSlot(handle, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(1), 0));
+        }
 
         public Task<CachedDialogSlot> RecoverBrokenSlotAsync(
             ITopologyModel model,
@@ -226,6 +243,7 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
             }
 
             SentItems.Add((targetServiceUri, slotIndex, messageBody));
+            Trace?.Add($"send:{targetServiceUri}:{slotIndex}");
             return Task.CompletedTask;
         }
 
@@ -328,9 +346,20 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
 
     private sealed class UnusedServiceBrokerTransport : IServiceBrokerTransport
     {
+        public int LockCallCount { get; private set; }
+        public IReadOnlyList<Guid> LastLockedHandles { get; private set; } = [];
+        public List<string>? Trace { get; set; }
+
         public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string fromServiceUri, string toServiceUri, string contractUri, bool enableEncryption = false, int? lifetimeSeconds = null, string? brokerInstanceSpecifier = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default)
+        {
+            LockCallCount++;
+            LastLockedHandles = [.. conversationHandles];
+            Trace?.Add($"lock:{conversationHandles.Count}");
+            return Task.CompletedTask;
+        }
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) => throw new NotSupportedException();

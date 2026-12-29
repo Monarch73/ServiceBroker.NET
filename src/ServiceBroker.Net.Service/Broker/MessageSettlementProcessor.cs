@@ -86,9 +86,23 @@ internal sealed partial class MessageSettlementProcessor
         int redeliveryAttempt,
         CancellationToken cancellationToken)
     {
+        var plan = new BatchSettlementPlan();
+        PreparePoisonQuarantine(endpoint, message, parsedEnvelope, rollbackCount, poisonReason, redeliveryAttempt, plan);
+        await ExecuteBatchPlanAsync(transaction, plan, new HashSet<Guid>(), cancellationToken).ConfigureAwait(false);
+    }
+
+    public void PreparePoisonQuarantine(
+        EndpointTopologyModel endpoint,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        int rollbackCount,
+        string? poisonReason,
+        int redeliveryAttempt,
+        BatchSettlementPlan plan)
+    {
         ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(plan);
 
         var poisonFault = new FaultMetadata(
             ExceptionType: typeof(InvalidOperationException).FullName!,
@@ -98,31 +112,40 @@ internal sealed partial class MessageSettlementProcessor
             RedeliveryAttempts: redeliveryAttempt,
             HostName: Environment.MachineName);
 
-        await _deadLetterRouter.SendToDeadLetterAsync(
-            _topologyStateProvider.CurrentModel,
-            endpoint,
-            transaction,
-            message,
-            parsedEnvelope,
-            DeadLetterReason.PoisonMessageQuarantined,
-            poisonFault,
-            cancellationToken).ConfigureAwait(false);
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+            Kind: BatchSettlementPlan.PlannedOutgoingKind.PoisonQuarantine,
+            TargetServiceUri: null,
+            MessageTypes: null,
+            PartitionKey: null,
+            PayloadBytes: ReadOnlyMemory<byte>.Empty,
+            ParsedEnvelope: parsedEnvelope,
+            OwnerMessage: message,
+            DeadLetterEndpoint: endpoint,
+            ReceivedMessage: message,
+            DeadLetterReason: DeadLetterReason.PoisonMessageQuarantined,
+            Fault: poisonFault,
+            PoisonRollbackCount: rollbackCount));
 
-        _pipelineState.IncrementQuarantinedPoison();
-        ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.MetricEndpointName);
-        string quarantineOutcome = endpoint.HasDeadLetterQueue || !string.IsNullOrWhiteSpace(endpoint.DeadLetterEndpoint)
-            ? "to native DLQ"
-            : "(discarded; DLQ disabled)";
-        LogPoisonMessageQuarantined(
-            _logger,
-            endpoint.EndpointName,
-            message.ConversationHandle,
-            message.MessageSequenceNumber,
-            rollbackCount,
-            quarantineOutcome);
+        plan.AddPostCommitCallback(
+            () =>
+            {
+                _pipelineState.IncrementQuarantinedPoison();
+                ServiceBrokerMetrics.RecordPoisonQuarantined(endpoint.MetricEndpointName);
+                string quarantineOutcome = endpoint.HasDeadLetterQueue || !string.IsNullOrWhiteSpace(endpoint.DeadLetterEndpoint)
+                    ? "to native DLQ"
+                    : "(discarded; DLQ disabled)";
+                LogPoisonMessageQuarantined(
+                    _logger,
+                    endpoint.EndpointName,
+                    message.ConversationHandle,
+                    message.MessageSequenceNumber,
+                    rollbackCount,
+                    quarantineOutcome);
+            },
+            message);
     }
 
-    public Task<SettlementOutcome> ProcessSettlementAsync(
+    public async Task<SettlementOutcome> ProcessSettlementAsync(
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
@@ -138,6 +161,47 @@ internal sealed partial class MessageSettlementProcessor
         BrokerPrincipal? principal = null,
         bool suppressPoisonRecording = false)
     {
+        var plan = new BatchSettlementPlan();
+        SettlementOutcome outcome = await PrepareSettlementAsync(
+            endpoint,
+            transaction,
+            message,
+            parsedEnvelope,
+            redeliveryAttempt,
+            savepointName,
+            deliveryId,
+            expectsResponse,
+            settlement,
+            creditWindow,
+            plan,
+            cancellationToken,
+            principal,
+            suppressPoisonRecording).ConfigureAwait(false);
+
+        if (outcome.CommitMessage && !outcome.RollbackOuterTransaction)
+        {
+            await ExecuteBatchPlanAsync(transaction, plan, endedHandles, cancellationToken).ConfigureAwait(false);
+        }
+
+        return outcome;
+    }
+
+    public Task<SettlementOutcome> PrepareSettlementAsync(
+        EndpointTopologyModel endpoint,
+        IBrokerTransactionContext transaction,
+        ReceivedBrokerMessage message,
+        MessageEnvelope? parsedEnvelope,
+        int redeliveryAttempt,
+        string savepointName,
+        string deliveryId,
+        bool expectsResponse,
+        DeliverySettlement settlement,
+        CreditWindow creditWindow,
+        BatchSettlementPlan plan,
+        CancellationToken cancellationToken,
+        BrokerPrincipal? principal = null,
+        bool suppressPoisonRecording = false)
+    {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(message);
@@ -145,16 +209,16 @@ internal sealed partial class MessageSettlementProcessor
         ArgumentException.ThrowIfNullOrWhiteSpace(deliveryId);
         ArgumentNullException.ThrowIfNull(settlement);
         ArgumentNullException.ThrowIfNull(creditWindow);
-        ArgumentNullException.ThrowIfNull(endedHandles);
+        ArgumentNullException.ThrowIfNull(plan);
 
         BrokerPrincipal effectivePrincipal = principal ?? BrokerPrincipal.Anonymous;
 
         return settlement.Kind switch
         {
             SettlementKind.Ack when settlement.Ack is not null =>
-                ProcessAckAsync(transaction, message, settlement.Ack, effectivePrincipal, endedHandles, cancellationToken),
+                Task.FromResult(PrepareAck(message, settlement.Ack, effectivePrincipal, plan)),
             SettlementKind.Nack when settlement.Nack is not null =>
-                ProcessNackAsync(
+                PrepareNackAsync(
                     endpoint,
                     transaction,
                     message,
@@ -164,10 +228,149 @@ internal sealed partial class MessageSettlementProcessor
                     expectsResponse,
                     settlement.Nack,
                     effectivePrincipal,
-                    endedHandles,
+                    plan,
                     cancellationToken),
             _ => Task.FromResult(ProcessExpiredOrAbandoned(endpoint, message, deliveryId, settlement.Kind, creditWindow, suppressPoisonRecording)),
         };
+    }
+
+    public async Task ExecuteBatchPlanAsync(
+        IBrokerTransactionContext transaction,
+        BatchSettlementPlan plan,
+        ISet<Guid> endedHandles,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(endedHandles);
+
+        // Phase 1: Non-pooled SQL operations (no shared dialog-pool locks).
+        for (int i = 0; i < plan.DeferredSchedules.Count; i++)
+        {
+            BatchSettlementPlan.DeferredScheduleOperation schedule = plan.DeferredSchedules[i];
+            plan.FailingOwnerMessage = schedule.OwnerMessage;
+            await _scheduledMessageService
+                .ScheduleOnTransactionAsync(transaction, schedule.Command, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        for (int i = 0; i < plan.DelayedRedeliveries.Count; i++)
+        {
+            BatchSettlementPlan.DelayedRedeliveryOperation retry = plan.DelayedRedeliveries[i];
+            plan.FailingOwnerMessage = retry.OwnerMessage;
+            await _delayedRetryScheduler
+                .ScheduleAsync(
+                    _topologyStateProvider.CurrentModel,
+                    retry.Endpoint,
+                    transaction,
+                    retry.ParsedEnvelope,
+                    retry.DelaySeconds,
+                    retry.RetryAttempts,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        for (int i = 0; i < plan.ConversationReplies.Count; i++)
+        {
+            BatchSettlementPlan.ConversationReplyOperation reply = plan.ConversationReplies[i];
+            plan.FailingOwnerMessage = reply.OwnerMessage;
+            await SendAndEndConversationIgnoringDialogErrorsAsync(
+                transaction,
+                reply.ConversationHandle,
+                reply.PayloadBytes,
+                endedHandles,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        // Phase 2: Pooled-dialog SQL operations in canonical order preserving native multicast SENDs.
+        if (plan.OutgoingOperations.Count > 0)
+        {
+            if (plan.IsSingleDirectPublishOnly)
+            {
+                BatchSettlementPlan.PlannedOutgoingOperation publish = plan.OutgoingOperations[0];
+                plan.FailingOwnerMessage = publish.OwnerMessage;
+                await _dispatcher
+                    .PublishOnTransactionAsync(
+                        transaction,
+                        publish.MessageTypes ?? [],
+                        publish.PayloadBytes,
+                        publish.PartitionKey,
+                        publish.ParsedEnvelope,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else if (_dispatcher is ICanonicalTransactionDispatcher canonical)
+            {
+                var builder = new CanonicalSendBatchBuilder();
+                for (int i = 0; i < plan.OutgoingOperations.Count; i++)
+                {
+                    BatchSettlementPlan.PlannedOutgoingOperation op = plan.OutgoingOperations[i];
+                    plan.FailingOwnerMessage = op.OwnerMessage;
+                    switch (op.Kind)
+                    {
+                        case BatchSettlementPlan.PlannedOutgoingKind.Send:
+                            canonical.PlanSend(builder, op.TargetServiceUri!, op.PayloadBytes, op.PartitionKey, op.OwnerMessage);
+                            break;
+
+                        case BatchSettlementPlan.PlannedOutgoingKind.Publish:
+                            await canonical
+                                .PlanPublishOnTransactionAsync(
+                                    builder,
+                                    transaction,
+                                    op.MessageTypes ?? [],
+                                    op.PayloadBytes,
+                                    op.PartitionKey,
+                                    op.ParsedEnvelope,
+                                    op.OwnerMessage,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                            break;
+
+                        case BatchSettlementPlan.PlannedOutgoingKind.DeadLetter:
+                        case BatchSettlementPlan.PlannedOutgoingKind.PoisonQuarantine:
+                            CanonicalDialogSend? dlqSend = _deadLetterRouter.PrepareDeadLetterSend(
+                                _topologyStateProvider.CurrentModel,
+                                op.DeadLetterEndpoint!,
+                                op.ReceivedMessage!,
+                                op.ParsedEnvelope,
+                                op.DeadLetterReason,
+                                op.Fault!);
+                            if (dlqSend is { } preparedDlq)
+                            {
+                                builder.AddSend(
+                                    preparedDlq.TargetServiceUri,
+                                    preparedDlq.SlotIndex,
+                                    preparedDlq.MessageTypeUri,
+                                    preparedDlq.PayloadBytes,
+                                    preparedDlq.ContractUri,
+                                    preparedDlq.OnSent,
+                                    op.OwnerMessage);
+                            }
+
+                            break;
+                    }
+                }
+
+                CanonicalExecutionStep[] steps = builder.BuildExecutionPlan();
+                await canonical
+                    .ExecuteCanonicalPlanAsync(
+                        transaction,
+                        steps,
+                        owner => plan.FailingOwnerMessage = owner,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                builder.InvokePostCommitCallbacks();
+            }
+            else
+            {
+                await ExecuteOutgoingOperationsFallbackAsync(transaction, plan, plan.OutgoingOperations, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        // Clear owner attribution before outer CommitAsync so commit-time errors are not blamed on the last message.
+        plan.FailingOwnerMessage = null;
+        plan.InvokePostCommitCallbacks();
     }
 
     internal static DeadLetterReason ResolveDeadLetterReason(int rawReason, bool hasParsedEnvelope)
@@ -180,30 +383,31 @@ internal sealed partial class MessageSettlementProcessor
         return hasParsedEnvelope ? DeadLetterReason.NonRetryableException : DeadLetterReason.DeserializationFailed;
     }
 
-    private async Task<SettlementOutcome> ProcessAckAsync(
-        IBrokerTransactionContext transaction,
+    private SettlementOutcome PrepareAck(
         ReceivedBrokerMessage message,
         DeliveryAckPayload ack,
         BrokerPrincipal principal,
-        ISet<Guid> endedHandles,
-        CancellationToken cancellationToken)
+        BatchSettlementPlan plan)
     {
         // Authorize ALL downstream operations BEFORE executing any SQL send, publish, or schedule
         // so a denied item never produces partial side effects.
         IReadOnlyList<string>[] resolvedPublishTypes = AuthorizeDownstreamAckOperations(principal, ack);
 
-        foreach (DownstreamSendItem downstream in ack.DownstreamSends)
+        for (int i = 0; i < ack.DownstreamSends.Count; i++)
         {
+            DownstreamSendItem downstream = ack.DownstreamSends[i];
             string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(downstream.EndpointName);
             string? partitionKey = string.IsNullOrEmpty(downstream.PartitionKey)
                 ? null
                 : downstream.PartitionKey;
-            await _dispatcher.SendOnTransactionAsync(
-                transaction,
-                targetServiceUri,
-                downstream.EnvelopeJsonUtf8,
-                partitionKey,
-                cancellationToken).ConfigureAwait(false);
+            plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+                Kind: BatchSettlementPlan.PlannedOutgoingKind.Send,
+                TargetServiceUri: targetServiceUri,
+                MessageTypes: null,
+                PartitionKey: partitionKey,
+                PayloadBytes: downstream.EnvelopeJsonUtf8,
+                ParsedEnvelope: null,
+                OwnerMessage: message));
         }
 
         for (int i = 0; i < ack.DownstreamPublishes.Count; i++)
@@ -212,49 +416,108 @@ internal sealed partial class MessageSettlementProcessor
             string? partitionKey = string.IsNullOrEmpty(downstreamPublish.PartitionKey)
                 ? null
                 : downstreamPublish.PartitionKey;
-            await _dispatcher.PublishOnTransactionAsync(
-                transaction,
-                resolvedPublishTypes[i],
-                downstreamPublish.EnvelopeJsonUtf8,
-                partitionKey,
-                downstreamPublish.Envelope,
-                cancellationToken).ConfigureAwait(false);
+            plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+                Kind: BatchSettlementPlan.PlannedOutgoingKind.Publish,
+                TargetServiceUri: null,
+                MessageTypes: resolvedPublishTypes[i],
+                PartitionKey: partitionKey,
+                PayloadBytes: downstreamPublish.EnvelopeJsonUtf8,
+                ParsedEnvelope: downstreamPublish.Envelope,
+                OwnerMessage: message));
         }
 
         if (ack.DownstreamSchedules is { Count: > 0 })
         {
-            foreach (DownstreamScheduleItem downstreamSchedule in ack.DownstreamSchedules)
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow().ToUniversalTime();
+            bool canPlanImmediate = _dispatcher is ICanonicalTransactionDispatcher;
+
+            for (int i = 0; i < ack.DownstreamSchedules.Count; i++)
             {
-                await _scheduledMessageService.ScheduleOnTransactionAsync(
-                    transaction,
-                    new ScheduleMessageCommand(
-                        TokenId: downstreamSchedule.TokenId,
-                        OperationKind: downstreamSchedule.OperationKind,
-                        EndpointName: downstreamSchedule.EndpointName,
-                        PartitionKey: downstreamSchedule.PartitionKey,
-                        MessageTypes: downstreamSchedule.MessageTypes,
-                        EnvelopeJsonUtf8: downstreamSchedule.EnvelopeJsonUtf8,
-                        ScheduledEnqueueTimeUtc: downstreamSchedule.ScheduledEnqueueTimeUtc,
-                        ParsedEnvelope: downstreamSchedule.Envelope),
-                    cancellationToken).ConfigureAwait(false);
+                DownstreamScheduleItem downstreamSchedule = ack.DownstreamSchedules[i];
+                var command = new ScheduleMessageCommand(
+                    TokenId: downstreamSchedule.TokenId,
+                    OperationKind: downstreamSchedule.OperationKind,
+                    EndpointName: downstreamSchedule.EndpointName,
+                    PartitionKey: downstreamSchedule.PartitionKey,
+                    MessageTypes: downstreamSchedule.MessageTypes,
+                    EnvelopeJsonUtf8: downstreamSchedule.EnvelopeJsonUtf8,
+                    ScheduledEnqueueTimeUtc: downstreamSchedule.ScheduledEnqueueTimeUtc,
+                    ParsedEnvelope: downstreamSchedule.Envelope);
+
+                if (!canPlanImmediate)
+                {
+                    plan.DeferredSchedules.Add(new BatchSettlementPlan.DeferredScheduleOperation(command, message));
+                    continue;
+                }
+
+                if (command.EnvelopeJsonUtf8.IsEmpty)
+                {
+                    throw new ServiceBrokerConfigurationException("Scheduled message envelope payload cannot be empty.");
+                }
+
+                if (command.EnvelopeJsonUtf8.Length > _options.MaxMessageSizeBytes)
+                {
+                    plan.DeferredSchedules.Add(new BatchSettlementPlan.DeferredScheduleOperation(command, message));
+                    continue;
+                }
+
+                MessageEnvelope envelope = command.ParsedEnvelope ?? _serializer.DeserializeEnvelope(command.EnvelopeJsonUtf8);
+                (string? validatedEndpoint, IReadOnlyList<string> resolvedMessageTypes, _) =
+                    ScheduledMessageService.ValidateTarget(command, envelope);
+
+                double totalSeconds = Math.Ceiling((command.ScheduledEnqueueTimeUtc.ToUniversalTime() - nowUtc).TotalSeconds);
+                if (totalSeconds > int.MaxValue)
+                {
+                    throw new ServiceBrokerConfigurationException(
+                        $"Scheduled delay exceeds the maximum supported SQL Server conversation timer timeout of {int.MaxValue} seconds.");
+                }
+
+                if (totalSeconds > 0)
+                {
+                    plan.DeferredSchedules.Add(new BatchSettlementPlan.DeferredScheduleOperation(command, message));
+                    continue;
+                }
+
+                string? partitionKey = string.IsNullOrWhiteSpace(command.PartitionKey) ? null : command.PartitionKey;
+                if (command.OperationKind == ScheduledMessageOperationKind.Send)
+                {
+                    string targetServiceUri = _topologyStateProvider.ResolveTargetServiceUri(validatedEndpoint!);
+                    plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+                        Kind: BatchSettlementPlan.PlannedOutgoingKind.Send,
+                        TargetServiceUri: targetServiceUri,
+                        MessageTypes: null,
+                        PartitionKey: partitionKey,
+                        PayloadBytes: command.EnvelopeJsonUtf8,
+                        ParsedEnvelope: envelope,
+                        OwnerMessage: message));
+                }
+                else
+                {
+                    plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+                        Kind: BatchSettlementPlan.PlannedOutgoingKind.Publish,
+                        TargetServiceUri: null,
+                        MessageTypes: resolvedMessageTypes,
+                        PartitionKey: partitionKey,
+                        PayloadBytes: command.EnvelopeJsonUtf8,
+                        ParsedEnvelope: envelope,
+                        OwnerMessage: message));
+                }
             }
         }
 
         // Atomic Request/Response reply + graceful END CONVERSATION (ADR-009, FR-030)
         if (ack.ResponseEnvelopeJsonUtf8.Length > 0)
         {
-            await SendAndEndConversationIgnoringDialogErrorsAsync(
-                transaction,
+            plan.ConversationReplies.Add(new BatchSettlementPlan.ConversationReplyOperation(
                 message.ConversationHandle,
                 ack.ResponseEnvelopeJsonUtf8,
-                endedHandles,
-                cancellationToken).ConfigureAwait(false);
+                message));
         }
 
         return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
     }
 
-    private Task<SettlementOutcome> ProcessNackAsync(
+    private Task<SettlementOutcome> PrepareNackAsync(
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
@@ -264,27 +527,27 @@ internal sealed partial class MessageSettlementProcessor
         bool expectsResponse,
         DeliveryNackPayload nack,
         BrokerPrincipal principal,
-        ISet<Guid> endedHandles,
+        BatchSettlementPlan plan,
         CancellationToken cancellationToken) => nack.Action switch
         {
             DeliveryNackAction.Discard =>
                 Task.FromResult(new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false)),
             DeliveryNackAction.RequestFault when expectsResponse =>
-                ProcessRequestFaultAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, endedHandles, cancellationToken),
+                PrepareRequestFaultAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, plan, cancellationToken),
             DeliveryNackAction.DelayedRedelivery when parsedEnvelope is not null =>
-                ProcessDelayedRedeliveryAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, cancellationToken),
+                PrepareDelayedRedeliveryAsync(endpoint, transaction, message, parsedEnvelope, savepointName, nack, plan, cancellationToken),
             _ =>
-                ProcessDeadLetterAsync(endpoint, transaction, message, parsedEnvelope, redeliveryAttempt, savepointName, nack, principal, cancellationToken),
+                PrepareDeadLetterAsync(endpoint, transaction, message, parsedEnvelope, redeliveryAttempt, savepointName, nack, principal, plan, cancellationToken),
         };
 
-    private async Task<SettlementOutcome> ProcessRequestFaultAsync(
+    private async Task<SettlementOutcome> PrepareRequestFaultAsync(
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
         MessageEnvelope? parsedEnvelope,
         string savepointName,
         DeliveryNackPayload nack,
-        ISet<Guid> endedHandles,
+        BatchSettlementPlan plan,
         CancellationToken cancellationToken)
     {
         if (!await TryRollbackToSavepointOrRecordFailureAsync(
@@ -307,23 +570,22 @@ internal sealed partial class MessageSettlementProcessor
             nack.FaultMessage,
             nack.FaultErrorCode);
 
-        await SendAndEndConversationIgnoringDialogErrorsAsync(
-            transaction,
+        plan.ConversationReplies.Add(new BatchSettlementPlan.ConversationReplyOperation(
             message.ConversationHandle,
             faultBytes,
-            endedHandles,
-            cancellationToken).ConfigureAwait(false);
+            message));
 
         return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
     }
 
-    private async Task<SettlementOutcome> ProcessDelayedRedeliveryAsync(
+    private async Task<SettlementOutcome> PrepareDelayedRedeliveryAsync(
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
         MessageEnvelope parsedEnvelope,
         string savepointName,
         DeliveryNackPayload nack,
+        BatchSettlementPlan plan,
         CancellationToken cancellationToken)
     {
         // Tier 2: Roll back savepoint -> schedule native BEGIN CONVERSATION TIMER -> commit outer tx (0 SQL rollbacks; FR-037)
@@ -337,19 +599,17 @@ internal sealed partial class MessageSettlementProcessor
             return new SettlementOutcome(CommitMessage: false, RollbackOuterTransaction: true);
         }
 
-        await _delayedRetryScheduler.ScheduleAsync(
-            _topologyStateProvider.CurrentModel,
+        plan.DelayedRedeliveries.Add(new BatchSettlementPlan.DelayedRedeliveryOperation(
             endpoint,
-            transaction,
             parsedEnvelope,
             nack.DelaySeconds,
             nack.RetryAttempts,
-            cancellationToken).ConfigureAwait(false);
+            message));
 
         return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
     }
 
-    private async Task<SettlementOutcome> ProcessDeadLetterAsync(
+    private async Task<SettlementOutcome> PrepareDeadLetterAsync(
         EndpointTopologyModel endpoint,
         IBrokerTransactionContext transaction,
         ReceivedBrokerMessage message,
@@ -358,6 +618,7 @@ internal sealed partial class MessageSettlementProcessor
         string savepointName,
         DeliveryNackPayload nack,
         BrokerPrincipal principal,
+        BatchSettlementPlan plan,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<DownstreamPublishItem>? faultPublishes = nack.FaultPublishes;
@@ -409,41 +670,117 @@ internal sealed partial class MessageSettlementProcessor
                 ? Environment.MachineName
                 : nack.ClientHostName);
 
-        await _deadLetterRouter.SendToDeadLetterAsync(
-            _topologyStateProvider.CurrentModel,
-            endpoint,
-            transaction,
-            message,
-            parsedEnvelope,
-            dlqReason,
-            fault,
-            cancellationToken).ConfigureAwait(false);
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+            Kind: BatchSettlementPlan.PlannedOutgoingKind.DeadLetter,
+            TargetServiceUri: null,
+            MessageTypes: null,
+            PartitionKey: null,
+            PayloadBytes: ReadOnlyMemory<byte>.Empty,
+            ParsedEnvelope: parsedEnvelope,
+            OwnerMessage: message,
+            DeadLetterEndpoint: endpoint,
+            ReceivedMessage: message,
+            DeadLetterReason: dlqReason,
+            Fault: fault));
 
         if (faultPublishes is { Count: > 0 } && resolvedFaultTypes is not null)
         {
-            for (int i = 0; i < faultPublishes.Count; i++)
+            int faultCount = faultPublishes.Count;
+            for (int i = 0; i < faultCount; i++)
             {
                 DownstreamPublishItem faultPublish = faultPublishes[i];
                 string? partitionKey = string.IsNullOrEmpty(faultPublish.PartitionKey)
                     ? null
                     : faultPublish.PartitionKey;
-                await _dispatcher.PublishOnTransactionAsync(
-                    transaction,
-                    resolvedFaultTypes[i],
-                    faultPublish.EnvelopeJsonUtf8,
-                    partitionKey,
-                    faultPublish.Envelope,
-                    cancellationToken).ConfigureAwait(false);
+                plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(
+                    Kind: BatchSettlementPlan.PlannedOutgoingKind.Publish,
+                    TargetServiceUri: null,
+                    MessageTypes: resolvedFaultTypes[i],
+                    PartitionKey: partitionKey,
+                    PayloadBytes: faultPublish.EnvelopeJsonUtf8,
+                    ParsedEnvelope: faultPublish.Envelope,
+                    OwnerMessage: message));
             }
 
-            ServiceBrokerMetrics.RecordFaultPublished(
-                endpoint.MetricEndpointName,
-                ServiceBrokerDiagnostics.Components.Service,
-                faultPublishes.Count);
-            LogFaultEventPublished(_logger, endpoint.EndpointName, nack.DeliveryId, faultPublishes.Count);
+            plan.AddPostCommitCallback(
+                () =>
+                {
+                    ServiceBrokerMetrics.RecordFaultPublished(
+                        endpoint.MetricEndpointName,
+                        ServiceBrokerDiagnostics.Components.Service,
+                        faultCount);
+                    LogFaultEventPublished(_logger, endpoint.EndpointName, nack.DeliveryId, faultCount);
+                },
+                message);
         }
 
         return new SettlementOutcome(CommitMessage: true, RollbackOuterTransaction: false);
+    }
+
+    private async Task ExecuteOutgoingOperationsFallbackAsync(
+        IBrokerTransactionContext transaction,
+        BatchSettlementPlan plan,
+        List<BatchSettlementPlan.PlannedOutgoingOperation> operations,
+        CancellationToken cancellationToken)
+    {
+        var sends = new List<(BatchSettlementPlan.PlannedOutgoingOperation Op, int OriginalIndex)>();
+        var nonSends = new List<BatchSettlementPlan.PlannedOutgoingOperation>();
+
+        for (int i = 0; i < operations.Count; i++)
+        {
+            BatchSettlementPlan.PlannedOutgoingOperation op = operations[i];
+            if (op.Kind == BatchSettlementPlan.PlannedOutgoingKind.Send)
+            {
+                sends.Add((op, i));
+            }
+            else
+            {
+                nonSends.Add(op);
+            }
+        }
+
+        sends.Sort(static (left, right) =>
+        {
+            int targetComparison = StringComparer.OrdinalIgnoreCase.Compare(left.Op.TargetServiceUri, right.Op.TargetServiceUri);
+            return targetComparison != 0
+                ? targetComparison
+                : left.OriginalIndex.CompareTo(right.OriginalIndex);
+        });
+
+        for (int i = 0; i < sends.Count; i++)
+        {
+            BatchSettlementPlan.PlannedOutgoingOperation op = sends[i].Op;
+            plan.FailingOwnerMessage = op.OwnerMessage;
+            await _dispatcher
+                .SendOnTransactionAsync(transaction, op.TargetServiceUri!, op.PayloadBytes, op.PartitionKey, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        for (int i = 0; i < nonSends.Count; i++)
+        {
+            BatchSettlementPlan.PlannedOutgoingOperation op = nonSends[i];
+            plan.FailingOwnerMessage = op.OwnerMessage;
+            if (op.Kind == BatchSettlementPlan.PlannedOutgoingKind.Publish)
+            {
+                await _dispatcher
+                    .PublishOnTransactionAsync(transaction, op.MessageTypes ?? [], op.PayloadBytes, op.PartitionKey, op.ParsedEnvelope, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await _deadLetterRouter
+                    .SendToDeadLetterAsync(
+                        _topologyStateProvider.CurrentModel,
+                        op.DeadLetterEndpoint!,
+                        transaction,
+                        op.ReceivedMessage!,
+                        op.ParsedEnvelope,
+                        op.DeadLetterReason,
+                        op.Fault!,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
     }
 
     private bool TryValidateFaultPublishes(

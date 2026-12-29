@@ -640,7 +640,7 @@ public sealed class TopologyModel : ITopologyModel
     public static EndpointTopologyModel BuildEndpointModel(
         string servicePrefix,
         string endpointName,
-        bool enableNativePoisonMessageHandling = true,
+        bool enableNativePoisonMessageHandling = false,
         string? deadLetterEndpoint = null)
     {
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
@@ -670,7 +670,7 @@ public sealed class TopologyModel : ITopologyModel
     public static EndpointTopologyModel BuildTemporaryEndpointModel(
         string servicePrefix,
         string endpointName,
-        bool enableNativePoisonMessageHandling = true,
+        bool enableNativePoisonMessageHandling = false,
         bool enableDeadLetterQueue = false,
         string? deadLetterEndpoint = null)
     {

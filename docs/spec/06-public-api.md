@@ -543,6 +543,7 @@ public interface IReceiveEndpointConfigurator
     int ConcurrencyLimit { get; set; }
     int ReceiveBatchSize { get; set; }
     TimeSpan ReceiveWaitTimeout { get; set; }
+    /// <summary>Default false for endpoint queues; set true to enable SQL Server native POISON_MESSAGE_HANDLING.</summary>
     bool EnableNativePoisonMessageHandling { get; set; }
     int PoisonRollbackThreshold { get; set; }
     UnhandledMessagePolicy UnhandledMessagePolicy { get; set; }

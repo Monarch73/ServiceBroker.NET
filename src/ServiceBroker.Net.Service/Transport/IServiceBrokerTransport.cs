@@ -62,6 +62,20 @@ public interface IServiceBrokerTransport
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Pre-locks distinct active dialog conversations in SQL Server's native ascending <c>UNIQUEIDENTIFIER</c>
+    /// (<see cref="System.Data.SqlTypes.SqlGuid"/>) handle order by issuing a no-op <c>MOVE CONVERSATION @h TO @g</c>
+    /// to each dialog's own current conversation group. Prevents AB-BA conversation-group deadlocks across
+    /// concurrent multi-dialog sends and multicast publishes without mutating dialog state or ordering.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="conversationHandles">The conversation handles to lock.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    Task LockConversationsAsync(
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<Guid> conversationHandles,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Executes native <c>WAITFOR (RECEIVE TOP (@BatchSize) ... FROM [schema].[queue]), TIMEOUT @WaitTimeoutMs</c>
     /// within an active <see cref="IBrokerTransactionContext"/> (<c>FR-011</c>, <c>FR-032</c>).
     /// </summary>

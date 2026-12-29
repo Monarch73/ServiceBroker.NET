@@ -15,7 +15,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Core server-side Service Broker engine inside <c>ServiceBroker.Net.Service</c> coordinating
 /// topology readiness/registration, connection pool guardrails, pooled dialog management, and point-to-point SQL <c>SEND</c>.
 /// </summary>
-public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessageDispatcher, IDisposable
+public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessageDispatcher, ICanonicalTransactionDispatcher, IDisposable
 {
     private const int MaxServiceInstanceIdLength = 48;
     private const int MaxDeadlockRetries = 3;
@@ -137,7 +137,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// </summary>
     public async Task<EndpointTopologyModel> RegisterEndpointAsync(
         string endpointName,
-        bool enableNativePoisonHandling = true,
+        bool enableNativePoisonHandling = false,
         CancellationToken cancellationToken = default)
     {
         string validEndpoint = SqlIdentifierValidator.ValidateEndpointName(endpointName);
@@ -322,51 +322,23 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
 
         EnforceBatchPayloadSize(totalPayloadLength);
 
-        var unorderedSlotsByTarget = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var resolved = new (string TargetServiceUri, int SlotIndex, ReadOnlyMemory<byte> EnvelopeUtf8Bytes)[messages.Count];
+        var builder = new CanonicalSendBatchBuilder();
+        TopologyModel model = _currentModel;
         for (int i = 0; i < messages.Count; i++)
         {
             (string endpointName, ReadOnlyMemory<byte> payload, string? partitionKey) = messages[i];
             string targetServiceUri = ResolveTargetServiceUri(endpointName);
-            int slotIndex;
-            if (string.IsNullOrEmpty(partitionKey))
-            {
-                if (!unorderedSlotsByTarget.TryGetValue(targetServiceUri, out slotIndex))
-                {
-                    slotIndex = _dialogPool.SelectSlot(null, targetServiceUri);
-                    unorderedSlotsByTarget[targetServiceUri] = slotIndex;
-                }
-            }
-            else
-            {
-                slotIndex = _dialogPool.SelectSlot(partitionKey, targetServiceUri);
-            }
-
-            resolved[i] = (targetServiceUri, slotIndex, payload);
+            int slotIndex = builder.SelectSlot(_dialogPool, targetServiceUri, partitionKey);
+            builder.AddSend(targetServiceUri, slotIndex, model.EnvelopeMessageTypeUri, payload);
         }
 
         // Canonical lock ordering prevents AB-BA SQL conversation deadlocks while preserving per-slot FIFO order.
-        var ordered = resolved
-            .OrderBy(static item => item.TargetServiceUri, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(static item => item.SlotIndex)
-            .ToArray();
+        CanonicalExecutionStep[] steps = builder.BuildExecutionPlan();
 
         await ExecuteTransactionalWithDeadlockRetryAsync(
             async (transaction, ct) =>
             {
-                TopologyModel model = _currentModel;
-                foreach ((string targetServiceUri, int slotIndex, ReadOnlyMemory<byte> payload) in ordered)
-                {
-                    await _dialogPool.SendWithRecoveryAsync(
-                        model,
-                        transaction,
-                        targetServiceUri,
-                        slotIndex,
-                        model.EnvelopeMessageTypeUri,
-                        payload,
-                        cancellationToken: ct).ConfigureAwait(false);
-                }
-
+                await ExecuteCanonicalPlanCoreAsync(transaction, steps, onExecutingOwner: null, ct).ConfigureAwait(false);
                 return 0;
             },
             cancellationToken).ConfigureAwait(false);
@@ -376,42 +348,161 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// Atomically publishes a batch of serialized canonical JSON event envelopes inside a single ACID SQL Server transaction (<c>FR-047</c>).
     /// Either every event in the batch commits together, or zero events commit on failure.
     /// </summary>
-    public Task PublishBatchAsync(
+    public async Task PublishBatchAsync(
         IReadOnlyList<PublishBatchItem> messages,
-        CancellationToken cancellationToken = default) =>
-        ExecuteBatchInTransactionAsync(
-            messages,
-            static m => m.EnvelopeUtf8Bytes.Length,
-            (transaction, item, ct) =>
-                PublishOnTransactionAsync(transaction, item.MessageTypes, item.EnvelopeUtf8Bytes, item.PartitionKey, item.ParsedEnvelope, ct),
-            cancellationToken);
-
-    private async Task ExecuteBatchInTransactionAsync<TItem>(
-        IReadOnlyList<TItem> items,
-        Func<TItem, long> getPayloadLength,
-        Func<IBrokerTransactionContext, TItem, CancellationToken, Task> processItemAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(items);
-        if (items.Count == 0)
+        ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Count == 0)
         {
             return;
         }
 
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        EnforceBatchPayloadSize(items.Sum(getPayloadLength));
+        long totalPayloadLength = 0;
+        foreach (PublishBatchItem item in messages)
+        {
+            EnforcePayloadSize(item.EnvelopeUtf8Bytes.Length);
+            totalPayloadLength += item.EnvelopeUtf8Bytes.Length;
+        }
 
-        await ExecuteTransactionalWithDeadlockRetryAsync(
+        EnforceBatchPayloadSize(totalPayloadLength);
+
+        if (messages.Count == 1)
+        {
+            PublishBatchItem single = messages[0];
+            await ExecuteTransactionalWithDeadlockRetryAsync(
+                (transaction, ct) => PublishOnTransactionAsync(
+                    transaction,
+                    single.MessageTypes,
+                    single.EnvelopeUtf8Bytes,
+                    single.PartitionKey,
+                    single.ParsedEnvelope,
+                    ct),
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        CanonicalSendBatchBuilder committedBuilder = await ExecuteTransactionalWithDeadlockRetryAsync(
             async (transaction, ct) =>
             {
-                foreach (TItem item in items)
+                var builder = new CanonicalSendBatchBuilder();
+                foreach (PublishBatchItem item in messages)
                 {
-                    await processItemAsync(transaction, item, ct).ConfigureAwait(false);
+                    await _multicastPublish.PlanPublishOnTransactionAsync(
+                        _currentModel,
+                        transaction,
+                        builder,
+                        item.MessageTypes,
+                        item.EnvelopeUtf8Bytes,
+                        item.PartitionKey,
+                        item.ParsedEnvelope,
+                        ownerMessage: null,
+                        ct).ConfigureAwait(false);
                 }
 
-                return 0;
+                CanonicalExecutionStep[] steps = builder.BuildExecutionPlan();
+                await ExecuteCanonicalPlanCoreAsync(transaction, steps, onExecutingOwner: null, ct).ConfigureAwait(false);
+                return builder;
             },
             cancellationToken).ConfigureAwait(false);
+
+        committedBuilder.InvokePostCommitCallbacks();
+    }
+
+    /// <inheritdoc />
+    void ICanonicalTransactionDispatcher.PlanSend(
+        CanonicalSendBatchBuilder builder,
+        string targetServiceUri,
+        ReadOnlyMemory<byte> envelopeUtf8Bytes,
+        string? partitionKey,
+        ReceivedBrokerMessage? ownerMessage)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        EnforcePayloadSize(envelopeUtf8Bytes.Length);
+
+        int slotIndex = builder.SelectSlot(_dialogPool, targetServiceUri, partitionKey);
+        builder.AddSend(targetServiceUri, slotIndex, _currentModel.EnvelopeMessageTypeUri, envelopeUtf8Bytes, ownerMessage: ownerMessage);
+    }
+
+    /// <inheritdoc />
+    Task ICanonicalTransactionDispatcher.PlanPublishOnTransactionAsync(
+        CanonicalSendBatchBuilder builder,
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<string> messageTypes,
+        ReadOnlyMemory<byte> envelopeUtf8Bytes,
+        string? partitionKey,
+        MessageEnvelope? parsedEnvelope,
+        ReceivedBrokerMessage? ownerMessage,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(messageTypes);
+        EnforcePayloadSize(envelopeUtf8Bytes.Length);
+
+        return _multicastPublish.PlanPublishOnTransactionAsync(
+            _currentModel,
+            transaction,
+            builder,
+            messageTypes,
+            envelopeUtf8Bytes,
+            partitionKey,
+            parsedEnvelope,
+            ownerMessage,
+            cancellationToken);
+    }
+
+    /// <inheritdoc />
+    Task ICanonicalTransactionDispatcher.ExecuteCanonicalPlanAsync(
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<CanonicalExecutionStep> steps,
+        Action<ReceivedBrokerMessage?>? onExecutingOwner,
+        CancellationToken cancellationToken) =>
+        ExecuteCanonicalPlanCoreAsync(transaction, steps, onExecutingOwner, cancellationToken);
+
+    private async Task ExecuteCanonicalPlanCoreAsync(
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<CanonicalExecutionStep> steps,
+        Action<ReceivedBrokerMessage?>? onExecutingOwner,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(steps);
+
+        TopologyModel model = _currentModel;
+        await _multicastPublish
+            .LockDialogsAsync(model, transaction, steps, onExecutingOwner, cancellationToken)
+            .ConfigureAwait(false);
+
+        for (int i = 0; i < steps.Count; i++)
+        {
+            CanonicalExecutionStep step = steps[i];
+            onExecutingOwner?.Invoke(step.OwnerMessage);
+
+            if (step.Targets.Length > 1)
+            {
+                await _multicastPublish
+                    .SendPlannedMulticastAsync(model, transaction, step.Targets, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else if (step.Targets.Length == 1)
+            {
+                CanonicalDialogSend item = step.Targets[0];
+                await _dialogPool.SendWithRecoveryAsync(
+                    model,
+                    transaction,
+                    item.TargetServiceUri,
+                    item.SlotIndex,
+                    item.MessageTypeUri,
+                    item.PayloadBytes,
+                    contractUri: item.ContractUri,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                item.OnSent?.Invoke();
+            }
+
+            step.OnCompleted?.Invoke();
+        }
     }
 
     private async Task<TResult> ExecuteTransactionalWithDeadlockRetryAsync<TResult>(

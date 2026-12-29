@@ -208,7 +208,7 @@ public sealed partial class ScheduledMessageService : IScheduledMessageService
         return true;
     }
 
-    private static (string? EndpointName, IReadOnlyList<string> MessageTypes, string MetricTarget) ValidateTarget(
+    internal static (string? EndpointName, IReadOnlyList<string> MessageTypes, string MetricTarget) ValidateTarget(
         ScheduleMessageCommand command,
         MessageEnvelope envelope)
     {

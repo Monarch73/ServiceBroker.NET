@@ -17,7 +17,11 @@ public interface IReceiveEndpointConfigurator
     /// <summary>Gets or sets the SQL <c>WAITFOR (RECEIVE)</c> wait timeout hint (default 5 seconds).</summary>
     TimeSpan ReceiveWaitTimeout { get; set; }
 
-    /// <summary>Gets or sets whether SQL Server native <c>POISON_MESSAGE_HANDLING (STATUS = ON)</c> is enabled (default <see langword="true"/>).</summary>
+    /// <summary>
+    /// Gets or sets whether SQL Server native <c>POISON_MESSAGE_HANDLING (STATUS = ON)</c> is enabled on this endpoint queue
+    /// (default <see langword="false"/>). <c>PoisonMessageGuard</c> protects endpoint queues from poison loops; set <see langword="true"/>
+    /// to opt into SQL Server's 5-rollback queue shutdown.
+    /// </summary>
     bool EnableNativePoisonMessageHandling { get; set; }
 
     /// <summary>Gets or sets the poison rollback quarantine threshold (default 3, strictly &lt; 5).</summary>

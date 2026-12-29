@@ -158,12 +158,12 @@ Route terminal dead-letters from one or more endpoints to a shared native DLQ se
     "Endpoints": [
       {
         "EndpointName": "orders",
-        "EnableNativePoisonMessageHandling": true,
+        "EnableNativePoisonMessageHandling": false,
         "DeadLetterEndpoint": "shared-errors"
       },
       {
         "EndpointName": "shared-errors",
-        "EnableNativePoisonMessageHandling": true
+        "EnableNativePoisonMessageHandling": false
       }
     ],
     "EndpointRoutes": {

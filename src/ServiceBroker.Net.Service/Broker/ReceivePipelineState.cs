@@ -17,6 +17,7 @@ internal sealed class ReceivePipelineState : IReceiveEndpointDiagnostics, IDispo
     private readonly ConcurrentDictionary<string, long> _receiveBatchCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _poisonThresholds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _disabledQueues = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, EndpointDeadlockRecoveryGate> _deadlockRecoveryGates = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConnectedClientStreamDto> _connectedStreams = new(StringComparer.Ordinal);
     private long _leaseExtensionCount;
     private long _leaseExpirationCount;
@@ -55,6 +56,9 @@ internal sealed class ReceivePipelineState : IReceiveEndpointDiagnostics, IDispo
         _receiveBatchCounts.TryGetValue(endpointName, out long count) ? count : 0;
 
     public bool IsQueueDisabled(string endpointName) => _disabledQueues.ContainsKey(endpointName);
+
+    public EndpointDeadlockRecoveryGate GetDeadlockRecoveryGate(string endpointName) =>
+        _deadlockRecoveryGates.GetOrAdd(endpointName, static _ => new EndpointDeadlockRecoveryGate());
 
     public IReadOnlyList<string> GetDisabledEndpoints() => [.. _disabledQueues.Keys];
 
@@ -155,6 +159,12 @@ internal sealed class ReceivePipelineState : IReceiveEndpointDiagnostics, IDispo
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _globalWorkerSlots.Dispose();
+            foreach (EndpointDeadlockRecoveryGate gate in _deadlockRecoveryGates.Values)
+            {
+                gate.Dispose();
+            }
+
+            _deadlockRecoveryGates.Clear();
         }
     }
 }

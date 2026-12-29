@@ -76,9 +76,30 @@ public sealed partial class DeadLetterRouter
         FaultMetadata fault,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(transaction);
+
+        CanonicalDialogSend? send = PrepareDeadLetterSend(model, endpoint, receivedMessage, parsedEnvelope, reason, fault);
+        if (send is not { } prepared)
+        {
+            return;
+        }
+
+        await SendRawToDlqDialogAsync(model, prepared.TargetServiceUri, transaction, prepared.PayloadBytes, cancellationToken)
+            .ConfigureAwait(false);
+
+        prepared.OnSent?.Invoke();
+    }
+
+    internal CanonicalDialogSend? PrepareDeadLetterSend(
+        ITopologyModel model,
+        EndpointTopologyModel endpoint,
+        ReceivedBrokerMessage receivedMessage,
+        MessageEnvelope? parsedEnvelope,
+        DeadLetterReason reason,
+        FaultMetadata fault)
+    {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(receivedMessage);
         ArgumentNullException.ThrowIfNull(fault);
 
@@ -105,7 +126,7 @@ public sealed partial class DeadLetterRouter
                 LogTemporaryDeadLetterSkipped(_logger, endpoint.EndpointName, reason, messageId, fault.ExceptionType);
             }
 
-            return;
+            return null;
         }
         else
         {
@@ -136,30 +157,37 @@ public sealed partial class DeadLetterRouter
             RawBodyBase64: rawBodyBase64);
 
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnvelope, DlqJsonOptions);
+        Guid dlqMessageId = parsedEnvelope?.MessageId ?? Guid.Empty;
 
-        await SendRawToDlqDialogAsync(model, targetDlqServiceUri, transaction, dlqBytes, cancellationToken)
-            .ConfigureAwait(false);
-
-        Interlocked.Increment(ref _deadLetteredCount);
-        ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.MetricEndpointName, reason);
-        if (_logger is not null)
-        {
-            Guid messageId = parsedEnvelope?.MessageId ?? Guid.Empty;
-            if (customDeadLetterEndpoint is not null)
+        return new CanonicalDialogSend(
+            TargetServiceUri: targetDlqServiceUri,
+            SlotIndex: DlqDialogSlotIndex,
+            MessageTypeUri: model.DlqMessageTypeUri,
+            PayloadBytes: dlqBytes,
+            ContractUri: model.DlqContractUri,
+            OriginalSequence: 0,
+            OnSent: () =>
             {
-                LogMessageDeadLetteredToCustomEndpoint(
-                    _logger,
-                    messageId,
-                    endpoint.EndpointName,
-                    customDeadLetterEndpoint,
-                    reason,
-                    fault.ExceptionType);
-            }
-            else
-            {
-                LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, messageId, fault.ExceptionType);
-            }
-        }
+                Interlocked.Increment(ref _deadLetteredCount);
+                ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.MetricEndpointName, reason);
+                if (_logger is not null)
+                {
+                    if (customDeadLetterEndpoint is not null)
+                    {
+                        LogMessageDeadLetteredToCustomEndpoint(
+                            _logger,
+                            dlqMessageId,
+                            endpoint.EndpointName,
+                            customDeadLetterEndpoint,
+                            reason,
+                            fault.ExceptionType);
+                    }
+                    else
+                    {
+                        LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, dlqMessageId, fault.ExceptionType);
+                    }
+                }
+            });
     }
 
     /// <summary>

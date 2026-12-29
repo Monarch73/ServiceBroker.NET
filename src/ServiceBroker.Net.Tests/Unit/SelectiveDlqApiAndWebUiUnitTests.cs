@@ -924,6 +924,8 @@ public sealed partial class SelectiveDlqApiAndWebUiUnitTests
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
             IBrokerTransactionContext transaction,
             string schemaName,
@@ -1147,6 +1149,12 @@ public sealed partial class SelectiveDlqApiAndWebUiUnitTests
 
         public Task DrainAndEndConversationsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task<bool?> TryGetQueuePoisonHandlingAsync(string schemaName, string queueName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<bool?>(null);
+
+        public Task<bool> TryReconcileQueuePoisonHandlingAsync(string schemaName, string queueName, bool expectedEnabled, Action<bool>? onDeferredAltered = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(expectedEnabled);
 
         public Task<bool> TryDropObjectsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);

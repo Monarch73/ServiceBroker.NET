@@ -6,8 +6,9 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Tier 3 bounded in-memory LRU tracker counting consecutive uncommittable outer SQL rollbacks,
 /// client crash/disconnect aborts, lease expirations, and deadlocks per <c>(ConversationHandle, MessageSequenceNumber)</c>
 /// (<c>FR-039</c>, <c>ADR-008</c>, <c>SPEC-08</c> §4.3, <c>SPEC-09</c> §6.2).
-/// Quarantines messages to native DLQ at <c>PoisonRollbackThreshold</c> (default <c>3 &lt; 5</c>) before SQL Server's
-/// 5-rollback <c>POISON_MESSAGE_HANDLING</c> disables the entire queue.
+/// Quarantines messages to native DLQ at <c>PoisonRollbackThreshold</c> (default <c>3 &lt; 5</c>). Endpoint queues
+/// default to <c>POISON_MESSAGE_HANDLING (STATUS = OFF)</c>, while dead-letter and system queues retain <c>ON</c>
+/// to halt repeated rollback loops at the SQL Server boundary.
 /// </summary>
 public sealed class PoisonMessageGuard
 {

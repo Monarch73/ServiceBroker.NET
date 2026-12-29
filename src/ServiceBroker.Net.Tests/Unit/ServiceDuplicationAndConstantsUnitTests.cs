@@ -27,7 +27,7 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
         "Server=localhost;Database=sb_unit_tests;Integrated Security=true;TrustServerCertificate=true;";
 
     private static readonly string[] ExpectedPostCommitSequence = ["process:1", "commit", "postCommit"];
-    private static readonly int[] ExpectedFourThousandEventIds = [4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4010, 4011, 4012, 4013, 4014, 4015, 4016];
+    private static readonly int[] ExpectedFourThousandEventIds = [4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4010, 4011, 4012, 4013, 4014, 4015, 4016, 4017, 4018];
     private static readonly int[] ExpectedUpperRetryDelays = [1, 2, 4, 8, 16, 30, 30];
     private static readonly int[] ExpectedLowerRetryDelays = [1, 2, 3, 6, 12, 23, 23];
     private static readonly int[] ExpectedClampedRetryDelays = [1, 2, 2, 2];
@@ -564,6 +564,8 @@ public sealed class ServiceDuplicationAndConstantsUnitTests
 
         public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default) =>
             Task.FromResult(receive(cancellationToken));

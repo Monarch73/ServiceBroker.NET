@@ -24,6 +24,10 @@ internal static class ServiceBrokerLogEventIds
     public const int CorruptSubscriptionRowListingFallback = 1019;
     public const int DialogPoolCallerTransactionFallback = 1020;
     public const int SubscriptionRegistryCallerTransactionFallback = 1021;
+    public const int QueuePoisonMessageHandlingMismatch = 1022;
+    public const int QueuePoisonMessageHandlingAlterDeferred = 1023;
+    public const int QueuePoisonMessageHandlingAltered = 1024;
+    public const int QueuePoisonMessageHandlingAlterFailed = 1025;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;
@@ -67,6 +71,8 @@ internal static class ServiceBrokerLogEventIds
     public const int TSqlInitiatorCleanerConnectivityRecovered = 4014;
     public const int TSqlDialogPoolRotated = 4015;
     public const int TSqlDialogOldHandleCloseFailed = 4016;
+    public const int QueuePoisonReconcilerTransientOutage = 4017;
+    public const int QueuePoisonReconcilerRecovered = 4018;
 
     public const int QueueDisabledDetected = 5001;
     public const int PoisonMessageQuarantined = 5002;

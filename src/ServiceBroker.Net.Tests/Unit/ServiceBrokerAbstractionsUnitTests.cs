@@ -79,7 +79,8 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         Assert.AreSame(engine, provider.GetRequiredService<IBrokerMessageDispatcher>());
 
         IHostedService[] hostedServices = provider.GetServices<IHostedService>().ToArray();
-        Assert.AreEqual(9, hostedServices.Length, "Expected exactly 9 IHostedService registrations with zero duplicates.");
+        Assert.AreEqual(10, hostedServices.Length, "Expected exactly 10 IHostedService registrations with zero duplicates.");
+        Assert.AreEqual(1, hostedServices.OfType<QueuePoisonHandlingReconcilerWorker>().Count());
         Assert.AreEqual(1, hostedServices.OfType<InitiatorBusCleanerWorker>().Count());
         Assert.AreEqual(1, hostedServices.OfType<TSqlInitiatorCleanerWorker>().Count());
         Assert.AreEqual(1, hostedServices.OfType<GrpcSecurityStartupHostedService>().Count());
@@ -849,6 +850,8 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             MulticastCalls.Add((conversationHandles, messageTypeUri, messageBody));
             return Task.CompletedTask;
         }
+
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize = SqlServiceBrokerTransport.MaxReceiveBatchSize, int waitTimeoutMs = 5_000, CancellationToken cancellationToken = default)
         {

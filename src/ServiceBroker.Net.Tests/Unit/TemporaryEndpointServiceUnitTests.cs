@@ -249,6 +249,39 @@ public sealed class TemporaryEndpointServiceUnitTests
     }
 
     [TestMethod]
+    public async Task RegisterAsync_RenewedReconcilesPoisonHandlingAndLookupReturnsRealQueueValue()
+    {
+        var store = new InMemoryTemporaryEndpointStore();
+        var manager = CreateManager(store: store);
+
+        EndpointTopologyModel created = await manager.RegisterAsync(TempSlug, "inst-a", "app", 60, enableNativePoisonHandling: true, enableDeadLetterQueue: true, principal: null);
+        Assert.IsTrue(created.EnableNativePoisonMessageHandling);
+        Assert.IsTrue(store.QueuePoisonStates[created.QueueName]);
+
+        // Fresh manager (cold cache) must resolve the real queue value (true), not hardcoded false.
+        var coldManager = CreateManager(store: store);
+        (EndpointTopologyModel Endpoint, TimeSpan OrphanTtl)? resolved = await coldManager.TryResolveActiveEndpointAsync(TempSlug, "inst-a", null);
+        Assert.IsNotNull(resolved);
+        Assert.IsTrue(resolved.Value.Endpoint.EnableNativePoisonMessageHandling);
+
+        // Renew true -> false reconciles queue and returns false.
+        EndpointTopologyModel renewedOff = await manager.RegisterAsync(TempSlug, "inst-a", "app", 60, enableNativePoisonHandling: false, enableDeadLetterQueue: true, principal: null);
+        Assert.IsFalse(renewedOff.EnableNativePoisonMessageHandling);
+        Assert.IsFalse(store.QueuePoisonStates[created.QueueName]);
+
+        // Renew false -> true when deferred returns the real live value (false).
+        store.DeferNextPoisonReconcile = true;
+        EndpointTopologyModel renewedDeferred = await manager.RegisterAsync(TempSlug, "inst-a", "app", 60, enableNativePoisonHandling: true, enableDeadLetterQueue: true, principal: null);
+        Assert.IsFalse(renewedDeferred.EnableNativePoisonMessageHandling);
+        Assert.IsFalse(store.QueuePoisonStates[created.QueueName]);
+
+        // Subsequent non-deferred renew false -> true updates both queue and model.
+        EndpointTopologyModel renewedOn = await manager.RegisterAsync(TempSlug, "inst-a", "app", 60, enableNativePoisonHandling: true, enableDeadLetterQueue: true, principal: null);
+        Assert.IsTrue(renewedOn.EnableNativePoisonMessageHandling);
+        Assert.IsTrue(store.QueuePoisonStates[created.QueueName]);
+    }
+
+    [TestMethod]
     public async Task Teardown_ExecutesSixStepsInOrderDefersOnBusyDropAndReapsOnRetry()
     {
         var steps = new List<string>();
@@ -863,6 +896,7 @@ public sealed class TemporaryEndpointServiceUnitTests
             throw new NotSupportedException();
         public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default)
         {
             await Task.Delay(50, cancellationToken).ConfigureAwait(false);
@@ -1045,8 +1079,44 @@ public sealed class TemporaryEndpointServiceUnitTests
             Task.FromResult<IReadOnlyList<TemporaryEndpointRecord>>(
                 [.. _rows.Values.Where(r => r.IsDraining || r.ExpiresAtUtc <= nowUtc)]);
 
-        public Task ExecuteProvisioningStatementsAsync(ITopologyModel model, EndpointTopologyModel endpoint, CancellationToken cancellationToken = default) =>
-            ProvisioningException is not null ? Task.FromException(ProvisioningException) : Task.CompletedTask;
+        public ConcurrentDictionary<string, bool> QueuePoisonStates { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool DeferNextPoisonReconcile { get; set; }
+
+        public List<(string QueueName, bool ExpectedEnabled)> PoisonReconcileCalls { get; } = [];
+
+        public Task ExecuteProvisioningStatementsAsync(ITopologyModel model, EndpointTopologyModel endpoint, CancellationToken cancellationToken = default)
+        {
+            if (ProvisioningException is not null)
+            {
+                return Task.FromException(ProvisioningException);
+            }
+
+            QueuePoisonStates[endpoint.QueueName] = endpoint.EnableNativePoisonMessageHandling;
+            if (endpoint.HasDeadLetterQueue)
+            {
+                QueuePoisonStates[endpoint.DeadLetterQueueName] = true;
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<bool?> TryGetQueuePoisonHandlingAsync(string schemaName, string queueName, CancellationToken cancellationToken = default) =>
+            Task.FromResult(QueuePoisonStates.TryGetValue(queueName, out bool enabled) ? (bool?)enabled : null);
+
+        public Task<bool> TryReconcileQueuePoisonHandlingAsync(string schemaName, string queueName, bool expectedEnabled, Action<bool>? onDeferredAltered = null, CancellationToken cancellationToken = default)
+        {
+            PoisonReconcileCalls.Add((queueName, expectedEnabled));
+            bool current = QueuePoisonStates.TryGetValue(queueName, out bool existing) ? existing : expectedEnabled;
+            if (DeferNextPoisonReconcile)
+            {
+                DeferNextPoisonReconcile = false;
+                return Task.FromResult(current);
+            }
+
+            QueuePoisonStates[queueName] = expectedEnabled;
+            return Task.FromResult(expectedEnabled);
+        }
 
         public Task DrainAndEndConversationsAsync(string schemaName, TemporaryEndpointRecord record, CancellationToken cancellationToken = default)
         {
@@ -1175,6 +1245,7 @@ public sealed class TemporaryEndpointServiceUnitTests
         public Task<Guid> BeginDialogAsync(IBrokerTransactionContext transaction, string fromServiceUri, string toServiceUri, string contractUri, bool enableEncryption = false, int? lifetimeSeconds = null, string? brokerInstanceSpecifier = null, Guid? relatedConversationGroupId = null, CancellationToken cancellationToken = default) => Task.FromResult(Guid.CreateVersion7());
         public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<ReceivedBrokerMessage>>([]);
         public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) => Task.CompletedTask;

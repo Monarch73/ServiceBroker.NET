@@ -446,6 +446,7 @@ public sealed class ServiceEngineMajorUnitTests
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
             IBrokerTransactionContext transaction,
             string schemaName,

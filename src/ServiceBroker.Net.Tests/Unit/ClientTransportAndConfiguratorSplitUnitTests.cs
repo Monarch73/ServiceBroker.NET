@@ -114,6 +114,41 @@ public sealed class ClientTransportAndConfiguratorSplitUnitTests
     }
 
     [TestMethod]
+    public void ReceiveEndpointConfigurator_EnableNativePoisonMessageHandling_DefaultsFalseAndPropagatesExplicitTrue()
+    {
+        var defaultConfigurator = new ServiceBrokerClientConfigurator();
+        defaultConfigurator.UseBrokerService(opts =>
+        {
+            opts.ClientInstanceId = "ci-1";
+            opts.ApplicationName = "app-1";
+        });
+        defaultConfigurator.ReceiveEndpoint("default-ep", static _ => { });
+        defaultConfigurator.TemporaryEndpoint("default", static _ => { });
+        defaultConfigurator.ReceiveEndpoint("explicit-on-ep", static ep => ep.EnableNativePoisonMessageHandling = true);
+        defaultConfigurator.TemporaryEndpoint("explicit-on", static ep => ep.EnableNativePoisonMessageHandling = true);
+
+        ClientConfigurationSnapshot snapshot = defaultConfigurator.BuildSnapshot(
+            new MessageTypeRegistry(),
+            new KebabCaseEndpointNameFormatter());
+        var options = new ServiceBrokerClientOptions { ClientInstanceId = "ci-1", ApplicationName = "app-1" };
+
+        ClientEndpointRegistration defaultEp = snapshot.Endpoints.Single(static e => e.EndpointName == "default-ep");
+        ClientEndpointRegistration defaultTmp = snapshot.Endpoints.Single(static e => e.EndpointName.StartsWith("tmp-default-", StringComparison.Ordinal));
+        ClientEndpointRegistration explicitOnEp = snapshot.Endpoints.Single(static e => e.EndpointName == "explicit-on-ep");
+        ClientEndpointRegistration explicitOnTmp = snapshot.Endpoints.Single(static e => e.EndpointName.StartsWith("tmp-explicit-on-", StringComparison.Ordinal));
+
+        Assert.IsFalse(defaultEp.EnableNativePoisonMessageHandling);
+        Assert.IsFalse(defaultTmp.EnableNativePoisonMessageHandling);
+        Assert.IsTrue(explicitOnEp.EnableNativePoisonMessageHandling);
+        Assert.IsTrue(explicitOnTmp.EnableNativePoisonMessageHandling);
+
+        Assert.IsFalse(GrpcProtoMapper.ToRegisterEndpointRequest(options, defaultEp, 5000).EnableNativePoisonHandling);
+        Assert.IsFalse(GrpcProtoMapper.ToRegisterEndpointRequest(options, defaultTmp, 5000).EnableNativePoisonHandling);
+        Assert.IsTrue(GrpcProtoMapper.ToRegisterEndpointRequest(options, explicitOnEp, 5000).EnableNativePoisonHandling);
+        Assert.IsTrue(GrpcProtoMapper.ToRegisterEndpointRequest(options, explicitOnTmp, 5000).EnableNativePoisonHandling);
+    }
+
+    [TestMethod]
     public void GrpcProtoMapper_RequestAndResponse_RoundTripWithZeroCopy()
     {
         byte[] reqBytes = Encoding.UTF8.GetBytes("{\"req\":1}");

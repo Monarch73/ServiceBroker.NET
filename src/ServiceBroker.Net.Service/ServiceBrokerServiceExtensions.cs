@@ -102,7 +102,20 @@ public static class ServiceBrokerServiceExtensions
         services.AddSingleton<IDeadLetterQueueStore, SqlDeadLetterQueueStore>();
         services.AddSingleton<IDialogMaintenanceStore, SqlDialogMaintenanceStore>();
         services.AddSingleton<IBrokerCatalogStore, SqlBrokerCatalogStore>();
-        services.AddSingleton<TopologyProvisioner>();
+        services.AddSingleton<QueuePoisonHandlingReconciler>(sp => new QueuePoisonHandlingReconciler(
+            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<ILogger<QueuePoisonHandlingReconciler>>(),
+            sp.GetService<TimeProvider>()));
+        services.AddSingleton<TopologyProvisioner>(sp => new TopologyProvisioner(
+            sp.GetRequiredService<ISqlConnectionFactory>(),
+            sp.GetRequiredService<QueuePoisonHandlingReconciler>(),
+            sp.GetService<ILogger<TopologyProvisioner>>()));
+        services.AddSingleton<QueuePoisonHandlingReconcilerWorker>(sp => new QueuePoisonHandlingReconcilerWorker(
+            sp.GetRequiredService<ITopologyStateProvider>(),
+            sp.GetRequiredService<QueuePoisonHandlingReconciler>(),
+            sp.GetRequiredService<IOptions<SqlServerTransportOptions>>(),
+            sp.GetRequiredService<ILogger<QueuePoisonHandlingReconcilerWorker>>(),
+            sp.GetService<TimeProvider>()));
         services.AddSingleton<ServiceBrokerSystemMessageHandler>();
         services.AddSingleton<EndpointRoutingResolver>();
         services.AddSingleton<DialogPoolManager>();
@@ -151,6 +164,7 @@ public static class ServiceBrokerServiceExtensions
         services.AddHostedService(sp => sp.GetRequiredService<DelayedRetryWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ScheduledMessageWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<TemporaryEndpointReaperWorker>());
+        services.AddHostedService(sp => sp.GetRequiredService<QueuePoisonHandlingReconcilerWorker>());
         services.AddHostedService(sp => sp.GetRequiredService<ReplyEndpointManager>());
 
         return services;

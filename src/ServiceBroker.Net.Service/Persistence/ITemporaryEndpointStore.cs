@@ -125,6 +125,36 @@ public interface ITemporaryEndpointStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Reads the live <c>sys.service_queues.is_poison_message_handling_enabled</c> setting for a queue,
+    /// returning <see langword="null"/> if the queue does not exist.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="queueName">The target queue object name.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The live setting, or <see langword="null"/> if absent.</returns>
+    Task<bool?> TryGetQueuePoisonHandlingAsync(
+        string schemaName,
+        string queueName,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Attempts to reconcile a single queue's <c>POISON_MESSAGE_HANDLING</c> setting outside any transaction
+    /// with a short lock timeout, deferring lock contention to the background reconciler.
+    /// </summary>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="queueName">The target queue object name.</param>
+    /// <param name="expectedEnabled">Desired native poison-message handling setting.</param>
+    /// <param name="onDeferredAltered">Optional callback invoked if a deferred alteration succeeds later.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The actual live setting after the attempt.</returns>
+    Task<bool> TryReconcileQueuePoisonHandlingAsync(
+        string schemaName,
+        string queueName,
+        bool expectedEnabled,
+        Action<bool>? onDeferredAltered = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Attempts to drop the temporary endpoint's SQL service(s) and queue(s) under a short <c>LOCK_TIMEOUT</c>.
     /// Returns <see langword="false"/> if a lock timeout or deadlock defers the drop.
     /// </summary>

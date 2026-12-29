@@ -873,6 +873,7 @@ public sealed class SelectiveDlqManagementServiceUnitTests
 
         public void EnqueueBatch(IReadOnlyList<ReceivedBrokerMessage> batch) => _batches.Enqueue(batch);
 
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
             IBrokerTransactionContext transaction,
             string schemaName,

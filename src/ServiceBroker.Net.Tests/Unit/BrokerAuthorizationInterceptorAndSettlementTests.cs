@@ -1185,6 +1185,8 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
         private readonly ConcurrentQueue<IReadOnlyList<ReceivedBrokerMessage>> _batches = new();
         public void EnqueueBatch(IReadOnlyList<ReceivedBrokerMessage> batch) => _batches.Enqueue(batch);
 
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
             IBrokerTransactionContext transaction,
             string schemaName,

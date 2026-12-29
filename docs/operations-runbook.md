@@ -119,19 +119,32 @@ When `ServiceBroker:Security:Grpc:Mode != None`, `ServiceBroker:Security:Grpc:Im
 ## 5. Incident Response Procedures
 
 ### 5.1 Disabled Queue Alert (`EventId 5001` / SQL Error `9617` / `/health/ready = 503`)
-SQL Server's native `POISON_MESSAGE_HANDLING (STATUS = ON)` disables any receive queue — endpoint queues (`[sb].[q_<endpoint>]`) as well as system queues (`[sb].[q_scheduler]`, `[sb].[q_retry]`, `[sb].[q_<broker>_bus]`) — if 5 consecutive outer SQL rollbacks occur. Typical causes are:
+Endpoint queues (`[sb].[q_<endpoint>]`, durable and temporary) default to `POISON_MESSAGE_HANDLING (STATUS = OFF)` (`EnableNativePoisonMessageHandling = false`) so multi-replica deployments and concurrent workers do not aggregate rollbacks into an unintended queue-wide shutdown before `PoisonMessageGuard` quarantines a poison message or hanging consumer. Dead-letter queues (`[sb].[q_<endpoint>_dlq]`) and system queues (`[sb].[q_scheduler]`, `[sb].[q_retry]`, `[sb].[q_<broker>_bus]`, `[sb].[q_tsql_initiator]`, `[sb].[q_reply_*]`) keep `POISON_MESSAGE_HANDLING (STATUS = ON)`, and operators may explicitly set `EnableNativePoisonMessageHandling = true` on any endpoint queue.
+
+When `POISON_MESSAGE_HANDLING (STATUS = ON)` is active, SQL Server disables a receive queue after 5 consecutive outer SQL rollbacks. Typical causes are:
 - `ServiceBroker.Net.Service` crashed or restarted 5 consecutive times on the same message before `PoisonMessageGuard` could quarantine it at attempt 3.
 - The outer SQL receive transaction became doomed (`XACT_STATE() = -1`) or lost its SQL connection 5 consecutive times (for example during a severe SQL outage, killed session, or sustained connection-pool exhaustion where even the receive or re-arm transaction cannot commit). When the outer transaction remains committable (`XACT_STATE() = 1`), `ScheduledMessageWorker` (`EventId 2019`) and `DelayedRetryWorker` (`EventId 2020`) roll back to a per-message savepoint and re-arm the native conversation timer with growing backoff, incurring zero outer rollbacks.
 1. Inspect the disabled queue via WebUI (`/`), `GET /api/v1/diagnostics/overview`, or SQL:
    ```sql
-   SELECT name, is_receive_enabled FROM sys.service_queues WHERE is_receive_enabled = 0;
+   SELECT name, is_receive_enabled, is_poison_message_handling_enabled
+   FROM sys.service_queues
+   WHERE is_receive_enabled = 0;
    ```
-2. Inspect the head message in the queue or check `Service` logs for `EventId 2019` / `2020` / `4003` / `4011` / `5001` / `5002`.
+2. Inspect the head message in the queue or check `Service` logs for `EventId 1022` / `2019` / `2020` / `4003` / `4011` / `5001` / `5002`.
 3. Re-enable once resolved (for example `q_<endpoint>`, `q_scheduler`, or `q_retry`):
    ```sql
    ALTER QUEUE [sb].[<queue_name>] WITH STATUS = ON;
    ```
    `/health/ready` and SQL receive workers automatically recover within seconds.
+4. **Upgrading existing endpoint queues:**
+   - **`AutoCreate` mode:** `AutoCreate` does **not** run `ALTER QUEUE` inside its provisioning transaction (so rolling updates never hold `Sch-M` waits inside `sp_getapplock`). After commit, `QueuePoisonHandlingReconciler` alters each differing queue in its own autocommit command with `SET LOCK_TIMEOUT 500;` (always resetting `SET LOCK_TIMEOUT -1;`) without changing queue `STATUS`, within a ~2 s startup/registration budget. Queues that hit lock contention (`1222`/`1205`) or exceed the budget log Warning `EventId 1023` once with the manual SQL and retry in the background every 10 s via `QueuePoisonHandlingReconcilerWorker` (logging Information `EventId 1024` once updated). Non-lock failures (e.g., missing permissions) log Warning `EventId 1025` without stopping startup. If SQL connectivity is lost mid-`ALTER QUEUE` (including `KILL <spid>` error `596` or a closed connection), pending queues are preserved rather than dropped: startup/registration schedules a full background rescan, temporary renewals are deferred with `EventId 1023`, and background retries log Warning `EventId 4017` and Information `EventId 4018` upon recovery. **A queue that is never idle keeps its old setting until a quiet moment.**
+   - **`ValidateOnly` / `None` modes:** `QueuePoisonHandlingReconcilerWorker` still runs in these modes strictly to retry deferred temporary-endpoint updates when `AllowTemporaryEndpointDdl = true` (it never inspects or alters durable queues). For durable queue mismatches, `ValidateOnly` logs Warning `EventId 1022` without failing startup or altering the queue. Because `ALTER QUEUE` waits for running consumers (`Sch-M`) and blocks new receives on that queue meanwhile, run the statement with `SET LOCK_TIMEOUT 5000;` and repeat it on SQL error `1222`:
+     ```sql
+     SET LOCK_TIMEOUT 5000;
+     ALTER QUEUE [sb].[q_<endpoint>] WITH POISON_MESSAGE_HANDLING (STATUS = OFF);
+     SET LOCK_TIMEOUT -1;
+     ```
+5. **Service-process crash-loop note:** Because `PoisonMessageGuard` counts are in-memory per replica, a message that crashes `ServiceBroker.Net.Service` itself repeatedly resets the in-memory counter on each restart; with `POISON_MESSAGE_HANDLING (STATUS = OFF)`, SQL Server will not auto-disable that endpoint queue. Monitor container/service restart loops (and opt into `EnableNativePoisonMessageHandling = true` on endpoints where halting the queue is preferred).
 
 ### 5.2 Dead-Letter Queue Replay, Purge & Custom Error Routing
 
@@ -485,7 +498,7 @@ Schema v6 (`TopologyModel.CurrentSchemaVersion = 6`, `LibraryVersion = "2.5.0"`)
    - **Stricter T-SQL `@RoutingKey` validation (`THROW 51012`):** Schema v5 accepted arbitrary `NVARCHAR(256)` strings for `@RoutingKey`. Schema v6 validates dot-delimited `[a-zA-Z0-9_-]` segments (max 255 chars, max 64 segments, no wildcards, spaces, slashes, or colons) and rejects non-conforming calls with error `51012`.
    - **Subscription lock timeout (`THROW 51013`):** `[sb].[sp_Publish]` acquires a shared transaction-scoped `sys.sp_getapplock` (`@LockOwner = 'Transaction'`, `@DbPrincipal = 'public'`) synchronized with subscriber re-registration and releases it immediately via `sys.sp_releaseapplock` right after reading `[sb].[Subscriptions]`. When called with `@@TRANCOUNT = 0`, it wraps the scan in `SET XACT_ABORT ON` + a local transaction (restoring the caller's `XACT_ABORT` option afterward) so client command timeouts roll back cleanly without leaking locks, while open caller transactions do not hold the lock across subsequent work and concurrent updates remain safe when `READ_COMMITTED_SNAPSHOT` is `OFF`.
 
-### 10.2 Observability: Bounded Metric & Event IDs (`1014`–`1021`, `2017`–`2020`)
+### 10.2 Observability: Bounded Metric & Event IDs (`1014`–`1025`, `2017`–`2020`, `4017`–`4018`)
 
 - **Metric (`Meter` `"ServiceBroker.Net"`):**
   - `servicebroker.publish.alternate_routed` (`Counter<long>`, unit `{message}`): Tagged **strictly** with bounded `messaging.destination.name` (configured alternate endpoint name) and `servicebroker.message_type` (URN). Raw routing keys and patterns are never attached to metrics (only to trace `Activity` tags `servicebroker.routing_key` and `servicebroker.alternate_endpoint`).
@@ -500,10 +513,16 @@ Schema v6 (`TopologyModel.CurrentSchemaVersion = 6`, `LibraryVersion = "2.5.0"`)
 | Service | `1019` | `CorruptSubscriptionRowListingFallback` | `Error` | `SqlSubscriptionStore` could not parse header filters while listing subscriptions; returned row without filters so operators can inspect and retire it. |
 | Service | `1020` | `DialogPoolCallerTransactionFallback` | `Warning` | Autonomous second-connection acquisition failed (for example during connection pool exhaustion); `DialogPoolManager` adopted or created the dialog slot on the caller's active SQL transaction and deferred in-memory caching until commit so the receive queue is not poisoned. |
 | Service | `1021` | `SubscriptionRegistryCallerTransactionFallback` | `Warning` | Autonomous second-connection acquisition failed while refreshing the cached subscription index; `SubscriptionRegistry` read `[sb].[Subscriptions]` on the caller's active SQL transaction and released the shared registration lock immediately afterward. |
+| Service | `1022` | `QueuePoisonMessageHandlingMismatch` | `Warning` | `ValidateOnly` startup check detected that `sys.service_queues.is_poison_message_handling_enabled` differs from the configured topology value. Validation continues without altering the queue; the log message includes the exact `ALTER QUEUE ... WITH POISON_MESSAGE_HANDLING (STATUS = ON|OFF);` statement. |
+| Service | `1023` | `QueuePoisonMessageHandlingAlterDeferred` | `Warning` | `QueuePoisonHandlingReconciler` deferred an `ALTER QUEUE` update due to active lock contention (`1222`/`1205`), transient connection loss on a temporary-endpoint renewal, or the ~2 s startup budget; `QueuePoisonHandlingReconcilerWorker` retries in the background every 10 s (`ValidateOnly`/`None` retry temporary queues only). The log message includes the manual SQL. |
+| Service | `1024` | `QueuePoisonMessageHandlingAltered` | `Information` | `QueuePoisonHandlingReconciler` successfully applied a deferred or background `POISON_MESSAGE_HANDLING` update without changing queue `STATUS`. |
+| Service | `1025` | `QueuePoisonMessageHandlingAlterFailed` | `Warning` | `QueuePoisonHandlingReconciler` encountered a non-lock failure (e.g., missing permission) or a transient connection loss during startup/registration while altering or reading `POISON_MESSAGE_HANDLING`; startup continues without blocking (transient startup failures schedule a background full rescan). |
 | Service | `2017` | `ScheduledMessageDispatchFailed` | `Error` | A scheduled message failed permanently at dispatch time (e.g., header limit exceeded during alternate routing, invalid envelope/config, or `CorruptSubscriptionException`) and is always retained in `[sb].[ScheduledMessages]` with `Status = Failed` (`3`) even when `DeleteCompletedScheduledMessages` is `true` so `[sb].[q_scheduler]` is not poisoned. Inspect and remove failed rows via the WebUI **Scheduled** tab (which includes a status filter), `GET /api/v1/scheduled` (`?status=all|pending|failed`), `DELETE /api/v1/scheduled/{tokenId}`, or SQL (`SELECT`/`DELETE FROM [sb].[ScheduledMessages] WHERE [Status] = 3`). |
 | Service | `2018` | `RecurringScheduleDispatchFailed` | `Error` | A recurring schedule firing failed permanently (including `CorruptSubscriptionException`) and was skipped/re-armed so `[sb].[q_scheduler]` is not poisoned. |
 | Service | `2019` | `ScheduledMessageDispatchDeferred` | `Warning` | `ScheduledMessageWorker` encountered a transient dispatch failure on a committable receive transaction; rolled back to the per-timer savepoint and re-armed the native conversation timer with growing backoff (zero outer rollbacks on `[sb].[q_scheduler]`). |
 | Service | `2020` | `DelayedRetryDispatchDeferred` | `Warning` | `DelayedRetryWorker` encountered a transient dispatch failure on a committable receive transaction; rolled back to the per-timer savepoint and re-armed the native conversation timer with growing backoff (zero outer rollbacks on `[sb].[q_retry]`). |
+| Service | `4017` | `QueuePoisonReconcilerTransientOutage` | `Warning` | `QueuePoisonHandlingReconcilerWorker` encountered a transient SQL outage (including lost/killed connections during `ALTER QUEUE`) while retrying deferred queue updates; keeps queues pending and retries on the next 10 s tick. |
+| Service | `4018` | `QueuePoisonReconcilerRecovered` | `Information` | `QueuePoisonHandlingReconcilerWorker` recovered SQL connectivity cleanly. |
 
 ### 10.3 `BindingKey`-Scoped Subscription Retirement & WebUI Subscriptions Tab
 

@@ -22,7 +22,7 @@ public sealed class TopologyModelAndScriptGeneratorTests
             BrokerServiceName = "broker",
             ReplyEndpointName = "pod-0",
         };
-        options.Endpoints.Add(new EndpointTopologyDefinition("order-billing", EnableNativePoisonMessageHandling: false));
+        options.Endpoints.Add(new EndpointTopologyDefinition("order-billing", EnableNativePoisonMessageHandling: true));
         options.Endpoints.Add(new EndpointTopologyDefinition("analytics"));
 
         TopologyModel model = TopologyModel.Build(options);
@@ -56,13 +56,22 @@ public sealed class TopologyModelAndScriptGeneratorTests
         Assert.AreEqual("sp_Publish", model.StoredProcedures[1]);
         Assert.AreEqual(2, model.Endpoints.Count);
 
-        // Sorted deterministically: analytics before order-billing
+        // Sorted deterministically: analytics (default OFF) before order-billing (explicit ON)
         Assert.AreEqual("analytics", model.Endpoints[0].EndpointName);
         Assert.AreEqual("q_analytics", model.Endpoints[0].QueueName);
         Assert.AreEqual("q_analytics_dlq", model.Endpoints[0].DeadLetterQueueName);
+        Assert.IsFalse(model.Endpoints[0].EnableNativePoisonMessageHandling);
         Assert.AreEqual("order-billing", model.Endpoints[1].EndpointName);
         Assert.AreEqual("q_order_billing", model.Endpoints[1].QueueName);
-        Assert.IsFalse(model.Endpoints[1].EnableNativePoisonMessageHandling);
+        Assert.IsTrue(model.Endpoints[1].EnableNativePoisonMessageHandling);
+
+        // System queues and DLQ queues remain ON
+        foreach (string alwaysOnQueue in new[] { "q_broker_bus", "q_retry", "q_scheduler", "q_tsql_initiator", "q_reply_pod_0", "q_analytics_dlq", "q_order_billing_dlq" })
+        {
+            Assert.IsTrue(
+                model.Queues.Single(q => q.QueueName == alwaysOnQueue).EnableNativePoisonMessageHandling,
+                $"Queue '{alwaysOnQueue}' must keep POISON_MESSAGE_HANDLING (STATUS = ON).");
+        }
 
         // Queues: bus + retry + scheduler + tsql initiator + static reply + 2 * (primary + dlq) = 9
         Assert.AreEqual(9, model.Queues.Count);
@@ -90,7 +99,7 @@ public sealed class TopologyModelAndScriptGeneratorTests
     {
         var options = new TopologyOptions { ReplyEndpointName = "svc-0" };
         options.Endpoints.Add(new EndpointTopologyDefinition("orders"));
-        options.Endpoints.Add(new EndpointTopologyDefinition("billing", EnableNativePoisonMessageHandling: false));
+        options.Endpoints.Add(new EndpointTopologyDefinition("billing", EnableNativePoisonMessageHandling: true));
         TopologyModel model = TopologyModel.Build(options);
 
         string script1 = TopologyScriptGenerator.GenerateProvisioningScript(model);
@@ -104,6 +113,22 @@ public sealed class TopologyModelAndScriptGeneratorTests
         StringAssert.Contains(script1, "RETENTION = OFF", StringComparison.Ordinal);
         StringAssert.Contains(script1, "POISON_MESSAGE_HANDLING (STATUS = ON)", StringComparison.Ordinal);
         StringAssert.Contains(script1, "POISON_MESSAGE_HANDLING (STATUS = OFF)", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "q.name = N'q_orders' AND q.is_poison_message_handling_enabled <> 0", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "ALTER QUEUE [sb].[q_orders] WITH POISON_MESSAGE_HANDLING (STATUS = OFF);", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "q.name = N'q_billing' AND q.is_poison_message_handling_enabled <> 1", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "ALTER QUEUE [sb].[q_billing] WITH POISON_MESSAGE_HANDLING (STATUS = ON);", StringComparison.Ordinal);
+        StringAssert.Contains(script1, "q.name = N'q_orders_dlq' AND q.is_poison_message_handling_enabled <> 1", StringComparison.Ordinal);
+
+        IReadOnlyList<string> autoCreateStatements = TopologyScriptGenerator.GenerateProvisioningStatements(model);
+        Assert.IsFalse(
+            autoCreateStatements.Any(static s => s.Contains("ALTER QUEUE", StringComparison.OrdinalIgnoreCase)),
+            "AutoCreate statements executed inside the provisioning transaction must not contain ALTER QUEUE.");
+        Assert.IsFalse(
+            script1.Contains("ALTER QUEUE [sb].[q_orders] WITH STATUS", StringComparison.OrdinalIgnoreCase),
+            "ALTER QUEUE must not modify queue STATUS.");
+        Assert.IsFalse(
+            script1.Contains("ALTER QUEUE [sb].[q_billing] WITH STATUS", StringComparison.OrdinalIgnoreCase),
+            "ALTER QUEUE must not modify queue STATUS.");
         StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_orders]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_orders_dlq]", StringComparison.Ordinal);
         StringAssert.Contains(script1, "CREATE QUEUE [sb].[q_reply_svc_0]", StringComparison.Ordinal);
@@ -154,5 +179,38 @@ public sealed class TopologyModelAndScriptGeneratorTests
 
         Assert.ThrowsExactly<ServiceBrokerConfigurationException>(
             () => TopologyScriptGenerator.GenerateLeastPrivilegeGrantScript(model, "bad]; DROP TABLE x; --"));
+    }
+
+    [TestMethod]
+    public void TemporaryEndpointModelAndCreateScriptsDefaultPoisonHandlingOffAndEmitIdempotentAlterQueue()
+    {
+        var model = TopologyModel.Build(new TopologyOptions());
+        EndpointTopologyModel defaultTemp = TopologyModel.BuildTemporaryEndpointModel(
+            "//servicebroker.net",
+            "tmp-default",
+            enableDeadLetterQueue: true);
+        EndpointTopologyModel explicitOnTemp = TopologyModel.BuildTemporaryEndpointModel(
+            "//servicebroker.net",
+            "tmp-explicit",
+            enableNativePoisonMessageHandling: true,
+            enableDeadLetterQueue: true);
+
+        Assert.IsFalse(defaultTemp.EnableNativePoisonMessageHandling);
+        Assert.IsTrue(explicitOnTemp.EnableNativePoisonMessageHandling);
+
+        IReadOnlyList<string> defaultStmts = TopologyScriptGenerator.GenerateTemporaryEndpointCreateStatements(model, defaultTemp);
+        StringAssert.Contains(defaultStmts[0], "POISON_MESSAGE_HANDLING (STATUS = OFF);", StringComparison.Ordinal);
+        StringAssert.Contains(defaultStmts[0], "is_poison_message_handling_enabled <> 0", StringComparison.Ordinal);
+        StringAssert.Contains(defaultStmts[0], "ALTER QUEUE [sb].[q_tmp_default] WITH POISON_MESSAGE_HANDLING (STATUS = OFF);", StringComparison.Ordinal);
+        Assert.IsFalse(defaultStmts[0].Contains("ALTER QUEUE [sb].[q_tmp_default] WITH STATUS", StringComparison.OrdinalIgnoreCase));
+
+        StringAssert.Contains(defaultStmts[2], "POISON_MESSAGE_HANDLING (STATUS = ON);", StringComparison.Ordinal);
+        StringAssert.Contains(defaultStmts[2], "is_poison_message_handling_enabled <> 1", StringComparison.Ordinal);
+        StringAssert.Contains(defaultStmts[2], "ALTER QUEUE [sb].[q_tmp_default_dlq] WITH POISON_MESSAGE_HANDLING (STATUS = ON);", StringComparison.Ordinal);
+
+        IReadOnlyList<string> explicitStmts = TopologyScriptGenerator.GenerateTemporaryEndpointCreateStatements(model, explicitOnTemp);
+        StringAssert.Contains(explicitStmts[0], "POISON_MESSAGE_HANDLING (STATUS = ON);", StringComparison.Ordinal);
+        StringAssert.Contains(explicitStmts[0], "is_poison_message_handling_enabled <> 1", StringComparison.Ordinal);
+        StringAssert.Contains(explicitStmts[0], "ALTER QUEUE [sb].[q_tmp_explicit] WITH POISON_MESSAGE_HANDLING (STATUS = ON);", StringComparison.Ordinal);
     }
 }

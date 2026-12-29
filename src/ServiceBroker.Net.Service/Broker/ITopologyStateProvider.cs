@@ -26,12 +26,12 @@ public interface ITopologyStateProvider
     /// Validates and registers a receive endpoint according to the configured provisioning mode.
     /// </summary>
     /// <param name="endpointName">The logical endpoint name.</param>
-    /// <param name="enableNativePoisonHandling">Whether native Service Broker poison-message handling is enabled.</param>
+    /// <param name="enableNativePoisonHandling">Whether native Service Broker poison-message handling is enabled on the endpoint queue (default <see langword="false"/>).</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>The registered <see cref="EndpointTopologyModel"/>.</returns>
     Task<EndpointTopologyModel> RegisterEndpointAsync(
         string endpointName,
-        bool enableNativePoisonHandling = true,
+        bool enableNativePoisonHandling = false,
         CancellationToken cancellationToken = default);
 
     /// <summary>

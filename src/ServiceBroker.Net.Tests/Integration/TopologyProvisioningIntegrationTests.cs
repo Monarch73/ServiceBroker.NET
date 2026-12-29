@@ -34,7 +34,7 @@ public sealed partial class TopologyProvisioningIntegrationTests
             ReplyEndpointName = "svc-0",
         };
         options.Endpoints.Add(new EndpointTopologyDefinition("orders"));
-        options.Endpoints.Add(new EndpointTopologyDefinition("billing", EnableNativePoisonMessageHandling: false));
+        options.Endpoints.Add(new EndpointTopologyDefinition("billing", EnableNativePoisonMessageHandling: true));
 
         TopologyModel model = TopologyModel.Build(options);
         SqlConnectionFactory factory = testDb.CreateConnectionFactory();
@@ -86,8 +86,8 @@ public sealed partial class TopologyProvisioningIntegrationTests
                 Assert.IsTrue(entry.Value.Receive, $"Queue '{entry.Key}' MUST have STATUS = ON.");
             }
 
-            Assert.IsTrue(queues["q_orders"].Poison);
-            Assert.IsFalse(queues["q_billing"].Poison);
+            Assert.IsFalse(queues["q_orders"].Poison);
+            Assert.IsTrue(queues["q_billing"].Poison);
 
             // Seed a stale DialogPool row, then simulate a NEW_BROKER database restore
             await using var seedPoolCmd = new SqlCommand(

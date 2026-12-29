@@ -635,6 +635,60 @@ public sealed class ServiceTransportAndStoresUnitTests
     }
 
     [TestMethod]
+    public async Task DialogPoolManager_FreshCachedSlotAvailableOnSecondConnectionFailure_ReusesWithoutRetiringOrFallback()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 10, 30, 0, TimeSpan.Zero));
+        var txFactory = new FakeBrokerTransactionFactory();
+        var transport = new RecordingServiceBrokerTransport();
+        var store = new InMemoryDialogPoolStore();
+        var options = Options.Create(new SqlServerTransportOptions
+        {
+            ConnectionString = "Server=localhost;Database=sb_ut;",
+            SchemaName = "sb",
+            ProvisioningMode = ProvisioningMode.AutoCreate,
+            Endpoints = { new EndpointTopologyDefinition("orders") },
+        });
+        TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
+        using var pool = new DialogPoolManager(store, txFactory, transport, options, timeProvider: timeProvider);
+        string targetUri = model.Endpoints[0].ServiceUri;
+
+        // First call populates the slot normally via autonomous connection.
+        CachedDialogSlot fresh = await pool.AcquireSlotAsync(model, targetUri, slotIndex: 0, cancellationToken: TestContext.CancellationToken);
+        int beginCallsBefore = transport.BeginDialogCalls.Count;
+
+        // Simulate a concurrent worker racing into AcquireSlotForTransactionAsync while autonomous pool is exhausted
+        // AND the cached slot is already populated & fresh. Use reflection on private _slots only to verify expired-to-fresh race:
+        // Replace slot with an expired entry, then swap a fresh entry inside ThrowOnAutonomous hook to simulate mid-wait refresh.
+        var freshHandle = Guid.NewGuid();
+        var slotsField = typeof(DialogPoolManager).GetField("_slots", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var slotsDict = slotsField.GetValue(pool)!;
+        Type keyType = slotsDict.GetType().GetGenericArguments()[0];
+        object keyObj = Activator.CreateInstance(keyType, model.BusInitiatorServiceUri, targetUri, 0)!;
+        var expiredSlot = new CachedDialogSlot(fresh.ConversationHandle, timeProvider.GetUtcNow().AddHours(-2), timeProvider.GetUtcNow().AddHours(-1), 0);
+        var refreshedSlot = new CachedDialogSlot(freshHandle, timeProvider.GetUtcNow(), timeProvider.GetUtcNow().AddHours(1), 0);
+        slotsDict.GetType().GetProperty("Item")!.SetValue(slotsDict, expiredSlot, [keyObj]);
+
+        txFactory.OnAutonomousAttempt = () =>
+        {
+            // Simulate sibling worker refreshing _slots while this worker waited for a second connection.
+            slotsDict.GetType().GetProperty("Item")!.SetValue(slotsDict, refreshedSlot, [keyObj]);
+            throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection from the pool.");
+        };
+
+        await using var tx = new HookedTransactionContext();
+        CachedDialogSlot acquired = await pool.AcquireSlotForTransactionAsync(
+            model,
+            tx,
+            targetUri,
+            slotIndex: 0,
+            cancellationToken: TestContext.CancellationToken);
+
+        Assert.AreEqual(freshHandle, acquired.ConversationHandle, "Must reuse the fresh cached slot refreshed during autonomous wait.");
+        Assert.HasCount(beginCallsBefore, transport.BeginDialogCalls, "Must NOT begin a replacement dialog.");
+        Assert.IsEmpty(transport.EndConversationCalls, "Must NOT end the fresh cached dialog.");
+    }
+
+    [TestMethod]
     public async Task DialogPoolManager_ColdSlotInsertRace_ClosesUnusedDialogAndAdoptsWinner()
     {
         var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 11, 0, 0, TimeSpan.Zero));
@@ -999,6 +1053,8 @@ public sealed class ServiceTransportAndStoresUnitTests
 
         public Exception? ThrowOnAutonomous { get; set; }
 
+        public Action? OnAutonomousAttempt { get; set; }
+
         public ValueTask<IBrokerConnectionSession> OpenSessionAsync(
             bool ensureXactAbortOff = false,
             CancellationToken cancellationToken = default)
@@ -1033,6 +1089,8 @@ public sealed class ServiceTransportAndStoresUnitTests
             CancellationToken cancellationToken = default)
         {
             AutonomousExecutions++;
+            OnAutonomousAttempt?.Invoke();
+
             if (ThrowOnAutonomous is not null)
             {
                 throw ThrowOnAutonomous;
@@ -1105,6 +1163,8 @@ public sealed class ServiceTransportAndStoresUnitTests
             string messageTypeUri,
             ReadOnlyMemory<byte> body,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public async Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(
             IBrokerTransactionContext transaction,

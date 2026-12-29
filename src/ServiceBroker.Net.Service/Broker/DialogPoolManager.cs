@@ -200,6 +200,12 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
             }
             catch (Exception ex) when (IsSecondConnectionAcquisitionFailure(ex, cancellationToken))
             {
+                if (_slots.TryGetValue(key, out CachedDialogSlot? fresh) && !NeedsRotation(fresh, _timeProvider.GetUtcNow()))
+                {
+                    pinned[key] = fresh;
+                    return fresh;
+                }
+
                 _fallbackTransactions.GetOrCreateValue(transaction).Value = true;
                 CachedDialogSlot? retiring = _slots.TryGetValue(key, out CachedDialogSlot? stale) ? stale : null;
                 acquired = await AcquireSlotOnCallerTransactionAsync(
@@ -269,6 +275,14 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
             }
             catch (Exception ex) when (IsSecondConnectionAcquisitionFailure(ex, cancellationToken))
             {
+                if (_slots.TryGetValue(key, out CachedDialogSlot? fresh)
+                    && fresh.ConversationHandle != failedHandle
+                    && !NeedsRotation(fresh, _timeProvider.GetUtcNow()))
+                {
+                    pinned[key] = fresh;
+                    return fresh;
+                }
+
                 _fallbackTransactions.GetOrCreateValue(transaction).Value = true;
                 if (_slots.TryGetValue(key, out CachedDialogSlot? existing) && existing.ConversationHandle == failedHandle)
                 {

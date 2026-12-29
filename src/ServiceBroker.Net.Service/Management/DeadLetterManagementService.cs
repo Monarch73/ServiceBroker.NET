@@ -22,6 +22,9 @@ public sealed class DeadLetterManagementService
 {
     private const int SelectiveReceiveBatchSize = 64;
     private const int DeadLetterPurgeBatchSize = 64;
+    private const int MaxDeadlockRetries = 3;
+    private static readonly TimeSpan ReplayDeadlockMinDelay = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan ReplayDeadlockMaxDelay = TimeSpan.FromMilliseconds(500);
 
     private static readonly string[] FaultHeadersToStripOnReplay =
     [
@@ -198,13 +201,14 @@ public sealed class DeadLetterManagementService
         EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
             model.ServicePrefix,
             validEndpoint,
-            enableNativePoisonMessageHandling: true);
+            enableNativePoisonMessageHandling: false);
         string? explicitTargetServiceUri = await VerifyTargetEndpointExistsAsync(
             model,
             explicitTargetEndpoint,
             cancellationToken).ConfigureAwait(false);
 
         var replayedIds = new List<Guid>();
+        var pendingReplays = new List<PlannedReplaySend>();
         int skippedUnparseable = 0;
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
@@ -215,18 +219,18 @@ public sealed class DeadLetterManagementService
             maxScanCount,
             maxScanBytes,
             preflightPredicate: entry => filter.MatchesReplay(TryDeserializeDlq(entry.MessageBody), validEndpoint),
-            processEntry: async (txContext, raw, ct) =>
+            processEntry: (_, raw, _) =>
             {
                 DeadLetterEnvelope? dlqEnvelope = TryDeserializeDlq(raw.MessageBody);
                 if (dlqEnvelope?.OriginalEnvelope is null)
                 {
                     skippedUnparseable++;
-                    return false;
+                    return Task.FromResult(false);
                 }
 
                 if (!filter.MatchesReplay(dlqEnvelope, validEndpoint))
                 {
-                    return false;
+                    return Task.FromResult(false);
                 }
 
                 string entryTargetServiceUri = ResolveReplayTargetServiceUri(
@@ -242,16 +246,17 @@ public sealed class DeadLetterManagementService
                 ReadOnlyMemory<byte> replayedBytes = _serializer.SerializeEnvelope(cleanEnvelope);
                 cleanEnvelope.Headers.TryGetValue(ServiceBrokerHeaders.PartitionKey, out string? partitionKey);
 
-                await _dispatcher.SendOnTransactionAsync(
-                    txContext,
-                    entryTargetServiceUri,
-                    replayedBytes,
-                    partitionKey,
-                    ct).ConfigureAwait(false);
-
+                pendingReplays.Add(new PlannedReplaySend(entryTargetServiceUri, replayedBytes, partitionKey));
                 replayedIds.Add(cleanEnvelope.MessageId);
-                return true;
+                return Task.FromResult(true);
             },
+            onBeforeAttempt: () =>
+            {
+                pendingReplays.Clear();
+                replayedIds.Clear();
+                skippedUnparseable = 0;
+            },
+            pendingReplays: pendingReplays,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         if (!result.ExecutedWriteTransaction && result.ScannedCount > 0)
@@ -301,7 +306,7 @@ public sealed class DeadLetterManagementService
         EndpointTopologyModel endpointModel = TopologyModel.BuildEndpointModel(
             model.ServicePrefix,
             validEndpoint,
-            enableNativePoisonMessageHandling: true);
+            enableNativePoisonMessageHandling: false);
 
         if (!filter.HasAnyFilter)
         {
@@ -351,6 +356,11 @@ public sealed class DeadLetterManagementService
                 return Task.FromResult(filter.MatchesPurge(entryKey, parsed, validEndpoint));
             },
             shouldStop: () => allExactKeysFound,
+            onBeforeAttempt: () =>
+            {
+                foundKeys?.Clear();
+                allExactKeysFound = false;
+            },
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return new DeadLetterPurgeResponse(
@@ -365,6 +375,11 @@ public sealed class DeadLetterManagementService
         int ScannedCount,
         bool ExecutedWriteTransaction);
 
+    private readonly record struct PlannedReplaySend(
+        string TargetServiceUri,
+        ReadOnlyMemory<byte> PayloadBytes,
+        string? PartitionKey);
+
     private async Task<SelectiveReceiveResult> ExecuteSelectiveReceiveAsync(
         ITopologyModel model,
         EndpointTopologyModel endpointModel,
@@ -374,6 +389,8 @@ public sealed class DeadLetterManagementService
         Func<DeadLetterQueueEntry, bool> preflightPredicate,
         Func<IBrokerTransactionContext, ReceivedBrokerMessage, CancellationToken, Task<bool>> processEntry,
         Func<bool>? shouldStop = null,
+        Action? onBeforeAttempt = null,
+        List<PlannedReplaySend>? pendingReplays = null,
         CancellationToken cancellationToken = default)
     {
         string dlqQueueName = endpointModel.DeadLetterQueueName;
@@ -397,102 +414,196 @@ public sealed class DeadLetterManagementService
             return new SelectiveReceiveResult(0, preflight.ScannedCount, ExecutedWriteTransaction: false);
         }
 
-        int matched = 0;
-        int scanned = 0;
-        long scannedBytes = 0;
-        bool budgetExceeded = false;
-        var preservedRawBodies = new List<ReadOnlyMemory<byte>>();
-
-        await using IBrokerTransactionContext txContext = await _transactionFactory
-            .BeginTransactionAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        try
+        for (int attempt = 0; ; attempt++)
         {
-            while (matched < maxMatches && scanned < maxScanCount && !budgetExceeded && shouldStop?.Invoke() != true)
+            onBeforeAttempt?.Invoke();
+            int matched = 0;
+            int scanned = 0;
+            long scannedBytes = 0;
+            bool budgetExceeded = false;
+            var preservedRawBodies = new List<ReadOnlyMemory<byte>>();
+
+            await using IBrokerTransactionContext txContext = await _transactionFactory
+                .BeginTransactionAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            try
             {
-                IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
-                    txContext,
-                    model.SchemaName,
-                    dlqQueueName,
-                    batchSize: SelectiveReceiveBatchSize,
-                    waitTimeoutMs: 0,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-
-                if (batch.Count == 0)
+                while (matched < maxMatches && scanned < maxScanCount && !budgetExceeded && shouldStop?.Invoke() != true)
                 {
-                    break;
-                }
+                    IReadOnlyList<ReceivedBrokerMessage> batch = await _transport.ReceiveBatchAsync(
+                        txContext,
+                        model.SchemaName,
+                        dlqQueueName,
+                        batchSize: SelectiveReceiveBatchSize,
+                        waitTimeoutMs: 0,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
 
-                for (int i = 0; i < batch.Count; i++)
-                {
-                    ReceivedBrokerMessage raw = batch[i];
-
-                    if (matched >= maxMatches || scanned >= maxScanCount || budgetExceeded || shouldStop?.Invoke() == true)
+                    if (batch.Count == 0)
                     {
-                        if (!await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
+                        break;
+                    }
+
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        ReceivedBrokerMessage raw = batch[i];
+
+                        if (matched >= maxMatches || scanned >= maxScanCount || budgetExceeded || shouldStop?.Invoke() == true)
+                        {
+                            if (!await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
+                                .ConfigureAwait(false))
+                            {
+                                preservedRawBodies.Add(raw.MessageBody);
+                            }
+
+                            continue;
+                        }
+
+                        if (await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
                             .ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
+                        long bodyBytes = raw.MessageBody.Length;
+                        if (scanned > 0 && (bodyBytes > maxScanBytes || scannedBytes > maxScanBytes - bodyBytes))
+                        {
+                            budgetExceeded = true;
+                            preservedRawBodies.Add(raw.MessageBody);
+                            continue;
+                        }
+
+                        scanned++;
+                        scannedBytes += bodyBytes;
+
+                        if (await processEntry(txContext, raw, cancellationToken).ConfigureAwait(false))
+                        {
+                            matched++;
+                        }
+                        else
                         {
                             preservedRawBodies.Add(raw.MessageBody);
                         }
-
-                        continue;
-                    }
-
-                    if (await _systemHandler.TryHandleAsync(txContext, raw, cancellationToken: cancellationToken)
-                        .ConfigureAwait(false))
-                    {
-                        continue;
-                    }
-
-                    long bodyBytes = raw.MessageBody.Length;
-                    if (scanned > 0 && (bodyBytes > maxScanBytes || scannedBytes > maxScanBytes - bodyBytes))
-                    {
-                        budgetExceeded = true;
-                        preservedRawBodies.Add(raw.MessageBody);
-                        continue;
-                    }
-
-                    scanned++;
-                    scannedBytes += bodyBytes;
-
-                    if (await processEntry(txContext, raw, cancellationToken).ConfigureAwait(false))
-                    {
-                        matched++;
-                    }
-                    else
-                    {
-                        preservedRawBodies.Add(raw.MessageBody);
                     }
                 }
-            }
 
-            if (matched == 0)
-            {
-                await txContext.RollbackAsync(cancellationToken).ConfigureAwait(false);
-                return new SelectiveReceiveResult(0, scanned, ExecutedWriteTransaction: true);
-            }
+                if (matched == 0)
+                {
+                    await txContext.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    return new SelectiveReceiveResult(0, scanned, ExecutedWriteTransaction: true);
+                }
 
-            // Preserve any corrupt, non-selected, or leftover batch entries verbatim back onto the DLQ atomically on the same transaction
-            foreach (ReadOnlyMemory<byte> rawBody in preservedRawBodies)
-            {
-                await _deadLetterRouter.RequeueRawDeadLetterAsync(
+                await DispatchReplaysAndRequeuesAsync(
                     model,
                     endpointModel,
                     txContext,
-                    rawBody,
+                    pendingReplays,
+                    preservedRawBodies,
                     cancellationToken).ConfigureAwait(false);
+
+                await txContext.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new SelectiveReceiveResult(matched, scanned, ExecutedWriteTransaction: true);
+            }
+            catch (Exception ex)
+            {
+                await txContext.SafeRollbackAsync().ConfigureAwait(false);
+
+                if (attempt < MaxDeadlockRetries
+                    && SqlTransientErrorDetector.IsDeadlock(ex)
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
+                        attempt,
+                        ReplayDeadlockMinDelay,
+                        ReplayDeadlockMaxDelay,
+                        isDeadlock: true);
+                    await Task.Delay(delay, _timeProvider, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                throw;
+            }
+        }
+    }
+
+    private async Task DispatchReplaysAndRequeuesAsync(
+        ITopologyModel model,
+        EndpointTopologyModel endpointModel,
+        IBrokerTransactionContext txContext,
+        List<PlannedReplaySend>? pendingReplays,
+        List<ReadOnlyMemory<byte>> preservedRawBodies,
+        CancellationToken cancellationToken)
+    {
+        bool hasReplays = pendingReplays is { Count: > 0 };
+        bool hasPreserved = preservedRawBodies.Count > 0;
+        if (!hasReplays && !hasPreserved)
+        {
+            return;
+        }
+
+        if (_dispatcher is ICanonicalTransactionDispatcher canonical)
+        {
+            var builder = new CanonicalSendBatchBuilder();
+            if (pendingReplays is not null)
+            {
+                for (int i = 0; i < pendingReplays.Count; i++)
+                {
+                    PlannedReplaySend replay = pendingReplays[i];
+                    canonical.PlanSend(builder, replay.TargetServiceUri, replay.PayloadBytes, replay.PartitionKey);
+                }
             }
 
-            await txContext.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            await txContext.SafeRollbackAsync().ConfigureAwait(false);
-            throw;
+            for (int i = 0; i < preservedRawBodies.Count; i++)
+            {
+                builder.AddSend(
+                    endpointModel.DeadLetterServiceUri,
+                    slotIndex: 0,
+                    model.DlqMessageTypeUri,
+                    preservedRawBodies[i],
+                    contractUri: model.DlqContractUri);
+            }
+
+            CanonicalExecutionStep[] steps = builder.BuildExecutionPlan();
+            await canonical
+                .ExecuteCanonicalPlanAsync(txContext, steps, onExecutingOwner: null, cancellationToken)
+                .ConfigureAwait(false);
+            return;
         }
 
-        return new SelectiveReceiveResult(matched, scanned, ExecutedWriteTransaction: true);
+        if (pendingReplays is not null && pendingReplays.Count > 0)
+        {
+            var indexed = new (PlannedReplaySend Replay, int OriginalIndex)[pendingReplays.Count];
+            for (int i = 0; i < pendingReplays.Count; i++)
+            {
+                indexed[i] = (pendingReplays[i], i);
+            }
+
+            Array.Sort(indexed, static (left, right) =>
+            {
+                int targetComparison = StringComparer.OrdinalIgnoreCase.Compare(left.Replay.TargetServiceUri, right.Replay.TargetServiceUri);
+                return targetComparison != 0
+                    ? targetComparison
+                    : left.OriginalIndex.CompareTo(right.OriginalIndex);
+            });
+
+            for (int i = 0; i < indexed.Length; i++)
+            {
+                PlannedReplaySend replay = indexed[i].Replay;
+                await _dispatcher
+                    .SendOnTransactionAsync(txContext, replay.TargetServiceUri, replay.PayloadBytes, replay.PartitionKey, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        for (int i = 0; i < preservedRawBodies.Count; i++)
+        {
+            await _deadLetterRouter.RequeueRawDeadLetterAsync(
+                model,
+                endpointModel,
+                txContext,
+                preservedRawBodies[i],
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task<int> CountUnparseableEntriesAsync(

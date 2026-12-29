@@ -75,7 +75,7 @@ internal sealed class ReceiveEndpointConfigurator(string endpointName, Action<Ty
             field = value;
             _explicitProperties |= ExplicitPropertyFlags.EnableNativePoisonMessageHandling;
         }
-    } = true;
+    }
 
     public int PoisonRollbackThreshold
     {
