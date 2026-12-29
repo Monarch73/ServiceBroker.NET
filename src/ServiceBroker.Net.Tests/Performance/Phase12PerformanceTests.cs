@@ -486,6 +486,63 @@ public sealed class Phase12PerformanceTests
         }
     }
 
+    [TestMethod]
+    public async Task Perf08RequestResponseLatencyAndThroughput()
+    {
+        // Baseline/comparison benchmark for Request/Response latency (p50/p95/p99) and throughput.
+        await using IsolatedTestDatabase testDb = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(TestContext.CancellationToken);
+        await using PerfServerHost server = await PerfServerHost.StartAsync(testDb.ConnectionString, opt => opt.DialogPoolSize = 16, TestContext.CancellationToken);
+
+        var counter = new PerfCounter();
+        using IHost client = BuildClientHost(server.GrpcAddress, "perf08-reqrep", counter, cfg =>
+        {
+            cfg.ReceiveEndpoint("perf-req", ep =>
+            {
+                ep.ConcurrencyLimit = 8;
+                ep.ConfigureConsumer<PerfEchoRequestConsumer>();
+            });
+        });
+
+        await client.StartAsync(TestContext.CancellationToken);
+        try
+        {
+            IRequestClient<PerfEchoRequest> reqClient = client.Services
+                .GetRequiredService<IBus>()
+                .CreateRequestClient<PerfEchoRequest>("perf-req", TimeSpan.FromSeconds(10));
+
+            for (int i = 0; i < 15; i++)
+            {
+                _ = await reqClient.GetResponseAsync<PerfEchoResponse>(new PerfEchoRequest(i, OneKbPayload), TestContext.CancellationToken);
+            }
+
+            const int samples = 100;
+            var latenciesMs = new double[samples];
+            var totalSw = Stopwatch.StartNew();
+            for (int i = 0; i < samples; i++)
+            {
+                long start = Stopwatch.GetTimestamp();
+                Response<PerfEchoResponse> reply = await reqClient
+                    .GetResponseAsync<PerfEchoResponse>(new PerfEchoRequest(i, OneKbPayload), TestContext.CancellationToken);
+                latenciesMs[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                Assert.AreEqual(i, reply.Message.Sequence);
+            }
+
+            totalSw.Stop();
+            Array.Sort(latenciesMs);
+            double p50 = Percentile(latenciesMs, 0.50);
+            double p95 = Percentile(latenciesMs, 0.95);
+            double p99 = Percentile(latenciesMs, 0.99);
+            double reqPerSec = samples / totalSw.Elapsed.TotalSeconds;
+
+            TestContext.WriteLine($"[PERF-08] Request/Response ({samples} x 1KB): p50={p50:F2} ms, p95={p95:F2} ms, p99={p99:F2} ms, throughput={reqPerSec:F1} req/s");
+            Assert.IsLessThan(200.0, p50, $"Request/Response p50 latency unexpectedly high ({p50:F2} ms).");
+        }
+        finally
+        {
+            await client.StopAsync(CancellationToken.None);
+        }
+    }
+
     private static async Task<double> MeasureThroughputAsync(
         PerfServerHost server,
         string endpointName,
@@ -692,6 +749,12 @@ public sealed class Phase12PerformanceTests
     [MessageType("urn:message:perf12:perf-message:v1")]
     private sealed record PerfMessage(int Sequence, long SentTimestamp, string Payload);
 
+    [MessageType("urn:message:perf12:echo-request:v1")]
+    private sealed record PerfEchoRequest(int Sequence, string Payload);
+
+    [MessageType("urn:message:perf12:echo-response:v1")]
+    private sealed record PerfEchoResponse(int Sequence, string Payload);
+
     private sealed class PerfCounter(int targetCount = int.MaxValue, int handlerDelayMs = 0)
     {
         private int _count;
@@ -796,5 +859,11 @@ public sealed class Phase12PerformanceTests
             tracker.Record(context.Message.SentTimestamp);
             return Task.CompletedTask;
         }
+    }
+
+    private sealed class PerfEchoRequestConsumer : IConsumer<PerfEchoRequest>
+    {
+        public Task ConsumeAsync(ConsumeContext<PerfEchoRequest> context, CancellationToken cancellationToken = default) =>
+            context.RespondAsync(new PerfEchoResponse(context.Message.Sequence, context.Message.Payload), cancellationToken);
     }
 }

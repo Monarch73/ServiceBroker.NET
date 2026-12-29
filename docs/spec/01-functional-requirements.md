@@ -123,7 +123,7 @@
 - **Acceptance Criteria:**
   1. Calling `SendAsync<T>` serializes the envelope, invokes `BrokerService.Send` on `ServiceBroker.Net.Service`, and commits native Service Broker `SEND ON CONVERSATION` targeting the endpoint's Service Broker service.
   2. The sent message arrives in the target endpoint's native Service Broker queue and is retrievable via `RECEIVE`.
-  3. Calling `SendAsync` with a non-existent or invalid endpoint name surfaces a clear exception.
+  3. Calling `SendAsync` with a non-existent or invalid endpoint name surfaces a clear exception (`EndpointNotFoundException`, gRPC `StatusCode.NotFound`, HTTP `404`). Local `BEGIN DIALOG` calls always bind to `'CURRENT DATABASE'` unless `RemoteBrokerInstanceGuid` is explicitly configured, and verify `sys.services` in the same SQL batch as `BEGIN DIALOG` so messages never route to another database.
 - **Dependencies:** FR-001, FR-004, FR-007
 - **Implementation Phase:** Phase 3 (SQL transport) & Phase 4 (gRPC Client–Service integration)
 

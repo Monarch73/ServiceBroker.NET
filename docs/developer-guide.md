@@ -13,7 +13,7 @@ Complete application developer guide for **ServiceBroker.NET** across all 7 NuGe
 | :--- | :--- | :--- |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Messaging` | Core messaging contracts (`IBus`, `IMessageScheduler`, `ScheduledMessageHandle`, `IRecurringMessageScheduler`, `CronExpression`, `RecurringScheduleOptions`, `RecurringMisfirePolicy`, `RecurringScheduleOrigin`, `RecurringScheduleHandle`, `RecurringScheduleKeyValidator`, `IPublishEndpoint`, `ISendEndpointProvider`, `IConsumer<TMessage>`, `Batch<TMessage>`, `BatchCompletionMode`, `BatchOptions`, `ConsumeContext<TMessage>`, `IRequestClient<TRequest>`, `Response<TResponse>`, `Fault`, `Fault<TMessage>`, `ReceiveContext`, and `I*Observer` lifecycle observer interfaces) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Protocol` | Canonical wire & DLQ models (`MessageEnvelope`, `DeadLetterEnvelope`, `DeadLetterReason`, `FaultMetadata`, `ServiceBrokerHeaders`), routing contracts (`HeaderMatchMode`, `RoutingKeyValidator`, `SubscriptionBinding`, `SubscriptionBindingKey`, `SubscriptionRouteMatcher`), and URN message identity (`[MessageType]`) |
-| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException`) |
+| `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Exceptions` | Domain exception types (`RequestTimeoutException`, `RequestFaultException`, `MessageSerializationException`, `CircuitBreakerOpenException`, `BrokerAuthenticationException`, `BrokerAuthorizationException`, `EndpointNotFoundException`, `TemporaryEndpointLimitExceededException`, `ServiceBrokerException`) |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Diagnostics` | OpenTelemetry `ActivitySource` (`ServiceBroker.Net`), `Meter` metrics (including resilience transitions, temporary endpoint metrics with `"tmp:*"` label, rejections & rate-limit waits), & secret redaction |
 | `ServiceBroker.Net.Abstractions` | `ServiceBroker.Net.Management` | Management REST API & diagnostics DTO contracts |
 | `ServiceBroker.Net.Client` | `ServiceBroker.Net.Client` | `AddServiceBrokerClient(...)` DI registration & client runtime |
@@ -151,6 +151,13 @@ app.MapGet("/orders/{orderId}/status", async (string orderId, IBus bus, Cancella
 
 app.Run();
 ```
+
+> **Endpoint existence & cross-database isolation:**
+> - Local `BEGIN DIALOG` calls always target `'CURRENT DATABASE'` unless `EndpointRoutingOptions.RemoteBrokerInstanceGuid` is explicitly configured, so messages never route to another database with a matching service name.
+> - **Point-to-point (`SendAsync`, `SendBatchAsync`, `Request`), `AlternateEndpoint`, and DLQ replay:** The target endpoint must already exist in SQL Server `sys.services` (checked in the same batch as `BEGIN DIALOG`). If missing, the broker returns gRPC `StatusCode.NotFound` (HTTP `404` `ProblemDetails` on Management APIs), mapped back to `EndpointNotFoundException` on clients and **never** retried as an outage. The message text contains only the endpoint name and remediation hint (never database, server, or login names).
+> - **Producers starting before consumers:** Pre-declare endpoints in `ServiceBroker:Endpoints` on `ServiceBroker.Net.Service`, run the idempotent provisioning script before starting producers, write through the EF Core Transactional Outbox (missing-endpoint chunks retry with delay without blocking other endpoints), schedule with `ScheduleSendAsync` (allowed for missing endpoints), or handle `EndpointNotFoundException`.
+> - **Pub/Sub (`PublishAsync`, `PublishBatchAsync`, and `[sb].[sp_Publish]`):** Subscribers whose endpoint no longer exists in `sys.services` are skipped while all live subscribers still receive the event and the publish succeeds. The `[sb].[Subscriptions]` row is preserved in case the endpoint returns, and the broker logs a rate-limited warning (`EventId 1030`, once per minute per subscriber). Only a missing local service is skipped; any other error still fails.
+> - **Scheduled & recurring messages:** `ScheduleSendAsync` stays allowed when the target does not exist yet. When due and still missing, one-time scheduled messages are preserved in `[sb].[ScheduledMessages]` with `Status = Failed` (`3`) via `MarkFailedAsync` (never lost and never retried forever). Recurring schedules log `EventId 2018` and advance to the next fire time.
 
 ---
 
@@ -815,6 +822,8 @@ Assert.IsTrue(await harness.Consumed.AnyAsync<OrderSubmitted>(m => m.OrderId == 
 ```
 
 See [`src/ServiceBroker.Net.Testing/README.md`](../src/ServiceBroker.Net.Testing/README.md) for virtual `TimeProvider` delayed-retry testing, overriding an existing `AddServiceBrokerClient(...)` registration, poison-message simulation, and raw corrupt-envelope injection.
+
+> **Missing endpoints in `ITestHarness`:** `TestHarnessOptions.RequireRegisteredEndpoints` defaults to `false` so existing unit tests can send to unregistered endpoints and assert `harness.Sent`. Set `harness.RequireRegisteredEndpoints = true` to mirror production `EndpointNotFoundException` behavior on unregistered `Send`, `Request`, and `AlternateEndpoint` targets.
 
 ---
 

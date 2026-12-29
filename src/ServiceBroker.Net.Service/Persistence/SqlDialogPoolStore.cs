@@ -1,6 +1,7 @@
 using System.Data;
 using System.Globalization;
 using Microsoft.Data.SqlClient;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Service.Transport;
@@ -362,5 +363,134 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
             // or pool exhaustion prevents acquiring an autonomous probe connection.
             return new HashSet<Guid>();
         }
+    }
+
+    public async Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        IReadOnlySet<string> excludedRemoteTargetServices,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(excludedRemoteTargetServices);
+
+        SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(transaction);
+
+        // Serialize concurrent multi-instance startup cleanups for the same schema.
+        await using (var lockCmd = new SqlCommand("sys.sp_getapplock", sqlTx.Connection, sqlTx.Transaction)
+        {
+            CommandType = CommandType.StoredProcedure,
+            CommandTimeout = 35,
+        })
+        {
+            lockCmd.Parameters.Add(new SqlParameter("@Resource", SqlDbType.NVarChar, 255)
+            {
+                Value = $"ServiceBroker.Net:DialogPoolCrossDbCleanup:{schemaName}",
+            });
+            lockCmd.Parameters.Add(new SqlParameter("@LockMode", SqlDbType.VarChar, 32) { Value = "Exclusive" });
+            lockCmd.Parameters.Add(new SqlParameter("@LockOwner", SqlDbType.VarChar, 32) { Value = "Transaction" });
+            lockCmd.Parameters.Add(new SqlParameter("@LockTimeout", SqlDbType.Int) { Value = 30_000 });
+            SqlParameter returnParam = lockCmd.Parameters.Add(new SqlParameter("@Result", SqlDbType.Int)
+            {
+                Direction = ParameterDirection.ReturnValue,
+            });
+            await lockCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            int lockResult = returnParam.Value is int rc ? rc : -999;
+            if (lockResult < 0)
+            {
+                throw new BrokerUnavailableException(
+                    $"Timed out acquiring cross-database dialog cleanup lock (sp_getapplock returned {lockResult}).");
+            }
+        }
+
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.DialogPoolTableName);
+        var toDelete = new List<(string Initiator, string Target, int SlotIndex, Guid Handle)>();
+
+        await using (var selectCmd = new SqlCommand(
+            $"""
+             SELECT p.[InitiatorService], p.[TargetService], p.[SlotIndex], p.[ConversationHandle]
+             FROM {tableName} AS p
+             INNER JOIN sys.conversation_endpoints AS ce ON ce.[conversation_handle] = p.[ConversationHandle]
+             CROSS JOIN (SELECT [service_broker_guid] FROM sys.databases WHERE [database_id] = DB_ID()) AS d
+             WHERE (
+                 (TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) IS NOT NULL
+                  AND TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) <> d.[service_broker_guid])
+                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM sys.services AS svc
+                         WHERE svc.[name] = p.[TargetService] COLLATE Latin1_General_BIN
+                     ))
+                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
+                     AND EXISTS (
+                         SELECT 1
+                         FROM sys.transmission_queue AS tq
+                         WHERE tq.[conversation_handle] = p.[ConversationHandle]
+                           AND (
+                               (TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) IS NOT NULL
+                                AND TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) <> d.[service_broker_guid])
+                               OR LEN(ISNULL(tq.[transmission_status], N'')) > 0
+                           )
+                     ))
+             );
+             """,
+            sqlTx.Connection,
+            sqlTx.Transaction))
+        {
+            await using SqlDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                string target = reader.GetString(1);
+                if (IsExcludedRemoteTarget(target, excludedRemoteTargetServices))
+                {
+                    continue;
+                }
+
+                toDelete.Add((reader.GetString(0), target, reader.GetInt32(2), reader.GetGuid(3)));
+            }
+        }
+
+        var handles = new List<Guid>(toDelete.Count);
+        foreach ((string initiator, string target, int slotIndex, Guid handle) in toDelete)
+        {
+            await using var delCmd = new SqlCommand(
+                $"""
+                 DELETE FROM {tableName}
+                 WHERE [InitiatorService]   = @initiator
+                   AND [TargetService]      = @target
+                   AND [SlotIndex]          = @slotIndex
+                   AND [ConversationHandle] = @handle;
+                 """,
+                sqlTx.Connection,
+                sqlTx.Transaction);
+            delCmd.Parameters.Add(new SqlParameter("@initiator", SqlDbType.NVarChar, 256) { Value = initiator });
+            delCmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = target });
+            delCmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = slotIndex });
+            delCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = handle });
+            if (await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0
+                && handle != Guid.Empty
+                && !handles.Contains(handle))
+            {
+                handles.Add(handle);
+            }
+        }
+
+        return handles;
+    }
+
+    internal static bool IsExcludedRemoteTarget(string targetService, IReadOnlySet<string> excludedRemoteTargetServices)
+    {
+        if (excludedRemoteTargetServices.Count == 0)
+        {
+            return false;
+        }
+
+        if (excludedRemoteTargetServices.Contains(targetService))
+        {
+            return true;
+        }
+
+        return TopologyModel.TryExtractEndpointSlugFromServiceUri(targetService, out string? slug)
+            && excludedRemoteTargetServices.Contains(slug);
     }
 }

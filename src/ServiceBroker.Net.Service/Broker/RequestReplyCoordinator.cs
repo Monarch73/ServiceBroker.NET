@@ -135,7 +135,7 @@ internal sealed class RequestReplyCoordinator : IRequestCoordinator
                 model.MessagingContractUri,
                 enableEncryption: route?.EnableDialogEncryption ?? false,
                 lifetimeSeconds: lifetimeSeconds,
-                brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
+                brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D") ?? SqlServiceBrokerTransport.CurrentDatabaseBrokerInstance,
                 relatedConversationGroupId: route?.RelatedConversationGroupId,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 

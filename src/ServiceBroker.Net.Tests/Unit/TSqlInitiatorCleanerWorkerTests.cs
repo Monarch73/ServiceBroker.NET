@@ -581,6 +581,13 @@ public sealed class TSqlInitiatorCleanerWorkerTests
             DeletedAllSchemas.Add(schemaName);
             return Task.CompletedTask;
         }
+
+        public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            IReadOnlySet<string> excludedRemoteTargetServices,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<Guid>>([]);
     }
 
     private sealed class FakeDialogPoolStore(IReadOnlyList<Guid> targetHandles) : IDialogPoolStore
@@ -617,5 +624,7 @@ public sealed class TSqlInitiatorCleanerWorkerTests
 
         public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
+        public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(IBrokerTransactionContext transaction, string schemaName, IReadOnlySet<string> excludedRemoteTargetServices, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<Guid>>([]);
     }
 }

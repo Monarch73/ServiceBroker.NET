@@ -1130,6 +1130,7 @@ public sealed class SettlementCanonicalOrderingUnitTests
         }
         public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) => Task.FromResult(0);
+        public Task<int> PurgeCrossDatabaseDialogsAsync(ITopologyModel model, CancellationToken cancellationToken = default) => Task.FromResult(0);
     }
 
     private sealed class RecordingScheduledMessageService : IScheduledMessageService
@@ -1329,6 +1330,7 @@ public sealed class SettlementCanonicalOrderingUnitTests
         public Task<IReadOnlyList<Guid>> DeleteByTargetAndReturnHandlesAsync(string schemaName, string targetService, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(IBrokerTransactionContext transaction, string schemaName, IReadOnlySet<string> excludedRemoteTargetServices, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     private sealed class UnusedDelayedRetryStore : IDelayedRetryStore

@@ -1749,6 +1749,8 @@ public sealed partial class MessageSchedulingIntegrationTests
 
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
             inner.RetireTargetServiceAsync(schemaName, targetServiceUri, cancellationToken);
+        public Task<int> PurgeCrossDatabaseDialogsAsync(ITopologyModel model, CancellationToken cancellationToken = default) =>
+            inner.PurgeCrossDatabaseDialogsAsync(model, cancellationToken);
     }
 
     private sealed class InboxScheduleTriggerConsumer(OutboxTestDbContext dbContext) : IConsumer<InboxTrigger>

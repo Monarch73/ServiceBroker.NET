@@ -17,6 +17,11 @@ namespace ServiceBroker.Net.Service.Transport;
 public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
 {
     /// <summary>
+    /// SQL Server Service Broker instance specifier restricting dialog routing strictly to the current database.
+    /// </summary>
+    internal const string CurrentDatabaseBrokerInstance = "CURRENT DATABASE";
+
+    /// <summary>
     /// Maximum hard upper bound for <c>RECEIVE TOP (@BatchSize)</c> per <c>SPEC-09</c> Section 2.2.
     /// </summary>
     public const int MaxReceiveBatchSize = ServiceBrokerServiceDefaults.MaxReceiveBatchSize;
@@ -80,7 +85,21 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         string escapedFrom = SqlIdentifierValidator.EscapeBracketIdentifier(validFromService);
         string escapedContract = SqlIdentifierValidator.EscapeBracketIdentifier(validContract);
 
+        bool isLocalCurrentDatabase = string.Equals(
+            brokerInstanceSpecifier,
+            CurrentDatabaseBrokerInstance,
+            StringComparison.OrdinalIgnoreCase);
+
         var sql = new StringBuilder(BeginDialogSqlInitialCapacity);
+        if (isLocalCurrentDatabase)
+        {
+            sql.AppendLine("IF NOT EXISTS (SELECT 1 FROM sys.services WHERE [name] = @ToService)");
+            sql.AppendLine("BEGIN");
+            sql.AppendLine("    SELECT CAST(NULL AS UNIQUEIDENTIFIER);");
+            sql.AppendLine("    RETURN;");
+            sql.AppendLine("END;");
+        }
+
         sql.AppendLine("DECLARE @Handle UNIQUEIDENTIFIER;");
         sql.AppendLine("BEGIN DIALOG CONVERSATION @Handle");
         sql.AppendLine(CultureInfo.InvariantCulture, $"    FROM SERVICE {escapedFrom}");
@@ -129,9 +148,33 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         }
 
         object? scalar = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return scalar is Guid handle
-            ? handle
-            : throw new ServiceBrokerConfigurationException("BEGIN DIALOG CONVERSATION did not return a valid conversation handle.");
+        if (scalar is Guid handle)
+        {
+            return handle;
+        }
+
+        if (isLocalCurrentDatabase && (scalar is null || scalar is DBNull))
+        {
+            throw new EndpointNotFoundException(ExtractEndpointDisplayName(validToService), validToService);
+        }
+
+        throw new ServiceBrokerConfigurationException("BEGIN DIALOG CONVERSATION did not return a valid conversation handle.");
+    }
+
+    private const string ServicesPathSegment = "/services/";
+    private static string ExtractEndpointDisplayName(string serviceUri)
+    {
+        int servicesMarker = serviceUri.LastIndexOf(ServicesPathSegment, StringComparison.OrdinalIgnoreCase);
+        if (servicesMarker >= 0)
+        {
+            string candidate = serviceUri[(servicesMarker + ServicesPathSegment.Length)..];
+            if (!string.IsNullOrWhiteSpace(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return serviceUri;
     }
 
     /// <inheritdoc />

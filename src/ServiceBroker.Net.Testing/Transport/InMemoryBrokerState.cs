@@ -206,6 +206,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
         MessageEnvelope? envelope = _codec.TryDeserialize(requestEnvelopeJsonUtf8);
         string resolvedEndpoint = ResolveRequestEndpoint(destinationEndpoint, envelope);
+        EnsureEndpointRegisteredIfRequired(resolvedEndpoint);
         string? partitionKey = InMemoryEnvelopeCodec.ExtractPartitionKey(envelope);
 
         var pending = new InMemoryPendingRequest(requestMessageId);
@@ -781,6 +782,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
 
     private void EnqueueSentMessage(OutgoingTransportMessage message, bool isBatch, bool fromConsumerAck)
     {
+        EnsureEndpointRegisteredIfRequired(message.EndpointName);
         MessageEnvelope? envelope = _codec.TryDeserialize(message.EnvelopeJsonUtf8);
         string? partitionKey = InMemoryEnvelopeCodec.NormalizePartitionKey(message.PartitionKey)
             ?? InMemoryEnvelopeCodec.ExtractPartitionKey(envelope);
@@ -872,6 +874,7 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             return;
         }
 
+        EnsureEndpointRegisteredIfRequired(alternateEndpoint);
         InMemoryEndpointQueue alternateQueue = GetOrCreateQueue(alternateEndpoint);
         var headers = new Dictionary<string, string>(envelope.Headers, StringComparer.OrdinalIgnoreCase)
         {
@@ -985,6 +988,14 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
         string typeName = envelope?.MessageType ?? "(unknown)";
         throw new ServiceBrokerConfigurationException(
             $"No registered endpoint is subscribed to request message type '{typeName}'.");
+    }
+
+    private void EnsureEndpointRegisteredIfRequired(string endpointName)
+    {
+        if (_options.RequireRegisteredEndpoints && !HasRegisteredEndpoint(endpointName))
+        {
+            throw new EndpointNotFoundException(endpointName);
+        }
     }
 
     private InMemoryEndpointQueue GetOrCreateActiveQueue(string endpointName)

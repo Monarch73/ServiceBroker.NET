@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -20,6 +21,9 @@ namespace ServiceBroker.Net.Service.Broker;
 /// </summary>
 public sealed partial class MulticastPublishEndpoint
 {
+    private const int MaxTrackedMissingSubscribers = 1_024;
+    private static readonly TimeSpan MissingSubscriberWarningCooldown = TimeSpan.FromMinutes(1);
+
     private readonly IDialogPoolStore _dialogPoolStore;
     private readonly IServiceBrokerTransport _transport;
     private readonly ISubscriptionRegistry _subscriptionRegistry;
@@ -27,6 +31,8 @@ public sealed partial class MulticastPublishEndpoint
     private readonly SqlServerTransportOptions _options;
     private readonly IMessageSerializer _serializer;
     private readonly ILogger<MulticastPublishEndpoint>? _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly ConcurrentDictionary<string, long> _missingSubscriberLastWarnTimestamp = new(StringComparer.OrdinalIgnoreCase);
 
     private long _multicastSqlSendCount;
     private long _unsubscribedPublishCount;
@@ -42,7 +48,8 @@ public sealed partial class MulticastPublishEndpoint
         IDialogPool dialogPool,
         IOptions<SqlServerTransportOptions> options,
         IMessageSerializer serializer,
-        ILogger<MulticastPublishEndpoint>? logger = null)
+        ILogger<MulticastPublishEndpoint>? logger = null,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(dialogPoolStore);
         ArgumentNullException.ThrowIfNull(transport);
@@ -58,6 +65,7 @@ public sealed partial class MulticastPublishEndpoint
         _options = options.Value;
         _serializer = serializer;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>Gets the cumulative number of SQL multicast/send statements executed across publishes.</summary>
@@ -108,9 +116,9 @@ public sealed partial class MulticastPublishEndpoint
                 .ConfigureAwait(false);
         }
 
-        await SendToSubscribersAsync(model, transaction, subscribers, envelopeUtf8Bytes, partitionKey, cancellationToken)
+        int deliveredCount = await SendToSubscribersAsync(model, transaction, subscribers, envelopeUtf8Bytes, partitionKey, cancellationToken)
             .ConfigureAwait(false);
-        return new PublishDispatchResult(subscribers.Count, RoutedToAlternate: false);
+        return new PublishDispatchResult(deliveredCount, RoutedToAlternate: false);
 
         MessageEnvelope GetEnvelope() => parsedEnvelope ??= _serializer.DeserializeEnvelope(envelopeUtf8Bytes);
 
@@ -169,7 +177,9 @@ public sealed partial class MulticastPublishEndpoint
             model.EnvelopeMessageTypeUri,
             envelopeUtf8Bytes,
             onSent: () => Interlocked.Increment(ref _multicastSqlSendCount),
-            ownerMessage: ownerMessage);
+            ownerMessage: ownerMessage,
+            skipIfEndpointNotFound: true,
+            onSkippedMissingEndpoint: LogMissingSubscriberRateLimited);
 
         MessageEnvelope GetEnvelope() => parsedEnvelope ??= _serializer.DeserializeEnvelope(envelopeUtf8Bytes);
 
@@ -225,11 +235,29 @@ public sealed partial class MulticastPublishEndpoint
                 var key = new DialogLockKey(send.TargetServiceUri, send.SlotIndex);
                 if (!distinctByKey.TryGetValue(key, out DialogLockEntry existing))
                 {
-                    distinctByKey[key] = new DialogLockEntry(send.TargetServiceUri, send.SlotIndex, send.ContractUri, send.OwnerMessage ?? step.OwnerMessage);
+                    distinctByKey[key] = new DialogLockEntry(
+                        send.TargetServiceUri,
+                        send.SlotIndex,
+                        send.ContractUri,
+                        send.OwnerMessage ?? step.OwnerMessage,
+                        send.SkipIfEndpointNotFound,
+                        send.OnSkippedMissingEndpoint,
+                        send.FallbackTargetServiceUri,
+                        send.OnFallbackUsed);
                 }
-                else if (existing.ContractUri is null && send.ContractUri is not null)
+                else
                 {
-                    distinctByKey[key] = existing with { ContractUri = send.ContractUri };
+                    string? contractUri = existing.ContractUri ?? send.ContractUri;
+                    bool skipIfMissing = existing.SkipIfEndpointNotFound && send.SkipIfEndpointNotFound;
+                    string? fallbackUri = existing.FallbackTargetServiceUri ?? send.FallbackTargetServiceUri;
+                    Action<EndpointNotFoundException>? onFallback = existing.OnFallbackUsed ?? send.OnFallbackUsed;
+                    distinctByKey[key] = existing with
+                    {
+                        ContractUri = contractUri,
+                        SkipIfEndpointNotFound = skipIfMissing,
+                        FallbackTargetServiceUri = fallbackUri,
+                        OnFallbackUsed = onFallback,
+                    };
                 }
             }
         }
@@ -246,25 +274,49 @@ public sealed partial class MulticastPublishEndpoint
             return targetComparison != 0 ? targetComparison : left.SlotIndex.CompareTo(right.SlotIndex);
         });
 
-        var handles = new Guid[orderedEntries.Length];
+        var handles = new List<Guid>(orderedEntries.Length);
         for (int i = 0; i < orderedEntries.Length; i++)
         {
             DialogLockEntry entry = orderedEntries[i];
             onExecutingOwner?.Invoke(entry.OwnerMessage);
-            CachedDialogSlot slot = await _dialogPool
-                .AcquireSlotForTransactionAsync(
-                    model,
-                    transaction,
-                    entry.TargetServiceUri,
-                    entry.SlotIndex,
-                    contractUri: entry.ContractUri,
-                    cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            handles[i] = slot.ConversationHandle;
+            try
+            {
+                CachedDialogSlot slot = await _dialogPool
+                    .AcquireSlotForTransactionAsync(
+                        model,
+                        transaction,
+                        entry.TargetServiceUri,
+                        entry.SlotIndex,
+                        contractUri: entry.ContractUri,
+                        cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                handles.Add(slot.ConversationHandle);
+            }
+            catch (EndpointNotFoundException ex) when (entry.FallbackTargetServiceUri is { } fallbackUri)
+            {
+                entry.OnFallbackUsed?.Invoke(ex);
+                CachedDialogSlot fallbackSlot = await _dialogPool
+                    .AcquireSlotForTransactionAsync(
+                        model,
+                        transaction,
+                        fallbackUri,
+                        entry.SlotIndex,
+                        contractUri: entry.ContractUri,
+                        cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                handles.Add(fallbackSlot.ConversationHandle);
+            }
+            catch (EndpointNotFoundException ex) when (entry.SkipIfEndpointNotFound)
+            {
+                entry.OnSkippedMissingEndpoint?.Invoke(ex);
+            }
         }
 
         onExecutingOwner?.Invoke(null);
-        await _transport.LockConversationsAsync(transaction, handles, cancellationToken).ConfigureAwait(false);
+        if (handles.Count >= 2)
+        {
+            await _transport.LockConversationsAsync(transaction, handles, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -296,17 +348,29 @@ public sealed partial class MulticastPublishEndpoint
         for (int offset = 0; offset < targets.Count; offset += chunkSize)
         {
             int count = Math.Min(chunkSize, targets.Count - offset);
-            var chunkTargets = new TargetSlot[count];
-            var handles = new Guid[count];
+            var chunkTargets = new List<TargetSlot>(count);
+            var handles = new List<Guid>(count);
 
             for (int i = 0; i < count; i++)
             {
                 CanonicalDialogSend item = targets[offset + i];
-                CachedDialogSlot slot = await _dialogPool
-                    .AcquireSlotForTransactionAsync(model, transaction, item.TargetServiceUri, item.SlotIndex, cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-                chunkTargets[i] = new TargetSlot(item.TargetServiceUri, item.SlotIndex, slot);
-                handles[i] = slot.ConversationHandle;
+                try
+                {
+                    CachedDialogSlot slot = await _dialogPool
+                        .AcquireSlotForTransactionAsync(model, transaction, item.TargetServiceUri, item.SlotIndex, cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    chunkTargets.Add(new TargetSlot(item.TargetServiceUri, item.SlotIndex, slot));
+                    handles.Add(slot.ConversationHandle);
+                }
+                catch (EndpointNotFoundException ex) when (item.SkipIfEndpointNotFound)
+                {
+                    item.OnSkippedMissingEndpoint?.Invoke(ex);
+                }
+            }
+
+            if (handles.Count == 0)
+            {
+                continue;
             }
 
             await SendMulticastChunkWithRecoveryAsync(
@@ -418,7 +482,7 @@ public sealed partial class MulticastPublishEndpoint
         }
     }
 
-    private async Task SendToSubscribersAsync(
+    private async Task<int> SendToSubscribersAsync(
         ITopologyModel model,
         IBrokerTransactionContext transaction,
         IReadOnlyList<string> subscribers,
@@ -447,30 +511,43 @@ public sealed partial class MulticastPublishEndpoint
             });
         }
 
-        var allTargets = new TargetSlot[resolvedTargets.Length];
-        var allHandles = new Guid[resolvedTargets.Length];
+        var allTargets = new List<TargetSlot>(resolvedTargets.Length);
+        var allHandles = new List<Guid>(resolvedTargets.Length);
         for (int i = 0; i < resolvedTargets.Length; i++)
         {
             (string targetServiceUri, int slotIndex) = resolvedTargets[i];
-            CachedDialogSlot slot = await _dialogPool
-                .AcquireSlotForTransactionAsync(model, transaction, targetServiceUri, slotIndex, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            allTargets[i] = new TargetSlot(targetServiceUri, slotIndex, slot);
-            allHandles[i] = slot.ConversationHandle;
+            try
+            {
+                CachedDialogSlot slot = await _dialogPool
+                    .AcquireSlotForTransactionAsync(model, transaction, targetServiceUri, slotIndex, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                allTargets.Add(new TargetSlot(targetServiceUri, slotIndex, slot));
+                allHandles.Add(slot.ConversationHandle);
+            }
+            catch (EndpointNotFoundException ex)
+            {
+                LogMissingSubscriberRateLimited(targetServiceUri, ex);
+            }
+        }
+
+        if (allTargets.Count == 0)
+        {
+            return 0;
         }
 
         // Multi-chunk publishes issue multiple multicast SENDs; pre-lock all handles in ascending SqlGuid order first
         // so a later chunk cannot acquire a smaller handle after an earlier chunk locked a larger handle.
-        if (allTargets.Length > chunkSize)
+        if (allTargets.Count > chunkSize)
         {
             await _transport.LockConversationsAsync(transaction, allHandles, cancellationToken).ConfigureAwait(false);
         }
 
-        for (int offset = 0; offset < allTargets.Length; offset += chunkSize)
+        int deliveredCount = 0;
+        for (int offset = 0; offset < allTargets.Count; offset += chunkSize)
         {
-            int count = Math.Min(chunkSize, allTargets.Length - offset);
-            TargetSlot[] chunkTargets = count == allTargets.Length ? allTargets : allTargets[offset..(offset + count)];
-            Guid[] chunkHandles = count == allHandles.Length ? allHandles : allHandles[offset..(offset + count)];
+            int count = Math.Min(chunkSize, allTargets.Count - offset);
+            List<TargetSlot> chunkTargets = count == allTargets.Count ? allTargets : allTargets.GetRange(offset, count);
+            List<Guid> chunkHandles = count == allHandles.Count ? allHandles : allHandles.GetRange(offset, count);
 
             await SendMulticastChunkWithRecoveryAsync(
                 model,
@@ -480,14 +557,17 @@ public sealed partial class MulticastPublishEndpoint
                 model.EnvelopeMessageTypeUri,
                 envelopeUtf8Bytes,
                 cancellationToken).ConfigureAwait(false);
+            deliveredCount += chunkHandles.Count;
         }
+
+        return deliveredCount;
     }
 
     private async Task SendMulticastChunkWithRecoveryAsync(
         ITopologyModel model,
         IBrokerTransactionContext transaction,
-        TargetSlot[] targets,
-        Guid[] handles,
+        List<TargetSlot> targets,
+        List<Guid> handles,
         string messageTypeUri,
         ReadOnlyMemory<byte> envelopeUtf8Bytes,
         CancellationToken cancellationToken)
@@ -506,6 +586,11 @@ public sealed partial class MulticastPublishEndpoint
             await RecoverBrokenHandlesAsync(model, transaction, targets, handles, cancellationToken).ConfigureAwait(false);
             Interlocked.Increment(ref _brokenMulticastRecoveryCount);
 
+            if (handles.Count == 0)
+            {
+                return;
+            }
+
             await _transport.SendMulticastAsync(
                 transaction,
                 handles,
@@ -515,7 +600,7 @@ public sealed partial class MulticastPublishEndpoint
         }
 
         Interlocked.Increment(ref _multicastSqlSendCount);
-        for (int i = 0; i < targets.Length; i++)
+        for (int i = 0; i < targets.Count; i++)
         {
             targets[i].Slot.IncrementMessageCount();
         }
@@ -595,8 +680,8 @@ public sealed partial class MulticastPublishEndpoint
     private async Task RecoverBrokenHandlesAsync(
         ITopologyModel model,
         IBrokerTransactionContext transaction,
-        TargetSlot[] targets,
-        Guid[] handles,
+        List<TargetSlot> targets,
+        List<Guid> handles,
         CancellationToken cancellationToken)
     {
         // Probe which handle(s) in the chunk are invalid/closed/errored and refresh ONLY broken slots autonomously (ADR-007)
@@ -605,11 +690,16 @@ public sealed partial class MulticastPublishEndpoint
             .ConfigureAwait(false);
 
         int refreshedCount = 0;
-        for (int i = 0; i < handles.Length; i++)
+        var removedIndices = new List<int>();
+        for (int i = 0; i < handles.Count; i++)
         {
             if (!healthyHandles.Contains(handles[i]))
             {
-                await ReplaceSlotAsync(model, transaction, targets, handles, i, cancellationToken).ConfigureAwait(false);
+                if (!await TryReplaceSlotAsync(model, transaction, targets, handles, i, cancellationToken).ConfigureAwait(false))
+                {
+                    removedIndices.Add(i);
+                }
+
                 refreshedCount++;
             }
         }
@@ -617,26 +707,81 @@ public sealed partial class MulticastPublishEndpoint
         // If probe returned all healthy (e.g., race or permission denied on DMV), refresh all handles in chunk defensively
         if (refreshedCount == 0)
         {
-            for (int i = 0; i < handles.Length; i++)
+            for (int i = 0; i < handles.Count; i++)
             {
-                await ReplaceSlotAsync(model, transaction, targets, handles, i, cancellationToken).ConfigureAwait(false);
+                if (!await TryReplaceSlotAsync(model, transaction, targets, handles, i, cancellationToken).ConfigureAwait(false))
+                {
+                    removedIndices.Add(i);
+                }
             }
+        }
+
+        for (int i = removedIndices.Count - 1; i >= 0; i--)
+        {
+            int removeAt = removedIndices[i];
+            targets.RemoveAt(removeAt);
+            handles.RemoveAt(removeAt);
         }
     }
 
-    private async Task ReplaceSlotAsync(
+    private async Task<bool> TryReplaceSlotAsync(
         ITopologyModel model,
         IBrokerTransactionContext transaction,
-        TargetSlot[] targets,
-        Guid[] handles,
+        List<TargetSlot> targets,
+        List<Guid> handles,
         int index,
         CancellationToken cancellationToken)
     {
-        CachedDialogSlot replacement = await _dialogPool
-            .RecoverBrokenSlotForTransactionAsync(model, transaction, targets[index].ServiceUri, targets[index].SlotIndex, handles[index], cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        targets[index] = targets[index] with { Slot = replacement };
-        handles[index] = replacement.ConversationHandle;
+        try
+        {
+            CachedDialogSlot replacement = await _dialogPool
+                .RecoverBrokenSlotForTransactionAsync(model, transaction, targets[index].ServiceUri, targets[index].SlotIndex, handles[index], cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            targets[index] = targets[index] with { Slot = replacement };
+            handles[index] = replacement.ConversationHandle;
+            return true;
+        }
+        catch (EndpointNotFoundException ex)
+        {
+            LogMissingSubscriberRateLimited(targets[index].ServiceUri, ex);
+            return false;
+        }
+    }
+
+    private void LogMissingSubscriberRateLimited(string targetServiceUri, EndpointNotFoundException ex)
+    {
+        if (_logger is null || !_logger.IsEnabled(LogLevel.Warning))
+        {
+            return;
+        }
+
+        long nowTs = _timeProvider.GetTimestamp();
+        if (_missingSubscriberLastWarnTimestamp.Count > MaxTrackedMissingSubscribers)
+        {
+            _missingSubscriberLastWarnTimestamp.Clear();
+        }
+
+        while (true)
+        {
+            if (_missingSubscriberLastWarnTimestamp.TryGetValue(targetServiceUri, out long lastTs))
+            {
+                if (_timeProvider.GetElapsedTime(lastTs, nowTs) < MissingSubscriberWarningCooldown)
+                {
+                    return;
+                }
+
+                if (_missingSubscriberLastWarnTimestamp.TryUpdate(targetServiceUri, nowTs, lastTs))
+                {
+                    break;
+                }
+            }
+            else if (_missingSubscriberLastWarnTimestamp.TryAdd(targetServiceUri, nowTs))
+            {
+                break;
+            }
+        }
+
+        LogSubscriberEndpointNotFound(_logger, ex.EndpointName, targetServiceUri);
     }
 
     [LoggerMessage(
@@ -666,6 +811,13 @@ public sealed partial class MulticastPublishEndpoint
         Message = "Fault event {MessageId} of type '{MessageType}' matched 0 subscribers and is too large, or has too many headers, for alternate endpoint '{AlternateEndpoint}'; dropping the fault event.")]
     private static partial void LogFaultNotRoutedToAlternate(ILogger logger, Guid messageId, string messageType, string alternateEndpoint, Exception exception);
 
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.PublishSubscriberEndpointNotFound,
+        EventName = "PublishSubscriberEndpointNotFound",
+        Level = LogLevel.Warning,
+        Message = "Skipped missing subscriber endpoint '{EndpointName}' ('{ServiceUri}') during publish fan-out; subscription row retained. (Rate-limited to 1 warning/min per subscriber.)")]
+    private static partial void LogSubscriberEndpointNotFound(ILogger logger, string endpointName, string serviceUri);
+
     private readonly record struct TargetSlot(string ServiceUri, int SlotIndex, CachedDialogSlot Slot);
 
     private readonly record struct DialogLockKey(string TargetServiceUri, int SlotIndex) : IEquatable<DialogLockKey>
@@ -682,5 +834,9 @@ public sealed partial class MulticastPublishEndpoint
         string TargetServiceUri,
         int SlotIndex,
         string? ContractUri,
-        ReceivedBrokerMessage? OwnerMessage);
+        ReceivedBrokerMessage? OwnerMessage,
+        bool SkipIfEndpointNotFound = false,
+        Action<EndpointNotFoundException>? OnSkippedMissingEndpoint = null,
+        string? FallbackTargetServiceUri = null,
+        Action<EndpointNotFoundException>? OnFallbackUsed = null);
 }

@@ -116,6 +116,7 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
             TopologyModel model = TopologyModel.Build(topoOptions);
             await _provisioner.ProvisionAsync(model, topoOptions, cancellationToken).ConfigureAwait(false);
             await _dialogPool.CaptureServiceBrokerGuidAsync(cancellationToken).ConfigureAwait(false);
+            await _dialogPool.PurgeCrossDatabaseDialogsAsync(model, cancellationToken).ConfigureAwait(false);
             _currentModel = model;
             _initialized = true;
             SqlQueueReceiveLoop.NotifyTopologyInitialized(this);
@@ -508,16 +509,37 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
             else if (step.Targets.Length == 1)
             {
                 CanonicalDialogSend item = step.Targets[0];
-                await _dialogPool.SendWithRecoveryAsync(
-                    model,
-                    transaction,
-                    item.TargetServiceUri,
-                    item.SlotIndex,
-                    item.MessageTypeUri,
-                    item.PayloadBytes,
-                    contractUri: item.ContractUri,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-                item.OnSent?.Invoke();
+                try
+                {
+                    await _dialogPool.SendWithRecoveryAsync(
+                        model,
+                        transaction,
+                        item.TargetServiceUri,
+                        item.SlotIndex,
+                        item.MessageTypeUri,
+                        item.PayloadBytes,
+                        contractUri: item.ContractUri,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    item.OnSent?.Invoke();
+                }
+                catch (EndpointNotFoundException ex) when (item.FallbackTargetServiceUri is { } fallbackUri)
+                {
+                    item.OnFallbackUsed?.Invoke(ex);
+                    await _dialogPool.SendWithRecoveryAsync(
+                        model,
+                        transaction,
+                        fallbackUri,
+                        item.SlotIndex,
+                        item.MessageTypeUri,
+                        item.PayloadBytes,
+                        contractUri: item.ContractUri,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    item.OnSent?.Invoke();
+                }
+                catch (EndpointNotFoundException ex) when (item.SkipIfEndpointNotFound)
+                {
+                    item.OnSkippedMissingEndpoint?.Invoke(ex);
+                }
             }
 
             step.OnCompleted?.Invoke();

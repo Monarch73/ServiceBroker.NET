@@ -693,12 +693,18 @@ internal sealed partial class BrokerGrpcService : BrokerService.BrokerServiceBas
         }
     }
 
+    internal const string EndpointNotFoundMetadataKey = "sb-endpoint-name";
+
     internal static RpcException? MapToRpcException(Exception exception) => exception switch
     {
         BrokerAuthenticationException =>
             new RpcException(new Status(StatusCode.Unauthenticated, "Authentication required.")),
         BrokerAuthorizationException =>
             new RpcException(new Status(StatusCode.PermissionDenied, BrokerAuthorizer.GenericDeniedMessage)),
+        EndpointNotFoundException endpointNotFound =>
+            new RpcException(
+                new Status(StatusCode.NotFound, endpointNotFound.Message),
+                new Metadata { { EndpointNotFoundMetadataKey, endpointNotFound.EndpointName } }),
         TemporaryEndpointLimitExceededException =>
             new RpcException(new Status(StatusCode.ResourceExhausted, exception.Message)),
         RequestTimeoutException => new RpcException(new Status(StatusCode.DeadlineExceeded, exception.Message)),

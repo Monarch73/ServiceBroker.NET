@@ -17,5 +17,6 @@ internal static class ScheduledDispatchFailureClassifier
         exception is MessageSerializationException
             or MessageTooLargeException
             or ServiceBrokerConfigurationException
-            or CorruptSubscriptionException;
+            or CorruptSubscriptionException
+            or EndpointNotFoundException;
 }

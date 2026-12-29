@@ -262,6 +262,7 @@ internal static class TSqlBridgeProcedureScriptBuilder
                     SELECT DISTINCT s.[SubscriberService]
                     FROM {subscriptionsTable} AS s
                     WHERE s.[MessageType] = @MessageType
+                        AND EXISTS (SELECT 1 FROM sys.services AS svc WHERE svc.[name] = s.[SubscriberService] COLLATE Latin1_General_BIN)
                         AND (s.[RoutingKeyPattern] IS NULL OR {matchFunction}(s.[RoutingKeyPattern], @normalizedRoutingKey) = 1)
                         AND (s.[HeaderFiltersJson] IS NULL
                             OR (s.[MatchAllHeaders] = 1 AND NOT EXISTS (
@@ -324,25 +325,36 @@ internal static class TSqlBridgeProcedureScriptBuilder
             {slotHash}
 
                 DECLARE @idx INT = 1;
+                DECLARE @subscriberCount INT = @MatchedSubscribers;
+                DECLARE @deliveredSubscribers INT = 0;
                 DECLARE @targetServiceUri NVARCHAR(256);
                 DECLARE @conversationHandle UNIQUEIDENTIFIER;
                 DECLARE @startedTran BIT;
                 DECLARE @nowUtc DATETIME2(3);
                 DECLARE @dialogExpiresAtUtc DATETIME2(3);
 
-                WHILE @idx <= @MatchedSubscribers
+                WHILE @idx <= @subscriberCount
                 BEGIN
                     SELECT @targetServiceUri = [SubscriberService]
                     FROM @subscribers
                     WHERE [RowId] = @idx;
+
+                    IF NOT EXISTS (SELECT 1 FROM sys.services WHERE [name] = @targetServiceUri COLLATE Latin1_General_BIN)
+                    BEGIN
+                        SET @idx += 1;
+                        CONTINUE;
+                    END;
 
                     SET @conversationHandle = NULL;
                     SET @startedTran = 0;
 
             {acquireAndSend}
 
+                    SET @deliveredSubscribers += 1;
                     SET @idx += 1;
                 END;
+
+                SET @MatchedSubscribers = @deliveredSubscribers;
             END;
             """;
     }
@@ -578,7 +590,7 @@ internal static class TSqlBridgeProcedureScriptBuilder
 
                         BEGIN DIALOG CONVERSATION @conversationHandle
                             FROM SERVICE {{context.EscapedInitiatorService}}
-                            TO SERVICE @targetServiceUri
+                            TO SERVICE @targetServiceUri, 'CURRENT DATABASE'
                             ON CONTRACT {{context.EscapedMessagingContract}}
                             WITH ENCRYPTION = OFF;
 

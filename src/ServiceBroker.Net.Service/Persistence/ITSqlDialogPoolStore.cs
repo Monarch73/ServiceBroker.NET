@@ -84,4 +84,20 @@ public interface ITSqlDialogPoolStore
     Task DeleteAllAsync(
         string schemaName,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes persisted T-SQL dialog pool rows inside <paramref name="transaction"/> whose
+    /// <c>sys.conversation_endpoints.far_broker_instance</c> differs from the current database's
+    /// <c>service_broker_guid</c>, excluding any targets in <paramref name="excludedRemoteTargetServices"/>.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="schemaName">The target SQL schema name.</param>
+    /// <param name="excludedRemoteTargetServices">Target service URIs with explicit <c>RemoteBrokerInstanceGuid</c> routing configured.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The distinct conversation handles deleted from <c>[sb].[TSqlDialogPool]</c>.</returns>
+    Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        IReadOnlySet<string> excludedRemoteTargetServices,
+        CancellationToken cancellationToken = default);
 }

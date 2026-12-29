@@ -1192,6 +1192,9 @@ public sealed class TemporaryEndpointServiceUnitTests
             return Task.FromResult(1);
         }
 
+        public Task<int> PurgeCrossDatabaseDialogsAsync(ITopologyModel model, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+
         public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
             AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
 

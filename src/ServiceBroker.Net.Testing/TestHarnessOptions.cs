@@ -67,6 +67,14 @@ public sealed class TestHarnessOptions
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Gets or sets whether sends, requests, and alternate-endpoint routings require the target endpoint to be
+    /// registered in the harness first (throwing <c>EndpointNotFoundException</c> when missing).
+    /// Defaults to <see langword="false"/> so unit tests can assert <c>harness.Sent</c> without registering dummy consumers,
+    /// whereas the real SQL Server broker enforces local endpoint existence on every send.
+    /// </summary>
+    public bool RequireRegisteredEndpoints { get; set; }
+
+    /// <summary>
     /// Gets or sets an optional <see cref="System.TimeProvider"/> override used for broker timers, delayed redeliveries,
     /// request timeouts, delivery leases, and envelope timestamps. When non-<see langword="null"/>, setting this replaces
     /// any pre-existing DI <see cref="System.TimeProvider"/> singleton; when <see langword="null"/>, the harness resolves

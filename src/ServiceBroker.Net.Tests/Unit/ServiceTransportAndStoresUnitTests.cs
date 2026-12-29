@@ -1368,6 +1368,13 @@ public sealed class ServiceTransportAndStoresUnitTests
             IReadOnlyList<Guid> conversationHandles,
             CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>(conversationHandles));
+
+        public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(
+            IBrokerTransactionContext transaction,
+            string schemaName,
+            IReadOnlySet<string> excludedRemoteTargetServices,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<Guid>>([]);
     }
 
     private sealed class InMemorySubscriptionStore : ISubscriptionStore

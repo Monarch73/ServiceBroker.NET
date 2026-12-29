@@ -175,4 +175,87 @@ internal sealed class SqlTSqlDialogPoolStore : ITSqlDialogPoolStore
             },
             cancellationToken);
     }
+
+    public async Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        IReadOnlySet<string> excludedRemoteTargetServices,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(excludedRemoteTargetServices);
+
+        SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(transaction);
+        string tableName = SqlIdentifierValidator.FormatSchemaQualifiedObject(schemaName, TopologyModel.TSqlDialogPoolTableName);
+        var toDelete = new List<(string Target, int SlotIndex, Guid Handle)>();
+
+        await using (var selectCmd = new SqlCommand(
+            $"""
+             SELECT p.[TargetService], p.[SlotIndex], p.[ConversationHandle]
+             FROM {tableName} AS p
+             INNER JOIN sys.conversation_endpoints AS ce ON ce.[conversation_handle] = p.[ConversationHandle]
+             CROSS JOIN (SELECT [service_broker_guid] FROM sys.databases WHERE [database_id] = DB_ID()) AS d
+             WHERE (
+                 (TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) IS NOT NULL
+                  AND TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) <> d.[service_broker_guid])
+                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM sys.services AS svc
+                         WHERE svc.[name] = p.[TargetService] COLLATE Latin1_General_BIN
+                     ))
+                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
+                     AND EXISTS (
+                         SELECT 1
+                         FROM sys.transmission_queue AS tq
+                         WHERE tq.[conversation_handle] = p.[ConversationHandle]
+                           AND (
+                               (TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) IS NOT NULL
+                                AND TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) <> d.[service_broker_guid])
+                               OR LEN(ISNULL(tq.[transmission_status], N'')) > 0
+                           )
+                     ))
+             );
+             """,
+            sqlTx.Connection,
+            sqlTx.Transaction))
+        {
+            await using SqlDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                string target = reader.GetString(0);
+                if (SqlDialogPoolStore.IsExcludedRemoteTarget(target, excludedRemoteTargetServices))
+                {
+                    continue;
+                }
+
+                toDelete.Add((target, reader.GetInt32(1), reader.GetGuid(2)));
+            }
+        }
+
+        var handles = new List<Guid>(toDelete.Count);
+        foreach ((string target, int slotIndex, Guid handle) in toDelete)
+        {
+            await using var delCmd = new SqlCommand(
+                $"""
+                 DELETE FROM {tableName}
+                 WHERE [TargetService]      = @target
+                   AND [SlotIndex]          = @slotIndex
+                   AND [ConversationHandle] = @handle;
+                 """,
+                sqlTx.Connection,
+                sqlTx.Transaction);
+            delCmd.Parameters.Add(new SqlParameter("@target", SqlDbType.NVarChar, 256) { Value = target });
+            delCmd.Parameters.Add(new SqlParameter("@slotIndex", SqlDbType.Int) { Value = slotIndex });
+            delCmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.UniqueIdentifier) { Value = handle });
+            if (await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0
+                && handle != Guid.Empty
+                && !handles.Contains(handle))
+            {
+                handles.Add(handle);
+            }
+        }
+
+        return handles;
+    }
 }

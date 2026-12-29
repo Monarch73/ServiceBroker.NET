@@ -2,6 +2,9 @@ using System.Globalization;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Exceptions;
+using ServiceBroker.Net.Management;
+using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
@@ -26,6 +29,9 @@ public sealed partial class DelayedRetryWorker : BackgroundService
     private readonly ILogger<DelayedRetryWorker> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly TimerDispatchRetryTracker _retryTracker = new();
+    private readonly DeadLetterRouter? _deadLetterRouter;
+    private readonly IScheduledMessageStore? _scheduledMessageStore;
+    private readonly EndpointRoutingResolver? _routingResolver;
     private long _redeliveredCount;
 
     /// <summary>
@@ -40,7 +46,10 @@ public sealed partial class DelayedRetryWorker : BackgroundService
         IOptions<SqlServerTransportOptions> options,
         ServiceBrokerSystemMessageHandler systemHandler,
         ILogger<DelayedRetryWorker> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        DeadLetterRouter? deadLetterRouter = null,
+        IScheduledMessageStore? scheduledMessageStore = null,
+        EndpointRoutingResolver? routingResolver = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -60,6 +69,9 @@ public sealed partial class DelayedRetryWorker : BackgroundService
         _systemHandler = systemHandler;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _deadLetterRouter = deadLetterRouter;
+        _scheduledMessageStore = scheduledMessageStore;
+        _routingResolver = routingResolver;
     }
 
     /// <summary>Gets the cumulative count of delayed messages re-enqueued upon <c>DialogTimer</c> expiration.</summary>
@@ -208,18 +220,127 @@ public sealed partial class DelayedRetryWorker : BackgroundService
 
         if (entry is not null)
         {
-            await _dispatcher.SendOnTransactionAsync(
-                transaction,
-                entry.TargetService,
-                entry.EnvelopeBody,
-                entry.PartitionKey,
-                cancellationToken).ConfigureAwait(false);
-            postCommitActions.Add(() => Interlocked.Increment(ref _redeliveredCount));
+            try
+            {
+                await _dispatcher.SendOnTransactionAsync(
+                    transaction,
+                    entry.TargetService,
+                    entry.EnvelopeBody,
+                    entry.PartitionKey,
+                    cancellationToken).ConfigureAwait(false);
+                postCommitActions.Add(() => Interlocked.Increment(ref _redeliveredCount));
+            }
+            catch (EndpointNotFoundException ex)
+            {
+                await HandleMissingTargetAsync(transaction, schemaName, timerHandle, entry, ex, postCommitActions, cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         await _transport
             .TryEndConversationIgnoringDialogErrorsAsync(transaction, timerHandle, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private async Task HandleMissingTargetAsync(
+        IBrokerTransactionContext transaction,
+        string schemaName,
+        Guid timerHandle,
+        DelayedRetryEntry entry,
+        EndpointNotFoundException ex,
+        List<Action> postCommitActions,
+        CancellationToken cancellationToken)
+    {
+        ITopologyModel model = _topologyStateProvider.CurrentModel;
+        string endpointSlug = _topologyStateProvider.TryExtractEndpointName(entry.TargetService, out string? extracted)
+            ? extracted
+            : ex.EndpointName;
+
+        bool preservedInDlq = false;
+        string? validSlug = TryValidateSlug(endpointSlug);
+        if (_deadLetterRouter is not null && validSlug is not null)
+        {
+            string? customDlq = _routingResolver?.Resolve(validSlug)?.DeadLetterEndpoint;
+            EndpointTopologyModel fallbackModel = TopologyModel.BuildEndpointModel(
+                model.ServicePrefix,
+                validSlug,
+                enableNativePoisonMessageHandling: false,
+                deadLetterEndpoint: customDlq);
+            var received = new ReceivedBrokerMessage(
+                ConversationGroupId: timerHandle,
+                ConversationHandle: timerHandle,
+                MessageSequenceNumber: 0,
+                MessageTypeName: model.EnvelopeMessageTypeUri,
+                MessageBody: entry.EnvelopeBody,
+                ServiceName: entry.TargetService,
+                ContractName: model.MessagingContractUri,
+                QueuingOrder: 0);
+            var fault = new FaultMetadata(
+                ExceptionType: typeof(EndpointNotFoundException).FullName!,
+                Message: ex.Message,
+                StackTrace: null,
+                RetryAttempts: 0,
+                RedeliveryAttempts: 0,
+                HostName: Environment.MachineName);
+
+            try
+            {
+                await _deadLetterRouter.SendToDeadLetterAsync(
+                    model,
+                    fallbackModel,
+                    transaction,
+                    received,
+                    parsedEnvelope: null,
+                    DeadLetterReason.RetryExhausted,
+                    fault,
+                    cancellationToken).ConfigureAwait(false);
+                preservedInDlq = true;
+                postCommitActions.Add(() => LogTargetNotFoundPreserved(_logger, timerHandle, endpointSlug, "DLQ"));
+            }
+            catch (EndpointNotFoundException)
+            {
+                // Both target endpoint and its DLQ are absent; fall back to [sb].[ScheduledMessages] Failed row.
+            }
+        }
+
+        if (!preservedInDlq)
+        {
+            if (_scheduledMessageStore is null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+            }
+
+            Guid tokenId = Guid.CreateVersion7();
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow().ToUniversalTime();
+            var failedEntry = new ScheduledMessageEntry(
+                TokenId: tokenId,
+                OperationKind: ScheduledMessageOperationKind.Send,
+                TargetEndpoint: endpointSlug,
+                PartitionKey: entry.PartitionKey,
+                MessageTypes: [],
+                EnvelopeJsonUtf8: entry.EnvelopeBody,
+                ScheduledEnqueueTimeUtc: nowUtc,
+                ConversationHandle: timerHandle,
+                CreatedAtUtc: nowUtc);
+
+            await _scheduledMessageStore
+                .MarkFailedAsync(transaction, schemaName, failedEntry, nowUtc.UtcDateTime, cancellationToken)
+                .ConfigureAwait(false);
+
+            postCommitActions.Add(() => LogTargetNotFoundPreserved(_logger, timerHandle, endpointSlug, $"ScheduledMessages(Failed, TokenId={tokenId})"));
+        }
+    }
+
+    private static string? TryValidateSlug(string endpointSlug)
+    {
+        try
+        {
+            return SqlIdentifierValidator.ValidateEndpointName(endpointSlug);
+        }
+        catch (ServiceBrokerConfigurationException)
+        {
+            return null;
+        }
     }
 
     [LoggerMessage(
@@ -245,4 +366,15 @@ public sealed partial class DelayedRetryWorker : BackgroundService
         int attemptNumber,
         int retryDelaySeconds,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.DelayedRetryTargetEndpointNotFound,
+        EventName = "DelayedRetryTargetEndpointNotFound",
+        Level = LogLevel.Error,
+        Message = "Delayed retry dialog '{ConversationHandle}' target endpoint '{EndpointName}' no longer exists; message preserved in {Destination} to avoid losing the message or retrying endlessly.")]
+    private static partial void LogTargetNotFoundPreserved(
+        ILogger logger,
+        Guid conversationHandle,
+        string endpointName,
+        string destination);
 }

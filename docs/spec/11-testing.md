@@ -69,6 +69,8 @@ Per [ADR-013](adr/ADR-013.md), all automated tests live inside the single **`src
 | `UT-10` | Project Dependency & TestBench Safety Guards | Asserts `Abstractions` and `Client` assemblies have zero reference to `Microsoft.Data.SqlClient` (`ADR-011`), `Service` has zero reference to `TestBench` (`NFR-022`), and TestBench destructive guards reject non-test DB names (`NFR-022`). |
 | `UT-11` | Management API Guardrails | Verifies `ReadOnlyMode = true` blocks mutating Management endpoints and `POST /api/v1/admin/cleanup-dialogs` rejects calls unless `AllowAdministrativeDialogCleanup = true`, `confirmForce = true`, and `olderThanMinutes > 0` (`FR-049`, `ADR-012`). |
 
+> **Note on `ServiceBroker.Net.Testing` (`ITestHarness`):** `TestHarnessOptions.RequireRegisteredEndpoints` defaults to `false` so unit tests can assert `harness.Sent` without registering consumer endpoints for every target. Set `RequireRegisteredEndpoints = true` to enforce `EndpointNotFoundException` parity with `ServiceBroker.Net.Service` on unregistered `Send`, `Request`, and `AlternateEndpoint` targets.
+
 ### 4.2 Topology & Provisioning Integration Tests (`IT-TOPO-*`, `[TestCategory("Integration")]`)
 
 | Test ID | Scenario | Acceptance Criteria |

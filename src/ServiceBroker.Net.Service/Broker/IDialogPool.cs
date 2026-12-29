@@ -138,4 +138,16 @@ public interface IDialogPool
         string schemaName,
         string targetServiceUri,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Purges persisted pooled dialogs from <c>[sb].[DialogPool]</c> and <c>[sb].[TSqlDialogPool]</c> whose
+    /// <c>far_broker_instance</c> points to another database when no <c>RemoteBrokerInstanceGuid</c> route is configured,
+    /// closing each removed handle with standard <c>END CONVERSATION</c> under an exclusive startup applock.
+    /// </summary>
+    /// <param name="model">The active topology model.</param>
+    /// <param name="cancellationToken">Token used to cancel the operation.</param>
+    /// <returns>The number of cross-database pooled dialogs removed and closed.</returns>
+    Task<int> PurgeCrossDatabaseDialogsAsync(
+        ITopologyModel model,
+        CancellationToken cancellationToken = default);
 }

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
@@ -502,6 +503,92 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         return handlesToClose.Count;
     }
 
+    /// <inheritdoc />
+    public async Task<int> PurgeCrossDatabaseDialogsAsync(
+        ITopologyModel model,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+
+        var excludedRemoteTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, EndpointRoutingOptions routeOptions) in _options.EndpointRoutes)
+        {
+            if (routeOptions.RemoteBrokerInstanceGuid.HasValue)
+            {
+                excludedRemoteTargets.Add(key);
+            }
+        }
+
+        try
+        {
+            IReadOnlyList<Guid> purgedHandles = await _transactionFactory.ExecuteAutonomousAsync<IReadOnlyList<Guid>>(
+                async (tx, ct) =>
+                {
+                    var handles = new List<Guid>();
+                    IReadOnlyList<Guid> dialogHandles = await _store
+                        .DeleteCrossDatabaseDialogsAndReturnHandlesAsync(tx, model.SchemaName, excludedRemoteTargets, ct)
+                        .ConfigureAwait(false);
+                    foreach (Guid h in dialogHandles)
+                    {
+                        if (h != Guid.Empty && !handles.Contains(h))
+                        {
+                            handles.Add(h);
+                        }
+                    }
+
+                    if (_tsqlDialogPoolStore is not null)
+                    {
+                        IReadOnlyList<Guid> tsqlHandles = await _tsqlDialogPoolStore
+                            .DeleteCrossDatabaseDialogsAndReturnHandlesAsync(tx, model.SchemaName, excludedRemoteTargets, ct)
+                            .ConfigureAwait(false);
+                        foreach (Guid h in tsqlHandles)
+                        {
+                            if (h != Guid.Empty && !handles.Contains(h))
+                            {
+                                handles.Add(h);
+                            }
+                        }
+                    }
+
+                    foreach (Guid h in handles)
+                    {
+                        await _transport
+                            .TryEndConversationIgnoringDialogErrorsAsync(tx, h, ct)
+                            .ConfigureAwait(false);
+                    }
+
+                    return handles;
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (purgedHandles.Count == 0)
+            {
+                return 0;
+            }
+
+            var evictedSet = new HashSet<Guid>(purgedHandles);
+            foreach (KeyValuePair<DialogSlotKey, CachedDialogSlot> kvp in _slots)
+            {
+                if (evictedSet.Contains(kvp.Value.ConversationHandle))
+                {
+                    _slots.TryRemove(kvp);
+                }
+            }
+
+            if (_logger is not null)
+            {
+                LogCrossDatabaseDialogsPurged(_logger, purgedHandles.Count);
+            }
+
+            return purgedHandles.Count;
+        }
+        catch (Exception ex) when (SqlTransientErrorDetector.IsPermissionDenied(ex))
+        {
+            // Least-privilege runtime without VIEW DATABASE STATE cannot inspect sys.conversation_endpoints.
+            return 0;
+        }
+    }
+
     private bool NeedsRotation(CachedDialogSlot slot, DateTimeOffset utcNow) =>
         utcNow >= slot.ExpiresAtUtc || slot.MessageCount >= _options.MaxMessagesPerDialog;
 
@@ -612,7 +699,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
                 key.TargetService,
                 contractUri ?? model.MessagingContractUri,
                 enableEncryption: route?.EnableDialogEncryption ?? false,
-                brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D"),
+                brokerInstanceSpecifier: route?.RemoteBrokerInstanceGuid?.ToString("D") ?? SqlServiceBrokerTransport.CurrentDatabaseBrokerInstance,
                 relatedConversationGroupId: route?.RelatedConversationGroupId,
                 cancellationToken: ct).ConfigureAwait(false);
 
@@ -709,7 +796,7 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
             key.TargetService,
             contractUri ?? model.MessagingContractUri,
             enableEncryption: finalRoute?.EnableDialogEncryption ?? false,
-            brokerInstanceSpecifier: finalRoute?.RemoteBrokerInstanceGuid?.ToString("D"),
+            brokerInstanceSpecifier: finalRoute?.RemoteBrokerInstanceGuid?.ToString("D") ?? SqlServiceBrokerTransport.CurrentDatabaseBrokerInstance,
             relatedConversationGroupId: finalRoute?.RelatedConversationGroupId,
             cancellationToken: ct).ConfigureAwait(false);
         DateTimeOffset finalExpiresAt = finalNow.Add(_options.MaxDialogAge);
@@ -845,6 +932,13 @@ public sealed partial class DialogPoolManager : IDialogPool, IDisposable
         Level = LogLevel.Warning,
         Message = "Autonomous second connection was unavailable while acquiring dialog slot {SlotIndex} for '{TargetService}'; fell back to caller transaction and deferred caching until commit.")]
     private static partial void LogCallerTransactionFallback(ILogger logger, string targetService, int slotIndex, Exception? exception);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.CrossDatabasePooledDialogsPurged,
+        EventName = "CrossDatabasePooledDialogsPurged",
+        Level = LogLevel.Warning,
+        Message = "Removed and closed {RemovedCount} pooled dialog(s) that pointed to another database without a configured RemoteBrokerInstanceGuid route.")]
+    private static partial void LogCrossDatabaseDialogsPurged(ILogger logger, int removedCount);
 
     private readonly record struct DialogSlotKey(string InitiatorService, string TargetService, int SlotIndex);
 }

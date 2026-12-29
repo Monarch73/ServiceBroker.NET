@@ -164,6 +164,10 @@ public static class TestBenchRestEndpoints
         return ex switch
         {
             TestBenchSafetyException => Results.Json(new { error = scrubbed }, statusCode: StatusCodes.Status403Forbidden),
+            EndpointNotFoundException => Results.Problem(
+                title: "Endpoint not found",
+                detail: scrubbed,
+                statusCode: StatusCodes.Status404NotFound),
             ServiceBrokerConfigurationException => Results.BadRequest(new { error = scrubbed }),
             RequestTimeoutException => Results.Problem(
                 title: "TestBench request timed out",

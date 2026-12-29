@@ -1721,6 +1721,8 @@ public sealed class ScheduledMessageServiceTests
             Task.CompletedTask;
         public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
+        public Task<int> PurgeCrossDatabaseDialogsAsync(ITopologyModel model, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     private sealed class StubDelayedRetryStore : IDelayedRetryStore

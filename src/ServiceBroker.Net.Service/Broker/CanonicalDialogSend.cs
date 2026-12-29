@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Broker;
@@ -13,4 +14,8 @@ internal readonly record struct CanonicalDialogSend(
     string? ContractUri,
     int OriginalSequence,
     Action? OnSent = null,
-    ReceivedBrokerMessage? OwnerMessage = null);
+    ReceivedBrokerMessage? OwnerMessage = null,
+    bool SkipIfEndpointNotFound = false,
+    Action<EndpointNotFoundException>? OnSkippedMissingEndpoint = null,
+    string? FallbackTargetServiceUri = null,
+    Action<EndpointNotFoundException>? OnFallbackUsed = null);

@@ -144,6 +144,8 @@ var endpoint = await host.Services.GetRequiredService<IBus>().GetSendEndpointAsy
 await endpoint.SendAsync(new SubmitOrder("ORD-1001", 49.95m));
 ```
 
+> **Endpoint existence:** Sends are strictly scoped to `'CURRENT DATABASE'` (unless `RemoteBrokerInstanceGuid` is configured). Target endpoints must already exist in the broker database—pre-configured on the service, pre-provisioned, or registered by a consumer at least once—otherwise `SendAsync` throws `EndpointNotFoundException` (`StatusCode.NotFound`).
+
 See the full [Developer Guide](docs/developer-guide.md) for batch consumers, temporary fan-out endpoints, `IMessageScheduler`, `IRecurringMessageScheduler`, `Fault<T>`, lifecycle observers, `ITestHarness`, EF Core Outbox/Inbox, and Sagas.
 
 ---

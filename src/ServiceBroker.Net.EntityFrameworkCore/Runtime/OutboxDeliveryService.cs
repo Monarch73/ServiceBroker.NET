@@ -7,6 +7,7 @@ using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.EntityFrameworkCore.Configuration;
 using ServiceBroker.Net.EntityFrameworkCore.Locking;
 using ServiceBroker.Net.EntityFrameworkCore.Stores;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Outbox;
 
 namespace ServiceBroker.Net.EntityFrameworkCore.Runtime;
@@ -181,6 +182,7 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
             _dispatcher.MaxBatchPayloadBytes);
 
         int deliveredCount = 0;
+        HashSet<string>? missingEndpoints = null;
 
         for (int chunkIndex = 0; chunkIndex < chunks.Count; chunkIndex++)
         {
@@ -188,6 +190,25 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
             OutboxOperationKind operationKind = chunk[0].OperationKind;
             long[] chunkSequenceNumbers = ExtractSequenceNumbers(chunk);
             PreparedOutgoingEnvelope[] envelopes = BuildEnvelopes(chunk);
+
+            // Preserve per-endpoint FIFO when an earlier Send chunk in this batch targeted the same missing endpoint,
+            // without blocking unrelated healthy endpoints.
+            if (operationKind == OutboxOperationKind.Send
+                && chunk[0].ScheduledEnqueueTimeUtc is null
+                && missingEndpoints is not null
+                && missingEndpoints.Contains(chunk[0].EndpointName))
+            {
+                var deferredEx = new EndpointNotFoundException(chunk[0].EndpointName);
+                await RecordSingleChunkFailureAsync(
+                    store,
+                    chunk,
+                    operationKind,
+                    chunkSequenceNumbers,
+                    lockId,
+                    deferredEx,
+                    cancellationToken).ConfigureAwait(false);
+                continue;
+            }
 
             try
             {
@@ -218,6 +239,23 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
                 long[] undelivered = CollectSequenceNumbersFrom(chunks, chunkIndex);
                 await ReleaseLocksOnShutdownAsync(store, undelivered, lockId).ConfigureAwait(false);
                 throw;
+            }
+            catch (EndpointNotFoundException ex)
+            {
+                await RecordSingleChunkFailureAsync(
+                    store,
+                    chunk,
+                    operationKind,
+                    chunkSequenceNumbers,
+                    lockId,
+                    ex,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (operationKind == OutboxOperationKind.Send && chunk[0].ScheduledEnqueueTimeUtc is null)
+                {
+                    missingEndpoints ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    missingEndpoints.Add(chunk[0].EndpointName);
+                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -319,17 +357,15 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
         }
     }
 
-    private async Task HandleChunkFailureAsync(
+    private async Task RecordSingleChunkFailureAsync(
         EfCoreOutboxStore<TDbContext> store,
-        IReadOnlyList<IReadOnlyList<OutboxMessageRecord>> chunks,
-        int chunkIndex,
+        IReadOnlyList<OutboxMessageRecord> chunk,
         OutboxOperationKind operationKind,
         long[] chunkSequenceNumbers,
         Guid lockId,
         Exception exception,
         CancellationToken cancellationToken)
     {
-        IReadOnlyList<OutboxMessageRecord> chunk = chunks[chunkIndex];
         int nextAttempt = ComputeNextAttemptNumber(chunk);
         TimeSpan backoff = ComputeBackoffDelay(
             nextAttempt,
@@ -346,12 +382,6 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
 
         ServiceBrokerOutboxMetrics.RecordOutboxDeliveryFailure(operationKind, chunk.Count);
 
-        long[] unattempted = CollectSequenceNumbersFrom(chunks, chunkIndex + 1);
-        if (unattempted.Length > 0)
-        {
-            await store.ReleaseLockAsync(unattempted, lockId, cancellationToken).ConfigureAwait(false);
-        }
-
         OutboxRuntimeLog.DeliveryChunkFailed(
             _logger,
             typeof(TDbContext).Name,
@@ -360,6 +390,32 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
             nextAttemptAtUtc,
             exception.GetType().Name,
             SensitiveDataRedactor.ScrubSecrets(exception.Message));
+    }
+
+    private async Task HandleChunkFailureAsync(
+        EfCoreOutboxStore<TDbContext> store,
+        IReadOnlyList<IReadOnlyList<OutboxMessageRecord>> chunks,
+        int chunkIndex,
+        OutboxOperationKind operationKind,
+        long[] chunkSequenceNumbers,
+        Guid lockId,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        await RecordSingleChunkFailureAsync(
+            store,
+            chunks[chunkIndex],
+            operationKind,
+            chunkSequenceNumbers,
+            lockId,
+            exception,
+            cancellationToken).ConfigureAwait(false);
+
+        long[] unattempted = CollectSequenceNumbersFrom(chunks, chunkIndex + 1);
+        if (unattempted.Length > 0)
+        {
+            await store.ReleaseLockAsync(unattempted, lockId, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task ReleaseLocksOnShutdownAsync(

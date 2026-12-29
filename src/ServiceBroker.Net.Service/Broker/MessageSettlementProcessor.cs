@@ -344,7 +344,11 @@ internal sealed partial class MessageSettlementProcessor
                                     preparedDlq.PayloadBytes,
                                     preparedDlq.ContractUri,
                                     preparedDlq.OnSent,
-                                    op.OwnerMessage);
+                                    op.OwnerMessage,
+                                    preparedDlq.SkipIfEndpointNotFound,
+                                    preparedDlq.OnSkippedMissingEndpoint,
+                                    preparedDlq.FallbackTargetServiceUri,
+                                    preparedDlq.OnFallbackUsed);
                             }
 
                             break;

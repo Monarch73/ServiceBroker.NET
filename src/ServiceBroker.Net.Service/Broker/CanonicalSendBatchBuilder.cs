@@ -1,3 +1,4 @@
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Transport;
 
 namespace ServiceBroker.Net.Service.Broker;
@@ -52,7 +53,11 @@ internal sealed class CanonicalSendBatchBuilder
         ReadOnlyMemory<byte> payloadBytes,
         string? contractUri = null,
         Action? onSent = null,
-        ReceivedBrokerMessage? ownerMessage = null)
+        ReceivedBrokerMessage? ownerMessage = null,
+        bool skipIfEndpointNotFound = false,
+        Action<EndpointNotFoundException>? onSkippedMissingEndpoint = null,
+        string? fallbackTargetServiceUri = null,
+        Action<EndpointNotFoundException>? onFallbackUsed = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
         ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
@@ -67,7 +72,11 @@ internal sealed class CanonicalSendBatchBuilder
             contractUri,
             seq,
             onSent,
-            ownerMessage);
+            ownerMessage,
+            skipIfEndpointNotFound,
+            onSkippedMissingEndpoint,
+            fallbackTargetServiceUri,
+            onFallbackUsed);
         _steps.Add(new CanonicalExecutionStep([send], ownerMessage));
     }
 
@@ -79,7 +88,9 @@ internal sealed class CanonicalSendBatchBuilder
         string messageTypeUri,
         ReadOnlyMemory<byte> payloadBytes,
         Action? onSent = null,
-        ReceivedBrokerMessage? ownerMessage = null)
+        ReceivedBrokerMessage? ownerMessage = null,
+        bool skipIfEndpointNotFound = false,
+        Action<string, EndpointNotFoundException>? onSkippedMissingEndpoint = null)
     {
         ArgumentNullException.ThrowIfNull(targets);
         ArgumentException.ThrowIfNullOrWhiteSpace(messageTypeUri);
@@ -97,6 +108,10 @@ internal sealed class CanonicalSendBatchBuilder
             ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
             ArgumentOutOfRangeException.ThrowIfNegative(slotIndex);
 
+            Action<EndpointNotFoundException>? perTargetSkip = onSkippedMissingEndpoint is null
+                ? null
+                : ex => onSkippedMissingEndpoint(targetServiceUri, ex);
+
             items[i] = new CanonicalDialogSend(
                 targetServiceUri,
                 slotIndex,
@@ -105,7 +120,9 @@ internal sealed class CanonicalSendBatchBuilder
                 ContractUri: null,
                 OriginalSequence: seq,
                 OnSent: onSent,
-                OwnerMessage: ownerMessage);
+                OwnerMessage: ownerMessage,
+                SkipIfEndpointNotFound: skipIfEndpointNotFound,
+                OnSkippedMissingEndpoint: perTargetSkip);
         }
 
         _steps.Add(new CanonicalExecutionStep(items, ownerMessage));

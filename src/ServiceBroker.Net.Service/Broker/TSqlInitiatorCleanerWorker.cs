@@ -2,6 +2,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Persistence;
@@ -206,13 +207,28 @@ public sealed partial class TSqlInitiatorCleanerWorker : BackgroundService
         Guid? replacedOldHandle = await _transactionFactory.ExecuteAutonomousAsync<Guid?>(
             async (tx, ct) =>
             {
-                Guid newHandle = await _transport.BeginDialogAsync(
-                    tx,
-                    model.TSqlInitiatorServiceUri,
-                    slot.TargetService,
-                    model.MessagingContractUri,
-                    enableEncryption: false,
-                    cancellationToken: ct).ConfigureAwait(false);
+                Guid newHandle;
+                try
+                {
+                    newHandle = await _transport.BeginDialogAsync(
+                        tx,
+                        model.TSqlInitiatorServiceUri,
+                        slot.TargetService,
+                        model.MessagingContractUri,
+                        enableEncryption: false,
+                        brokerInstanceSpecifier: SqlServiceBrokerTransport.CurrentDatabaseBrokerInstance,
+                        cancellationToken: ct).ConfigureAwait(false);
+                }
+                catch (EndpointNotFoundException)
+                {
+                    await _store
+                        .DeleteByConversationHandleAsync(tx, model.SchemaName, slot.ConversationHandle, ct)
+                        .ConfigureAwait(false);
+                    await _transport
+                        .TryEndConversationIgnoringDialogErrorsAsync(tx, slot.ConversationHandle, ct)
+                        .ConfigureAwait(false);
+                    return null;
+                }
 
                 DateTimeOffset now = _timeProvider.GetUtcNow();
                 DateTime createdAtUtc = now.UtcDateTime;

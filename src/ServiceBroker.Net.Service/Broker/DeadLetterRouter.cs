@@ -84,10 +84,33 @@ public sealed partial class DeadLetterRouter
             return;
         }
 
-        await SendRawToDlqDialogAsync(model, prepared.TargetServiceUri, transaction, prepared.PayloadBytes, cancellationToken)
-            .ConfigureAwait(false);
+        string? customDeadLetterEndpoint = endpoint.DeadLetterEndpoint
+            ?? _routingResolver?.Resolve(endpoint.EndpointName)?.DeadLetterEndpoint;
 
-        prepared.OnSent?.Invoke();
+        try
+        {
+            await SendRawToDlqDialogAsync(model, prepared.TargetServiceUri, transaction, prepared.PayloadBytes, cancellationToken)
+                .ConfigureAwait(false);
+            prepared.OnSent?.Invoke();
+        }
+        catch (EndpointNotFoundException ex) when (!string.IsNullOrWhiteSpace(customDeadLetterEndpoint))
+        {
+            if (endpoint.HasDeadLetterQueue)
+            {
+                if (_logger is not null)
+                {
+                    LogCustomDeadLetterFallback(_logger, endpoint.EndpointName, customDeadLetterEndpoint.Trim(), reason, ex.EndpointName);
+                }
+
+                await SendRawToDlqDialogAsync(model, endpoint.DeadLetterServiceUri, transaction, prepared.PayloadBytes, cancellationToken)
+                    .ConfigureAwait(false);
+                prepared.OnSent?.Invoke();
+            }
+            else if (_logger is not null)
+            {
+                LogCustomDeadLetterFallback(_logger, endpoint.EndpointName, customDeadLetterEndpoint.Trim(), reason, ex.EndpointName);
+            }
+        }
     }
 
     internal CanonicalDialogSend? PrepareDeadLetterSend(
@@ -159,6 +182,21 @@ public sealed partial class DeadLetterRouter
         byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnvelope, DlqJsonOptions);
         Guid dlqMessageId = parsedEnvelope?.MessageId ?? Guid.Empty;
 
+        string? fallbackTargetServiceUri = customDeadLetterEndpoint is not null && endpoint.HasDeadLetterQueue
+            ? endpoint.DeadLetterServiceUri
+            : null;
+        bool skipIfMissing = customDeadLetterEndpoint is not null && !endpoint.HasDeadLetterQueue;
+
+        Action<EndpointNotFoundException>? onFallbackOrSkip = customDeadLetterEndpoint is null
+            ? null
+            : ex =>
+            {
+                if (_logger is not null)
+                {
+                    LogCustomDeadLetterFallback(_logger, endpoint.EndpointName, customDeadLetterEndpoint, reason, ex.EndpointName);
+                }
+            };
+
         return new CanonicalDialogSend(
             TargetServiceUri: targetDlqServiceUri,
             SlotIndex: DlqDialogSlotIndex,
@@ -187,7 +225,11 @@ public sealed partial class DeadLetterRouter
                         LogMessageDeadLettered(_logger, endpoint.EndpointName, reason, dlqMessageId, fault.ExceptionType);
                     }
                 }
-            });
+            },
+            SkipIfEndpointNotFound: skipIfMissing,
+            OnSkippedMissingEndpoint: skipIfMissing ? onFallbackOrSkip : null,
+            FallbackTargetServiceUri: fallbackTargetServiceUri,
+            OnFallbackUsed: fallbackTargetServiceUri is not null ? onFallbackOrSkip : null);
     }
 
     /// <summary>
@@ -306,4 +348,16 @@ public sealed partial class DeadLetterRouter
         DeadLetterReason reason,
         Guid messageId,
         string exceptionType);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.DeadLetterCustomEndpointNotFoundFallback,
+        EventName = "DeadLetterCustomEndpointNotFoundFallback",
+        Level = LogLevel.Warning,
+        Message = "Custom DeadLetterEndpoint '{CustomDeadLetterEndpoint}' ('{MissingEndpoint}') for endpoint '{EndpointName}' does not exist (Reason={Reason}); falling back to the endpoint's own DLQ (or skipping if DLQ-less).")]
+    private static partial void LogCustomDeadLetterFallback(
+        ILogger logger,
+        string endpointName,
+        string customDeadLetterEndpoint,
+        DeadLetterReason reason,
+        string missingEndpoint);
 }

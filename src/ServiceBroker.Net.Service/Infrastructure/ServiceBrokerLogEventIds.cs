@@ -32,6 +32,8 @@ internal static class ServiceBrokerLogEventIds
     public const int BrokerStartupSqlReady = 1027;
     public const int BrokerStartupRetryAttempt = 1028;
     public const int GrpcSqlUnavailable = 1029;
+    public const int PublishSubscriberEndpointNotFound = 1030;
+    public const int CrossDatabasePooledDialogsPurged = 1031;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;
@@ -52,6 +54,7 @@ internal static class ServiceBrokerLogEventIds
     public const int RecurringScheduleDispatchFailed = 2018;
     public const int ScheduledMessageDispatchDeferred = 2019;
     public const int DelayedRetryDispatchDeferred = 2020;
+    public const int DelayedRetryTargetEndpointNotFound = 2021;
 
     public const int MessageDeadLettered = 3001;
     public const int ServiceBrokerDialogError = 3002;
@@ -59,6 +62,7 @@ internal static class ServiceBrokerLogEventIds
     public const int FaultEventPublished = 3004;
     public const int FaultPublishValidationRejected = 3005;
     public const int TemporaryEndpointDeadLetterSkipped = 3006;
+    public const int DeadLetterCustomEndpointNotFoundFallback = 3007;
 
     public const int ReceiveWorkerTransientOutage = 4001;
     public const int ReceiveWorkerConnectivityRecovered = 4002;

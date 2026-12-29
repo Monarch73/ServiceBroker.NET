@@ -40,6 +40,13 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
                 detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
                 statusCode: StatusCodes.Status404NotFound);
         }
+        catch (EndpointNotFoundException ex)
+        {
+            return Results.Problem(
+                title: ResourceNotFoundTitle,
+                detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
+                statusCode: StatusCodes.Status404NotFound);
+        }
         catch (ManagementOperationConflictException ex)
         {
             return Results.Problem(
