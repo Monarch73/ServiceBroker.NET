@@ -43,6 +43,7 @@ Each feature is scored on a `1–10` scale reflecting its real-world leverage fo
 | **20** | [Recurring CRON Scheduling & WebUI Management](./20-recurring-cron-scheduling.md) | **Done** | **8 / 10** | `S–M` | `v6.x` Adoption & Ecosystem | `Abstractions`, `Client`, `Service`, `Testing`, `protos` | `03`, `04`, `06` |
 | **21** | [Official .NET Aspire Hosting Integration (`ServiceBroker.Net.Aspire.Hosting`)](./21-aspire-hosting-integration.md) | **Done** | **8.5 / 10** | `S` | `v6.x` Adoption & Ecosystem | New `ServiceBroker.Net.Aspire.Hosting`, `samples/`, `.github/workflows/` | `19` |
 | **22** | [T-SQL Native Publish & Send Bridge (`[sb].[sp_Send]` / `[sb].[sp_Publish]`)](./22-tsql-native-enqueue-procedures.md) | **Done** | **8 / 10** | `S` | `v6.x` Adoption & Ecosystem | `Service` (`Topology`, `Persistence`, `Management`, `Configuration`), `docs/` | None |
+| **23** | [Error Queues & Resend from the WebUI](./23-error-queues.md) | Planned | **7 / 10** | `M` | `v6.x` Adoption & Ecosystem | `Abstractions`, `Service`, `Testing`, `WebUi`, `docs/` | `03`, `06`, `08` |
 
 ---
 
@@ -72,6 +73,7 @@ flowchart LR
     F20["20 Recurring CRON Scheduling"]
     F21["21 Aspire Hosting Integration"]
     F22["22 T-SQL Send and Publish Bridge"]
+    F23["23 Error Queues and Resend"]
 
     F01 --> F02
     F01 --> F07
@@ -97,6 +99,9 @@ flowchart LR
     F09 -. "observability artifacts" .-> F19
     F19 --> F21
     F11 -. "optional routing key" .-> F22
+    F03 --> F23
+    F06 --> F23
+    F08 --> F23
 ```
 
 ---
