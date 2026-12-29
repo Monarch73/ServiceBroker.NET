@@ -493,6 +493,7 @@ public sealed class ServiceFaultPublishSettlementUnitTests
     {
         public string ServiceInstanceId => "unit-test-svc";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public string ResolveTargetServiceUri(string endpointName) => $"//sb/services/{endpointName}";
         public bool TryExtractEndpointName(string serviceUri, [NotNullWhen(true)] out string? endpointName)

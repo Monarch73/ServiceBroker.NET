@@ -557,6 +557,7 @@ public sealed class Round3MinorPolishUnitTests
     {
         public string ServiceInstanceId => "startup-retry-ut";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => false;
         public Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             if (onInitialize() is { } ex)
@@ -1027,6 +1028,7 @@ public sealed class Round3MinorPolishUnitTests
     {
         public string ServiceInstanceId => "wave3-ut-instance";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
@@ -1073,6 +1075,7 @@ public sealed class Round3MinorPolishUnitTests
     {
         public string ServiceInstanceId => "test-instance";
         public ITopologyModel CurrentModel => throw new InvalidOperationException("Should not access CurrentModel when cancelled.");
+        public bool IsInitialized => false;
 
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {

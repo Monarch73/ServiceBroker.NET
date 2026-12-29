@@ -35,6 +35,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
     private readonly IReceiveEndpointDiagnostics _receiveDiagnostics;
     private readonly IHostApplicationLifetime _hostLifetime;
     private readonly ServiceBrokerHealthCheckOptions _options;
+    private readonly IReplyEndpointHost? _replyEndpointHost;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ServiceBrokerHealthCheck"/> class.
@@ -44,7 +45,8 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         IBrokerCatalogStore catalogStore,
         IReceiveEndpointDiagnostics receiveDiagnostics,
         IHostApplicationLifetime hostLifetime,
-        IOptions<ServiceBrokerHealthCheckOptions>? options = null)
+        IOptions<ServiceBrokerHealthCheckOptions>? options = null,
+        IReplyEndpointHost? replyEndpointHost = null)
     {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(catalogStore);
@@ -56,6 +58,7 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         _receiveDiagnostics = receiveDiagnostics;
         _hostLifetime = hostLifetime;
         _options = options?.Value ?? new ServiceBrokerHealthCheckOptions();
+        _replyEndpointHost = replyEndpointHost;
     }
 
     /// <inheritdoc />
@@ -71,6 +74,23 @@ public sealed class ServiceBrokerHealthCheck : IHealthCheck
         if (_hostLifetime.ApplicationStopping.IsCancellationRequested)
         {
             return HealthCheckResult.Unhealthy("ServiceBroker.Net.Service is shutting down.", data: data);
+        }
+
+        // 1b. Stay Unhealthy (503) until startup topology and any static reply endpoint finish initializing.
+        if (!_topologyStateProvider.IsInitialized)
+        {
+            return HealthCheckResult.Unhealthy(
+                $"ServiceBroker.Net.Service topology is still initializing on '{target}'.",
+                data: data);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.StaticReplyQueueName)
+            && _replyEndpointHost is not null
+            && string.IsNullOrWhiteSpace(_replyEndpointHost.ReplyServiceUri))
+        {
+            return HealthCheckResult.Unhealthy(
+                $"ServiceBroker.Net.Service static reply endpoint '{model.StaticReplyQueueName}' is still initializing on '{target}'.",
+                data: data);
         }
 
         // 2. Check in-memory disabled-queue detections first (SQL error 9617)

@@ -70,7 +70,6 @@ public sealed partial class TSqlInitiatorCleanerWorker : BackgroundService
                 _options,
                 _logger,
                 _timeProvider,
-                static (logger, delayMs, ex) => LogCleanerError(logger, delayMs, ex),
                 stoppingToken)
             .ConfigureAwait(false);
         if (model is null)

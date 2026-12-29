@@ -92,6 +92,7 @@ internal static class ServiceBrokerServiceDefaults
     public static readonly TimeSpan DefaultMaxDialogAge = TimeSpan.FromHours(1);
     public static readonly TimeSpan DefaultSqlReconnectMinDelay = TimeSpan.FromMilliseconds(500);
     public static readonly TimeSpan DefaultSqlReconnectMaxDelay = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultSqlStartupLoginRetryTimeout = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan DefaultSubscriptionCacheTtl = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan DefaultTemporaryEndpointReaperInterval = TimeSpan.FromSeconds(30);

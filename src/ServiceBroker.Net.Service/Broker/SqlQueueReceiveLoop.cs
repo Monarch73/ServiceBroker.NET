@@ -1,5 +1,8 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Topology;
@@ -11,20 +14,36 @@ namespace ServiceBroker.Net.Service.Broker;
 /// Shared SQL Server <c>WAITFOR (RECEIVE)</c> loop with transient connection recovery, exponential backoff,
 /// and strictly post-commit callback execution for system background workers.
 /// </summary>
-internal static class SqlQueueReceiveLoop
+internal static partial class SqlQueueReceiveLoop
 {
+    private static readonly ConditionalWeakTable<ITopologyStateProvider, StartupCoordinatorState> StartupStates = new();
+
     public static Task<ITopologyModel?> TryInitializeTopologyAsync(
         ITopologyStateProvider topologyStateProvider,
         CancellationToken stoppingToken) =>
-        TryInitializeTopologyAsync(
+        TryInitializeTopologyCoreAsync(
             topologyStateProvider,
             new SqlServerTransportOptions(),
             NullLogger.Instance,
             TimeProvider.System,
-            static (_, _, _) => { },
+            logError: null,
             stoppingToken);
 
-    public static async Task<ITopologyModel?> TryInitializeTopologyAsync(
+    public static Task<ITopologyModel?> TryInitializeTopologyAsync(
+        ITopologyStateProvider topologyStateProvider,
+        SqlServerTransportOptions options,
+        ILogger logger,
+        TimeProvider timeProvider,
+        CancellationToken stoppingToken) =>
+        TryInitializeTopologyCoreAsync(
+            topologyStateProvider,
+            options,
+            logger,
+            timeProvider,
+            logError: null,
+            stoppingToken);
+
+    public static Task<ITopologyModel?> TryInitializeTopologyAsync(
         ITopologyStateProvider topologyStateProvider,
         SqlServerTransportOptions options,
         ILogger logger,
@@ -32,52 +51,206 @@ internal static class SqlQueueReceiveLoop
         Action<ILogger, int, Exception> logError,
         CancellationToken stoppingToken)
     {
+        ArgumentNullException.ThrowIfNull(logError);
+        return TryInitializeTopologyCoreAsync(
+            topologyStateProvider,
+            options,
+            logger,
+            timeProvider,
+            logError,
+            stoppingToken);
+    }
+
+    private static async Task<ITopologyModel?> TryInitializeTopologyCoreAsync(
+        ITopologyStateProvider topologyStateProvider,
+        SqlServerTransportOptions options,
+        ILogger logger,
+        TimeProvider timeProvider,
+        Action<ILogger, int, Exception>? logError,
+        CancellationToken stoppingToken)
+    {
         ArgumentNullException.ThrowIfNull(topologyStateProvider);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(timeProvider);
-        ArgumentNullException.ThrowIfNull(logError);
 
-        int attempt = 0;
-        while (!stoppingToken.IsCancellationRequested)
+        StartupCoordinatorState state = StartupStates.GetValue(topologyStateProvider, static _ => new StartupCoordinatorState());
+
+        try
         {
-            try
+            await state.Gate.WaitAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (state.Completed || topologyStateProvider.IsInitialized)
             {
-                await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
+                state.Completed = true;
                 return topologyStateProvider.CurrentModel;
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+
+            state.TerminalFailure?.Throw();
+
+            while (!stoppingToken.IsCancellationRequested)
             {
-                return null;
-            }
-            catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
-            {
-                return null;
-            }
-            catch (Exception ex) when (IsTransientStartupConnectionFailure(ex))
-            {
-                TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
-                    attempt++,
-                    options.SqlReconnectMinDelay,
-                    options.SqlReconnectMaxDelay,
-                    SqlTransientErrorDetector.IsDeadlock(ex));
-                logError(logger, (int)delay.TotalMilliseconds, ex);
                 try
                 {
-                    await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
+                    await topologyStateProvider.InitializeAsync(stoppingToken).ConfigureAwait(false);
+                    state.Completed = true;
+
+                    if (state.WaitingLogged && !state.ReadyAfterWaitLogged)
+                    {
+                        state.ReadyAfterWaitLogged = true;
+                        if (logger.IsEnabled(LogLevel.Information))
+                        {
+                            TimeSpan totalElapsed = state.WaitStartedTimestamp.HasValue
+                                ? timeProvider.GetElapsedTime(state.WaitStartedTimestamp.Value)
+                                : TimeSpan.Zero;
+                            double elapsedSeconds = Math.Round(totalElapsed.TotalSeconds, 1);
+                            LogStartupSqlReady(logger, elapsedSeconds, state.Attempt);
+                        }
+                    }
+
+                    return topologyStateProvider.CurrentModel;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
                     return null;
                 }
-            }
-        }
+                catch (ObjectDisposedException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+                catch (Exception ex) when (stoppingToken.IsCancellationRequested && SqlTransientErrorDetector.IsSqlException(ex))
+                {
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    SqlStartupErrorCategory category = SqlTransientErrorDetector.ClassifyStartupError(ex);
+                    if (category == SqlStartupErrorCategory.Permanent)
+                    {
+                        state.TerminalFailure = ExceptionDispatchInfo.Capture(ex);
+                        throw;
+                    }
 
-        return null;
+                    long nowTs = timeProvider.GetTimestamp();
+                    string summary = SqlTransientErrorDetector.FormatSafeSummary(ex);
+                    TimeSpan delay = SqlTransientErrorDetector.ComputeBackoffDelay(
+                        state.Attempt++,
+                        options.SqlReconnectMinDelay,
+                        options.SqlReconnectMaxDelay,
+                        SqlTransientErrorDetector.IsDeadlock(ex));
+
+                    if (category == SqlStartupErrorCategory.AmbiguousLogin)
+                    {
+                        state.AmbiguousLoginStartedTimestamp ??= nowTs;
+                        state.WaitStartedTimestamp ??= nowTs;
+                        TimeSpan loginElapsed = timeProvider.GetElapsedTime(state.AmbiguousLoginStartedTimestamp.Value);
+                        TimeSpan loginTimeout = options.SqlStartupLoginRetryTimeout;
+
+                        if (loginElapsed >= loginTimeout)
+                        {
+                            var terminalEx = new ServiceBrokerConfigurationException(
+                                $"SQL Server startup login/database check failed after {loginElapsed.TotalSeconds:F1}s " +
+                                $"(SqlStartupLoginRetryTimeout={loginTimeout.TotalSeconds:F1}s). {summary}",
+                                ex);
+                            state.TerminalFailure = ExceptionDispatchInfo.Capture(terminalEx);
+                            throw terminalEx;
+                        }
+
+                        TimeSpan remaining = loginTimeout - loginElapsed;
+                        if (delay > remaining)
+                        {
+                            delay = remaining;
+                        }
+
+                        if (!state.AmbiguousLoginWarningLogged)
+                        {
+                            state.WaitingLogged = true;
+                            state.AmbiguousLoginWarningLogged = true;
+                            LogStartupWaitingForSql(logger, (int)delay.TotalMilliseconds, summary);
+                        }
+                        else
+                        {
+                            LogStartupRetryAttempt(logger, state.Attempt, (int)delay.TotalMilliseconds, summary);
+                        }
+                    }
+                    else
+                    {
+                        state.AmbiguousLoginStartedTimestamp = null;
+                        state.AmbiguousLoginWarningLogged = false;
+                        state.WaitStartedTimestamp ??= nowTs;
+
+                        if (!state.WaitingLogged)
+                        {
+                            state.WaitingLogged = true;
+                            LogStartupWaitingForSql(logger, (int)delay.TotalMilliseconds, summary);
+                        }
+                        else
+                        {
+                            LogStartupRetryAttempt(logger, state.Attempt, (int)delay.TotalMilliseconds, summary);
+                        }
+                    }
+
+                    logError?.Invoke(logger, (int)delay.TotalMilliseconds, ex);
+
+                    try
+                    {
+                        await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            return null;
+        }
+        finally
+        {
+            state.Gate.Release();
+        }
     }
 
-    private static bool IsTransientStartupConnectionFailure(Exception ex) =>
-        ex is InvalidOperationException || SqlTransientErrorDetector.IsTransient(ex);
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.BrokerStartupWaitingForSql,
+        EventName = "BrokerStartupWaitingForSql",
+        Level = LogLevel.Warning,
+        Message = "Waiting for SQL Server during startup; retrying in {DelayMs} ms. Cause: {Summary}")]
+    private static partial void LogStartupWaitingForSql(ILogger logger, int delayMs, string summary);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.BrokerStartupSqlReady,
+        EventName = "BrokerStartupSqlReady",
+        Level = LogLevel.Information,
+        Message = "SQL Server startup initialization succeeded after {ElapsedSeconds}s ({Attempts} retry attempt(s)).")]
+    private static partial void LogStartupSqlReady(ILogger logger, double elapsedSeconds, int attempts);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.BrokerStartupRetryAttempt,
+        EventName = "BrokerStartupRetryAttempt",
+        Level = LogLevel.Debug,
+        Message = "Startup SQL Server retry attempt {Attempt} failed; next retry in {DelayMs} ms. Cause: {Summary}")]
+    private static partial void LogStartupRetryAttempt(ILogger logger, int attempt, int delayMs, string summary);
+
+    private sealed class StartupCoordinatorState
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public bool Completed { get; set; }
+        public ExceptionDispatchInfo? TerminalFailure { get; set; }
+        public bool WaitingLogged { get; set; }
+        public bool AmbiguousLoginWarningLogged { get; set; }
+        public bool ReadyAfterWaitLogged { get; set; }
+        public int Attempt { get; set; }
+        public long? WaitStartedTimestamp { get; set; }
+        public long? AmbiguousLoginStartedTimestamp { get; set; }
+    }
 
     public static Task RunAsync(
         IBrokerTransactionFactory transactionFactory,

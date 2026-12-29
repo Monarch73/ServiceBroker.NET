@@ -1203,6 +1203,7 @@ public sealed class TemporaryEndpointServiceUnitTests
     {
         public string ServiceInstanceId => "tmp-ut-node";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();

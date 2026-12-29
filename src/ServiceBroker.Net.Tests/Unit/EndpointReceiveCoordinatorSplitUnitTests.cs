@@ -651,6 +651,7 @@ public sealed class EndpointReceiveCoordinatorSplitUnitTests
         public List<string> RegisteredEndpoints { get; } = [];
         public string ServiceInstanceId => "split-ut-svc";
         public ITopologyModel CurrentModel { get; } = model;
+        public bool IsInitialized => true;
 
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 

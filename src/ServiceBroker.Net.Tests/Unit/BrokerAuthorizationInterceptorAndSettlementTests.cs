@@ -985,6 +985,7 @@ public sealed class BrokerAuthorizationInterceptorAndSettlementTests
     {
         public string ServiceInstanceId => "wave3-ut-svc";
         public ITopologyModel CurrentModel { get; } = model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(
             string endpointName,

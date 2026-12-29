@@ -1064,6 +1064,7 @@ public sealed class GrpcSecurityKestrelE2ETests
 
         public string ServiceInstanceId { get; } = "e2e-security-node";
         public ITopologyModel CurrentModel { get; }
+        public bool IsInitialized => true;
 
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 

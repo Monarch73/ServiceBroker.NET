@@ -28,6 +28,9 @@ internal static class ServiceBrokerLogEventIds
     public const int QueuePoisonMessageHandlingAlterDeferred = 1023;
     public const int QueuePoisonMessageHandlingAltered = 1024;
     public const int QueuePoisonMessageHandlingAlterFailed = 1025;
+    public const int BrokerStartupWaitingForSql = 1026;
+    public const int BrokerStartupSqlReady = 1027;
+    public const int BrokerStartupRetryAttempt = 1028;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;

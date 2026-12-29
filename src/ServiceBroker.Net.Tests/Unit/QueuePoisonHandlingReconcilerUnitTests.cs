@@ -275,6 +275,8 @@ public sealed class QueuePoisonHandlingReconcilerUnitTests
 
         public string ServiceInstanceId => "unit-inst";
 
+        public bool IsInitialized => true;
+
         public int CurrentModelReadCount => Volatile.Read(ref _readCount);
 
         public ITopologyModel CurrentModel

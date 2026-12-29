@@ -577,6 +577,8 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
 
         public ITopologyModel CurrentModel => model;
 
+        public bool IsInitialized => true;
+
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task<EndpointTopologyModel> RegisterEndpointAsync(

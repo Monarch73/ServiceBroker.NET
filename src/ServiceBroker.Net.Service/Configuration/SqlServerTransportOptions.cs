@@ -79,6 +79,12 @@ public sealed class SqlServerTransportOptions
     /// <summary>Gets or sets the maximum backoff delay when recovering from transient SQL outages (default 30 seconds, <c>FR-024</c>).</summary>
     public TimeSpan SqlReconnectMaxDelay { get; set; } = ServiceBrokerServiceDefaults.DefaultSqlReconnectMaxDelay;
 
+    /// <summary>
+    /// Gets or sets how long startup keeps retrying ambiguous SQL login/database-open errors
+    /// (<c>4060</c>, <c>4064</c>, <c>18456</c>) before failing the host (default 60 seconds; set to <see cref="TimeSpan.Zero"/> to fail immediately).
+    /// </summary>
+    public TimeSpan SqlStartupLoginRetryTimeout { get; set; } = ServiceBrokerServiceDefaults.DefaultSqlStartupLoginRetryTimeout;
+
     /// <summary>Gets or sets the in-memory subscription cache TTL across <c>Service</c> replicas (default 30 seconds, <c>FR-026</c>, <c>ADR-007</c>).</summary>
     public TimeSpan SubscriptionCacheTtl { get; set; } = ServiceBrokerServiceDefaults.DefaultSubscriptionCacheTtl;
 

@@ -822,6 +822,7 @@ public sealed class ManagementAuthHandlersAndFiltersTests
     {
         public string ServiceInstanceId => "test-instance";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();

@@ -688,7 +688,8 @@ internal sealed class BrokerGrpcService : BrokerService.BrokerServiceBase
         CorruptSubscriptionException or RecurringScheduleOriginConflictException or TopologyValidationException or IncompatibleSchemaVersionException or ServiceBrokerNotEnabledException or ServiceBrokerUnsupportedEngineException =>
             new RpcException(new Status(StatusCode.FailedPrecondition, exception.Message)),
         BrokerUnavailableException => new RpcException(new Status(StatusCode.Unavailable, exception.Message)),
-        Exception transientEx when SqlTransientErrorDetector.IsTransient(transientEx) =>
+        Exception transientEx when SqlTransientErrorDetector.IsTransient(transientEx)
+            || SqlTransientErrorDetector.IsAmbiguousLoginError(transientEx) =>
             new RpcException(new Status(StatusCode.Unavailable, SensitiveDataRedactor.ScrubSecrets(transientEx.Message))),
         _ => null,
     };

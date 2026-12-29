@@ -43,6 +43,11 @@ internal sealed class SqlServerTransportOptionsValidator(
             return ValidateOptionsResult.Fail("ShutdownTimeout must not be negative.");
         }
 
+        if (options.SqlStartupLoginRetryTimeout < TimeSpan.Zero)
+        {
+            return ValidateOptionsResult.Fail("SqlStartupLoginRetryTimeout must not be negative.");
+        }
+
         if (options.DefaultRequestTimeout <= TimeSpan.Zero)
         {
             return ValidateOptionsResult.Fail("DefaultRequestTimeout must be greater than zero.");

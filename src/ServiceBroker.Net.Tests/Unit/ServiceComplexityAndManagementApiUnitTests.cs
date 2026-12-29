@@ -1165,6 +1165,7 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
     {
         public string ServiceInstanceId => "test-instance";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(
             string endpointName,

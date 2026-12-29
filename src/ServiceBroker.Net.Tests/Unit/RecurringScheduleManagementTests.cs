@@ -911,6 +911,7 @@ public sealed partial class RecurringScheduleManagementTests
     {
         public string ServiceInstanceId => "svc-rec-mgmt-ut";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             Task.FromResult(model.Endpoints.Single(e => e.EndpointName == endpointName));

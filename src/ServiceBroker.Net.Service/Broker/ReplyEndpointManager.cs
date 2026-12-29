@@ -16,7 +16,7 @@ namespace ServiceBroker.Net.Service.Broker;
 /// (dynamic <c>AutoCreate</c> queue/service OR pre-provisioned static <c>ReplyEndpointName</c> for least-privilege
 /// <c>ValidateOnly</c>/<c>None</c> deployments; <c>ADR-009</c>, <c>OQ-03</c>, <c>FR-029</c>–<c>FR-031</c>).
 /// </summary>
-internal sealed partial class ReplyEndpointManager : IReplyEndpointHost, IHostedService, IDisposable
+internal sealed partial class ReplyEndpointManager : BackgroundService, IReplyEndpointHost
 {
     /// <summary>Canonical logical message type URN for Request/Response remote fault replies (<c>SPEC-05</c> Section 5.2).</summary>
     public const string RequestFaultMessageTypeUrn = RequestFaultPayload.MessageTypeUrn;
@@ -38,6 +38,7 @@ internal sealed partial class ReplyEndpointManager : IReplyEndpointHost, IHosted
     private bool _isDynamicReplyEndpoint;
     private volatile bool _initialized;
     private int _stopping;
+    private int _backgroundStartupActive;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ReplyEndpointManager"/> class.
@@ -74,20 +75,49 @@ internal sealed partial class ReplyEndpointManager : IReplyEndpointHost, IHosted
     public bool IsDynamicReplyEndpoint => _isDynamicReplyEndpoint;
 
     /// <inheritdoc />
-    public async Task StartAsync(CancellationToken cancellationToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Eagerly attach to pre-provisioned static reply endpoint when configured (zero DDL, OQ-03);
-        // dynamic reply endpoints initialize lazily on first Request to avoid unnecessary DDL/connections when unused.
-        if (!string.IsNullOrWhiteSpace(_options.ReplyEndpointName))
+        // Eagerly attach to pre-provisioned static reply endpoint in the background so Kestrel starts
+        // and /health/live responds 200 OK immediately even while SQL Server is unreachable.
+        if (string.IsNullOrWhiteSpace(_options.ReplyEndpointName))
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        Interlocked.Exchange(ref _backgroundStartupActive, 1);
+        try
+        {
+            await Task.Yield();
+            ITopologyModel? model = await SqlQueueReceiveLoop
+                .TryInitializeTopologyAsync(
+                    _topologyStateProvider,
+                    _options,
+                    _logger,
+                    TimeProvider.System,
+                    stoppingToken)
+                .ConfigureAwait(false);
+            if (model is null || stoppingToken.IsCancellationRequested || Volatile.Read(ref _stopping) != 0)
+            {
+                return;
+            }
+
+            await EnsureInitializedAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested || Volatile.Read(ref _stopping) != 0)
+        {
+            // Expected on host shutdown during startup retry.
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _backgroundStartupActive, 0);
         }
     }
 
     /// <inheritdoc />
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public override async Task StopAsync(CancellationToken cancellationToken)
     {
         Interlocked.Exchange(ref _stopping, 1);
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
 
         // Wait for any in-flight lazy initialization to finish or observe _stopping before tearing down.
         await _initGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -150,6 +180,13 @@ internal sealed partial class ReplyEndpointManager : IReplyEndpointHost, IHosted
             return initializedUri;
         }
 
+        if (!string.IsNullOrWhiteSpace(_options.ReplyEndpointName)
+            && Volatile.Read(ref _backgroundStartupActive) != 0
+            && !_topologyStateProvider.IsInitialized)
+        {
+            throw new BrokerUnavailableException("Static reply endpoint is not ready yet; waiting for SQL Server startup initialization.");
+        }
+
         await _initGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -206,10 +243,11 @@ internal sealed partial class ReplyEndpointManager : IReplyEndpointHost, IHosted
     }
 
     /// <inheritdoc />
-    public void Dispose()
+    public override void Dispose()
     {
         _workerCts?.Dispose();
         _initGate.Dispose();
+        base.Dispose();
     }
 
     [LoggerMessage(

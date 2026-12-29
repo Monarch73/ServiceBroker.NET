@@ -80,7 +80,6 @@ public sealed partial class ScheduledMessageWorker : BackgroundService
                 _options,
                 _logger,
                 _timeProvider,
-                static (logger, delayMs, ex) => LogWorkerError(logger, delayMs, ex),
                 stoppingToken)
             .ConfigureAwait(false);
         if (model is null)

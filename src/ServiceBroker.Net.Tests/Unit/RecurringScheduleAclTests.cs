@@ -410,6 +410,7 @@ public sealed class RecurringScheduleAclTests
     {
         public string ServiceInstanceId => "rec-acl-ut";
         public ITopologyModel CurrentModel { get; } = model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(
             string endpointName,

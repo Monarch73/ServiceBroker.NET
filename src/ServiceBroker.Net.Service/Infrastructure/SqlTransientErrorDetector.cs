@@ -1,4 +1,6 @@
 using Microsoft.Data.SqlClient;
+using ServiceBroker.Net.Diagnostics;
+using ServiceBroker.Net.Exceptions;
 
 namespace ServiceBroker.Net.Service.Infrastructure;
 
@@ -14,6 +16,7 @@ public static class SqlTransientErrorDetector
     /// <summary>SQL Server queue disabled error number (<c>FR-039</c>).</summary>
     public const int QueueDisabledErrorNumber = SqlErrorNumbers.QueueDisabled;
 
+    private const byte FatalConnectionErrorClass = 20;
     private const double DeadlockMinBackoffMs = 50.0;
     private const double DeadlockBackoffJitterRangeMs = 450.0;
     private const int MaxBackoffExponent = 20;
@@ -101,8 +104,12 @@ public static class SqlTransientErrorDetector
     public static bool IsTransientErrorNumber(int sqlErrorNumber) =>
         sqlErrorNumber switch
         {
-            // Connection / network / failover / throttling / killed session
-            -2 or -1 or 0 or 2 or 20 or 53 or 64 or 233 or 596 or 10053 or 10054 or 10060
+            // Connection / network / DNS / failover / throttling / killed session (Windows & Linux socket codes)
+            -2 or -1 or 0 or 2 or 20 or 40 or 53 or 64 or 121 or 233 or 258 or 596
+                or 1225 or 1231 or 1232
+                or 10051 or 10053 or 10054 or 10060 or 10061 or 10064 or 10065
+                or 11001 or 11002 or 11004
+                or SqlErrorNumbers.ServerInScriptUpgradeMode
                 or 40197 or 40501 or 40613 or 49918 or 49919 or 49920 => true,
             // Availability Group / database recovery / read-only transition
             921 or 924 or 926 or 952 or 3906 or 40540 or 40544 => true,
@@ -112,16 +119,97 @@ public static class SqlTransientErrorDetector
         };
 
     /// <summary>
-    /// Returns <see langword="true"/> if <paramref name="exception"/> represents a transient SQL error.
+    /// Returns <see langword="true"/> if <paramref name="sqlErrorNumber"/> is an ambiguous login/open-database error
+    /// (<c>4060</c>, <c>4064</c>, <c>18456</c>) that may occur briefly while SQL Server is starting up or permanently due to misconfiguration.
     /// </summary>
-    public static bool IsTransient(Exception exception) =>
-        MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
+    public static bool IsAmbiguousLoginErrorNumber(int sqlErrorNumber) =>
+        sqlErrorNumber is SqlErrorNumbers.CannotOpenDatabase
+            or SqlErrorNumbers.CannotOpenUserDefaultDatabase
+            or SqlErrorNumbers.LoginFailed;
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> is an ambiguous login/open-database error.
+    /// </summary>
+    public static bool IsAmbiguousLoginError(Exception exception) =>
+        MatchesSqlErrorNumber(exception, IsAmbiguousLoginErrorNumber);
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> is an ambiguous login/open-database error.
+    /// </summary>
+    public static bool IsAmbiguousLoginError(SqlException exception) =>
+        MatchesSqlErrorNumber(exception, IsAmbiguousLoginErrorNumber);
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> represents a transient SQL error.
     /// </summary>
-    public static bool IsTransient(SqlException exception) =>
-        MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
+    public static bool IsTransient(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (exception is SqlException sqlEx && HasFatalConnectionClass(sqlEx))
+        {
+            return true;
+        }
+
+        return MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="exception"/> represents a transient SQL error.
+    /// </summary>
+    public static bool IsTransient(SqlException exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        return HasFatalConnectionClass(exception) || MatchesSqlErrorNumber(exception, IsTransientErrorNumber);
+    }
+
+    /// <summary>
+    /// Classifies a startup SQL/initialization exception into permanent failure, indefinite transient connection retry,
+    /// or bounded ambiguous-login retry.
+    /// </summary>
+    public static SqlStartupErrorCategory ClassifyStartupError(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+
+        if (exception is ServiceBrokerConfigurationException
+            or TopologyValidationException
+            or IncompatibleSchemaVersionException
+            or ServiceBrokerNotEnabledException
+            or ServiceBrokerUnsupportedEngineException)
+        {
+            return SqlStartupErrorCategory.Permanent;
+        }
+
+        // Check ambiguous login errors before IsTransient so 4060/4064/18456 are always bounded by SqlStartupLoginRetryTimeout.
+        if (IsAmbiguousLoginError(exception))
+        {
+            return SqlStartupErrorCategory.AmbiguousLogin;
+        }
+
+        if (exception is (InvalidOperationException and not ObjectDisposedException) || IsTransient(exception))
+        {
+            return SqlStartupErrorCategory.TransientConnection;
+        }
+
+        return SqlStartupErrorCategory.Permanent;
+    }
+
+    /// <summary>
+    /// Produces a concise, credential-scrubbed single-line summary of <paramref name="exception"/> without stack traces.
+    /// </summary>
+    public static string FormatSafeSummary(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        string scrubbed = SensitiveDataRedactor.ScrubSecrets(exception.Message)
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Trim();
+        if (TryGetSqlErrorNumber(exception, out int sqlErrorNumber))
+        {
+            return $"SQL error {sqlErrorNumber}: {scrubbed}";
+        }
+
+        return $"{exception.GetType().Name}: {scrubbed}";
+    }
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="exception"/> is a SQL deadlock victim (<c>1205</c>).
@@ -156,7 +244,7 @@ public static class SqlTransientErrorDetector
     public static bool ShouldClearConnectionPool(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        return IsTransient(exception) && !IsDeadlock(exception);
+        return (IsTransient(exception) && !IsDeadlock(exception)) || IsAmbiguousLoginError(exception);
     }
 
     /// <summary>
@@ -216,6 +304,24 @@ public static class SqlTransientErrorDetector
         foreach (SqlError error in exception.Errors)
         {
             if (predicate(error.Number))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasFatalConnectionClass(SqlException exception)
+    {
+        if (exception.Class >= FatalConnectionErrorClass)
+        {
+            return true;
+        }
+
+        foreach (SqlError error in exception.Errors)
+        {
+            if (error.Class >= FatalConnectionErrorClass)
             {
                 return true;
             }

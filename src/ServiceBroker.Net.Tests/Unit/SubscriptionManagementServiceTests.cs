@@ -395,6 +395,7 @@ public sealed class SubscriptionManagementServiceTests
 
         public string ServiceInstanceId => "unit-test-broker";
         public ITopologyModel CurrentModel => _model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();

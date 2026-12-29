@@ -602,6 +602,7 @@ public sealed class ServiceCoordinatorAndReplyDecompositionUnitTests
     {
         public string ServiceInstanceId => "test-instance";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             Task.FromResult(model.Endpoints.First(e => e.EndpointName.Equals(endpointName, StringComparison.OrdinalIgnoreCase)));

@@ -185,10 +185,17 @@ Service Broker emits protocol-level errors (`http://schemas.microsoft.com/SQL/Se
 ## 7. Recovery After Database & Broker Outages
 
 ### 7.1 SQL Server Outage Recovery (Inside `ServiceBroker.Net.Service`)
-- Transient `SqlException.Number` classification:
-  - Connection / network / failover: `-2`, `-1`, `2`, `53`, `64`, `233`, `10053`, `10054`, `10060`, `40197`, `40501`, `40613`, `49918`, `49919`, `49920`.
+- Transient `SqlException.Number` classification (plus any `SqlException` / `SqlError` with `Class >= 20`):
+  - Connection / network / DNS / failover / killed session (Windows & Linux): `-2`, `-1`, `0`, `2`, `20`, `40`, `53`, `64`, `121`, `233`, `258`, `596`, `1225`, `1231`, `1232`, `10051`, `10053`, `10054`, `10060`, `10061`, `10064`, `10065`, `11001`, `11002`, `11004`, `18401`, `40197`, `40501`, `40613`, `49918`, `49919`, `49920`.
   - Availability Group / Recovery: `921`, `924`, `926`, `952`, `3906`, `40540`, `40544`.
   - Deadlock: `1205` (short jittered backoff `50ms–500ms`).
+- **Startup 3-group classification & single-flight coordination:**
+  - `TransientConnection` (above + `InvalidOperationException` pool timeouts): retry indefinitely with exponential backoff.
+  - `AmbiguousLogin` (`4060`, `4064`, `18456`): retry up to `SqlStartupLoginRetryTimeout` (default `60s`; reset if a `TransientConnection` occurs in between), then fail the host with a secret-scrubbed `ServiceBrokerConfigurationException`.
+  - `Permanent` (configuration, topology validation, schema version, broker disabled, unsupported engine, permission errors `229`/`297`/`300`): fail immediately.
+  - `SqlConnectionFactory` preserves the exact connection string (keeping ADO.NET pool identity unchanged) and calls `SqlConnection.ClearPool` on transient/ambiguous login failures during `OpenAsync` to bypass SqlClient's 5–60 s Pool Blocking Period so recovery is immediate once SQL Server comes online.
+  - `ReplyEndpointManager` attaches static `ReplyEndpointName` in the background (`BackgroundService`) so Kestrel starts and `/health/live` returns `200 OK` while `/health/ready` stays `503 Unhealthy` until topology and static reply initialization complete; early RPC `Request` calls return `StatusCode.Unavailable`.
+  - Background workers share a single-flight coordinator keyed per `ITopologyStateProvider`, emitting one stack-trace-free Warning (`EventId 1026`) when waiting starts, Debug (`EventId 1028`) on subsequent retries, and one Information (`EventId 1027`) when SQL Server becomes ready.
 - Outage Backoff Loop: dispose broken connection -> mark worker `Reconnecting` (surfaced in `/health/ready` and WebUI) -> exponential backoff with full jitter (`500ms -> 1s -> 2s -> 4s -> 8s -> 16s -> 30s cap`) -> reconnect and resume `WAITFOR (RECEIVE)` -> reset backoff to `0` on first successful call (`NFR-003`).
 
 ### 7.2 Broker Service Outage Recovery (Inside `ServiceBroker.Net.Client`)
@@ -215,6 +222,9 @@ Every lifecycle and error condition emits a deterministic `EventId` using compil
 | `1001` | Information | Service / Client | `BusStarted` | Service or Client host started; lists endpoints and concurrency/worker config. |
 | `1002` | Information | Service | `ClientStreamConnected` | Client connected and registered endpoint stream. |
 | `1003` | Information | Service | `ClientStreamDisconnected` | Client disconnected cleanly or unexpectedly. |
+| `1026` | Warning | Service | `BrokerStartupWaitingForSql` | Startup entered SQL Server retry loop (logged once without stack trace; includes scrubbed cause). |
+| `1027` | Information | Service | `BrokerStartupSqlReady` | Startup topology initialization succeeded after waiting for SQL Server (includes elapsed seconds and attempt count). |
+| `1028` | Debug | Service | `BrokerStartupRetryAttempt` | Individual subsequent startup retry attempt detail while waiting for SQL Server. |
 | `2001` | Warning | Client | `ImmediateRetryScheduled` | Consumer failed; buffered downstream sends cleared; immediate retry attempt `N`. |
 | `2002` | Warning | Service | `DelayedRedeliveryScheduled` | Message scheduled via native `DialogTimer` for delay `D`. |
 | `2003` | Warning | Service | `DeliveryLeaseExpired` | Client failed to settle or heartbeat before lease expiry; SQL tx rolled back. |

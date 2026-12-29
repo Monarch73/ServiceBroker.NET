@@ -714,6 +714,7 @@ public sealed class Review3ServiceFixesIntegrationTests
             using var emptySubs = new SubscriptionRegistry(adminSubscriptionStore, emptyEpOpts);
             var emptyMulti = new MulticastPublishEndpoint(adminDialogPoolStore, transport, emptySubs, emptyPool, emptyEpOpts, new SystemTextJsonMessageSerializer());
             using var emptyEngine = new BrokerEngine(adminFactory, adminTxFactory, new TopologyProvisioner(adminFactory), emptyPool, emptyMulti, emptyEpOpts);
+            await emptyEngine.InitializeAsync(TestContext.CancellationToken);
             Assert.IsEmpty(emptyEngine.CurrentModel.Endpoints);
 
             using var lifetime = new TestLifetime();

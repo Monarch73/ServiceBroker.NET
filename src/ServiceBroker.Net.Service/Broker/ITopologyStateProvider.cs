@@ -15,6 +15,9 @@ public interface ITopologyStateProvider
     /// <summary>Gets the current validated immutable <see cref="ITopologyModel"/>.</summary>
     ITopologyModel CurrentModel { get; }
 
+    /// <summary>Gets whether startup topology initialization and broker GUID capture have completed.</summary>
+    bool IsInitialized { get; }
+
     /// <summary>
     /// Ensures connection pool guardrails, startup topology readiness, provisioning/validation,
     /// and initial broker GUID capture have completed.

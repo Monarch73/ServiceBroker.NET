@@ -472,6 +472,7 @@ public sealed partial class TemporaryEndpointManagementAndWebUiUnitTests
     {
         public string ServiceInstanceId => "svc-wave3-test";
         public ITopologyModel CurrentModel => model;
+        public bool IsInitialized => true;
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<EndpointTopologyModel> RegisterEndpointAsync(string endpointName, bool enableNativePoisonHandling = true, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();

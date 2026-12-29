@@ -310,7 +310,10 @@ public sealed class ServiceBrokerAbstractionsUnitTests
             SchemaName = "sb",
         });
         TopologyModel model = TopologyModel.Build(options.Value.ToTopologyOptions());
-        var topologyProvider = new StubTopologyStateProvider(model, "stub-cleaner-01");
+        var topologyProvider = new StubTopologyStateProvider(model, "stub-cleaner-01")
+        {
+            IsInitialized = false,
+        };
         var dialogPool = new StubDialogPool();
         var txFactory = new StubBrokerTransactionFactory();
         var transport = new StubServiceBrokerTransport();
@@ -574,6 +577,8 @@ public sealed class ServiceBrokerAbstractionsUnitTests
 
         public ITopologyModel CurrentModel { get; } = model;
 
+        public bool IsInitialized { get; set; } = true;
+
         public int InitializeCalls { get; private set; }
 
         public List<string> RegisteredEndpoints { get; } = [];
@@ -581,6 +586,7 @@ public sealed class ServiceBrokerAbstractionsUnitTests
         public Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             InitializeCalls++;
+            IsInitialized = true;
             return Task.CompletedTask;
         }
 

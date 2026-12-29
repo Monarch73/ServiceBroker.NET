@@ -59,7 +59,8 @@ public static class ServiceBrokerHealthCheckExtensions
                 sp.GetRequiredService<IBrokerCatalogStore>(),
                 sp.GetRequiredService<IReceiveEndpointDiagnostics>(),
                 sp.GetRequiredService<IHostApplicationLifetime>(),
-                sp.GetService<IOptions<ServiceBrokerHealthCheckOptions>>()),
+                sp.GetService<IOptions<ServiceBrokerHealthCheckOptions>>(),
+                sp.GetService<IReplyEndpointHost>()),
             failureStatus,
             effectiveTags,
             timeout));

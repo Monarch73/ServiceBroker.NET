@@ -81,6 +81,9 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
     /// <summary>Gets the current validated immutable <see cref="ITopologyModel"/>.</summary>
     public ITopologyModel CurrentModel => _currentModel;
 
+    /// <summary>Gets whether startup topology initialization and broker GUID capture have completed.</summary>
+    public bool IsInitialized => _initialized;
+
     /// <summary>
     /// Ensures startup topology readiness, provisioning/validation, and initial broker GUID capture have completed.
     /// </summary>

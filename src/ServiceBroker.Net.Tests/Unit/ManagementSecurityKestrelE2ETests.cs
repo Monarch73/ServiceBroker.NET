@@ -1857,6 +1857,7 @@ public sealed partial class ManagementSecurityKestrelE2ETests
 
         public string ServiceInstanceId { get; } = "mgmt-e2e-node";
         public ITopologyModel CurrentModel { get; }
+        public bool IsInitialized => true;
 
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 

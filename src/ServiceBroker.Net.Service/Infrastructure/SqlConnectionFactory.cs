@@ -72,7 +72,27 @@ public sealed class SqlConnectionFactory : ISqlConnectionFactory
 
         if (connection.State != ConnectionState.Open)
         {
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (!cancellationToken.IsCancellationRequested && SqlTransientErrorDetector.ShouldClearConnectionPool(ex))
+                {
+                    try
+                    {
+                        SqlConnection.ClearPool(connection);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Best-effort pool clear so transient or startup login failures never trigger cached error traps.
+                    }
+                }
+
+                await connection.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
         return connection;
