@@ -26,6 +26,8 @@ public static class SqlTransientErrorDetector
     private const double DeadlockMinBackoffMs = 50.0;
     private const double DeadlockBackoffJitterRangeMs = 450.0;
     private const int MaxBackoffExponent = 20;
+    private const int MaxTlsInnerReasonLength = 256;
+    private const string TruncationSuffix = "...";
 
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="sqlErrorNumber"/> indicates a closed, errored, or unknown
@@ -266,20 +268,78 @@ public static class SqlTransientErrorDetector
 
     /// <summary>
     /// Produces a concise, credential-scrubbed single-line summary of <paramref name="exception"/> without stack traces.
+    /// For TLS and certificate errors, appends the scrubbed, bounded inner exception reason when available.
     /// </summary>
     public static string FormatSafeSummary(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        string scrubbed = SensitiveDataRedactor.ScrubSecrets(exception.Message)
+        string scrubbed = SanitizeSummaryText(exception.Message);
+        string baseSummary = TryGetSqlErrorNumber(exception, out int sqlErrorNumber)
+            ? $"SQL error {sqlErrorNumber}: {scrubbed}"
+            : $"{exception.GetType().Name}: {scrubbed}";
+
+        if (IsCertificateOrTlsError(exception)
+            && TryExtractCertificateOrTlsInnerDetail(exception, scrubbed) is { } innerSummary)
+        {
+            return $"{baseSummary} ({innerSummary})";
+        }
+
+        return baseSummary;
+    }
+
+    private static string SanitizeSummaryText(string message) =>
+        SensitiveDataRedactor.ScrubSecrets(message)
             .Replace('\r', ' ')
             .Replace('\n', ' ')
             .Trim();
-        if (TryGetSqlErrorNumber(exception, out int sqlErrorNumber))
+
+    private static string? TryExtractCertificateOrTlsInnerDetail(Exception exception, string outerScrubbed)
+    {
+        Exception? candidate = null;
+        for (Exception? current = exception.InnerException; current is not null; current = current.InnerException)
         {
-            return $"SQL error {sqlErrorNumber}: {scrubbed}";
+            if (string.IsNullOrWhiteSpace(current.Message))
+            {
+                continue;
+            }
+
+            if (current is AuthenticationException or CryptographicException
+                || (current is Win32Exception win32 && IsCertificateOrTlsErrorNumber(win32.NativeErrorCode)))
+            {
+                candidate = current;
+                break;
+            }
         }
 
-        return $"{exception.GetType().Name}: {scrubbed}";
+        if (candidate is null)
+        {
+            for (Exception? current = exception.InnerException; current is not null; current = current.InnerException)
+            {
+                if (!string.IsNullOrWhiteSpace(current.Message))
+                {
+                    candidate = current;
+                    break;
+                }
+            }
+        }
+
+        if (candidate is null)
+        {
+            return null;
+        }
+
+        string detail = SanitizeSummaryText(candidate.Message);
+        if (detail.Length == 0 || outerScrubbed.Contains(detail, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (detail.Length > MaxTlsInnerReasonLength)
+        {
+            detail = string.Concat(detail.AsSpan(0, MaxTlsInnerReasonLength - TruncationSuffix.Length), TruncationSuffix);
+        }
+
+        return $"{candidate.GetType().Name}: {detail}";
     }
 
     /// <summary>

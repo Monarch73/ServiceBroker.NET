@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
+using System.Security.Authentication;
 using Grpc.Core;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
@@ -458,6 +459,51 @@ public sealed class StartupSqlResilienceUnitTests
         Assert.IsTrue(validator.Validate(null, defaults).Failed);
     }
 
+    [TestMethod]
+    public void FormatSafeSummary_TlsErrorWithInnerAuthenticationException_IncludesScrubbedSingleLineBoundedReason()
+    {
+        const string outerMessage =
+            "A connection was successfully established with the server, but then an error occurred during the pre-login handshake. (provider: TCP Provider, error: 35 - An internal exception was caught)";
+        var directInner = new AuthenticationException("Certificate name mismatch\r\nPassword=SuperSecret123;\nExtra detail");
+        var directEx = new FakeSqlCodeException(0, outerMessage, directInner);
+
+        string directSummary = SqlTransientErrorDetector.FormatSafeSummary(directEx);
+        Assert.Contains("Certificate name mismatch", directSummary, StringComparison.Ordinal);
+        Assert.DoesNotContain("SuperSecret123", directSummary, StringComparison.Ordinal);
+        Assert.DoesNotContain('\r', directSummary);
+        Assert.DoesNotContain('\n', directSummary);
+
+        // gRPC client error must remain strictly neutral and never expose the certificate reason.
+        RpcException? rpcEx = BrokerGrpcService.MapToRpcException(directEx);
+        Assert.IsNotNull(rpcEx);
+        Assert.AreEqual(StatusCode.Unavailable, rpcEx.StatusCode);
+        Assert.AreEqual(SqlTransientErrorDetector.SqlUnavailableClientMessage, rpcEx.Status.Detail);
+        Assert.DoesNotContain("Certificate name mismatch", rpcEx.Status.Detail, StringComparison.Ordinal);
+
+        // Long inner TLS reason must be truncated to a bounded length and stay single-line.
+        string longReason = "RemoteCertificateChainErrors " + new string('x', 400) + "\r\ntail";
+        var longEx = new FakeSqlCodeException(0, outerMessage, new AuthenticationException(longReason));
+        string longSummary = SqlTransientErrorDetector.FormatSafeSummary(longEx);
+        Assert.Contains("RemoteCertificateChainErrors", longSummary, StringComparison.Ordinal);
+        Assert.Contains("...", longSummary, StringComparison.Ordinal);
+        Assert.DoesNotContain('\r', longSummary);
+        Assert.DoesNotContain('\n', longSummary);
+        Assert.IsLessThan(outerMessage.Length + 320, longSummary.Length);
+
+        // Nested inner AuthenticationException must still be surfaced.
+        var nestedEx = new FakeSqlCodeException(
+            0,
+            outerMessage,
+            new IOException("Wrapper failure", new AuthenticationException("The remote certificate is invalid: NotTimeValid")));
+        string nestedSummary = SqlTransientErrorDetector.FormatSafeSummary(nestedEx);
+        Assert.Contains("NotTimeValid", nestedSummary, StringComparison.Ordinal);
+
+        // Non-TLS SQL errors must not append unrelated inner exception messages.
+        var nonTlsEx = new FakeSqlCodeException(53, "Network error", new InvalidOperationException("Internal secret detail"));
+        string nonTlsSummary = SqlTransientErrorDetector.FormatSafeSummary(nonTlsEx);
+        Assert.DoesNotContain("Internal secret detail", nonTlsSummary, StringComparison.Ordinal);
+    }
+
     private static string GetPrivateConnectionString(SqlConnectionFactory factory)
     {
         FieldInfo field = typeof(SqlConnectionFactory).GetField("_connectionString", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -497,7 +543,8 @@ public sealed class StartupSqlResilienceUnitTests
         return (SqlException)createEx.Invoke(null, [collection, "16.0.0"])!;
     }
 
-    private sealed class FakeSqlCodeException(int sqlErrorNumber, string message) : Exception(message), ISqlErrorCodeProvider
+    private sealed class FakeSqlCodeException(int sqlErrorNumber, string message, Exception? innerException = null)
+        : Exception(message, innerException), ISqlErrorCodeProvider
     {
         public int SqlErrorNumber => sqlErrorNumber;
     }

@@ -54,6 +54,13 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
                 detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
                 statusCode: StatusCodes.Status400BadRequest);
         }
+        catch (BrokerUnavailableException ex)
+        {
+            return Results.Problem(
+                title: failureTitle,
+                detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         catch (Exception ex) when (SqlTransientErrorDetector.IsSqlException(ex))
         {
             string scrubbed = SensitiveDataRedactor.ScrubSecrets(ex.Message);

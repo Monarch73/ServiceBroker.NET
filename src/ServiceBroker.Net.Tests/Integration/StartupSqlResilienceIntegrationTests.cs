@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 using Grpc.Core;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -21,6 +23,8 @@ using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Configuration;
 using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Service.Infrastructure;
+using ServiceBroker.Net.Service.Management;
+using ServiceBroker.Net.Service.Security;
 using ServiceBroker.Net.Service.Topology;
 using ServiceBroker.Net.Tests.Fixtures;
 
@@ -524,6 +528,71 @@ public sealed class StartupSqlResilienceIntegrationTests
             ct);
     }
 
+    [TestMethod]
+    public async Task Startup_ManagementEndpointsWhileWaitingForSql_Return503ProblemDetailsWithNoUnhandledException()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        string connectionString = BuildConnectionString($"127.0.0.1,{GetUnusedLoopbackPort()}", connectTimeoutSeconds: 1);
+
+        using var logCapture = new LogCaptureProvider();
+        await using StartupHost host = await StartupHost.StartAsync(
+            connectionString,
+            opt =>
+            {
+                opt.ProvisioningMode = ProvisioningMode.AutoCreate;
+                opt.SqlReconnectMinDelay = TimeSpan.FromMilliseconds(100);
+                opt.SqlReconnectMaxDelay = TimeSpan.FromMilliseconds(300);
+                opt.Endpoints.Add(new EndpointTopologyDefinition("late"));
+            },
+            logCapture,
+            ct,
+            mapManagementApi: true);
+
+        await WaitForLogPredicateAsync(
+            logCapture,
+            static e => e.EventId == ServiceBrokerLogEventIds.BrokerStartupWaitingForSql,
+            TimeSpan.FromSeconds(10),
+            ct);
+
+        (HttpMethod Method, string Path, string? JsonBody, string ExpectedTitle)[] checks =
+        [
+            (HttpMethod.Post, "/api/v1/recurring/x/pause", null, "Recurring schedule pause failed"),
+            (HttpMethod.Post, "/api/v1/recurring/x/trigger", null, "Recurring schedule trigger failed"),
+            (HttpMethod.Delete, "/api/v1/recurring/x", null, "Recurring schedule deletion failed"),
+            (HttpMethod.Post, "/api/v1/endpoints/late/dlq/replay", "{}", "DLQ replay failed"),
+            (HttpMethod.Delete, $"/api/v1/scheduled/{Guid.CreateVersion7()}", null, "Scheduled message cancellation failed"),
+        ];
+
+        foreach ((HttpMethod method, string path, string? jsonBody, string expectedTitle) in checks)
+        {
+            using var request = new HttpRequestMessage(method, path);
+            if (jsonBody is not null)
+            {
+                request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            }
+
+            using HttpResponseMessage response = await host.Http.SendAsync(request, ct);
+            string body = await response.Content.ReadAsStringAsync(ct);
+            Assert.AreEqual(
+                HttpStatusCode.ServiceUnavailable,
+                response.StatusCode,
+                $"{method} {path} expected 503 while waiting for SQL, got {(int)response.StatusCode}: {body}");
+
+            using JsonDocument doc = JsonDocument.Parse(body);
+            string? title = doc.RootElement.TryGetProperty("title", out JsonElement titleEl) ? titleEl.GetString() : null;
+            string? detail = doc.RootElement.TryGetProperty("detail", out JsonElement detailEl) ? detailEl.GetString() : null;
+            Assert.AreEqual(expectedTitle, title, $"{method} {path} returned unexpected ProblemDetails title: {body}");
+            Assert.IsFalse(string.IsNullOrWhiteSpace(detail), $"{method} {path} returned empty ProblemDetails detail: {body}");
+        }
+
+        Assert.IsFalse(
+            logCapture.Entries.Any(static e => e.Level >= LogLevel.Error),
+            $"Unexpected Error/Critical log entries while waiting for SQL: {string.Join(" | ", logCapture.Entries.Where(static e => e.Level >= LogLevel.Error).Select(static e => $"{e.Level}:{e.EventId}:{e.Message}:{e.Exception?.GetType().Name}"))}");
+        Assert.IsFalse(
+            logCapture.Entries.Any(static e => e.Exception is BrokerUnavailableException),
+            "No unhandled BrokerUnavailableException should be logged for management endpoints while waiting for SQL.");
+    }
+
     private static async Task WaitForLogPredicateAsync(
         LogCaptureProvider logCapture,
         Func<(LogLevel Level, int EventId, string Message, Exception? Exception), bool> predicate,
@@ -770,12 +839,14 @@ public sealed class StartupSqlResilienceIntegrationTests
         public Uri HttpAddress { get; }
         public Uri GrpcAddress { get; }
         public IHostApplicationLifetime Lifetime { get; }
+        public HttpClient Http => _http;
 
         public static async Task<StartupHost> StartAsync(
             string connectionString,
             Action<SqlServerTransportOptions> configure,
             LogCaptureProvider logCapture,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool mapManagementApi = false)
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.Logging.SetMinimumLevel(LogLevel.Information);
@@ -795,6 +866,12 @@ public sealed class StartupSqlResilienceIntegrationTests
             builder.Services.AddHealthChecks().AddServiceBrokerHealthCheck();
 
             WebApplication app = builder.Build();
+            if (mapManagementApi)
+            {
+                app.UseServiceBrokerManagementSecurity();
+                app.MapServiceBrokerManagementApi();
+            }
+
             app.MapServiceBrokerHealthChecks();
             app.MapServiceBrokerGrpc();
             await app.StartAsync(ct).ConfigureAwait(false);

@@ -111,6 +111,38 @@ public sealed class ServiceComplexityAndManagementApiUnitTests
     }
 
     [TestMethod]
+    public async Task ManagementApiExceptionFilter_BrokerUnavailableException_Returns503ProblemDetailsWithEndpointTitle()
+    {
+        var filter = new ManagementApiExceptionFilter();
+        DefaultEndpointFilterInvocationContext pauseContext = CreateFilterContext(
+            new ManagementEndpointErrorMetadata("Recurring schedule pause failed", CatchAllNonFatalAsServiceUnavailable: false));
+
+        object? pauseResult = await filter.InvokeAsync(
+            pauseContext,
+            _ => ValueTask.FromException<object?>(new BrokerUnavailableException($"Waiting for SQL Password={SecretLiteral}")));
+
+        ProblemHttpResult pauseProblem = AssertProblemResult(
+            pauseResult,
+            StatusCodes.Status503ServiceUnavailable,
+            "Recurring schedule pause failed");
+        AssertSecretScrubbed(pauseProblem.ProblemDetails.Detail);
+
+        DefaultEndpointFilterInvocationContext lockContext = CreateFilterContext(
+            new ManagementEndpointErrorMetadata("DLQ replay failed", CatchAllNonFatalAsServiceUnavailable: false));
+
+        object? lockResult = await filter.InvokeAsync(
+            lockContext,
+            _ => ValueTask.FromException<object?>(new BrokerUnavailableException(
+                "The exclusive subscription registration lock was not granted within 15000 ms (sp_getapplock returned -1). Try again.")));
+
+        ProblemHttpResult lockProblem = AssertProblemResult(
+            lockResult,
+            StatusCodes.Status503ServiceUnavailable,
+            "DLQ replay failed");
+        Assert.Contains("subscription registration lock", lockProblem.ProblemDetails.Detail ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public async Task ManagementApiExceptionFilter_NonSqlException_RespectsCatchAllMetadata()
     {
         var filter = new ManagementApiExceptionFilter();
