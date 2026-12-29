@@ -1,10 +1,11 @@
+using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Diagnostics;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Infrastructure;
 
 namespace ServiceBroker.Net.Service.Management;
 
-internal sealed class ManagementApiExceptionFilter : IEndpointFilter
+internal sealed partial class ManagementApiExceptionFilter : IEndpointFilter
 {
     private const string DefaultFailureTitle = "Management operation failed";
     private const string ForbiddenTitle = "Operation forbidden";
@@ -42,6 +43,13 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
         }
         catch (EndpointNotFoundException ex)
         {
+            ILogger<ManagementApiExceptionFilter>? logger = context.HttpContext.RequestServices
+                ?.GetService<ILogger<ManagementApiExceptionFilter>>();
+            if (logger is not null && logger.IsEnabled(LogLevel.Warning))
+            {
+                LogEndpointNotFound(logger, context.HttpContext.Request.Path.Value ?? string.Empty, ex.EndpointName, ex.TargetServiceUri);
+            }
+
             return Results.Problem(
                 title: ResourceNotFoundTitle,
                 detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
@@ -89,4 +97,11 @@ internal sealed class ManagementApiExceptionFilter : IEndpointFilter
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.GrpcEndpointNotFound,
+        EventName = "ManagementEndpointNotFound",
+        Level = LogLevel.Warning,
+        Message = "Management API call '{Path}' could not access endpoint '{EndpointName}' ('{ServiceUri}'). Either the Service Broker service does not exist in the current database or the SQL login lacks SEND and VIEW DEFINITION permissions on that service.")]
+    private static partial void LogEndpointNotFound(ILogger logger, string path, string endpointName, string? serviceUri);
 }

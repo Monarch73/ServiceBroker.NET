@@ -120,9 +120,12 @@ internal sealed class SqlDeadLetterQueueStore : IDeadLetterQueueStore
         SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(transaction);
         await using var cmd = new SqlCommand(
             """
-            SELECT TOP (1) 1
-            FROM sys.services
-            WHERE name = @serviceUri;
+            SELECT CASE
+                WHEN EXISTS (SELECT 1 FROM sys.services WHERE [name] = @serviceUri)
+                  OR ISNULL(HAS_PERMS_BY_NAME(N'[' + REPLACE(@serviceUri, N']', N']]') + N']', N'SERVICE', N'SEND'), 0) = 1
+                THEN 1
+                ELSE 0
+            END;
             """,
             sqlTx.Connection,
             sqlTx.Transaction);
@@ -132,6 +135,6 @@ internal sealed class SqlDeadLetterQueueStore : IDeadLetterQueueStore
         });
 
         object? result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is not null && result is not DBNull;
+        return result is int found && found == 1;
     }
 }

@@ -42,7 +42,7 @@ namespace ServiceBroker.Net.Tests.Unit;
 public sealed class EndpointIsolationAndMissingTargetUnitTests
 {
     private static readonly string[] ExpectedHealthyOnly = ["healthy-ep"];
-    private static readonly string[] ExpectedMissingThenHealthy = ["missing-ep", "healthy-ep"];
+    private static readonly string[] ExpectedAlternatingHealthy = ["ep-1:2", "ep-2:2"];
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -125,7 +125,7 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
     }
 
     [TestMethod]
-    public void OutboxDeliveryBatcher_SplitsSendByEndpointAndKeepsPublishMerged()
+    public void OutboxDeliveryBatcher_KeepsMixedSendEndpointsMergedAndSeparatesPublish()
     {
         DateTime now = DateTime.UtcNow;
         OutboxMessageRecord[] records =
@@ -137,31 +137,36 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         ];
 
         IReadOnlyList<IReadOnlyList<OutboxMessageRecord>> chunks = OutboxDeliveryBatcher.BuildChunks(records, maxBatchPayloadBytes: 1_000_000);
-        Assert.HasCount(3, chunks);
+        Assert.HasCount(2, chunks);
+        Assert.HasCount(2, chunks[0]);
         Assert.AreEqual("ep-a", chunks[0][0].EndpointName);
-        Assert.AreEqual("ep-b", chunks[1][0].EndpointName);
-        Assert.HasCount(2, chunks[2]);
+        Assert.AreEqual("ep-b", chunks[0][1].EndpointName);
+        Assert.HasCount(2, chunks[1]);
     }
 
     [TestMethod]
-    public async Task OutboxDeliveryService_EndpointNotFound_DoesNotBlockHealthyEndpointAndPreservesMissingEndpointFifo()
+    public async Task OutboxDeliveryService_EndpointNotFound_SplitsMixedBatchWithoutBlockingHealthyEndpoints()
     {
         await using var conn = new SqliteConnection("Data Source=:memory:");
         await conn.OpenAsync(TestContext.CancellationToken);
 
         var time = new AdvancingTimeProvider();
         var deliveredEndpoints = new List<string>();
-        var attemptedEndpoints = new List<string>();
+        var sendAttempts = new List<string>();
         var dispatcher = new CustomDispatcher(batch =>
         {
-            string ep = batch[0].EndpointName;
-            attemptedEndpoints.Add(ep);
-            if (ep == "missing-ep")
+            sendAttempts.Add(string.Join(",", batch.Select(static m => m.EndpointName)));
+            PreparedOutgoingEnvelope? missing = batch.FirstOrDefault(static m => m.EndpointName == "missing-ep");
+            if (missing is not null)
             {
                 throw new EndpointNotFoundException("missing-ep");
             }
 
-            deliveredEndpoints.Add(ep);
+            foreach (PreparedOutgoingEnvelope item in batch)
+            {
+                deliveredEndpoints.Add(item.EndpointName);
+            }
+
             return Task.CompletedTask;
         });
 
@@ -200,8 +205,69 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         int delivered = await delivery.DeliverNextBatchAsync(TestContext.CancellationToken);
         Assert.AreEqual(1, delivered);
         CollectionAssert.AreEqual(ExpectedHealthyOnly, deliveredEndpoints);
-        // Second missing-ep row must have been deferred without calling dispatcher twice.
-        CollectionAssert.AreEqual(ExpectedMissingThenHealthy, attemptedEndpoints);
+        // 1 mixed call fails with missing-ep, then only healthy-ep is sent (missing-ep is never retried in-batch).
+        Assert.HasCount(2, sendAttempts);
+        Assert.AreEqual("missing-ep,healthy-ep,missing-ep", sendAttempts[0]);
+        Assert.AreEqual("healthy-ep", sendAttempts[1]);
+    }
+
+    [TestMethod]
+    public async Task OutboxDeliveryService_AlternatingMixedBatch_SplitsAndDeliversAllHealthyGroups()
+    {
+        await using var conn = new SqliteConnection("Data Source=:memory:");
+        await conn.OpenAsync(TestContext.CancellationToken);
+
+        var time = new AdvancingTimeProvider();
+        var deliveredGroups = new List<string>();
+        var dispatcher = new CustomDispatcher(batch =>
+        {
+            if (batch.Any(static m => m.EndpointName == "missing-ep"))
+            {
+                throw new EndpointNotFoundException("missing-ep");
+            }
+
+            deliveredGroups.Add($"{batch[0].EndpointName}:{batch.Count}");
+            return Task.CompletedTask;
+        });
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<TimeProvider>(time);
+        services.AddSingleton<IRawBrokerTransportDispatcher>(dispatcher);
+        services.AddDbContext<UnitOutboxDbContext>(o => o.UseSqlite(conn));
+        services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(o => o.ServiceAddress = new Uri("https://localhost:5001"));
+            cfg.AddEntityFrameworkOutbox<UnitOutboxDbContext>(o =>
+            {
+                o.UseGenericPolling();
+                o.DisableDeliveryService = true;
+                o.DisableInboxCleanupService = true;
+                o.DeliveryRetryBaseDelay = TimeSpan.FromSeconds(5);
+                o.DeliveryRetryMaxDelay = TimeSpan.FromSeconds(10);
+            });
+        });
+
+        await using ServiceProvider sp = services.BuildServiceProvider();
+        await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<UnitOutboxDbContext>();
+            await db.Database.EnsureCreatedAsync(TestContext.CancellationToken);
+            DateTime now = time.GetUtcNow().UtcDateTime;
+            db.Set<OutboxMessage>().AddRange(
+                CreatePendingOutbox(OutboxOperationKind.Send, "ep-1", now),
+                CreatePendingOutbox(OutboxOperationKind.Send, "missing-ep", now),
+                CreatePendingOutbox(OutboxOperationKind.Send, "ep-2", now),
+                CreatePendingOutbox(OutboxOperationKind.Send, "missing-ep", now),
+                CreatePendingOutbox(OutboxOperationKind.Send, "ep-1", now),
+                CreatePendingOutbox(OutboxOperationKind.Send, "ep-2", now));
+            await db.SaveChangesAsync(TestContext.CancellationToken);
+        }
+
+        var delivery = sp.GetRequiredService<OutboxDeliveryService<UnitOutboxDbContext>>();
+        int delivered = await delivery.DeliverNextBatchAsync(TestContext.CancellationToken);
+        Assert.AreEqual(4, delivered);
+        CollectionAssert.AreEqual(ExpectedAlternatingHealthy, deliveredGroups);
     }
 
     [TestMethod]
@@ -262,7 +328,127 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         await router.SendToDeadLetterAsync(model, ep, new FakeTx(), msg, null, DeadLetterReason.RetryExhausted, fault, TestContext.CancellationToken);
 
         Assert.Contains(ep.DeadLetterServiceUri, pool.SentTargets);
-        Assert.IsTrue(logProvider.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.DeadLetterCustomEndpointNotFoundFallback));
+        Assert.AreEqual(1, logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.DeadLetterCustomEndpointNotFoundFallback));
+        Assert.AreEqual(1, logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.MessageDeadLettered));
+        Assert.AreEqual(0, logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.MessageDeadLetteredToCustomEndpoint));
+    }
+
+    [TestMethod]
+    public async Task MulticastPublishEndpoint_RemembersMissingSubscriberProbesInOneBatchAndRecoversImmediately()
+    {
+        TopologyModel model = TopologyModel.Build(new TopologyOptions { SchemaName = "sb" });
+        string liveUri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "live-ep");
+        string gone1Uri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "gone-1");
+        string gone2Uri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "gone-2");
+
+        var store = new ConfigurableDialogPoolStore();
+        var pool = new MissingAwareDialogPool(gone1Uri, gone2Uri);
+        var transport = new RecordingTransport();
+        var multicast = new MulticastPublishEndpoint(
+            store,
+            transport,
+            new FixedSubscriptionRegistry([liveUri, gone1Uri, gone2Uri]),
+            pool,
+            Options.Create(new SqlServerTransportOptions()),
+            new SystemTextJsonMessageSerializer());
+        var tx = new FakeTx();
+
+        // 1. Cold discovery calls AcquireSlotForTransactionAsync for gone-1 and gone-2, then remembers both.
+        PublishDispatchResult r1 = await multicast.PublishOnTransactionAsync(model, tx, ["urn:message:ut:ev:v1"], "{}"u8.ToArray(), null, null, TestContext.CancellationToken);
+        Assert.AreEqual(1, r1.SubscriberCount);
+        Assert.AreEqual(0, store.ExistenceProbeCalls);
+        int acquireAfterCold = pool.AcquireCalls;
+
+        // 2. Second publish checks BOTH missing subscribers in ONE GetExistingServiceUrisAsync call and avoids AcquireSlot for them.
+        PublishDispatchResult r2 = await multicast.PublishOnTransactionAsync(model, tx, ["urn:message:ut:ev:v1"], "{}"u8.ToArray(), null, null, TestContext.CancellationToken);
+        Assert.AreEqual(1, r2.SubscriberCount);
+        Assert.AreEqual(1, store.ExistenceProbeCalls);
+        Assert.AreEqual(2, store.LastProbedCount);
+        Assert.AreEqual(1, pool.AcquireCalls - acquireAfterCold);
+
+        // 3. When gone-1 returns, the very next publish delivers to both live-ep and gone-1 (no TTL delay).
+        pool.RemoveMissing(gone1Uri);
+        store.ExistingUris.Add(gone1Uri);
+        PublishDispatchResult r3 = await multicast.PublishOnTransactionAsync(model, tx, ["urn:message:ut:ev:v1"], "{}"u8.ToArray(), null, null, TestContext.CancellationToken);
+        Assert.AreEqual(2, r3.SubscriberCount);
+        Assert.AreEqual(2, store.ExistenceProbeCalls);
+    }
+
+    [TestMethod]
+    public async Task MulticastPublishEndpoint_AllSubscribersMissing_RoutesToAlternateRespectingHopLimitAndFaultSkip()
+    {
+        using var logProvider = new RecordingLoggerProvider();
+        using ILoggerFactory loggerFactory = LoggerFactory.Create(b => b.AddProvider(logProvider));
+        var serializer = new SystemTextJsonMessageSerializer();
+        TopologyModel model = TopologyModel.Build(new TopologyOptions { SchemaName = "sb" });
+        string gone1Uri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "gone-1");
+        string gone2Uri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "gone-2");
+        string altUri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "alt-ep");
+
+        var store = new ConfigurableDialogPoolStore();
+        var pool = new MissingAwareDialogPool(gone1Uri, gone2Uri);
+        var transport = new RecordingTransport();
+        var multicast = new MulticastPublishEndpoint(
+            store,
+            transport,
+            new FixedSubscriptionRegistry([gone1Uri, gone2Uri]),
+            pool,
+            Options.Create(new SqlServerTransportOptions { AlternateEndpoint = "alt-ep", MaxAlternateRoutingHops = 3 }),
+            serializer,
+            loggerFactory.CreateLogger<MulticastPublishEndpoint>());
+        var tx = new FakeTx();
+
+        MessageEnvelope env = new()
+        {
+            MessageId = Guid.CreateVersion7(),
+            MessageType = "urn:message:ut:ev:v1",
+            MessageTypes = ["urn:message:ut:ev:v1"],
+            SentAt = DateTimeOffset.UtcNow,
+            SourceService = "unit",
+            Headers = new Dictionary<string, string>(),
+            Payload = serializer.SerializePayload(new UnitEvent("1"), typeof(UnitEvent)),
+        };
+
+        // 1. Direct publish with all subscribers missing -> routed to alt-ep.
+        PublishDispatchResult r1 = await multicast.PublishOnTransactionAsync(model, tx, ["urn:message:ut:ev:v1"], serializer.SerializeEnvelope(env), null, env, TestContext.CancellationToken);
+        Assert.IsTrue(r1.RoutedToAlternate);
+        Assert.AreEqual("alt-ep", r1.AlternateEndpoint);
+        Assert.Contains(altUri, pool.SentTargets);
+
+        // 2. Hop limit enforced when all subscribers are missing.
+        MessageEnvelope hop3Env = env with { Headers = new Dictionary<string, string> { [ServiceBrokerHeaders.AlternateHops] = "3" } };
+        PublishDispatchResult r2 = await multicast.PublishOnTransactionAsync(model, tx, ["urn:message:ut:ev:v1"], serializer.SerializeEnvelope(hop3Env), null, hop3Env, TestContext.CancellationToken);
+        Assert.IsFalse(r2.RoutedToAlternate);
+        Assert.IsTrue(logProvider.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.AlternateRoutingLoopPrevented));
+
+        // 3. Planned path with alt-ep missing for a fault event logs 1016 once and zero new 1014.
+        int event1014Before = logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.PublishRoutedToAlternate);
+        var faultPool = new MissingAwareDialogPool(altUri);
+        var faultMulticast = new MulticastPublishEndpoint(
+            new EmptyDialogPoolStore(),
+            new RecordingTransport(),
+            new FixedSubscriptionRegistry([]),
+            faultPool,
+            Options.Create(new SqlServerTransportOptions { AlternateEndpoint = "alt-ep" }),
+            serializer,
+            loggerFactory.CreateLogger<MulticastPublishEndpoint>());
+        string faultUrn = DefaultMessageTypeNameFormatter.FormatFaultUrn("urn:message:ut:ev:v1");
+        MessageEnvelope faultEnv = env with
+        {
+            MessageType = faultUrn,
+            MessageTypes = [faultUrn, Fault.MessageTypeUrn],
+            Headers = new Dictionary<string, string> { [ServiceBrokerHeaders.MessageKind] = ServiceBrokerHeaders.MessageKinds.Fault },
+        };
+        var builder = new CanonicalSendBatchBuilder();
+        await faultMulticast.PlanPublishOnTransactionAsync(model, tx, builder, [faultUrn, Fault.MessageTypeUrn], serializer.SerializeEnvelope(faultEnv), null, faultEnv, null, TestContext.CancellationToken);
+        CanonicalExecutionStep[] steps = builder.BuildExecutionPlan();
+        Assert.HasCount(1, steps);
+        Assert.IsTrue(steps[0].Targets[0].SkipIfEndpointNotFound);
+        steps[0].Targets[0].OnSkippedMissingEndpoint?.Invoke(new EndpointNotFoundException("alt-ep", altUri));
+        steps[0].Targets[0].OnSkippedMissingEndpoint?.Invoke(new EndpointNotFoundException("alt-ep", altUri));
+        builder.InvokePostCommitCallbacks();
+        Assert.AreEqual(1, logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.FaultNotRoutedToAlternate));
+        Assert.AreEqual(event1014Before, logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.PublishRoutedToAlternate));
     }
 
     [MessageType("urn:message:ut-iso:cmd:v1")]
@@ -293,16 +479,20 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class MissingAwareDialogPool(string missingServiceUri) : IDialogPool
+    private sealed class MissingAwareDialogPool(params string[] missingServiceUris) : IDialogPool
     {
+        private readonly HashSet<string> _missing = new(missingServiceUris, StringComparer.OrdinalIgnoreCase);
+        public int AcquireCalls { get; private set; }
         public List<string> SentTargets { get; } = [];
         public long RotationCount => 0;
         public long NewBrokerRecoveryCount => 0;
+        public void RemoveMissing(string serviceUri) => _missing.Remove(serviceUri);
         public Task CaptureServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) => 0;
         public Task<CachedDialogSlot> AcquireSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default)
         {
-            if (string.Equals(targetServiceUri, missingServiceUri, StringComparison.OrdinalIgnoreCase))
+            AcquireCalls++;
+            if (_missing.Contains(targetServiceUri))
             {
                 throw new EndpointNotFoundException("missing", targetServiceUri);
             }
@@ -318,7 +508,7 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
             AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
         public Task SendWithRecoveryAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string messageTypeUri, ReadOnlyMemory<byte> messageBody, string? contractUri = null, CancellationToken cancellationToken = default)
         {
-            if (string.Equals(targetServiceUri, missingServiceUri, StringComparison.OrdinalIgnoreCase))
+            if (_missing.Contains(targetServiceUri))
             {
                 throw new EndpointNotFoundException("missing", targetServiceUri);
             }
@@ -361,6 +551,30 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => Task.FromResult(Guid.Empty);
         public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
         public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(IBrokerTransactionContext transaction, string schemaName, IReadOnlySet<string> excludedRemoteTargetServices, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<Guid>>([]);
+        public Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> serviceUris, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+    }
+
+    private sealed class ConfigurableDialogPoolStore : IDialogPoolStore
+    {
+        public HashSet<string> ExistingUris { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public int ExistenceProbeCalls { get; private set; }
+        public int LastProbedCount { get; private set; }
+        public Task DeleteByConversationHandleAsync(IBrokerTransactionContext transaction, string schemaName, Guid conversationHandle, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<PersistedDialogSlot?> TryReadActiveSlotForUpdateAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, CancellationToken cancellationToken = default) => Task.FromResult<PersistedDialogSlot?>(null);
+        public Task<bool> TryInsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task UpsertSlotAsync(IBrokerTransactionContext transaction, string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, DateTime createdAtUtc, DateTime expiresAtUtc, int messageCount, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DeleteByInitiatorAsync(string schemaName, string initiatorService, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DeleteSlotIfHandleMatchesAsync(string schemaName, string initiatorService, string targetService, int slotIndex, Guid conversationHandle, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<Guid>> DeleteByTargetAndReturnHandlesAsync(string schemaName, string targetService, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<Guid>>([]);
+        public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => Task.FromResult(Guid.Empty);
+        public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
+        public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(IBrokerTransactionContext transaction, string schemaName, IReadOnlySet<string> excludedRemoteTargetServices, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<Guid>>([]);
+        public Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> serviceUris, CancellationToken cancellationToken = default)
+        {
+            ExistenceProbeCalls++;
+            LastProbedCount = serviceUris.Count;
+            return Task.FromResult<IReadOnlySet<string>>(serviceUris.Where(ExistingUris.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        }
     }
 
     private sealed class RecordingTransport : IServiceBrokerTransport

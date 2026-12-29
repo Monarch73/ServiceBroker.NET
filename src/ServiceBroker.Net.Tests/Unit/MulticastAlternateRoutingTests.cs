@@ -255,6 +255,24 @@ public sealed class MulticastAlternateRoutingTests
             () => harness.PublishAsync([.. fault.MessageTypes], Serializer.SerializeEnvelope(fault), TestContext.CancellationToken));
     }
 
+    [TestMethod]
+    public async Task Publish_AlternateEndpointMissingForFault_IsSkippedAndLogsEvent1016Once()
+    {
+        MessageEnvelope fault = CreateFaultEnvelope();
+        using var harness = new Harness(new SqlServerTransportOptions { AlternateEndpoint = "unroutable" });
+        harness.DialogPool.SendFailure = new EndpointNotFoundException("unroutable");
+
+        PublishDispatchResult result = await harness.PublishAsync(
+            [.. fault.MessageTypes],
+            Serializer.SerializeEnvelope(fault),
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(new PublishDispatchResult(0, RoutedToAlternate: false), result);
+        Assert.AreEqual(1, harness.Endpoint.UnsubscribedPublishCount);
+        Assert.AreEqual(1, harness.Logger.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.FaultNotRoutedToAlternate));
+        Assert.AreEqual(0, harness.Logger.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.PublishRoutedToAlternate));
+    }
+
     private static MessageEnvelope CreateFaultEnvelope()
     {
         string faultUrn = DefaultMessageTypeNameFormatter.FormatFaultUrn(Urn);
@@ -405,5 +423,7 @@ public sealed class MulticastAlternateRoutingTests
             Task.FromResult<IReadOnlySet<Guid>>(conversationHandles.ToHashSet());
         public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(IBrokerTransactionContext transaction, string schemaName, IReadOnlySet<string> excludedRemoteTargetServices, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<Guid>>([]);
+        public Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> serviceUris, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(serviceUris, StringComparer.OrdinalIgnoreCase));
     }
 }

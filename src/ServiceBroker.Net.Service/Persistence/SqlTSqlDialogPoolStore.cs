@@ -196,25 +196,10 @@ internal sealed class SqlTSqlDialogPoolStore : ITSqlDialogPoolStore
              INNER JOIN sys.conversation_endpoints AS ce ON ce.[conversation_handle] = p.[ConversationHandle]
              CROSS JOIN (SELECT [service_broker_guid] FROM sys.databases WHERE [database_id] = DB_ID()) AS d
              WHERE (
-                 (TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) IS NOT NULL
-                  AND TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) <> d.[service_broker_guid])
-                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
-                     AND NOT EXISTS (
-                         SELECT 1
-                         FROM sys.services AS svc
-                         WHERE svc.[name] = p.[TargetService] COLLATE Latin1_General_BIN
-                     ))
-                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
-                     AND EXISTS (
-                         SELECT 1
-                         FROM sys.transmission_queue AS tq
-                         WHERE tq.[conversation_handle] = p.[ConversationHandle]
-                           AND (
-                               (TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) IS NOT NULL
-                                AND TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) <> d.[service_broker_guid])
-                               OR LEN(ISNULL(tq.[transmission_status], N'')) > 0
-                           )
-                     ))
+                 ce.[far_broker_instance] IS NULL
+                 OR LEN(ce.[far_broker_instance]) = 0
+                 OR TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) IS NULL
+                 OR TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) <> d.[service_broker_guid]
              );
              """,
             sqlTx.Connection,

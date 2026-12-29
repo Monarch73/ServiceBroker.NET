@@ -345,6 +345,7 @@ public sealed class BrokerEngineBatchDeadlockPreventionTests
         public Task<Guid> GetServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlySet<Guid>> GetHealthyConversationHandlesAsync(IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<Guid>> DeleteCrossDatabaseDialogsAndReturnHandlesAsync(IBrokerTransactionContext transaction, string schemaName, IReadOnlySet<string> excludedRemoteTargetServices, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(IBrokerTransactionContext transaction, IReadOnlyList<string> serviceUris, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     private sealed class UnusedServiceBrokerTransport : IServiceBrokerTransport

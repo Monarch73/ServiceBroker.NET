@@ -97,18 +97,14 @@ public sealed partial class DeadLetterRouter
         {
             if (endpoint.HasDeadLetterQueue)
             {
-                if (_logger is not null)
-                {
-                    LogCustomDeadLetterFallback(_logger, endpoint.EndpointName, customDeadLetterEndpoint.Trim(), reason, ex.EndpointName);
-                }
-
+                prepared.OnFallbackUsed?.Invoke(ex);
                 await SendRawToDlqDialogAsync(model, endpoint.DeadLetterServiceUri, transaction, prepared.PayloadBytes, cancellationToken)
                     .ConfigureAwait(false);
                 prepared.OnSent?.Invoke();
             }
-            else if (_logger is not null)
+            else
             {
-                LogCustomDeadLetterFallback(_logger, endpoint.EndpointName, customDeadLetterEndpoint.Trim(), reason, ex.EndpointName);
+                prepared.OnSkippedMissingEndpoint?.Invoke(ex);
             }
         }
     }
@@ -187,12 +183,16 @@ public sealed partial class DeadLetterRouter
             : null;
         bool skipIfMissing = customDeadLetterEndpoint is not null && !endpoint.HasDeadLetterQueue;
 
+        bool fellBackToOwnDlq = false;
+        bool fallbackLogged = false;
         Action<EndpointNotFoundException>? onFallbackOrSkip = customDeadLetterEndpoint is null
             ? null
             : ex =>
             {
-                if (_logger is not null)
+                fellBackToOwnDlq = true;
+                if (!fallbackLogged && _logger is not null)
                 {
+                    fallbackLogged = true;
                     LogCustomDeadLetterFallback(_logger, endpoint.EndpointName, customDeadLetterEndpoint, reason, ex.EndpointName);
                 }
             };
@@ -210,7 +210,7 @@ public sealed partial class DeadLetterRouter
                 ServiceBrokerMetrics.RecordMessageDeadLettered(endpoint.MetricEndpointName, reason);
                 if (_logger is not null)
                 {
-                    if (customDeadLetterEndpoint is not null)
+                    if (customDeadLetterEndpoint is not null && !fellBackToOwnDlq)
                     {
                         LogMessageDeadLetteredToCustomEndpoint(
                             _logger,
@@ -353,7 +353,7 @@ public sealed partial class DeadLetterRouter
         EventId = ServiceBrokerLogEventIds.DeadLetterCustomEndpointNotFoundFallback,
         EventName = "DeadLetterCustomEndpointNotFoundFallback",
         Level = LogLevel.Warning,
-        Message = "Custom DeadLetterEndpoint '{CustomDeadLetterEndpoint}' ('{MissingEndpoint}') for endpoint '{EndpointName}' does not exist (Reason={Reason}); falling back to the endpoint's own DLQ (or skipping if DLQ-less).")]
+        Message = "Custom DeadLetterEndpoint '{CustomDeadLetterEndpoint}' ('{MissingEndpoint}') for endpoint '{EndpointName}' does not exist (or is not accessible to the SQL login) (Reason={Reason}); falling back to the endpoint's own DLQ (or skipping if DLQ-less).")]
     private static partial void LogCustomDeadLetterFallback(
         ILogger logger,
         string endpointName,

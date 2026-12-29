@@ -11,4 +11,5 @@ namespace ServiceBroker.Net.Service.Broker;
 internal readonly record struct CanonicalExecutionStep(
     CanonicalDialogSend[] Targets,
     ReceivedBrokerMessage? OwnerMessage,
-    Action? OnCompleted = null);
+    Action? OnCompleted = null,
+    Func<IBrokerTransactionContext, CancellationToken, Task>? OnAllTargetsMissingAsync = null);

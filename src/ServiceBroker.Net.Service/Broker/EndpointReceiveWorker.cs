@@ -895,7 +895,10 @@ internal sealed partial class EndpointReceiveWorker
                         .ConfigureAwait(false);
                     break;
                 }
-                catch (MessageTooLargeException ex) when (useSavepoint && batchPlan.FailingOwnerMessage is { } failingOwner)
+                catch (Exception ex) when (
+                    ex is MessageTooLargeException or EndpointNotFoundException
+                    && useSavepoint
+                    && batchPlan.FailingOwnerMessage is { } failingOwner)
                 {
                     var ownerKey = (failingOwner.ConversationHandle, failingOwner.MessageSequenceNumber);
                     quarantinedOwners ??= new HashSet<(Guid Handle, long Seq)>();

@@ -94,6 +94,7 @@ public sealed class SqlServiceBrokerTransport : IServiceBrokerTransport
         if (isLocalCurrentDatabase)
         {
             sql.AppendLine("IF NOT EXISTS (SELECT 1 FROM sys.services WHERE [name] = @ToService)");
+            sql.AppendLine("   AND ISNULL(HAS_PERMS_BY_NAME(N'[' + REPLACE(@ToService, N']', N']]') + N']', N'SERVICE', N'SEND'), 0) = 0");
             sql.AppendLine("BEGIN");
             sql.AppendLine("    SELECT CAST(NULL AS UNIQUEIDENTIFIER);");
             sql.AppendLine("    RETURN;");

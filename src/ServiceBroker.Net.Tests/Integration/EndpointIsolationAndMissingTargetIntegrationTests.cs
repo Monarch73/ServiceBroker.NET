@@ -849,6 +849,850 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
         }
     }
 
+    [TestMethod]
+    public async Task ConsumerSettlement_SendToMissingEndpoint_QuarantinesFailingMessageWithoutStallingHealthyBatch()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("healthy-target"));
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            logCapture: logCapture,
+            ct: ct);
+
+        var capture = new CaptureState();
+        var invocationCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        using IHost client = BuildClientHost(
+            server.GrpcAddress,
+            "iso-f1",
+            capture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("src", ep =>
+                {
+                    ep.ConcurrencyLimit = 10;
+                    ep.ReceiveBatchSize = 10;
+                    ep.UseImmediateRetry(static r => r.None());
+                    ep.ConfigureConsumer<F1ForwardingConsumer>();
+                });
+                cfg.ReceiveEndpoint("healthy-target", ep =>
+                {
+                    ep.ConcurrencyLimit = 10;
+                    ep.ConfigureConsumer<IsoCommandConsumer>();
+                });
+            },
+            extraServices: s => s.AddSingleton(invocationCounts));
+
+        await client.StartAsync(ct);
+        try
+        {
+            ISendEndpoint src = await client.Services.GetRequiredService<IBus>().GetSendEndpointAsync("src", ct);
+            for (int i = 0; i < 20; i++)
+            {
+                await src.SendAsync(new IsoCommand($"m-{i:D2}"), ctx => ctx.PartitionKey = "same-group", ct);
+            }
+
+            await WaitUntilAsync(
+                async () => capture.Commands.Count >= 10
+                    && await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_src_dlq]", ct) >= 10
+                    && await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_src]", ct) == 0,
+                TimeSpan.FromSeconds(12),
+                "10 healthy commands delivered, 10 missing-target commands quarantined, q_src drained",
+                ct);
+
+            Assert.IsTrue(await IsQueueEnabledAsync(db.ConnectionString, "q_src", ct), "q_src must stay enabled.");
+            Assert.AreEqual(10, capture.Commands.Count);
+            Assert.AreEqual(10L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_src_dlq]", ct));
+            Assert.AreEqual(0, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.ReceiveWorkerTransientOutage), "Expected 0 EventId 4001 logs.");
+
+            int maxInvocations = invocationCounts.Values.DefaultIfEmpty(0).Max();
+            Assert.AreEqual(1, maxInvocations, $"Expected every consumer to run strictly once, saw max {maxInvocations}.");
+
+            IReadOnlyList<DeadLetterEnvelope> dlqEntries = await ReceiveAllDlqEnvelopesAsync(db.ConnectionString, "[sb].[q_src_dlq]", ct);
+            Assert.HasCount(10, dlqEntries);
+            Assert.IsTrue(
+                dlqEntries.All(static d =>
+                    d.Fault.Message.Contains(nameof(EndpointNotFoundException), StringComparison.Ordinal)
+                    && d.Fault.Message.Contains("missing-target", StringComparison.Ordinal)),
+                "Expected every DLQ entry to reference EndpointNotFoundException and 'missing-target'.");
+        }
+        finally
+        {
+            await client.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task LeastPrivilegeLogin_WithoutViewDefinition_CanSendPublishRequestAndReplayDlqAndLogsPermissionHintOnDeniedService()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        const string minUser = "sb_min_runtime";
+        const string minPassword = "MinRuntime!StrongPwd2026";
+        const string replyEp = "min";
+
+        // Provision schema and endpoints with admin connection first.
+        await using (BrokerTestHost provisioner = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.ReplyEndpointName = replyEp;
+                opt.Endpoints.Add(new EndpointTopologyDefinition("orders"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("denied-target"));
+            },
+            ct: ct))
+        {
+            _ = provisioner.GrpcAddress;
+        }
+
+        // Seed 1 DLQ message in q_orders_dlq for replay test.
+        await using (var seedConn = new SqlConnection(db.ConnectionString))
+        {
+            await seedConn.OpenAsync(ct);
+            var seedSerializer = new SystemTextJsonMessageSerializer();
+            var originalEnv = new MessageEnvelope
+            {
+                MessageId = Guid.CreateVersion7(),
+                MessageType = CommandUrn,
+                MessageTypes = [CommandUrn],
+                SentAt = DateTimeOffset.UtcNow,
+                SourceService = "seed",
+                Payload = seedSerializer.SerializePayload(new IsoCommand("dlq-seed"), typeof(IsoCommand)),
+            };
+            var dlqEnv = new DeadLetterEnvelope(
+                DlqVersion: DeadLetterEnvelope.CurrentVersion,
+                DeadLetteredAt: DateTimeOffset.UtcNow,
+                Reason: DeadLetterReason.NonRetryableException,
+                OriginalEndpoint: "orders",
+                OriginalService: "//servicebroker.net/services/orders",
+                OriginalConversationHandle: Guid.NewGuid(),
+                OriginalMessageSequenceNumber: 1,
+                Fault: new FaultMetadata("System.Exception", "seed", null, 0, 0, "seed"),
+                OriginalEnvelope: originalEnv,
+                RawBodyBase64: null);
+            byte[] dlqBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnv, DlqJsonOptions);
+            await using var cmd = new SqlCommand(
+                """
+                DECLARE @h UNIQUEIDENTIFIER;
+                BEGIN DIALOG CONVERSATION @h
+                    FROM SERVICE [//servicebroker.net/services/broker/bus]
+                    TO SERVICE N'//servicebroker.net/services/orders/dlq', 'CURRENT DATABASE'
+                    ON CONTRACT [//servicebroker.net/v1/contracts/dlq]
+                    WITH ENCRYPTION = OFF;
+                SEND ON CONVERSATION (@h) MESSAGE TYPE [//servicebroker.net/v1/messages/dlq] (@body);
+                END CONVERSATION @h;
+                """,
+                seedConn);
+            cmd.Parameters.Add("@body", SqlDbType.VarBinary, -1).Value = dlqBytes;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        // Create login/user with STRICTLY minimum runtime rights (NO VIEW DEFINITION, NO VIEW DATABASE STATE, NO SEND on denied-target).
+        await using (var adminConn = new SqlConnection(db.ConnectionString))
+        {
+            await adminConn.OpenAsync(ct);
+            await using var setupCmd = new SqlCommand(
+                $"""
+                 IF SUSER_ID(N'{minUser}') IS NULL
+                     CREATE LOGIN [{minUser}] WITH PASSWORD = N'{minPassword}', CHECK_POLICY = OFF;
+                 IF USER_ID(N'{minUser}') IS NULL
+                     CREATE USER [{minUser}] FOR LOGIN [{minUser}];
+
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DialogPool]        TO [{minUser}];
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]     TO [{minUser}];
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DelayedRetryState] TO [{minUser}];
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[ScheduledMessages] TO [{minUser}];
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[TemporaryEndpoints] TO [{minUser}];
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[RecurringSchedules] TO [{minUser}];
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[TSqlDialogPool]    TO [{minUser}];
+                 GRANT SELECT                         ON [sb].[SchemaVersions]    TO [{minUser}];
+
+                 GRANT RECEIVE ON [sb].[q_broker_bus]     TO [{minUser}];
+                 GRANT RECEIVE ON [sb].[q_retry]          TO [{minUser}];
+                 GRANT RECEIVE ON [sb].[q_scheduler]      TO [{minUser}];
+                 GRANT RECEIVE ON [sb].[q_tsql_initiator] TO [{minUser}];
+                 GRANT RECEIVE ON [sb].[q_reply_{replyEp}] TO [{minUser}];
+                 GRANT RECEIVE ON [sb].[q_orders]         TO [{minUser}];
+                 GRANT RECEIVE, SELECT ON [sb].[q_orders_dlq] TO [{minUser}];
+
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/broker/bus]            TO [{minUser}];
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/broker/reply/{replyEp}] TO [{minUser}];
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/system/retry]          TO [{minUser}];
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/system/scheduler]      TO [{minUser}];
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/system/tsql-initiator] TO [{minUser}];
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/orders]                TO [{minUser}];
+                 GRANT SEND ON SERVICE::[//servicebroker.net/services/orders/dlq]            TO [{minUser}];
+                 """,
+                adminConn);
+            await setupCmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var minBuilder = new SqlConnectionStringBuilder(db.ConnectionString)
+        {
+            UserID = minUser,
+            Password = minPassword,
+            IntegratedSecurity = false,
+            Pooling = true,
+        };
+        string minConnStr = minBuilder.ConnectionString;
+
+        // Verify sys.services really returns 0 rows for this login.
+        Assert.AreEqual(0L, await ScalarLongAsync(minConnStr, "SELECT COUNT_BIG(*) FROM sys.services;", ct), "Expected sys.services to be invisible without VIEW DEFINITION.");
+
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            minConnStr,
+            opt =>
+            {
+                opt.ProvisioningMode = ProvisioningMode.None;
+                opt.SkipBrokerReadinessCheck = true;
+                opt.ReplyEndpointName = replyEp;
+                opt.Endpoints.Add(new EndpointTopologyDefinition("orders"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("denied-target"));
+            },
+            logCapture: logCapture,
+            mapManagementApi: true,
+            ct: ct);
+
+        var capture = new CaptureState();
+        using IHost client = BuildClientHost(server.GrpcAddress, "iso-f2", capture, cfg =>
+        {
+            cfg.ReceiveEndpoint("orders", ep =>
+            {
+                ep.ConfigureConsumer<IsoCommandConsumer>();
+                ep.ConfigureConsumer<IsoEventConsumer>();
+                ep.ConfigureConsumer<IsoRequestResponder>();
+            });
+        });
+        await client.StartAsync(ct);
+        try
+        {
+            IBus bus = client.Services.GetRequiredService<IBus>();
+            ISendEndpoint orders = await bus.GetSendEndpointAsync("orders", ct);
+
+            await orders.SendAsync(new IsoCommand("f2-send"), ct);
+            await orders.SendBatchAsync([new IsoCommand("f2-batch-1"), new IsoCommand("f2-batch-2")], cancellationToken: ct);
+            await bus.PublishAsync(new IsoEvent("f2-pub"), ct);
+
+            IRequestClient<IsoRequest> reqClient = bus.CreateRequestClient<IsoRequest>("orders", TimeSpan.FromSeconds(10));
+            Response<IsoReply> reply = await reqClient.GetResponseAsync<IsoReply>(new IsoRequest("f2-req"), ct);
+            Assert.AreEqual("ok:f2-req", reply.Message.Id);
+
+            // DLQ replay with explicit TargetEndpoint must also pass without VIEW DEFINITION.
+            using var http = new HttpClient { BaseAddress = server.HttpAddress };
+            HttpResponseMessage replayResp = await http.PostAsJsonAsync(
+                "/api/v1/endpoints/orders/dlq/replay",
+                new { maxCount = 10, targetEndpoint = "orders" },
+                ct);
+            Assert.AreEqual(HttpStatusCode.OK, replayResp.StatusCode, $"Expected 200 OK on DLQ replay, got {(int)replayResp.StatusCode}: {await replayResp.Content.ReadAsStringAsync(ct)}");
+
+            await WaitUntilAsync(
+                () => capture.Commands.Count >= 4 && !capture.Events.IsEmpty,
+                TimeSpan.FromSeconds(15),
+                "send, batch, publish, and replayed DLQ message delivered under least-privilege login",
+                ct);
+
+            // denied-target has NO SEND and NO VIEW DEFINITION -> neutral EndpointNotFoundException to client, permission hint in server log.
+            ISendEndpoint denied = await bus.GetSendEndpointAsync("denied-target", ct);
+            EndpointNotFoundException deniedEx = await Assert.ThrowsExactlyAsync<EndpointNotFoundException>(
+                () => denied.SendAsync(new IsoCommand("f2-denied"), ct));
+            AssertNoSqlNamesLeaked(deniedEx, db.DatabaseName, minUser);
+            Assert.DoesNotContain("VIEW DEFINITION", deniedEx.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("permission", deniedEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            bool hasServerHint = logCapture.Entries.Any(static e =>
+                e.Level >= LogLevel.Warning
+                && (e.Message.Contains("VIEW DEFINITION", StringComparison.OrdinalIgnoreCase)
+                    || e.Message.Contains("SEND", StringComparison.OrdinalIgnoreCase)));
+            Assert.IsTrue(hasServerHint, "Expected server log warning mentioning SEND / VIEW DEFINITION permissions for denied-target.");
+        }
+        finally
+        {
+            await client.StopAsync(CancellationToken.None);
+            try
+            {
+                await using var dropConn = new SqlConnection(db.ConnectionString);
+                await dropConn.OpenAsync(CancellationToken.None);
+                await using var dropCmd = new SqlCommand($"IF USER_ID(N'{minUser}') IS NOT NULL DROP USER [{minUser}]; IF SUSER_ID(N'{minUser}') IS NOT NULL DROP LOGIN [{minUser}];", dropConn);
+                await dropCmd.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (SqlException)
+            {
+                // Best-effort cleanup of login on ephemeral container.
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task FaultPublish_WithMissingAlternateEndpoint_DeadLettersOriginalExceptionOnceAndLogsEvent1016Once()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("src"));
+                opt.AlternateEndpoint = "missing-alt";
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            logCapture: logCapture,
+            ct: ct);
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "missing-alt", ct);
+
+        var attempts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        using IHost client = BuildClientHost(
+            server.GrpcAddress,
+            "iso-f3",
+            new CaptureState(),
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("src", ep =>
+                {
+                    ep.PublishFaults = true;
+                    ep.UseImmediateRetry(static r => r.None());
+                    ep.ConfigureConsumer<F3ThrowingConsumer>();
+                });
+            },
+            extraServices: s => s.AddSingleton(attempts));
+
+        await client.StartAsync(ct);
+        try
+        {
+            ISendEndpoint src = await client.Services.GetRequiredService<IBus>().GetSendEndpointAsync("src", ct);
+            await src.SendAsync(new IsoCommand("f3-1"), ct);
+
+            await WaitUntilAsync(
+                async () => await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_src_dlq]", ct) >= 1,
+                TimeSpan.FromSeconds(15),
+                "Original message dead-lettered",
+                ct);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+            Assert.AreEqual(1, attempts["f3-1"], $"Expected handler to run strictly once, saw {attempts["f3-1"]}.");
+
+            IReadOnlyList<DeadLetterEnvelope> dlq = await ReceiveAllDlqEnvelopesAsync(db.ConnectionString, "[sb].[q_src_dlq]", ct);
+            Assert.HasCount(1, dlq);
+            Assert.AreNotEqual(DeadLetterReason.PoisonMessageQuarantined, dlq[0].Reason, "Must NOT be quarantined as poison message.");
+            Assert.Contains("Real business failure XYZ", dlq[0].Fault.Message, StringComparison.Ordinal);
+
+            int event1016Count = logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.FaultNotRoutedToAlternate);
+            Assert.AreEqual(1, event1016Count, $"Expected EventId 1016 strictly once, saw {event1016Count}.");
+            Assert.AreEqual(0, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.PublishRoutedToAlternate), "Expected 0 EventId 1014 logs.");
+        }
+        finally
+        {
+            await client.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task Outbox_AlternatingEndpoints_ThroughputAndMissingEndpointIsolation()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    opt.Endpoints.Add(new EndpointTopologyDefinition($"ob-{i}"));
+                }
+            },
+            ct: ct);
+
+        await using var sqliteConnection = new SqliteConnection("Data Source=:memory:");
+        await sqliteConnection.OpenAsync(ct);
+
+        var capture = new CaptureState();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(capture);
+        services.AddDbContext<OutboxIsoDbContext>(o => o.UseSqlite(sqliteConnection));
+        services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(opt => opt.ServiceAddress = server.GrpcAddress);
+            for (int i = 0; i < 4; i++)
+            {
+                cfg.ReceiveEndpoint($"ob-{i}", ep => ep.ConfigureConsumer<IsoCommandConsumer>());
+            }
+
+            cfg.AddEntityFrameworkOutbox<OutboxIsoDbContext>(o =>
+            {
+                o.UseGenericPolling();
+                o.QueryMessageLimit = 100;
+                o.DisableDeliveryService = true;
+                o.DisableInboxCleanupService = true;
+                o.DeliveryRetryBaseDelay = TimeSpan.FromSeconds(5);
+                o.DeliveryRetryMaxDelay = TimeSpan.FromSeconds(10);
+            });
+        });
+
+        await using ServiceProvider sp = services.BuildServiceProvider();
+        await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
+        {
+            var initDb = initScope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+            await initDb.Database.EnsureCreatedAsync(ct);
+        }
+
+        var serializer = sp.GetRequiredService<IMessageSerializer>();
+        var delivery = sp.GetRequiredService<OutboxDeliveryService<OutboxIsoDbContext>>();
+        var clientHost = sp.GetRequiredService<IHostedService>();
+        await clientHost.StartAsync(ct);
+
+        try
+        {
+            byte[] MakeEnvelope(string id) => serializer.SerializeEnvelope(new MessageEnvelope
+            {
+                MessageId = Guid.CreateVersion7(),
+                MessageType = CommandUrn,
+                MessageTypes = [CommandUrn],
+                SentAt = DateTimeOffset.UtcNow,
+                SourceService = "outbox-f4",
+                Payload = serializer.SerializePayload(new IsoCommand(id), typeof(IsoCommand)),
+            }).ToArray();
+
+            const int totalMessages = 2000;
+            await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+            {
+                var outboxDb = scope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+                DateTime now = DateTime.UtcNow;
+                for (int i = 0; i < totalMessages; i++)
+                {
+                    outboxDb.Set<OutboxMessage>().Add(new OutboxMessage
+                    {
+                        MessageId = Guid.CreateVersion7(),
+                        OperationKind = OutboxOperationKind.Send,
+                        EndpointName = $"ob-{i % 4}",
+                        PrimaryMessageType = CommandUrn,
+                        MessageTypesJson = $"[\"{CommandUrn}\"]",
+                        EnvelopeJsonUtf8 = MakeEnvelope($"t-{i}"),
+                        CreatedAtUtc = now,
+                    });
+                }
+
+                await outboxDb.SaveChangesAsync(ct);
+            }
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int drained = 0;
+            while (drained < totalMessages)
+            {
+                int batch = await delivery.DeliverNextBatchAsync(ct);
+                if (batch == 0)
+                {
+                    break;
+                }
+
+                drained += batch;
+            }
+
+            sw.Stop();
+            double msgPerSec = drained / sw.Elapsed.TotalSeconds;
+            TestContext.WriteLine($"F4_THROUGHPUT: {msgPerSec:F1} msg/s ({sw.ElapsedMilliseconds} ms for {drained} messages)");
+            Assert.AreEqual(totalMessages, drained);
+            Assert.IsGreaterThan(300.0, msgPerSec, $"Expected alternating outbox throughput > 300 msg/s, got {msgPerSec:F1} msg/s.");
+
+            // Mixed batch with missing endpoint interleaved: healthy endpoints must still deliver in one pass.
+            await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+            {
+                var outboxDb = scope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+                DateTime now = DateTime.UtcNow;
+                outboxDb.Set<OutboxMessage>().AddRange(
+                    new OutboxMessage { MessageId = Guid.CreateVersion7(), OperationKind = OutboxOperationKind.Send, EndpointName = "ob-missing", PrimaryMessageType = CommandUrn, MessageTypesJson = $"[\"{CommandUrn}\"]", EnvelopeJsonUtf8 = MakeEnvelope("m-1"), CreatedAtUtc = now },
+                    new OutboxMessage { MessageId = Guid.CreateVersion7(), OperationKind = OutboxOperationKind.Send, EndpointName = "ob-0", PrimaryMessageType = CommandUrn, MessageTypesJson = $"[\"{CommandUrn}\"]", EnvelopeJsonUtf8 = MakeEnvelope("h0-1"), CreatedAtUtc = now },
+                    new OutboxMessage { MessageId = Guid.CreateVersion7(), OperationKind = OutboxOperationKind.Send, EndpointName = "ob-missing", PrimaryMessageType = CommandUrn, MessageTypesJson = $"[\"{CommandUrn}\"]", EnvelopeJsonUtf8 = MakeEnvelope("m-2"), CreatedAtUtc = now },
+                    new OutboxMessage { MessageId = Guid.CreateVersion7(), OperationKind = OutboxOperationKind.Send, EndpointName = "ob-1", PrimaryMessageType = CommandUrn, MessageTypesJson = $"[\"{CommandUrn}\"]", EnvelopeJsonUtf8 = MakeEnvelope("h1-1"), CreatedAtUtc = now },
+                    new OutboxMessage { MessageId = Guid.CreateVersion7(), OperationKind = OutboxOperationKind.Send, EndpointName = "ob-0", PrimaryMessageType = CommandUrn, MessageTypesJson = $"[\"{CommandUrn}\"]", EnvelopeJsonUtf8 = MakeEnvelope("h0-2"), CreatedAtUtc = now });
+                await outboxDb.SaveChangesAsync(ct);
+            }
+
+            int mixedDelivered = await delivery.DeliverNextBatchAsync(ct);
+            Assert.AreEqual(3, mixedDelivered, "Expected 3 healthy messages delivered despite interleaved ob-missing rows.");
+
+            await WaitUntilAsync(
+                () => capture.Commands.Contains("h0-1") && capture.Commands.Contains("h0-2") && capture.Commands.Contains("h1-1"),
+                TimeSpan.FromSeconds(10),
+                "Healthy mixed-batch messages consumed",
+                ct);
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task Publish_WithMissingSubscribers_ChecksKnownMissingInOneQueryAndDeliversWhenSubscriberReturns()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("f5-live"));
+                for (int i = 0; i < 5; i++)
+                {
+                    opt.Endpoints.Add(new EndpointTopologyDefinition($"f5-sub-{i}"));
+                }
+            },
+            ct: ct);
+
+        var liveCapture = new CaptureState();
+        var sub2Capture = new CaptureState();
+        using IHost clientLive = BuildClientHost(server.GrpcAddress, "iso-f5-live", liveCapture, cfg =>
+        {
+            cfg.ReceiveEndpoint("f5-live", ep => ep.ConfigureConsumer<IsoEventConsumer>());
+        });
+
+        await clientLive.StartAsync(ct);
+        IBus bus = clientLive.Services.GetRequiredService<IBus>();
+        try
+        {
+            // Baseline: 0 missing subscribers (only f5-live subscribed).
+            await bus.PublishAsync(new IsoEvent("warmup-0"), ct);
+            await WaitUntilAsync(() => liveCapture.Events.Contains("warmup-0"), TimeSpan.FromSeconds(10), "warmup-0", ct);
+
+            const int samples = 30;
+            var sw0 = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < samples; i++)
+            {
+                await bus.PublishAsync(new IsoEvent($"z-{i}"), ct);
+            }
+
+            sw0.Stop();
+            double zeroMissingMs = sw0.Elapsed.TotalMilliseconds / samples;
+
+            // Subscribe 5 endpoints, stop them, and drop their services/queues while keeping subscription rows.
+            for (int i = 0; i < 5; i++)
+            {
+                string subName = $"f5-sub-{i}";
+                using IHost subHost = BuildClientHost(server.GrpcAddress, $"iso-f5-{i}", new CaptureState(), cfg =>
+                {
+                    cfg.ReceiveEndpoint(subName, ep => ep.ConfigureConsumer<IsoEventConsumer>());
+                });
+                await subHost.StartAsync(ct);
+                await subHost.StopAsync(CancellationToken.None);
+                await DropEndpointServiceAndQueueAsync(db.ConnectionString, subName, ct);
+            }
+
+            // Force subscription cache reload and warm up missing detection once.
+            server.Services.GetRequiredService<ISubscriptionRegistry>().InvalidateCache();
+            await bus.PublishAsync(new IsoEvent("warmup-5"), ct);
+            await WaitUntilAsync(() => liveCapture.Events.Contains("warmup-5"), TimeSpan.FromSeconds(10), "warmup-5", ct);
+
+            var sw5 = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < samples; i++)
+            {
+                await bus.PublishAsync(new IsoEvent($"m-{i}"), ct);
+            }
+
+            sw5.Stop();
+            double fiveMissingMs = sw5.Elapsed.TotalMilliseconds / samples;
+
+            TestContext.WriteLine($"F5_LATENCY: 0_missing={zeroMissingMs:F2} ms/pub, 5_missing={fiveMissingMs:F2} ms/pub");
+
+            // Re-create f5-sub-2 via SQL + consumer start; next publish MUST reach f5-sub-2 immediately (no TTL cache).
+            var recreateSub2Options = new TopologyOptions
+            {
+                ProvisioningMode = ProvisioningMode.AutoCreate,
+                Endpoints =
+                {
+                    new EndpointTopologyDefinition("f5-live"),
+                    new EndpointTopologyDefinition("f5-sub-2"),
+                },
+            };
+            await server.Services.GetRequiredService<TopologyProvisioner>().ProvisionAsync(
+                TopologyModel.Build(recreateSub2Options),
+                recreateSub2Options,
+                ct);
+            using IHost clientSub2 = BuildClientHost(server.GrpcAddress, "iso-f5-sub2-return", sub2Capture, cfg =>
+            {
+                cfg.ReceiveEndpoint("f5-sub-2", ep => ep.ConfigureConsumer<IsoEventConsumer>());
+            });
+            await clientSub2.StartAsync(ct);
+            try
+            {
+                await bus.PublishAsync(new IsoEvent("returned-sub-2"), ct);
+                await WaitUntilAsync(
+                    () => sub2Capture.Events.Contains("returned-sub-2"),
+                    TimeSpan.FromSeconds(10),
+                    "Returning subscriber f5-sub-2 receives the very next event",
+                    ct);
+            }
+            finally
+            {
+                await clientSub2.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            await clientLive.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task CustomDeadLetterEndpointMissing_ThroughRealConsumerSettlement_FallsBackToOwnDlqLogs3007And3001Not3003()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("src", DeadLetterEndpoint: "custom-gone"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("custom-gone"));
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            logCapture: logCapture,
+            ct: ct);
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "custom-gone", ct, includeDlq: true);
+
+        var attempts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        using IHost client = BuildClientHost(
+            server.GrpcAddress,
+            "iso-f6",
+            new CaptureState(),
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("src", ep =>
+                {
+                    ep.UseImmediateRetry(static r => r.None());
+                    ep.ConfigureConsumer<F3ThrowingConsumer>();
+                });
+            },
+            extraServices: s => s.AddSingleton(attempts));
+
+        await client.StartAsync(ct);
+        try
+        {
+            ISendEndpoint src = await client.Services.GetRequiredService<IBus>().GetSendEndpointAsync("src", ct);
+            await src.SendAsync(new IsoCommand("f6-1"), ct);
+
+            await WaitUntilAsync(
+                async () => await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_src_dlq]", ct) >= 1,
+                TimeSpan.FromSeconds(15),
+                "Message routed to own DLQ q_src_dlq",
+                ct);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(200), ct);
+            Assert.AreEqual(1, logCapture.Entries.Count(static e => e.EventId == DeadLetterCustomEndpointNotFoundFallbackEventId), "Expected EventId 3007 once.");
+            Assert.AreEqual(1, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.MessageDeadLettered), "Expected EventId 3001 once.");
+            Assert.AreEqual(0, logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.MessageDeadLetteredToCustomEndpoint), "Expected 0 EventId 3003 entries.");
+        }
+        finally
+        {
+            await client.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task Publish_AllMatchingSubscribersMissing_RoutesToAlternateEndpointInDirectAndSettlementPathsWithHopLimit()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("alt-ep"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("sub-1"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("sub-2"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("sink"));
+                opt.AlternateEndpoint = "alt-ep";
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            logCapture: logCapture,
+            ct: ct);
+
+        var altHeaders = new ConcurrentQueue<(string Id, IReadOnlyDictionary<string, string> Headers)>();
+        var sinkCapture = new CaptureState();
+        using IHost client = BuildClientHost(
+            server.GrpcAddress,
+            "iso-f7",
+            sinkCapture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("alt-ep", ep =>
+                {
+                    ep.BindHeaders<IsoEvent>(new Dictionary<string, string>
+                    {
+                        [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+                    });
+                    ep.ConfigureConsumer<F7AlternateConsumer>();
+                });
+                cfg.ReceiveEndpoint("src", ep => ep.ConfigureConsumer<F7SettlementPublisherConsumer>());
+                cfg.ReceiveEndpoint("sink", ep => ep.ConfigureConsumer<IsoCommandConsumer>());
+            },
+            extraServices: s => s.AddSingleton(altHeaders));
+
+        // Subscribe sub-1 and sub-2, then stop and drop both while keeping subscription rows.
+        for (int i = 1; i <= 2; i++)
+        {
+            string name = $"sub-{i}";
+            using IHost subHost = BuildClientHost(server.GrpcAddress, $"iso-f7-{name}", new CaptureState(), cfg =>
+            {
+                cfg.ReceiveEndpoint(name, ep => ep.ConfigureConsumer<IsoEventConsumer>());
+            });
+            await subHost.StartAsync(ct);
+            await subHost.StopAsync(CancellationToken.None);
+            await DropEndpointServiceAndQueueAsync(db.ConnectionString, name, ct);
+        }
+
+        await client.StartAsync(ct);
+        try
+        {
+            IBus bus = client.Services.GetRequiredService<IBus>();
+
+            // 1. Direct publish #1 (cold discovery) and #2 (warm F5 missing check) both go to alt-ep.
+            await bus.PublishAsync(new IsoEvent("f7-d1"), ct);
+            await bus.PublishAsync(new IsoEvent("f7-d2"), ct);
+            await WaitUntilAsync(
+                () => altHeaders.Count >= 2,
+                TimeSpan.FromSeconds(10),
+                "Both direct publishes routed to alt-ep",
+                ct);
+
+            foreach (string id in new[] { "f7-d1", "f7-d2" })
+            {
+                (string Id, IReadOnlyDictionary<string, string> Headers) item = altHeaders.Single(x => x.Id == id);
+                Assert.AreEqual(ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers, item.Headers[ServiceBrokerHeaders.AlternateReason]);
+                Assert.AreEqual("1", item.Headers[ServiceBrokerHeaders.AlternateHops]);
+            }
+
+            // 2. Settlement planned publish (mixed with Send so it takes canonical plan path).
+            ISendEndpoint src = await bus.GetSendEndpointAsync("src", ct);
+            await src.SendAsync(new IsoCommand("f7-s1"), ct);
+            await WaitUntilAsync(
+                () => sinkCapture.Commands.Contains("f7-s1") && altHeaders.Any(x => x.Id == "pub:f7-s1"),
+                TimeSpan.FromSeconds(10),
+                "Settlement planned publish routed to alt-ep",
+                ct);
+
+            // 3. Hop limit enforced (set reserved sb-alternate-hops via broker envelope directly).
+            var hopSerializer = new SystemTextJsonMessageSerializer();
+            MessageEnvelope hop3Env = new()
+            {
+                MessageId = Guid.CreateVersion7(),
+                MessageType = EventUrn,
+                MessageTypes = [EventUrn],
+                SentAt = DateTimeOffset.UtcNow,
+                SourceService = "iso-f7",
+                Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [ServiceBrokerHeaders.AlternateHops] = "3",
+                },
+                Payload = hopSerializer.SerializePayload(new IsoEvent("f7-hop3"), typeof(IsoEvent)),
+            };
+            PublishDispatchResult hop3Result = await server.Services.GetRequiredService<BrokerEngine>().PublishAsync(
+                [EventUrn],
+                hopSerializer.SerializeEnvelope(hop3Env),
+                parsedEnvelope: hop3Env,
+                cancellationToken: ct);
+            Assert.IsFalse(hop3Result.RoutedToAlternate);
+            await WaitUntilAsync(
+                () => logCapture.Entries.Any(static e => e.EventId == ServiceBrokerLogEventIds.AlternateRoutingLoopPrevented),
+                TimeSpan.FromSeconds(10),
+                "Hop limit warning 1015 logged",
+                ct);
+            Assert.IsFalse(altHeaders.Any(x => x.Id == "f7-hop3"));
+
+            // 4. Re-creating sub-1 (leaving sub-2 dropped) delivers next event to sub-1 and NOT alt-ep.
+            var recreateSub1Options = new TopologyOptions
+            {
+                ProvisioningMode = ProvisioningMode.AutoCreate,
+                Endpoints =
+                {
+                    new EndpointTopologyDefinition("alt-ep"),
+                    new EndpointTopologyDefinition("sub-1"),
+                },
+            };
+            await server.Services.GetRequiredService<TopologyProvisioner>().ProvisionAsync(
+                TopologyModel.Build(recreateSub1Options),
+                recreateSub1Options,
+                ct);
+            var sub1Capture = new CaptureState();
+            using IHost sub1Host = BuildClientHost(server.GrpcAddress, "iso-f7-sub1-return", sub1Capture, cfg =>
+            {
+                cfg.ReceiveEndpoint("sub-1", ep => ep.ConfigureConsumer<IsoEventConsumer>());
+            });
+            await sub1Host.StartAsync(ct);
+            try
+            {
+                await bus.PublishAsync(new IsoEvent("f7-live-again"), ct);
+                await WaitUntilAsync(
+                    () => sub1Capture.Events.Contains("f7-live-again"),
+                    TimeSpan.FromSeconds(10),
+                    "sub-1 receives event after returning",
+                    ct);
+                await Task.Delay(TimeSpan.FromMilliseconds(200), ct);
+                Assert.IsFalse(altHeaders.Any(x => x.Id == "f7-live-again"));
+            }
+            finally
+            {
+                await sub1Host.StopAsync(CancellationToken.None);
+            }
+
+            // 5. Dropping sub-1 and alt-ep -> once async -8470 cleanup retires the warm pooled dialogs, direct publish throws EndpointNotFoundException("alt-ep").
+            await DropEndpointServiceAndQueueAsync(db.ConnectionString, "sub-1", ct);
+            await DropEndpointServiceAndQueueAsync(db.ConnectionString, "alt-ep", ct);
+            await WaitUntilAsync(
+                async () => await ScalarLongAsync(
+                    db.ConnectionString,
+                    "SELECT COUNT_BIG(*) FROM [sb].[DialogPool] WHERE [TargetService] IN (N'//servicebroker.net/services/sub-1', N'//servicebroker.net/services/alt-ep');",
+                    ct) == 0,
+                TimeSpan.FromSeconds(10),
+                "Dropped sub-1 and alt-ep dialogs retired by InitiatorBusCleanerWorker",
+                ct);
+            EndpointNotFoundException altMissingEx = await Assert.ThrowsExactlyAsync<EndpointNotFoundException>(
+                () => bus.PublishAsync(new IsoEvent("f7-alt-gone"), ct));
+            Assert.AreEqual("alt-ep", altMissingEx.EndpointName);
+        }
+        finally
+        {
+            await client.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<IReadOnlyList<DeadLetterEnvelope>> ReceiveAllDlqEnvelopesAsync(string connStr, string qualifiedDlq, CancellationToken ct)
+    {
+        var results = new List<DeadLetterEnvelope>();
+        await using var conn = new SqlConnection(connStr);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(
+            $"SELECT [message_body] FROM {qualifiedDlq} WITH (NOLOCK) WHERE [message_type_name] = N'//servicebroker.net/v1/messages/dlq';",
+            conn);
+        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            byte[] body = reader.GetFieldValue<byte[]>(0);
+            results.Add(DeadLetterRouter.DeserializeDeadLetterEnvelope(body));
+        }
+
+        return results;
+    }
+
     private static void AssertNoSqlNamesLeaked(EndpointNotFoundException ex, string dbA, string dbB)
     {
         Assert.DoesNotContain(dbA, ex.Message, StringComparison.OrdinalIgnoreCase);
@@ -1020,11 +1864,17 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
     private static Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout, string description, CancellationToken ct) =>
         WaitUntilAsync(() => Task.FromResult(predicate()), timeout, description, ct);
 
-    private static IHost BuildClientHost(Uri grpcAddress, string appName, CaptureState capture, Action<IServiceBrokerClientConfigurator> configure)
+    private static IHost BuildClientHost(
+        Uri grpcAddress,
+        string appName,
+        CaptureState capture,
+        Action<IServiceBrokerClientConfigurator> configure,
+        Action<IServiceCollection>? extraServices = null)
     {
         HostApplicationBuilder builder = Host.CreateApplicationBuilder();
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Services.AddSingleton(capture);
+        extraServices?.Invoke(builder.Services);
         builder.Services.AddServiceBrokerClient(cfg =>
         {
             cfg.UseBrokerService(opt =>
@@ -1074,6 +1924,52 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
         {
             capture.Events.Enqueue(context.Message.Id);
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class IsoRequestResponder : IConsumer<IsoRequest>
+    {
+        public Task ConsumeAsync(ConsumeContext<IsoRequest> context, CancellationToken cancellationToken = default) =>
+            context.RespondAsync(new IsoReply($"ok:{context.Message.Id}"), cancellationToken);
+    }
+
+    private sealed class F1ForwardingConsumer(ConcurrentDictionary<string, int> invocations) : IConsumer<IsoCommand>
+    {
+        public async Task ConsumeAsync(ConsumeContext<IsoCommand> context, CancellationToken cancellationToken = default)
+        {
+            invocations.AddOrUpdate(context.Message.Id, 1, static (_, c) => c + 1);
+            int idx = int.Parse(context.Message.Id.AsSpan(2), CultureInfo.InvariantCulture);
+            string target = idx % 2 == 0 ? "healthy-target" : "missing-target";
+            ISendEndpoint ep = await context.GetSendEndpointAsync(target, cancellationToken);
+            await ep.SendAsync(new IsoCommand($"fwd-{idx}"), cancellationToken);
+        }
+    }
+
+    private sealed class F3ThrowingConsumer(ConcurrentDictionary<string, int> attempts) : IConsumer<IsoCommand>
+    {
+        public Task ConsumeAsync(ConsumeContext<IsoCommand> context, CancellationToken cancellationToken = default)
+        {
+            attempts.AddOrUpdate(context.Message.Id, 1, static (_, c) => c + 1);
+            throw new InvalidOperationException("Real business failure XYZ");
+        }
+    }
+
+    private sealed class F7AlternateConsumer(ConcurrentQueue<(string Id, IReadOnlyDictionary<string, string> Headers)> received) : IConsumer<IsoEvent>
+    {
+        public Task ConsumeAsync(ConsumeContext<IsoEvent> context, CancellationToken cancellationToken = default)
+        {
+            received.Enqueue((context.Message.Id, new Dictionary<string, string>(context.Headers, StringComparer.OrdinalIgnoreCase)));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class F7SettlementPublisherConsumer : IConsumer<IsoCommand>
+    {
+        public async Task ConsumeAsync(ConsumeContext<IsoCommand> context, CancellationToken cancellationToken = default)
+        {
+            ISendEndpoint sink = await context.GetSendEndpointAsync("sink", cancellationToken);
+            await sink.SendAsync(new IsoCommand(context.Message.Id), cancellationToken);
+            await context.PublishAsync(new IsoEvent($"pub:{context.Message.Id}"), cancellationToken);
         }
     }
 

@@ -190,23 +190,28 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
             OutboxOperationKind operationKind = chunk[0].OperationKind;
             long[] chunkSequenceNumbers = ExtractSequenceNumbers(chunk);
             PreparedOutgoingEnvelope[] envelopes = BuildEnvelopes(chunk);
+            bool isNonScheduledSend = operationKind == OutboxOperationKind.Send && chunk[0].ScheduledEnqueueTimeUtc is null;
 
-            // Preserve per-endpoint FIFO when an earlier Send chunk in this batch targeted the same missing endpoint,
+            // Preserve per-endpoint FIFO when an earlier Send in this batch targeted a missing endpoint,
             // without blocking unrelated healthy endpoints.
-            if (operationKind == OutboxOperationKind.Send
-                && chunk[0].ScheduledEnqueueTimeUtc is null
+            if (isNonScheduledSend
                 && missingEndpoints is not null
-                && missingEndpoints.Contains(chunk[0].EndpointName))
+                && ContainsAnyMissingEndpoint(chunk, missingEndpoints))
             {
-                var deferredEx = new EndpointNotFoundException(chunk[0].EndpointName);
-                await RecordSingleChunkFailureAsync(
+                (int splitDelivered, bool abortBatch) = await DeliverSplitByEndpointAsync(
                     store,
+                    chunks,
+                    chunkIndex,
                     chunk,
-                    operationKind,
-                    chunkSequenceNumbers,
                     lockId,
-                    deferredEx,
+                    missingEndpoints,
                     cancellationToken).ConfigureAwait(false);
+                deliveredCount += splitDelivered;
+                if (abortBatch)
+                {
+                    return deliveredCount;
+                }
+
                 continue;
             }
 
@@ -242,6 +247,36 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
             }
             catch (EndpointNotFoundException ex)
             {
+                if (isNonScheduledSend)
+                {
+                    missingEndpoints ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (!string.IsNullOrWhiteSpace(ex.EndpointName))
+                    {
+                        missingEndpoints.Add(ex.EndpointName);
+                    }
+
+                    if (HasMultipleDistinctEndpoints(chunk))
+                    {
+                        (int splitDelivered, bool abortBatch) = await DeliverSplitByEndpointAsync(
+                            store,
+                            chunks,
+                            chunkIndex,
+                            chunk,
+                            lockId,
+                            missingEndpoints,
+                            cancellationToken).ConfigureAwait(false);
+                        deliveredCount += splitDelivered;
+                        if (abortBatch)
+                        {
+                            return deliveredCount;
+                        }
+
+                        continue;
+                    }
+
+                    missingEndpoints.Add(chunk[0].EndpointName);
+                }
+
                 await RecordSingleChunkFailureAsync(
                     store,
                     chunk,
@@ -250,12 +285,6 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
                     lockId,
                     ex,
                     cancellationToken).ConfigureAwait(false);
-
-                if (operationKind == OutboxOperationKind.Send && chunk[0].ScheduledEnqueueTimeUtc is null)
-                {
-                    missingEndpoints ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    missingEndpoints.Add(chunk[0].EndpointName);
-                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -442,6 +471,192 @@ public sealed class OutboxDeliveryService<TDbContext> : IServiceBrokerHostedServ
                 ex.GetType().Name,
                 SensitiveDataRedactor.ScrubSecrets(ex.Message));
         }
+    }
+
+    private async Task<(int DeliveredCount, bool AbortBatch)> DeliverSplitByEndpointAsync(
+        EfCoreOutboxStore<TDbContext> store,
+        IReadOnlyList<IReadOnlyList<OutboxMessageRecord>> allChunks,
+        int currentChunkIndex,
+        IReadOnlyList<OutboxMessageRecord> mixedChunk,
+        Guid lockId,
+        HashSet<string> missingEndpoints,
+        CancellationToken cancellationToken)
+    {
+        List<IReadOnlyList<OutboxMessageRecord>> endpointGroups = SplitChunkByEndpoint(mixedChunk);
+        int delivered = 0;
+
+        for (int groupIndex = 0; groupIndex < endpointGroups.Count; groupIndex++)
+        {
+            IReadOnlyList<OutboxMessageRecord> group = endpointGroups[groupIndex];
+            string endpointName = group[0].EndpointName;
+            long[] groupSequenceNumbers = ExtractSequenceNumbers(group);
+
+            if (missingEndpoints.Contains(endpointName))
+            {
+                var deferredEx = new EndpointNotFoundException(endpointName);
+                await RecordSingleChunkFailureAsync(
+                    store,
+                    group,
+                    OutboxOperationKind.Send,
+                    groupSequenceNumbers,
+                    lockId,
+                    deferredEx,
+                    cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            try
+            {
+                PreparedOutgoingEnvelope[] groupEnvelopes = BuildEnvelopes(group);
+                await _dispatcher.SendRawBatchAsync(groupEnvelopes, cancellationToken).ConfigureAwait(false);
+
+                await store.MarkDeliveredAsync(
+                    groupSequenceNumbers,
+                    lockId,
+                    _timeProvider.GetUtcNow(),
+                    cancellationToken).ConfigureAwait(false);
+
+                ServiceBrokerOutboxMetrics.RecordOutboxDelivered(OutboxOperationKind.Send, group.Count);
+                delivered += group.Count;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                long[] undelivered = CollectRemainingFromSplitAndChunks(endpointGroups, groupIndex, allChunks, currentChunkIndex + 1);
+                await ReleaseLocksOnShutdownAsync(store, undelivered, lockId).ConfigureAwait(false);
+                throw;
+            }
+            catch (EndpointNotFoundException ex)
+            {
+                missingEndpoints.Add(endpointName);
+                await RecordSingleChunkFailureAsync(
+                    store,
+                    group,
+                    OutboxOperationKind.Send,
+                    groupSequenceNumbers,
+                    lockId,
+                    ex,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                await RecordSingleChunkFailureAsync(
+                    store,
+                    group,
+                    OutboxOperationKind.Send,
+                    groupSequenceNumbers,
+                    lockId,
+                    ex,
+                    cancellationToken).ConfigureAwait(false);
+
+                long[] unattempted = CollectRemainingFromSplitAndChunks(endpointGroups, groupIndex + 1, allChunks, currentChunkIndex + 1);
+                if (unattempted.Length > 0)
+                {
+                    await store.ReleaseLockAsync(unattempted, lockId, cancellationToken).ConfigureAwait(false);
+                }
+
+                return (delivered, true);
+            }
+        }
+
+        return (delivered, false);
+    }
+
+    private static bool HasMultipleDistinctEndpoints(IReadOnlyList<OutboxMessageRecord> chunk)
+    {
+        if (chunk.Count <= 1)
+        {
+            return false;
+        }
+
+        string first = chunk[0].EndpointName;
+        for (int i = 1; i < chunk.Count; i++)
+        {
+            if (!string.Equals(chunk[i].EndpointName, first, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsAnyMissingEndpoint(IReadOnlyList<OutboxMessageRecord> chunk, HashSet<string> missingEndpoints)
+    {
+        for (int i = 0; i < chunk.Count; i++)
+        {
+            if (missingEndpoints.Contains(chunk[i].EndpointName))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<IReadOnlyList<OutboxMessageRecord>> SplitChunkByEndpoint(IReadOnlyList<OutboxMessageRecord> chunk)
+    {
+        var byEndpoint = new Dictionary<string, List<OutboxMessageRecord>>(StringComparer.OrdinalIgnoreCase);
+        var orderedGroups = new List<IReadOnlyList<OutboxMessageRecord>>();
+
+        for (int i = 0; i < chunk.Count; i++)
+        {
+            OutboxMessageRecord record = chunk[i];
+            if (!byEndpoint.TryGetValue(record.EndpointName, out List<OutboxMessageRecord>? group))
+            {
+                group = [];
+                byEndpoint[record.EndpointName] = group;
+                orderedGroups.Add(group);
+            }
+
+            group.Add(record);
+        }
+
+        return orderedGroups;
+    }
+
+    private static long[] CollectRemainingFromSplitAndChunks(
+        List<IReadOnlyList<OutboxMessageRecord>> splitGroups,
+        int startGroupIndex,
+        IReadOnlyList<IReadOnlyList<OutboxMessageRecord>> allChunks,
+        int startChunkIndex)
+    {
+        int totalCount = 0;
+        for (int i = startGroupIndex; i < splitGroups.Count; i++)
+        {
+            totalCount += splitGroups[i].Count;
+        }
+
+        for (int i = startChunkIndex; i < allChunks.Count; i++)
+        {
+            totalCount += allChunks[i].Count;
+        }
+
+        if (totalCount == 0)
+        {
+            return [];
+        }
+
+        var ids = new long[totalCount];
+        int offset = 0;
+        for (int i = startGroupIndex; i < splitGroups.Count; i++)
+        {
+            IReadOnlyList<OutboxMessageRecord> group = splitGroups[i];
+            for (int j = 0; j < group.Count; j++)
+            {
+                ids[offset++] = group[j].SequenceNumber;
+            }
+        }
+
+        for (int i = startChunkIndex; i < allChunks.Count; i++)
+        {
+            IReadOnlyList<OutboxMessageRecord> chunk = allChunks[i];
+            for (int j = 0; j < chunk.Count; j++)
+            {
+                ids[offset++] = chunk[j].SequenceNumber;
+            }
+        }
+
+        return ids;
     }
 
     private static long[] ExtractSequenceNumbers(IReadOnlyList<OutboxMessageRecord> chunk)

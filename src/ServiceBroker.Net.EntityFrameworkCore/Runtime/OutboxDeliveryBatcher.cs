@@ -21,7 +21,6 @@ internal static class OutboxDeliveryBatcher
         var chunks = new List<IReadOnlyList<OutboxMessageRecord>>();
         var currentChunk = new List<OutboxMessageRecord>();
         OutboxOperationKind currentKind = ordered[0].OperationKind;
-        string currentEndpoint = ordered[0].EndpointName;
         long currentBytes = 0;
 
         for (int i = 0; i < ordered.Count; i++)
@@ -43,19 +42,13 @@ internal static class OutboxDeliveryBatcher
                 if (i + 1 < ordered.Count)
                 {
                     currentKind = ordered[i + 1].OperationKind;
-                    currentEndpoint = ordered[i + 1].EndpointName;
                 }
 
                 continue;
             }
 
-            bool differentSendEndpoint = message.OperationKind == OutboxOperationKind.Send
-                && currentKind == OutboxOperationKind.Send
-                && !string.Equals(message.EndpointName, currentEndpoint, StringComparison.OrdinalIgnoreCase);
-
             bool mustStartNewChunk = currentChunk.Count > 0
                 && (message.OperationKind != currentKind
-                    || differentSendEndpoint
                     || currentBytes + messageBytes > effectiveMaxBytes);
 
             if (mustStartNewChunk)
@@ -63,13 +56,11 @@ internal static class OutboxDeliveryBatcher
                 chunks.Add(currentChunk);
                 currentChunk = [];
                 currentKind = message.OperationKind;
-                currentEndpoint = message.EndpointName;
                 currentBytes = 0;
             }
             else if (currentChunk.Count == 0)
             {
                 currentKind = message.OperationKind;
-                currentEndpoint = message.EndpointName;
             }
 
             currentChunk.Add(message);

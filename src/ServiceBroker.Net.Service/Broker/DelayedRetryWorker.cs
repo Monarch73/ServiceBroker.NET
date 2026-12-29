@@ -371,7 +371,7 @@ public sealed partial class DelayedRetryWorker : BackgroundService
         EventId = ServiceBrokerLogEventIds.DelayedRetryTargetEndpointNotFound,
         EventName = "DelayedRetryTargetEndpointNotFound",
         Level = LogLevel.Error,
-        Message = "Delayed retry dialog '{ConversationHandle}' target endpoint '{EndpointName}' no longer exists; message preserved in {Destination} to avoid losing the message or retrying endlessly.")]
+        Message = "Delayed retry dialog '{ConversationHandle}' target endpoint '{EndpointName}' no longer exists (or is not accessible to the SQL login); message preserved in {Destination} to avoid losing the message or retrying endlessly.")]
     private static partial void LogTargetNotFoundPreserved(
         ILogger logger,
         Guid conversationHandle,

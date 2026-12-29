@@ -874,7 +874,15 @@ internal sealed class InMemoryBrokerState : IAsyncDisposable
             return;
         }
 
-        EnsureEndpointRegisteredIfRequired(alternateEndpoint);
+        if (_options.RequireRegisteredEndpoints && !HasRegisteredEndpoint(alternateEndpoint))
+        {
+            if (DefaultMessageTypeNameFormatter.IsFaultEnvelope(envelope))
+            {
+                return;
+            }
+
+            throw new EndpointNotFoundException(alternateEndpoint);
+        }
         InMemoryEndpointQueue alternateQueue = GetOrCreateQueue(alternateEndpoint);
         var headers = new Dictionary<string, string>(envelope.Headers, StringComparer.OrdinalIgnoreCase)
         {

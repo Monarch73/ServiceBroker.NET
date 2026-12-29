@@ -769,14 +769,17 @@ internal sealed partial class BrokerGrpcService : BrokerService.BrokerServiceBas
     private bool TryMapToRpcException(Exception exception, ServerCallContext context, [NotNullWhen(true)] out RpcException? rpcException)
     {
         rpcException = MapToRpcException(exception);
-        if (rpcException is not null
-            && rpcException.StatusCode == StatusCode.Unavailable
-            && SqlTransientErrorDetector.IsSqlException(exception)
-            && _logger is not null
-            && _logger.IsEnabled(LogLevel.Warning))
+        if (rpcException is not null && _logger is not null && _logger.IsEnabled(LogLevel.Warning))
         {
-            string summary = SqlTransientErrorDetector.FormatSafeSummary(exception);
-            LogGrpcSqlUnavailable(_logger, context.Method, summary);
+            if (exception is EndpointNotFoundException endpointNotFound)
+            {
+                LogGrpcEndpointNotFound(_logger, context.Method, endpointNotFound.EndpointName, endpointNotFound.TargetServiceUri);
+            }
+            else if (rpcException.StatusCode == StatusCode.Unavailable && SqlTransientErrorDetector.IsSqlException(exception))
+            {
+                string summary = SqlTransientErrorDetector.FormatSafeSummary(exception);
+                LogGrpcSqlUnavailable(_logger, context.Method, summary);
+            }
         }
 
         return rpcException is not null;
@@ -788,6 +791,13 @@ internal sealed partial class BrokerGrpcService : BrokerService.BrokerServiceBas
         Level = LogLevel.Warning,
         Message = "gRPC call '{Method}' failed because SQL Server is unavailable. Returned neutral Unavailable status to client. Cause: {Summary}")]
     private static partial void LogGrpcSqlUnavailable(ILogger logger, string method, string summary);
+
+    [LoggerMessage(
+        EventId = ServiceBrokerLogEventIds.GrpcEndpointNotFound,
+        EventName = "GrpcEndpointNotFound",
+        Level = LogLevel.Warning,
+        Message = "gRPC call '{Method}' could not access endpoint '{EndpointName}' ('{ServiceUri}'). Either the Service Broker service does not exist in the current database or the SQL login lacks SEND and VIEW DEFINITION permissions on that service.")]
+    private static partial void LogGrpcEndpointNotFound(ILogger logger, string method, string endpointName, string? serviceUri);
 
     private static ActivityContext? ExtractGrpcTraceContext(Metadata? headers)
     {

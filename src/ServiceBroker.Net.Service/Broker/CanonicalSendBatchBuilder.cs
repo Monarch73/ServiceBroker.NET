@@ -90,7 +90,8 @@ internal sealed class CanonicalSendBatchBuilder
         Action? onSent = null,
         ReceivedBrokerMessage? ownerMessage = null,
         bool skipIfEndpointNotFound = false,
-        Action<string, EndpointNotFoundException>? onSkippedMissingEndpoint = null)
+        Action<string, EndpointNotFoundException>? onSkippedMissingEndpoint = null,
+        Func<IBrokerTransactionContext, CancellationToken, Task>? onAllTargetsMissingAsync = null)
     {
         ArgumentNullException.ThrowIfNull(targets);
         ArgumentException.ThrowIfNullOrWhiteSpace(messageTypeUri);
@@ -125,7 +126,7 @@ internal sealed class CanonicalSendBatchBuilder
                 OnSkippedMissingEndpoint: perTargetSkip);
         }
 
-        _steps.Add(new CanonicalExecutionStep(items, ownerMessage));
+        _steps.Add(new CanonicalExecutionStep(items, ownerMessage, OnCompleted: null, OnAllTargetsMissingAsync: onAllTargetsMissingAsync));
     }
 
     /// <summary>

@@ -1,5 +1,6 @@
 using System.Data;
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using ServiceBroker.Net.Exceptions;
 using ServiceBroker.Net.Service.Infrastructure;
@@ -413,25 +414,10 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
              INNER JOIN sys.conversation_endpoints AS ce ON ce.[conversation_handle] = p.[ConversationHandle]
              CROSS JOIN (SELECT [service_broker_guid] FROM sys.databases WHERE [database_id] = DB_ID()) AS d
              WHERE (
-                 (TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) IS NOT NULL
-                  AND TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) <> d.[service_broker_guid])
-                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
-                     AND NOT EXISTS (
-                         SELECT 1
-                         FROM sys.services AS svc
-                         WHERE svc.[name] = p.[TargetService] COLLATE Latin1_General_BIN
-                     ))
-                 OR ((ce.[far_broker_instance] IS NULL OR LEN(ce.[far_broker_instance]) = 0)
-                     AND EXISTS (
-                         SELECT 1
-                         FROM sys.transmission_queue AS tq
-                         WHERE tq.[conversation_handle] = p.[ConversationHandle]
-                           AND (
-                               (TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) IS NOT NULL
-                                AND TRY_CONVERT(UNIQUEIDENTIFIER, tq.[to_broker_instance]) <> d.[service_broker_guid])
-                               OR LEN(ISNULL(tq.[transmission_status], N'')) > 0
-                           )
-                     ))
+                 ce.[far_broker_instance] IS NULL
+                 OR LEN(ce.[far_broker_instance]) = 0
+                 OR TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) IS NULL
+                 OR TRY_CONVERT(UNIQUEIDENTIFIER, ce.[far_broker_instance]) <> d.[service_broker_guid]
              );
              """,
             sqlTx.Connection,
@@ -476,6 +462,50 @@ internal sealed class SqlDialogPoolStore : IDialogPoolStore
         }
 
         return handles;
+    }
+
+    public async Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<string> serviceUris,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(serviceUris);
+
+        if (serviceUris.Count == 0)
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        SqlBrokerTransactionContext sqlTx = SqlBrokerTransactionContext.Unwrap(transaction);
+        string serviceUrisJson = JsonSerializer.Serialize(serviceUris);
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        await using var cmd = new SqlCommand(
+            """
+            SELECT j.[ServiceUri]
+            FROM OPENJSON(@ServiceUrisJson) WITH ([ServiceUri] NVARCHAR(256) '$') AS j
+            WHERE EXISTS (
+                SELECT 1
+                FROM sys.services AS svc
+                WHERE svc.[name] = j.[ServiceUri] COLLATE Latin1_General_BIN
+            )
+            OR ISNULL(HAS_PERMS_BY_NAME(N'[' + REPLACE(j.[ServiceUri], N']', N']]') + N']', N'SERVICE', N'SEND'), 0) = 1;
+            """,
+            sqlTx.Connection,
+            sqlTx.Transaction);
+        cmd.Parameters.Add(new SqlParameter("@ServiceUrisJson", SqlDbType.NVarChar, -1) { Value = serviceUrisJson });
+
+        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!reader.IsDBNull(0))
+            {
+                existing.Add(reader.GetString(0));
+            }
+        }
+
+        return existing;
     }
 
     internal static bool IsExcludedRemoteTarget(string targetService, IReadOnlySet<string> excludedRemoteTargetServices)

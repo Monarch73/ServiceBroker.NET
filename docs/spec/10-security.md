@@ -38,24 +38,38 @@ ServiceBroker.NET v2.0 enforces clean security boundaries across four zones—**
 ```sql
 -- Example least-privilege grants for ServiceBroker.Net.Service runtime role
 -- 1. Metadata table DML in [sb] schema
-GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DialogPool]        TO [sb_service_runtime];
-GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]     TO [sb_service_runtime];
-GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DelayedRetryState] TO [sb_service_runtime];
-GRANT SELECT                         ON [sb].[SchemaVersions]    TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DialogPool]         TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[Subscriptions]      TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[DelayedRetryState]  TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[ScheduledMessages]  TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[TemporaryEndpoints] TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[RecurringSchedules] TO [sb_service_runtime];
+GRANT SELECT, INSERT, UPDATE, DELETE ON [sb].[TSqlDialogPool]     TO [sb_service_runtime];
+GRANT SELECT                         ON [sb].[SchemaVersions]     TO [sb_service_runtime];
 
 -- 2. Receive permissions on managed queues
 GRANT RECEIVE ON [sb].[q_broker_bus]     TO [sb_service_runtime];
 GRANT RECEIVE ON [sb].[q_retry]          TO [sb_service_runtime];
+GRANT RECEIVE ON [sb].[q_scheduler]      TO [sb_service_runtime];
+GRANT RECEIVE ON [sb].[q_tsql_initiator] TO [sb_service_runtime];
 GRANT RECEIVE ON [sb].[q_orders]         TO [sb_service_runtime];
-GRANT RECEIVE ON [sb].[q_orders_dlq]     TO [sb_service_runtime]; -- required only if DLQ peek/replay enabled
+GRANT RECEIVE, SELECT ON [sb].[q_orders_dlq] TO [sb_service_runtime]; -- required only if DLQ peek/replay enabled
 GRANT RECEIVE ON [sb].[q_reply_svc0]     TO [sb_service_runtime]; -- pre-provisioned static reply queue (OQ-03)
 
 -- 3. Send permissions on managed services
-GRANT SEND ON SERVICE::[//servicebroker.net/services/orders]          TO [sb_service_runtime];
-GRANT SEND ON SERVICE::[//servicebroker.net/services/orders/dlq]      TO [sb_service_runtime];
-GRANT SEND ON SERVICE::[//servicebroker.net/services/system/retry]    TO [sb_service_runtime];
+-- Note: Local endpoint existence checks combine sys.services with HAS_PERMS_BY_NAME(..., 'SERVICE', 'SEND'),
+-- so ProvisioningMode.None works with strictly GRANT SEND ON SERVICE (without VIEW DEFINITION).
+GRANT SEND ON SERVICE::[//servicebroker.net/services/broker/bus]            TO [sb_service_runtime];
+GRANT SEND ON SERVICE::[//servicebroker.net/services/broker/reply/svc0]     TO [sb_service_runtime];
+GRANT SEND ON SERVICE::[//servicebroker.net/services/system/retry]          TO [sb_service_runtime];
+GRANT SEND ON SERVICE::[//servicebroker.net/services/system/scheduler]      TO [sb_service_runtime];
+GRANT SEND ON SERVICE::[//servicebroker.net/services/system/tsql-initiator] TO [sb_service_runtime];
+GRANT SEND ON SERVICE::[//servicebroker.net/services/orders]                TO [sb_service_runtime];
+GRANT SEND ON SERVICE::[//servicebroker.net/services/orders/dlq]            TO [sb_service_runtime];
 
 -- 4. Optional catalog visibility for ValidateOnly, HealthCheck & Monitoring WebUI
+-- (Also lets diagnostics distinguish a missing service from missing SEND permission; server logs emit EventId 1032
+-- with a permission hint while client-facing EndpointNotFoundException messages remain neutral.)
 GRANT VIEW DEFINITION ON SCHEMA::[sb] TO [sb_service_runtime];
 -- For live sys.transmission_queue / sys.conversation_endpoints metrics in WebUI & HealthCheck:
 -- GRANT VIEW DATABASE STATE TO [sb_service_runtime]; (opt-in; diagnostics degrade gracefully if denied)

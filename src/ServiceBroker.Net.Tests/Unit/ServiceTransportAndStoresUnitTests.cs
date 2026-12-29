@@ -1375,6 +1375,12 @@ public sealed class ServiceTransportAndStoresUnitTests
             IReadOnlySet<string> excludedRemoteTargetServices,
             CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<Guid>>([]);
+
+        public Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(
+            IBrokerTransactionContext transaction,
+            IReadOnlyList<string> serviceUris,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(serviceUris, StringComparer.OrdinalIgnoreCase));
     }
 
     private sealed class InMemorySubscriptionStore : ISubscriptionStore

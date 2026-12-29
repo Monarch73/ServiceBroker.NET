@@ -34,6 +34,7 @@ internal static class ServiceBrokerLogEventIds
     public const int GrpcSqlUnavailable = 1029;
     public const int PublishSubscriberEndpointNotFound = 1030;
     public const int CrossDatabasePooledDialogsPurged = 1031;
+    public const int GrpcEndpointNotFound = 1032;
 
     public const int DelayedRedeliveryScheduled = 2002;
     public const int DeliveryLeaseExpired = 2003;

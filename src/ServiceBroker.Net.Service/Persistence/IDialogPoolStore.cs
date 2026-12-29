@@ -168,4 +168,17 @@ public interface IDialogPoolStore
         string schemaName,
         IReadOnlySet<string> excludedRemoteTargetServices,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Checks in a single SQL query on <paramref name="transaction"/> which of the supplied Service Broker service URIs
+    /// exist in <c>sys.services</c> or are send-accessible via <c>HAS_PERMS_BY_NAME(..., 'SERVICE', 'SEND')</c>.
+    /// </summary>
+    /// <param name="transaction">The active broker transaction context.</param>
+    /// <param name="serviceUris">The distinct candidate target service URIs to verify.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>The subset of <paramref name="serviceUris"/> that currently exist or are send-accessible.</returns>
+    Task<IReadOnlySet<string>> GetExistingServiceUrisAsync(
+        IBrokerTransactionContext transaction,
+        IReadOnlyList<string> serviceUris,
+        CancellationToken cancellationToken = default);
 }
