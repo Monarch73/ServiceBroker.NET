@@ -535,6 +535,13 @@ public sealed partial class BrokerEngine : ITopologyStateProvider, IBrokerMessag
                             await step.OnAllTargetsMissingAsync(transaction, cancellationToken).ConfigureAwait(false);
                         }
                     }
+                    else
+                    {
+                        string endpointName = TopologyModel.TryExtractEndpointSlugFromServiceUri(item.TargetServiceUri, out string? slug)
+                            ? slug
+                            : item.TargetServiceUri;
+                        throw new EndpointNotFoundException(endpointName, item.TargetServiceUri);
+                    }
                 }
                 else
                 {

@@ -12,4 +12,5 @@ internal readonly record struct CanonicalExecutionStep(
     CanonicalDialogSend[] Targets,
     ReceivedBrokerMessage? OwnerMessage,
     Action? OnCompleted = null,
-    Func<IBrokerTransactionContext, CancellationToken, Task>? OnAllTargetsMissingAsync = null);
+    Func<IBrokerTransactionContext, CancellationToken, Task>? OnAllTargetsMissingAsync = null,
+    (string TargetServiceUri, int SlotIndex)? AlternateLockTarget = null);

@@ -41,6 +41,7 @@ namespace ServiceBroker.Net.Tests.Unit;
 [TestCategory(TestCategories.Unit)]
 public sealed class EndpointIsolationAndMissingTargetUnitTests
 {
+    private static readonly int[] ExpectedPublishSplitCounts = [3, 1, 1, 1];
     private static readonly string[] ExpectedHealthyOnly = ["healthy-ep"];
     private static readonly string[] ExpectedAlternatingHealthy = ["ep-1:2", "ep-2:2"];
 
@@ -451,6 +452,148 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         Assert.AreEqual(event1014Before, logProvider.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.PublishRoutedToAlternate));
     }
 
+    [TestMethod]
+    public async Task ExecuteCanonicalPlanAsync_SingleTargetInMissingSetWithoutFallbackOrSkip_ThrowsEndpointNotFound()
+    {
+        string missingUri = TopologyModel.FormatEndpointServiceUri("//servicebroker.net", "missing-ep");
+        IOptions<SqlServerTransportOptions> options = Options.Create(new SqlServerTransportOptions { SchemaName = "sb" });
+        var connFactory = new UnusedSqlConnectionFactory();
+        var txFactory = new UnusedTxFactory();
+        var transport = new RecordingTransport();
+        var provisioner = new TopologyProvisioner(connFactory);
+        var pool = new SlotAwareMissingDialogPool(missingUri, missingSlot: 0);
+        var multicast = new MulticastPublishEndpoint(
+            new EmptyDialogPoolStore(),
+            transport,
+            new FixedSubscriptionRegistry([]),
+            pool,
+            options,
+            new SystemTextJsonMessageSerializer());
+        using var engine = new BrokerEngine(connFactory, txFactory, provisioner, pool, multicast, options);
+
+        var owner1 = new ReceivedBrokerMessage(Guid.NewGuid(), Guid.NewGuid(), 1, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), "//servicebroker.net/services/src", "//servicebroker.net/v1/contracts/messaging", 1);
+        var steps = new CanonicalExecutionStep[]
+        {
+            new([new CanonicalDialogSend(missingUri, 0, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), null, 0, SkipIfEndpointNotFound: true)], owner1),
+            new([new CanonicalDialogSend(missingUri, 1, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), null, 1, SkipIfEndpointNotFound: false)], owner1),
+        };
+
+        ReceivedBrokerMessage? lastOwner = null;
+        EndpointNotFoundException ex = await Assert.ThrowsExactlyAsync<EndpointNotFoundException>(
+            () => ((ICanonicalTransactionDispatcher)engine).ExecuteCanonicalPlanAsync(
+                new FakeTx(),
+                steps,
+                owner => lastOwner = owner,
+                TestContext.CancellationToken));
+
+        Assert.AreEqual("missing-ep", ex.EndpointName);
+        Assert.AreEqual(missingUri, ex.TargetServiceUri);
+        Assert.AreEqual(owner1, lastOwner);
+    }
+
+    [TestMethod]
+    public async Task OutboxDeliveryService_PublishChunkWithOneUndeliverableEvent_SplitsAndDeliversHealthyEvents()
+    {
+        await using var conn = new SqliteConnection("Data Source=:memory:");
+        await conn.OpenAsync(TestContext.CancellationToken);
+
+        var time = new AdvancingTimeProvider();
+        var deliveredTypes = new List<string>();
+        var publishCalls = new List<int>();
+        var dispatcher = new CustomDispatcher(
+            onSendBatch: static _ => Task.CompletedTask,
+            onPublishBatch: batch =>
+            {
+                publishCalls.Add(batch.Count);
+                if (batch.Any(static m => m.PrimaryMessageType == "urn:message:ut:unroutable:v1"))
+                {
+                    throw new EndpointNotFoundException("missing-alt");
+                }
+
+                deliveredTypes.AddRange(batch.Select(static m => m.PrimaryMessageType));
+                return Task.CompletedTask;
+            });
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<TimeProvider>(time);
+        services.AddSingleton<IRawBrokerTransportDispatcher>(dispatcher);
+        services.AddDbContext<UnitOutboxDbContext>(o => o.UseSqlite(conn));
+        services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(o => o.ServiceAddress = new Uri("https://localhost:5001"));
+            cfg.AddEntityFrameworkOutbox<UnitOutboxDbContext>(o =>
+            {
+                o.UseGenericPolling();
+                o.DisableDeliveryService = true;
+                o.DisableInboxCleanupService = true;
+                o.DeliveryRetryBaseDelay = TimeSpan.FromSeconds(5);
+                o.DeliveryRetryMaxDelay = TimeSpan.FromSeconds(10);
+            });
+        });
+
+        await using ServiceProvider sp = services.BuildServiceProvider();
+        await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<UnitOutboxDbContext>();
+            await db.Database.EnsureCreatedAsync(TestContext.CancellationToken);
+            DateTime now = time.GetUtcNow().UtcDateTime;
+            OutboxMessage badRow = CreatePendingOutbox(OutboxOperationKind.Publish, string.Empty, now);
+            badRow.PrimaryMessageType = "urn:message:ut:unroutable:v1";
+            badRow.MessageTypesJson = "[\"urn:message:ut:unroutable:v1\"]";
+
+            db.Set<OutboxMessage>().AddRange(
+                CreatePendingOutbox(OutboxOperationKind.Publish, string.Empty, now),
+                badRow,
+                CreatePendingOutbox(OutboxOperationKind.Publish, string.Empty, now));
+            await db.SaveChangesAsync(TestContext.CancellationToken);
+        }
+
+        var delivery = sp.GetRequiredService<OutboxDeliveryService<UnitOutboxDbContext>>();
+        int delivered = await delivery.DeliverNextBatchAsync(TestContext.CancellationToken);
+        Assert.AreEqual(2, delivered);
+        Assert.HasCount(2, deliveredTypes);
+        // 1 mixed publish chunk fails, then 3 singleton calls isolate only the bad event.
+        CollectionAssert.AreEqual(ExpectedPublishSplitCounts, publishCalls);
+
+        await using (AsyncServiceScope verifyScope = sp.CreateAsyncScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<UnitOutboxDbContext>();
+            List<OutboxMessage> pending = await db.Set<OutboxMessage>()
+                .Where(static m => m.DeliveredAtUtc == null)
+                .ToListAsync(TestContext.CancellationToken);
+            Assert.HasCount(1, pending);
+            Assert.AreEqual("urn:message:ut:unroutable:v1", pending[0].PrimaryMessageType);
+            Assert.AreEqual(1, pending[0].AttemptCount);
+        }
+    }
+
+    [TestMethod]
+    public void BatchSettlementPlan_FindOwnersWithPlannedSendTo_MatchesOnlySendAndIgnoresPublish()
+    {
+        const string targetUri = "//servicebroker.net/services/missing-target";
+        const string otherUri = "//servicebroker.net/services/healthy-target";
+
+        var ownerSend1 = new ReceivedBrokerMessage(Guid.NewGuid(), Guid.NewGuid(), 1, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), "//servicebroker.net/services/src", "//servicebroker.net/v1/contracts/messaging", 1);
+        var ownerSend2 = new ReceivedBrokerMessage(Guid.NewGuid(), Guid.NewGuid(), 2, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), "//servicebroker.net/services/src", "//servicebroker.net/v1/contracts/messaging", 2);
+        var ownerPub = new ReceivedBrokerMessage(Guid.NewGuid(), Guid.NewGuid(), 3, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), "//servicebroker.net/services/src", "//servicebroker.net/v1/contracts/messaging", 3);
+        var ownerOther = new ReceivedBrokerMessage(Guid.NewGuid(), Guid.NewGuid(), 4, "//servicebroker.net/v1/messages/envelope", "{}"u8.ToArray(), "//servicebroker.net/services/src", "//servicebroker.net/v1/contracts/messaging", 4);
+
+        var plan = new BatchSettlementPlan();
+        // ownerSend1 has two sends to targetUri (must be deduplicated).
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(BatchSettlementPlan.PlannedOutgoingKind.Send, targetUri, null, null, ReadOnlyMemory<byte>.Empty, null, ownerSend1));
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(BatchSettlementPlan.PlannedOutgoingKind.Send, targetUri.ToUpperInvariant(), null, null, ReadOnlyMemory<byte>.Empty, null, ownerSend1));
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(BatchSettlementPlan.PlannedOutgoingKind.Send, targetUri, null, null, ReadOnlyMemory<byte>.Empty, null, ownerSend2));
+        // Publish pointing at targetUri must NOT match.
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(BatchSettlementPlan.PlannedOutgoingKind.Publish, targetUri, null, null, ReadOnlyMemory<byte>.Empty, null, ownerPub));
+        plan.OutgoingOperations.Add(new BatchSettlementPlan.PlannedOutgoingOperation(BatchSettlementPlan.PlannedOutgoingKind.Send, otherUri, null, null, ReadOnlyMemory<byte>.Empty, null, ownerOther));
+
+        List<ReceivedBrokerMessage> matched = plan.FindOwnersWithPlannedSendTo(targetUri);
+        Assert.HasCount(2, matched);
+        Assert.AreEqual(ownerSend1, matched[0]);
+        Assert.AreEqual(ownerSend2, matched[1]);
+    }
+
     [MessageType("urn:message:ut-iso:cmd:v1")]
     private sealed record UnitCmd(string Id);
 
@@ -594,11 +737,14 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
-    private sealed class CustomDispatcher(Func<IReadOnlyList<PreparedOutgoingEnvelope>, Task> onSendBatch) : IRawBrokerTransportDispatcher
+    private sealed class CustomDispatcher(
+        Func<IReadOnlyList<PreparedOutgoingEnvelope>, Task> onSendBatch,
+        Func<IReadOnlyList<PreparedOutgoingEnvelope>, Task>? onPublishBatch = null) : IRawBrokerTransportDispatcher
     {
         public int MaxBatchPayloadBytes => 1_000_000;
         public Task SendRawBatchAsync(IReadOnlyList<PreparedOutgoingEnvelope> messages, CancellationToken cancellationToken = default) => onSendBatch(messages);
-        public Task PublishRawBatchAsync(IReadOnlyList<PreparedOutgoingEnvelope> messages, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task PublishRawBatchAsync(IReadOnlyList<PreparedOutgoingEnvelope> messages, CancellationToken cancellationToken = default) =>
+            onPublishBatch is not null ? onPublishBatch(messages) : Task.CompletedTask;
         public Task ScheduleRawAsync(PreparedOutgoingEnvelope message, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
@@ -654,4 +800,62 @@ public sealed class EndpointIsolationAndMissingTargetUnitTests
         EnvelopeJsonUtf8 = "{}"u8.ToArray(),
         CreatedAtUtc = now,
     };
+
+    private sealed class UnusedSqlConnectionFactory : ISqlConnectionFactory
+    {
+        public ValueTask<Microsoft.Data.SqlClient.SqlConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public string DescribeTarget() => "unused";
+    }
+
+    private sealed class UnusedTxFactory : IBrokerTransactionFactory
+    {
+        public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public ValueTask<IBrokerTransactionContext> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class SlotAwareMissingDialogPool(string missingServiceUri, int missingSlot) : IDialogPool
+    {
+        public long RotationCount => 0;
+        public long NewBrokerRecoveryCount => 0;
+        public Task CaptureServiceBrokerGuidAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public int SelectSlot(string? partitionKey, string? targetServiceOrEndpoint = null) => 0;
+        public Task<CachedDialogSlot> AcquireSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default)
+        {
+            if (string.Equals(targetServiceUri, missingServiceUri, StringComparison.OrdinalIgnoreCase) && slotIndex == missingSlot)
+            {
+                throw new EndpointNotFoundException("missing-ep", targetServiceUri);
+            }
+
+            return Task.FromResult(new CachedDialogSlot(Guid.NewGuid(), DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(1), 0));
+        }
+
+        public Task<CachedDialogSlot> AcquireSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotAsync(ITopologyModel model, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task<CachedDialogSlot> RecoverBrokenSlotForTransactionAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, Guid failedHandle, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            AcquireSlotAsync(model, targetServiceUri, slotIndex, contractUri, cancellationToken);
+        public Task SendWithRecoveryAsync(ITopologyModel model, IBrokerTransactionContext transaction, string targetServiceUri, int slotIndex, string messageTypeUri, ReadOnlyMemory<byte> messageBody, string? contractUri = null, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task InvalidateHandleAsync(string schemaName, Guid conversationHandle, IBrokerTransactionContext? transaction = null, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task<int> RetireTargetServiceAsync(string schemaName, string targetServiceUri, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+        public Task<int> PurgeCrossDatabaseDialogsAsync(ITopologyModel model, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+    }
 }

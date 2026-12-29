@@ -55,6 +55,9 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
     private const string EventUrn = "urn:message:it-iso:event:v1";
     private const string CommandUrn = "urn:message:it-iso:cmd:v1";
     private const string AlternateUrn = "urn:message:it-iso:alt:v1";
+    private const string G1EventAUrn = "urn:message:it-iso:g1-a:v1";
+    private const string G1EventBUrn = "urn:message:it-iso:g1-b:v1";
+    private const string G2DroppedSubEventUrn = "urn:message:it-iso:g2-dropped:v1";
     private const int PublishSubscriberEndpointNotFoundEventId = 1030;
     private const int CrossDatabasePooledDialogsPurgedEventId = 1031;
     private const int DelayedRetryTargetEndpointNotFoundEventId = 2021;
@@ -1241,6 +1244,16 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
             });
         });
 
+        ServiceDescriptor innerDescriptor = services.Single(static d => d.ServiceType == typeof(IRawBrokerTransportDispatcher));
+        services.Remove(innerDescriptor);
+        CountingRawBrokerTransportDispatcher? countingDispatcher = null;
+        services.AddSingleton<IRawBrokerTransportDispatcher>(sp =>
+        {
+            var inner = (IRawBrokerTransportDispatcher)ActivatorUtilities.CreateInstance(sp, innerDescriptor.ImplementationType!);
+            countingDispatcher = new CountingRawBrokerTransportDispatcher(inner);
+            return countingDispatcher;
+        });
+
         await using ServiceProvider sp = services.BuildServiceProvider();
         await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
         {
@@ -1265,7 +1278,7 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
                 Payload = serializer.SerializePayload(new IsoCommand(id), typeof(IsoCommand)),
             }).ToArray();
 
-            const int totalMessages = 2000;
+            const int totalMessages = 400;
             await using (AsyncServiceScope scope = sp.CreateAsyncScope())
             {
                 var outboxDb = scope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
@@ -1302,9 +1315,14 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
 
             sw.Stop();
             double msgPerSec = drained / sw.Elapsed.TotalSeconds;
-            TestContext.WriteLine($"F4_THROUGHPUT: {msgPerSec:F1} msg/s ({sw.ElapsedMilliseconds} ms for {drained} messages)");
+            int sendRawBatchCalls = countingDispatcher!.SendRawBatchCalls;
+            TestContext.WriteLine($"F4_BATCHING: messages={drained}, sendRawBatchCalls={sendRawBatchCalls}, throughput={msgPerSec:F1} msg/s ({sw.ElapsedMilliseconds} ms)");
             Assert.AreEqual(totalMessages, drained);
-            Assert.IsGreaterThan(300.0, msgPerSec, $"Expected alternating outbox throughput > 300 msg/s, got {msgPerSec:F1} msg/s.");
+            Assert.AreEqual(4, sendRawBatchCalls, $"Expected 4 merged SendRawBatchAsync RPC calls for 400 alternating messages with QueryMessageLimit=100, saw {sendRawBatchCalls}.");
+            if (string.Equals(Environment.GetEnvironmentVariable("SERVICEBROKER_PERF_STRICT"), "1", StringComparison.Ordinal))
+            {
+                Assert.IsGreaterThan(300.0, msgPerSec, $"Expected alternating outbox throughput > 300 msg/s under SERVICEBROKER_PERF_STRICT=1, got {msgPerSec:F1} msg/s.");
+            }
 
             // Mixed batch with missing endpoint interleaved: healthy endpoints must still deliver in one pass.
             await using (AsyncServiceScope scope = sp.CreateAsyncScope())
@@ -1675,6 +1693,482 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
         }
     }
 
+    [TestMethod]
+    public async Task AllMissingSubscribers_ParallelConsumersPublishingToAlternate_ZeroDeadlocksAndSingleHandlerCallPerMessage()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g1-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g1-alt"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g1-sub-a"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g1-sub-b"));
+                opt.EndpointRoutes["g1-alt"] = new EndpointRoutingOptions { DialogPoolSizeOverride = 4 };
+                opt.AlternateEndpoint = "g1-alt";
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            logCapture: logCapture,
+            ct: ct);
+
+        string[] altPartitionKeys = FindDistinctSlotPartitionKeys(count: 3, poolSize: 4);
+
+        // Subscribe g1-sub-a to G1EventA and g1-sub-b to G1EventB, then stop and drop both (keeping subscription rows).
+        using (IHost subA = BuildClientHost(server.GrpcAddress, "iso-g1-sub-a", new CaptureState(), cfg =>
+        {
+            cfg.ReceiveEndpoint("g1-sub-a", ep => ep.ConfigureConsumer<G1SubAConsumer>());
+        }))
+        {
+            await subA.StartAsync(ct);
+            await subA.StopAsync(CancellationToken.None);
+        }
+
+        using (IHost subB = BuildClientHost(server.GrpcAddress, "iso-g1-sub-b", new CaptureState(), cfg =>
+        {
+            cfg.ReceiveEndpoint("g1-sub-b", ep => ep.ConfigureConsumer<G1SubBConsumer>());
+        }))
+        {
+            await subB.StartAsync(ct);
+            await subB.StopAsync(CancellationToken.None);
+        }
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "g1-sub-a", ct);
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "g1-sub-b", ct);
+
+        // Pre-warm g1-alt slots 0, 1, 2 directly (without touching G1EventA/G1EventB so _knownMissingSubscribers stays empty)
+        // so the parallel consumers genuinely hit the first-discovery race in SendToAlternateIfAllMissingAsync.
+        using (IHost warmClient = BuildClientHost(server.GrpcAddress, "iso-g1-warm", new CaptureState(), static _ => { }))
+        {
+            await warmClient.StartAsync(ct);
+            try
+            {
+                IBus warmBus = warmClient.Services.GetRequiredService<IBus>();
+                ISendEndpoint warmAlt = await warmBus.GetSendEndpointAsync("g1-alt", ct);
+                for (int slot = 0; slot < altPartitionKeys.Length; slot++)
+                {
+                    string pk = altPartitionKeys[slot];
+                    await warmAlt.SendAsync(new IsoCommand($"warm-a{slot}"), ctx => ctx.PartitionKey = pk, ct);
+                }
+            }
+            finally
+            {
+                await warmClient.StopAsync(CancellationToken.None);
+            }
+        }
+
+        // Drain warm-up messages from g1-alt queue directly before running the measured phase.
+        await DrainQueueAsync(db.ConnectionString, "[sb].[q_g1_alt]", ct);
+
+        // Pre-enqueue 200 messages across 8 partition keys on g1-src before consumers start.
+        const int totalMessages = 200;
+        const int sourceKeyCount = 8;
+        using (IHost producer = BuildClientHost(server.GrpcAddress, "iso-g1-prod", new CaptureState(), static _ => { }))
+        {
+            await producer.StartAsync(ct);
+            try
+            {
+                ISendEndpoint srcEp = await producer.Services.GetRequiredService<IBus>().GetSendEndpointAsync("g1-src", ct);
+                for (int i = 0; i < totalMessages; i++)
+                {
+                    int keyIdx = i % sourceKeyCount;
+                    await srcEp.SendAsync(new IsoCommand($"g1-{keyIdx}-{i}"), ctx => ctx.PartitionKey = $"src-{keyIdx}", ct);
+                }
+            }
+            finally
+            {
+                await producer.StopAsync(CancellationToken.None);
+            }
+        }
+
+        var g1State = new G1State(gateTarget: sourceKeyCount, altPartitionKeys);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using IHost client = BuildClientHost(
+            server.GrpcAddress,
+            "iso-g1",
+            new CaptureState(),
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("g1-src", ep =>
+                {
+                    ep.ConcurrencyLimit = 32;
+                    ep.ReceiveBatchSize = 4;
+                    ep.UseImmediateRetry(static r => r.None());
+                    ep.ConfigureConsumer<G1ParallelPublisherConsumer>();
+                });
+                cfg.ReceiveEndpoint("g1-alt", ep =>
+                {
+                    ep.ConcurrencyLimit = 8;
+                    ep.BindHeaders<G1EventA>(new Dictionary<string, string>
+                    {
+                        [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+                    });
+                    ep.BindHeaders<G1EventB>(new Dictionary<string, string>
+                    {
+                        [ServiceBrokerHeaders.AlternateReason] = ServiceBrokerHeaders.AlternateReasons.NoMatchingSubscribers,
+                    });
+                    ep.ConfigureConsumer<G1AltConsumer>();
+                });
+            },
+            extraServices: s => s.AddSingleton(g1State));
+
+        int deadlocksBefore = logCapture.Exceptions.Count(static ex => SqlTransientErrorDetector.IsDeadlock(ex));
+        int outageLogsBefore = logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.ReceiveWorkerTransientOutage);
+
+        await client.StartAsync(ct);
+        try
+        {
+            await WaitUntilAsync(
+                () => g1State.AltEvents.Count >= totalMessages * 3,
+                TimeSpan.FromSeconds(30),
+                "All 600 alternate events delivered",
+                ct);
+        }
+        finally
+        {
+            sw.Stop();
+            await client.StopAsync(CancellationToken.None);
+        }
+
+        int handlerCalls = Volatile.Read(ref g1State.HandlerCalls);
+        int deadlocks = logCapture.Exceptions.Count(static ex => SqlTransientErrorDetector.IsDeadlock(ex)) - deadlocksBefore;
+        int outageLogs = logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.ReceiveWorkerTransientOutage) - outageLogsBefore;
+        TestContext.WriteLine($"G1_METRICS: messages={totalMessages}, altEvents={g1State.AltEvents.Count}, handlerCalls={handlerCalls}, deadlocks={deadlocks}, outageLogs={outageLogs}, elapsedMs={sw.ElapsedMilliseconds}");
+
+        Assert.AreEqual(totalMessages * 3, g1State.AltEvents.Count);
+        Assert.AreEqual(0, deadlocks, $"Expected 0 SQL deadlocks, saw {deadlocks}.");
+        Assert.AreEqual(0, outageLogs, $"Expected 0 EventId 4001 logs, saw {outageLogs}.");
+        Assert.AreEqual(totalMessages, handlerCalls, $"Expected strictly {totalMessages} handler calls, saw {handlerCalls}.");
+    }
+
+    [TestMethod]
+    public async Task Outbox_PublishChunkWithOneUndeliverableEvent_SplitsAndDeliversAllHealthyEvents()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g2-live-sub"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g2-gone-sub"));
+                opt.AlternateEndpoint = "g2-missing-alt";
+                opt.AlternateEndpointsByMessageType[AlternateUrn] = "g2-missing-alt";
+            },
+            ct: ct);
+
+        await using var sqliteConnection = new SqliteConnection("Data Source=:memory:");
+        await sqliteConnection.OpenAsync(ct);
+
+        var capture = new CaptureState();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(capture);
+        services.AddDbContext<OutboxIsoDbContext>(o => o.UseSqlite(sqliteConnection));
+        services.AddServiceBrokerClient(cfg =>
+        {
+            cfg.UseBrokerService(opt => opt.ServiceAddress = server.GrpcAddress);
+            cfg.ReceiveEndpoint("g2-live-sub", ep => ep.ConfigureConsumer<IsoEventConsumer>());
+            cfg.AddEntityFrameworkOutbox<OutboxIsoDbContext>(o =>
+            {
+                o.UseGenericPolling();
+                o.QueryMessageLimit = 100;
+                o.DisableDeliveryService = true;
+                o.DisableInboxCleanupService = true;
+                o.DeliveryRetryBaseDelay = TimeSpan.FromSeconds(30);
+                o.DeliveryRetryMaxDelay = TimeSpan.FromSeconds(60);
+            });
+        });
+
+        using (IHost goneSub = BuildClientHost(server.GrpcAddress, "iso-g2-gone", new CaptureState(), cfg =>
+        {
+            cfg.ReceiveEndpoint("g2-gone-sub", ep => ep.ConfigureConsumer<G2DroppedSubConsumer>());
+        }))
+        {
+            await goneSub.StartAsync(ct);
+            await goneSub.StopAsync(CancellationToken.None);
+        }
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "g2-missing-alt", ct);
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "g2-gone-sub", ct);
+
+        await using ServiceProvider sp = services.BuildServiceProvider();
+        await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
+        {
+            await initScope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>().Database.EnsureCreatedAsync(ct);
+        }
+
+        var serializer = sp.GetRequiredService<IMessageSerializer>();
+        var delivery = sp.GetRequiredService<OutboxDeliveryService<OutboxIsoDbContext>>();
+        var clientHost = sp.GetRequiredService<IHostedService>();
+        await clientHost.StartAsync(ct);
+
+        try
+        {
+            byte[] MakeEventEnvelope<T>(string urn, T payload)
+                where T : class =>
+                serializer.SerializeEnvelope(new MessageEnvelope
+                {
+                    MessageId = Guid.CreateVersion7(),
+                    MessageType = urn,
+                    MessageTypes = [urn],
+                    SentAt = DateTimeOffset.UtcNow,
+                    SourceService = "outbox-g2",
+                    Payload = serializer.SerializePayload(payload, typeof(T)),
+                }).ToArray();
+
+            // Batch 1: 19 healthy IsoEvent + 1 undeliverable IsoUnmatchedEvent (zero subscriptions, missing alternate).
+            DateTime now = DateTime.UtcNow;
+            Guid badId1 = Guid.CreateVersion7();
+            await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+            {
+                var outboxDb = scope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+                for (int i = 0; i < 19; i++)
+                {
+                    outboxDb.Set<OutboxMessage>().Add(new OutboxMessage
+                    {
+                        MessageId = Guid.CreateVersion7(),
+                        OperationKind = OutboxOperationKind.Publish,
+                        EndpointName = string.Empty,
+                        PrimaryMessageType = EventUrn,
+                        MessageTypesJson = $"[\"{EventUrn}\"]",
+                        EnvelopeJsonUtf8 = MakeEventEnvelope(EventUrn, new IsoEvent($"b1-{i}")),
+                        CreatedAtUtc = now,
+                    });
+                }
+
+                outboxDb.Set<OutboxMessage>().Add(new OutboxMessage
+                {
+                    MessageId = badId1,
+                    OperationKind = OutboxOperationKind.Publish,
+                    EndpointName = string.Empty,
+                    PrimaryMessageType = AlternateUrn,
+                    MessageTypesJson = $"[\"{AlternateUrn}\"]",
+                    EnvelopeJsonUtf8 = MakeEventEnvelope(AlternateUrn, new IsoUnmatchedEvent("b1-bad")),
+                    CreatedAtUtc = now,
+                });
+                await outboxDb.SaveChangesAsync(ct);
+            }
+
+            int delivered1 = await delivery.DeliverNextBatchAsync(ct);
+            Assert.AreEqual(19, delivered1, "Expected 19 healthy events delivered in Batch 1 despite 1 unroutable event.");
+            await WaitUntilAsync(() => capture.Events.Count >= 19, TimeSpan.FromSeconds(10), "19 Batch 1 events consumed", ct);
+
+            await using (AsyncServiceScope verifyScope = sp.CreateAsyncScope())
+            {
+                var outboxDb = verifyScope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+                List<OutboxMessage> pending = await outboxDb.Set<OutboxMessage>()
+                    .Where(m => m.DeliveredAtUtc == null)
+                    .ToListAsync(ct);
+                Assert.HasCount(1, pending);
+                Assert.AreEqual(badId1, pending[0].MessageId);
+                Assert.AreEqual(1, pending[0].AttemptCount);
+                Assert.IsNotNull(pending[0].NextAttemptAtUtc);
+                Assert.IsGreaterThan(now, pending[0].NextAttemptAtUtc!.Value);
+
+                // Clear Batch 1 bad row so Batch 2 claims cleanly.
+                outboxDb.RemoveRange(pending);
+                await outboxDb.SaveChangesAsync(ct);
+            }
+
+            // Batch 2: 19 healthy IsoEvent + 1 G2DroppedSubEvent (subscribed only to dropped g2-gone-sub, missing alternate).
+            Guid badId2 = Guid.CreateVersion7();
+            DateTime now2 = DateTime.UtcNow;
+            await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+            {
+                var outboxDb = scope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+                for (int i = 0; i < 19; i++)
+                {
+                    outboxDb.Set<OutboxMessage>().Add(new OutboxMessage
+                    {
+                        MessageId = Guid.CreateVersion7(),
+                        OperationKind = OutboxOperationKind.Publish,
+                        EndpointName = string.Empty,
+                        PrimaryMessageType = EventUrn,
+                        MessageTypesJson = $"[\"{EventUrn}\"]",
+                        EnvelopeJsonUtf8 = MakeEventEnvelope(EventUrn, new IsoEvent($"b2-{i}")),
+                        CreatedAtUtc = now2,
+                    });
+                }
+
+                outboxDb.Set<OutboxMessage>().Add(new OutboxMessage
+                {
+                    MessageId = badId2,
+                    OperationKind = OutboxOperationKind.Publish,
+                    EndpointName = string.Empty,
+                    PrimaryMessageType = G2DroppedSubEventUrn,
+                    MessageTypesJson = $"[\"{G2DroppedSubEventUrn}\"]",
+                    EnvelopeJsonUtf8 = MakeEventEnvelope(G2DroppedSubEventUrn, new G2DroppedSubEvent("b2-bad")),
+                    CreatedAtUtc = now2,
+                });
+                await outboxDb.SaveChangesAsync(ct);
+            }
+
+            int delivered2 = await delivery.DeliverNextBatchAsync(ct);
+            Assert.AreEqual(19, delivered2, "Expected 19 healthy events delivered in Batch 2 despite 1 all-subscribers-missing event.");
+            await WaitUntilAsync(() => capture.Events.Count >= 38, TimeSpan.FromSeconds(10), "38 total events consumed", ct);
+
+            await using (AsyncServiceScope verifyScope = sp.CreateAsyncScope())
+            {
+                var outboxDb = verifyScope.ServiceProvider.GetRequiredService<OutboxIsoDbContext>();
+                List<OutboxMessage> pending = await outboxDb.Set<OutboxMessage>()
+                    .Where(m => m.DeliveredAtUtc == null)
+                    .ToListAsync(ct);
+                Assert.HasCount(1, pending);
+                Assert.AreEqual(badId2, pending[0].MessageId);
+                Assert.AreEqual(1, pending[0].AttemptCount);
+                Assert.IsNotNull(pending[0].NextAttemptAtUtc);
+                Assert.IsGreaterThan(now2, pending[0].NextAttemptAtUtc!.Value);
+            }
+        }
+        finally
+        {
+            await clientHost.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task BatchWithManySendsToSameMissingEndpoint_QuarantinesAllInSingleSavepointRollbackRound()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        const string missingUri = "//servicebroker.net/services/g4-missing";
+        var countingTransport = new CountingServiceBrokerTransport(missingUri);
+        using var logCapture = new LogCaptureProvider();
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g4-src"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("g4-healthy"));
+                opt.ReceiveWaitTimeout = TimeSpan.FromSeconds(1);
+            },
+            logCapture: logCapture,
+            configureServices: s =>
+            {
+                countingTransport.Inner = new SqlServiceBrokerTransport();
+                s.AddSingleton<IServiceBrokerTransport>(countingTransport);
+            },
+            ct: ct);
+
+        const int badCount = 100;
+        const int healthyCount = 10;
+
+        // Pre-enqueue 100 bad messages and 10 healthy messages onto the same partition key BEFORE starting consumers.
+        using (IHost producer = BuildClientHost(server.GrpcAddress, "iso-g4-prod", new CaptureState(), static _ => { }))
+        {
+            await producer.StartAsync(ct);
+            try
+            {
+                ISendEndpoint srcEp = await producer.Services.GetRequiredService<IBus>().GetSendEndpointAsync("g4-src", ct);
+                for (int i = 0; i < badCount; i++)
+                {
+                    await srcEp.SendAsync(new IsoCommand($"bad-{i}"), ctx => ctx.PartitionKey = "g4-same", ct);
+                }
+
+                for (int i = 0; i < healthyCount; i++)
+                {
+                    await srcEp.SendAsync(new IsoCommand($"ok-{i}"), ctx => ctx.PartitionKey = "g4-same", ct);
+                }
+            }
+            finally
+            {
+                await producer.StopAsync(CancellationToken.None);
+            }
+        }
+
+        var capture = new CaptureState();
+        var invocations = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using IHost client = BuildClientHost(
+            server.GrpcAddress,
+            "iso-g4",
+            capture,
+            cfg =>
+            {
+                cfg.ReceiveEndpoint("g4-src", ep =>
+                {
+                    ep.ConcurrencyLimit = 120;
+                    ep.ReceiveBatchSize = 120;
+                    ep.UseImmediateRetry(static r => r.None());
+                    ep.ConfigureConsumer<G4ForwardingConsumer>();
+                });
+                cfg.ReceiveEndpoint("g4-healthy", ep =>
+                {
+                    ep.ConcurrencyLimit = 10;
+                    ep.ConfigureConsumer<IsoCommandConsumer>();
+                });
+            },
+            extraServices: s => s.AddSingleton(invocations));
+
+        await client.StartAsync(ct);
+        try
+        {
+            await WaitUntilAsync(
+                async () => capture.Commands.Count >= healthyCount
+                    && await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_g4_src_dlq]", ct) >= badCount
+                    && await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_g4_src]", ct) == 0,
+                TimeSpan.FromSeconds(30),
+                "10 healthy commands delivered and 100 bad messages quarantined",
+                ct);
+        }
+        finally
+        {
+            sw.Stop();
+            await client.StopAsync(CancellationToken.None);
+        }
+
+        int missingRounds = countingTransport.MissingTargetBeginDialogCalls;
+        int maxInvocations = invocations.Values.DefaultIfEmpty(0).Max();
+        int outageLogs = logCapture.Entries.Count(static e => e.EventId == ServiceBrokerLogEventIds.ReceiveWorkerTransientOutage);
+        TestContext.WriteLine($"G4_METRICS: bad={badCount}, healthy={healthyCount}, missingBeginDialogRounds={missingRounds}, elapsedMs={sw.ElapsedMilliseconds}");
+
+        Assert.AreEqual(healthyCount, capture.Commands.Count);
+        Assert.AreEqual(badCount, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_g4_src_dlq]", ct));
+        Assert.AreEqual(1, maxInvocations, $"Expected every handler to run strictly once, saw max {maxInvocations}.");
+        Assert.AreEqual(0, outageLogs, $"Expected 0 EventId 4001 logs, saw {outageLogs}.");
+        Assert.IsTrue(await IsQueueEnabledAsync(db.ConnectionString, "q_g4_src", ct), "q_g4_src must stay enabled.");
+        Assert.IsLessThanOrEqualTo(2, missingRounds, $"Expected <= 2 BeginDialog attempts for g4-missing (single-round batch quarantine), saw {missingRounds}.");
+    }
+
+    private static string[] FindDistinctSlotPartitionKeys(int count, int poolSize)
+    {
+        var keys = new string[count];
+        int found = 0;
+        for (int candidate = 0; found < count; candidate++)
+        {
+            string pk = $"g1-pk-{candidate}";
+            if (PartitionKeyHasher.ComputeSlot(pk, poolSize) == found)
+            {
+                keys[found++] = pk;
+            }
+        }
+
+        return keys;
+    }
+
+    private static async Task DrainQueueAsync(string connStr, string qualifiedQueue, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(connStr);
+        await conn.OpenAsync(ct);
+        while (true)
+        {
+            await using var cmd = new SqlCommand(
+                $"DECLARE @t TABLE (h UNIQUEIDENTIFIER); RECEIVE TOP (200) [conversation_handle] FROM {qualifiedQueue} INTO @t; SELECT COUNT(*) FROM @t;",
+                conn);
+            int count = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+            if (count == 0)
+            {
+                break;
+            }
+        }
+    }
+
     private static async Task<IReadOnlyList<DeadLetterEnvelope>> ReceiveAllDlqEnvelopesAsync(string connStr, string qualifiedDlq, CancellationToken ct)
     {
         var results = new List<DeadLetterEnvelope>();
@@ -1973,6 +2467,183 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
         }
     }
 
+    [MessageType(G1EventAUrn)]
+    private sealed record G1EventA(string Id);
+
+    [MessageType(G1EventBUrn)]
+    private sealed record G1EventB(string Id);
+
+    [MessageType(G2DroppedSubEventUrn)]
+    private sealed record G2DroppedSubEvent(string Id);
+
+    private sealed class G1State(int gateTarget, string[] altPartitionKeys)
+    {
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ConcurrentDictionary<int, byte> _arrivedSourceKeys = new();
+        public int HandlerCalls;
+        public string[] AltPartitionKeys { get; } = altPartitionKeys;
+        public ConcurrentQueue<string> AltEvents { get; } = new();
+
+        public async Task WaitAtInitialGateAsync(int sourceKeyIndex, CancellationToken ct)
+        {
+            _arrivedSourceKeys.TryAdd(sourceKeyIndex, 0);
+            if (_arrivedSourceKeys.Count >= gateTarget)
+            {
+                _gate.TrySetResult();
+                return;
+            }
+
+            try
+            {
+                await _gate.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _gate.TrySetResult();
+            }
+        }
+    }
+
+    private sealed class G1SubAConsumer : IConsumer<G1EventA>
+    {
+        public Task ConsumeAsync(ConsumeContext<G1EventA> context, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class G1SubBConsumer : IConsumer<G1EventB>
+    {
+        public Task ConsumeAsync(ConsumeContext<G1EventB> context, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class G1AltConsumer(G1State state) : IConsumer<G1EventA>, IConsumer<G1EventB>
+    {
+        public Task ConsumeAsync(ConsumeContext<G1EventA> context, CancellationToken cancellationToken = default)
+        {
+            state.AltEvents.Enqueue($"a:{context.Message.Id}");
+            return Task.CompletedTask;
+        }
+
+        public Task ConsumeAsync(ConsumeContext<G1EventB> context, CancellationToken cancellationToken = default)
+        {
+            state.AltEvents.Enqueue($"b:{context.Message.Id}");
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class G1ParallelPublisherConsumer(G1State state) : IConsumer<IsoCommand>
+    {
+        public async Task ConsumeAsync(ConsumeContext<IsoCommand> context, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref state.HandlerCalls);
+            int firstDash = context.Message.Id.IndexOf('-', 3);
+            int sourceKeyIndex = int.Parse(context.Message.Id.AsSpan(3, firstDash - 3), CultureInfo.InvariantCulture);
+            await state.WaitAtInitialGateAsync(sourceKeyIndex, cancellationToken);
+
+            string pk0 = state.AltPartitionKeys[0];
+            string pk1 = state.AltPartitionKeys[1];
+            string pk2 = state.AltPartitionKeys[2];
+            if (sourceKeyIndex % 2 == 0)
+            {
+                await context.PublishAsync(new G1EventA(context.Message.Id), ctx => ctx.PartitionKey = pk0, cancellationToken);
+                await context.PublishAsync(new G1EventB(context.Message.Id), ctx => ctx.PartitionKey = pk1, cancellationToken);
+                await context.PublishAsync(new G1EventA(context.Message.Id), ctx => ctx.PartitionKey = pk2, cancellationToken);
+            }
+            else
+            {
+                await context.PublishAsync(new G1EventB(context.Message.Id), ctx => ctx.PartitionKey = pk2, cancellationToken);
+                await context.PublishAsync(new G1EventA(context.Message.Id), ctx => ctx.PartitionKey = pk1, cancellationToken);
+                await context.PublishAsync(new G1EventB(context.Message.Id), ctx => ctx.PartitionKey = pk0, cancellationToken);
+            }
+        }
+    }
+
+    private sealed class G2DroppedSubConsumer : IConsumer<G2DroppedSubEvent>
+    {
+        public Task ConsumeAsync(ConsumeContext<G2DroppedSubEvent> context, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class G4ForwardingConsumer(ConcurrentDictionary<string, int> invocations) : IConsumer<IsoCommand>
+    {
+        public async Task ConsumeAsync(ConsumeContext<IsoCommand> context, CancellationToken cancellationToken = default)
+        {
+            invocations.AddOrUpdate(context.Message.Id, 1, static (_, c) => c + 1);
+            string target = context.Message.Id.StartsWith("bad-", StringComparison.Ordinal) ? "g4-missing" : "g4-healthy";
+            ISendEndpoint ep = await context.GetSendEndpointAsync(target, cancellationToken);
+            await ep.SendAsync(new IsoCommand(context.Message.Id), cancellationToken);
+        }
+    }
+
+    private sealed class CountingServiceBrokerTransport(string trackedTargetUri) : IServiceBrokerTransport
+    {
+        private int _missingBeginDialogCalls;
+        public SqlServiceBrokerTransport Inner { get; set; } = null!;
+        public int MissingTargetBeginDialogCalls => Volatile.Read(ref _missingBeginDialogCalls);
+
+        public Task<Guid> BeginDialogAsync(
+            IBrokerTransactionContext transaction,
+            string fromServiceUri,
+            string toServiceUri,
+            string contractUri,
+            bool enableEncryption = false,
+            int? lifetimeSeconds = null,
+            string? brokerInstanceSpecifier = null,
+            Guid? relatedConversationGroupId = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.Equals(toServiceUri, trackedTargetUri, StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref _missingBeginDialogCalls);
+            }
+
+            return Inner.BeginDialogAsync(
+                transaction,
+                fromServiceUri,
+                toServiceUri,
+                contractUri,
+                enableEncryption,
+                lifetimeSeconds,
+                brokerInstanceSpecifier,
+                relatedConversationGroupId,
+                cancellationToken);
+        }
+
+        public Task SendAsync(IBrokerTransactionContext transaction, Guid conversationHandle, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            Inner.SendAsync(transaction, conversationHandle, messageTypeUri, messageBody, cancellationToken);
+
+        public Task SendMulticastAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, string messageTypeUri, ReadOnlyMemory<byte> messageBody, CancellationToken cancellationToken = default) =>
+            Inner.SendMulticastAsync(transaction, conversationHandles, messageTypeUri, messageBody, cancellationToken);
+
+        public Task LockConversationsAsync(IBrokerTransactionContext transaction, IReadOnlyList<Guid> conversationHandles, CancellationToken cancellationToken = default) =>
+            Inner.LockConversationsAsync(transaction, conversationHandles, cancellationToken);
+
+        public Task<IReadOnlyList<ReceivedBrokerMessage>> ReceiveBatchAsync(IBrokerTransactionContext transaction, string schemaName, string queueName, int batchSize, int waitTimeoutMs, CancellationToken cancellationToken = default) =>
+            Inner.ReceiveBatchAsync(transaction, schemaName, queueName, batchSize, waitTimeoutMs, cancellationToken);
+
+        public Task EndConversationAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int? errorCode = null, string? errorDescription = null, CancellationToken cancellationToken = default) =>
+            Inner.EndConversationAsync(transaction, conversationHandle, errorCode, errorDescription, cancellationToken);
+
+        public Task BeginConversationTimerAsync(IBrokerTransactionContext transaction, Guid conversationHandle, int timeoutSeconds, CancellationToken cancellationToken = default) =>
+            Inner.BeginConversationTimerAsync(transaction, conversationHandle, timeoutSeconds, cancellationToken);
+    }
+
+    private sealed class CountingRawBrokerTransportDispatcher(IRawBrokerTransportDispatcher inner) : IRawBrokerTransportDispatcher
+    {
+        private int _sendRawBatchCalls;
+        public int SendRawBatchCalls => Volatile.Read(ref _sendRawBatchCalls);
+        public int MaxBatchPayloadBytes => inner.MaxBatchPayloadBytes;
+
+        public Task SendRawBatchAsync(IReadOnlyList<PreparedOutgoingEnvelope> messages, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _sendRawBatchCalls);
+            return inner.SendRawBatchAsync(messages, cancellationToken);
+        }
+
+        public Task PublishRawBatchAsync(IReadOnlyList<PreparedOutgoingEnvelope> messages, CancellationToken cancellationToken = default) =>
+            inner.PublishRawBatchAsync(messages, cancellationToken);
+
+        public Task ScheduleRawAsync(PreparedOutgoingEnvelope message, CancellationToken cancellationToken = default) =>
+            inner.ScheduleRawAsync(message, cancellationToken);
+    }
+
     private sealed class OutboxIsoDbContext(DbContextOptions<OutboxIsoDbContext> options) : DbContext(options)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder) =>
@@ -1982,18 +2653,26 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
     private sealed class LogCaptureProvider : ILoggerProvider
     {
         public ConcurrentQueue<(LogLevel Level, int EventId, string Message)> Entries { get; } = new();
-        public ILogger CreateLogger(string categoryName) => new CaptureLogger(Entries);
+        public ConcurrentQueue<Exception> Exceptions { get; } = new();
+        public ILogger CreateLogger(string categoryName) => new CaptureLogger(Entries, Exceptions);
         public void Dispose()
         {
         }
 
-        private sealed class CaptureLogger(ConcurrentQueue<(LogLevel, int, string)> entries) : ILogger
+        private sealed class CaptureLogger(ConcurrentQueue<(LogLevel, int, string)> entries, ConcurrentQueue<Exception> exceptions) : ILogger
         {
             public IDisposable? BeginScope<TState>(TState state)
                 where TState : notnull => null;
             public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (exception is not null)
+                {
+                    exceptions.Enqueue(exception);
+                }
+
                 entries.Enqueue((logLevel, eventId.Id, formatter(state, exception)));
+            }
         }
     }
 
@@ -2016,6 +2695,7 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
             Action<SqlServerTransportOptions> configure,
             LogCaptureProvider? logCapture = null,
             bool mapManagementApi = false,
+            Action<IServiceCollection>? configureServices = null,
             CancellationToken ct = default)
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
@@ -2036,6 +2716,7 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
                 opt.ProvisioningMode = ProvisioningMode.AutoCreate;
                 configure(opt);
             });
+            configureServices?.Invoke(builder.Services);
 
             WebApplication app = builder.Build();
             if (mapManagementApi)

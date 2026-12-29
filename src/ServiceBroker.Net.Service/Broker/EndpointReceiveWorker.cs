@@ -917,16 +917,29 @@ internal sealed partial class EndpointReceiveWorker
                     }
 
                     batchPlan.FailingOwnerMessage = null;
-                    MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, failingOwner.MessageBody);
-                    int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
-                    _settlementProcessor.PreparePoisonQuarantine(
-                        endpoint,
-                        failingOwner,
-                        parsedEnvelope,
-                        rollbackCount: 1,
-                        poisonReason: $"{ex.GetType().Name}: {ex.Message}",
-                        redeliveryAttempt,
-                        batchPlan);
+                    string poisonReason = $"{ex.GetType().Name}: {ex.Message}";
+                    QuarantineMessageForPlan(endpoint, failingOwner, poisonReason, batchPlan);
+
+                    if (ex is EndpointNotFoundException { TargetServiceUri: { Length: > 0 } missingUri })
+                    {
+                        List<ReceivedBrokerMessage> siblingOwners = batchPlan.FindOwnersWithPlannedSendTo(missingUri);
+                        for (int i = 0; i < siblingOwners.Count; i++)
+                        {
+                            ReceivedBrokerMessage sibling = siblingOwners[i];
+                            var siblingKey = (sibling.ConversationHandle, sibling.MessageSequenceNumber);
+                            if (!quarantinedOwners.Add(siblingKey))
+                            {
+                                continue;
+                            }
+
+                            if (!batchPlan.TryRemoveOwnerOperations(sibling))
+                            {
+                                continue;
+                            }
+
+                            QuarantineMessageForPlan(endpoint, sibling, poisonReason, batchPlan);
+                        }
+                    }
                 }
             }
 
@@ -985,6 +998,24 @@ internal sealed partial class EndpointReceiveWorker
                 deadlockGate.ReleaseSingleFlight();
             }
         }
+    }
+
+    private void QuarantineMessageForPlan(
+        EndpointTopologyModel endpoint,
+        ReceivedBrokerMessage message,
+        string poisonReason,
+        BatchSettlementPlan batchPlan)
+    {
+        MessageEnvelope? parsedEnvelope = EnvelopeRoutingKeyReconciler.TryPeekEnvelope(_serializer, message.MessageBody);
+        int redeliveryAttempt = ParseRedeliveryAttempt(parsedEnvelope);
+        _settlementProcessor.PreparePoisonQuarantine(
+            endpoint,
+            message,
+            parsedEnvelope,
+            rollbackCount: 1,
+            poisonReason,
+            redeliveryAttempt,
+            batchPlan);
     }
 
     private TimeSpan ComputeDeadlockBackoffDelay(int attempt)

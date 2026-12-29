@@ -97,6 +97,37 @@ internal sealed class BatchSettlementPlan
         return true;
     }
 
+    /// <summary>
+    /// Returns the distinct owner messages that have at least one planned
+    /// <see cref="PlannedOutgoingKind.Send"/> targeting <paramref name="targetServiceUri"/>.
+    /// Intentionally ignores <see cref="PlannedOutgoingKind.Publish"/> because publishes skip
+    /// missing subscribers instead of failing the owning message.
+    /// </summary>
+    public List<ReceivedBrokerMessage> FindOwnersWithPlannedSendTo(string targetServiceUri)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetServiceUri);
+
+        var owners = new List<ReceivedBrokerMessage>();
+        var seen = new HashSet<(Guid Handle, long Seq)>();
+        for (int i = 0; i < OutgoingOperations.Count; i++)
+        {
+            PlannedOutgoingOperation op = OutgoingOperations[i];
+            if (op.Kind != PlannedOutgoingKind.Send
+                || !string.Equals(op.TargetServiceUri, targetServiceUri, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var key = (op.OwnerMessage.ConversationHandle, op.OwnerMessage.MessageSequenceNumber);
+            if (seen.Add(key))
+            {
+                owners.Add(op.OwnerMessage);
+            }
+        }
+
+        return owners;
+    }
+
     private static bool IsSameOwner(ReceivedBrokerMessage candidate, Guid handle, long seq) =>
         candidate.ConversationHandle == handle && candidate.MessageSequenceNumber == seq;
 

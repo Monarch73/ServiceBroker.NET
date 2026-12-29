@@ -195,6 +195,15 @@ public sealed partial class MulticastPublishEndpoint
             targets[i] = (targetServiceUri, slotIndex);
         }
 
+        string? alternateEndpoint = ResolveAlternateEndpoint(messageTypes);
+        (string TargetServiceUri, int SlotIndex)? alternateLockTarget = null;
+        if (alternateEndpoint is not null)
+        {
+            string alternateServiceUri = TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, alternateEndpoint);
+            int alternateSlotIndex = builder.SelectSlot(_dialogPool, alternateServiceUri, partitionKey);
+            alternateLockTarget = (alternateServiceUri, alternateSlotIndex);
+        }
+
         builder.AddMulticastPublish(
             targets,
             model.EnvelopeMessageTypeUri,
@@ -203,14 +212,18 @@ public sealed partial class MulticastPublishEndpoint
             ownerMessage: ownerMessage,
             skipIfEndpointNotFound: true,
             onSkippedMissingEndpoint: HandleMissingSubscriber,
-            onAllTargetsMissingAsync: (tx, ct) => SendToAlternateIfAllMissingAsync(
-                model,
-                tx,
-                builder,
-                messageTypes,
-                GetEnvelope,
-                partitionKey,
-                ct));
+            onAllTargetsMissingAsync: alternateLockTarget is { } altLock && alternateEndpoint is not null
+                ? (tx, ct) => SendToAlternateIfAllMissingAsync(
+                    model,
+                    tx,
+                    builder,
+                    alternateEndpoint,
+                    altLock.SlotIndex,
+                    messageTypes,
+                    GetEnvelope,
+                    ct)
+                : null,
+            alternateLockTarget: alternateLockTarget);
 
         MessageEnvelope GetEnvelope() => parsedEnvelope ??= _serializer.DeserializeEnvelope(envelopeUtf8Bytes);
 
@@ -257,9 +270,15 @@ public sealed partial class MulticastPublishEndpoint
         }
 
         var distinctByKey = new Dictionary<DialogLockKey, DialogLockEntry>();
+        bool hasAlternateLockTarget = false;
         for (int s = 0; s < steps.Count; s++)
         {
             CanonicalExecutionStep step = steps[s];
+            if (step.AlternateLockTarget is not null)
+            {
+                hasAlternateLockTarget = true;
+            }
+
             for (int t = 0; t < step.Targets.Length; t++)
             {
                 CanonicalDialogSend send = step.Targets[t];
@@ -299,7 +318,7 @@ public sealed partial class MulticastPublishEndpoint
             }
         }
 
-        if (distinctByKey.Count < 2)
+        if (distinctByKey.Count < 2 && !hasAlternateLockTarget)
         {
             return null;
         }
@@ -351,6 +370,80 @@ public sealed partial class MulticastPublishEndpoint
                 missingUris ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 missingUris.Add(entry.TargetServiceUri);
                 entry.OnSkippedMissingEndpoint?.Invoke(ex);
+            }
+        }
+
+        // Pass 2: for steps whose planned targets are all missing and that carry an AlternateLockTarget,
+        // acquire distinct alternate dialog slots in sorted (TargetServiceUri, SlotIndex) order so ALL
+        // normal and alternate handles are locked together in ONE unified ascending SqlGuid LockConversationsAsync call.
+        if (hasAlternateLockTarget && missingUris is not null)
+        {
+            Dictionary<DialogLockKey, ReceivedBrokerMessage?>? alternateKeys = null;
+            for (int s = 0; s < steps.Count; s++)
+            {
+                CanonicalExecutionStep step = steps[s];
+                if (step.AlternateLockTarget is not { } altTarget || step.Targets.Length == 0)
+                {
+                    continue;
+                }
+
+                bool allMissing = true;
+                for (int t = 0; t < step.Targets.Length; t++)
+                {
+                    if (!missingUris.Contains(step.Targets[t].TargetServiceUri))
+                    {
+                        allMissing = false;
+                        break;
+                    }
+                }
+
+                if (!allMissing)
+                {
+                    continue;
+                }
+
+                var altKey = new DialogLockKey(altTarget.TargetServiceUri, altTarget.SlotIndex);
+                if (distinctByKey.ContainsKey(altKey))
+                {
+                    continue;
+                }
+
+                alternateKeys ??= new Dictionary<DialogLockKey, ReceivedBrokerMessage?>();
+                alternateKeys.TryAdd(altKey, step.OwnerMessage);
+            }
+
+            if (alternateKeys is not null)
+            {
+                KeyValuePair<DialogLockKey, ReceivedBrokerMessage?>[] orderedAlternates = [.. alternateKeys];
+                Array.Sort(orderedAlternates, static (left, right) =>
+                {
+                    int targetComparison = StringComparer.OrdinalIgnoreCase.Compare(left.Key.TargetServiceUri, right.Key.TargetServiceUri);
+                    return targetComparison != 0 ? targetComparison : left.Key.SlotIndex.CompareTo(right.Key.SlotIndex);
+                });
+
+                for (int i = 0; i < orderedAlternates.Length; i++)
+                {
+                    KeyValuePair<DialogLockKey, ReceivedBrokerMessage?> altEntry = orderedAlternates[i];
+                    onExecutingOwner?.Invoke(altEntry.Value);
+                    try
+                    {
+                        CachedDialogSlot slot = await _dialogPool
+                            .AcquireSlotForTransactionAsync(
+                                model,
+                                transaction,
+                                altEntry.Key.TargetServiceUri,
+                                altEntry.Key.SlotIndex,
+                                contractUri: null,
+                                cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                        handles.Add(slot.ConversationHandle);
+                    }
+                    catch (EndpointNotFoundException)
+                    {
+                        // Do not add the alternate URI to missingUris so the send step surfaces
+                        // EndpointNotFoundException with the exact failing OwnerMessage.
+                    }
+                }
             }
         }
 
@@ -553,16 +646,12 @@ public sealed partial class MulticastPublishEndpoint
         ITopologyModel model,
         IBrokerTransactionContext transaction,
         CanonicalSendBatchBuilder builder,
+        string alternateEndpoint,
+        int alternateSlotIndex,
         IReadOnlyList<string> messageTypes,
         Func<MessageEnvelope> getEnvelope,
-        string? partitionKey,
         CancellationToken cancellationToken)
     {
-        if (ResolveAlternateEndpoint(messageTypes) is not { } alternateEndpoint)
-        {
-            return;
-        }
-
         string primaryType = messageTypes.Count > 0 ? messageTypes[0] : ServiceBrokerServiceDefaults.UnknownMessageType;
         MessageEnvelope envelope = getEnvelope();
         if (!TryPrepareAlternateEnvelope(model, alternateEndpoint, primaryType, envelope, out string targetServiceUri, out ReadOnlyMemory<byte> alternateBytes, out Guid messageId))
@@ -576,7 +665,7 @@ public sealed partial class MulticastPublishEndpoint
                 model,
                 transaction,
                 targetServiceUri,
-                _dialogPool.SelectSlot(partitionKey, targetServiceUri),
+                alternateSlotIndex,
                 model.EnvelopeMessageTypeUri,
                 alternateBytes,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
