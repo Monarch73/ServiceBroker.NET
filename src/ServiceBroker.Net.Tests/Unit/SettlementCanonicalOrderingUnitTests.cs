@@ -1219,8 +1219,12 @@ public sealed class SettlementCanonicalOrderingUnitTests
 
     private sealed class StubDlqStore(byte[] sampleBody) : IDeadLetterQueueStore
     {
-        public Task<DeadLetterPeekBatch> PeekAsync(string schemaName, string dlqQueueName, string dlqMessageTypeUri, int maxMatches, int maxScanCount, long maxScanBytes, Func<DeadLetterQueueEntry, bool>? predicate = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new DeadLetterPeekBatch([new DeadLetterQueueEntry(Guid.NewGuid(), 1, dlqMessageTypeUri, sampleBody)], ScannedCount: 1, HasMore: false));
+        public Task<DeadLetterPeekBatch> PeekAsync(string schemaName, string dlqQueueName, string dlqMessageTypeUri, int maxMatches, int maxScanCount, long maxScanBytes, Func<DeadLetterQueueEntry, bool>? predicate = null, CancellationToken cancellationToken = default)
+        {
+            var entry = new DeadLetterQueueEntry(Guid.NewGuid(), 1, dlqMessageTypeUri, sampleBody);
+            bool matched = predicate is null || predicate(entry);
+            return Task.FromResult(new DeadLetterPeekBatch(matched ? [entry] : [], ScannedCount: 1, HasMore: false));
+        }
 
         public Task<bool> ServiceExistsAsync(IBrokerTransactionContext transaction, string serviceUri, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);
@@ -1278,8 +1282,10 @@ public sealed class SettlementCanonicalOrderingUnitTests
             return ValueTask.FromResult<IBrokerTransactionContext>(new FakeTransactionContext(this));
         }
         public ValueTask<IBrokerTransactionContext> BeginAutonomousTransactionAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) =>
+            action(new SettlementCanonicalOrderingUnitTests.FakeTransactionContext(), cancellationToken);
+        public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) =>
+            action(new SettlementCanonicalOrderingUnitTests.FakeTransactionContext(), cancellationToken);
         private sealed class FakeTransactionContext(FakeTransactionFactory owner) : IBrokerTransactionContext
         {
             public Task CommitAsync(CancellationToken cancellationToken = default)

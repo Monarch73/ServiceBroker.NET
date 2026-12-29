@@ -374,6 +374,129 @@ public sealed class SelectiveDlqManagementServiceUnitTests
     }
 
     [TestMethod]
+    public async Task ReplayDeadLettersAsync_MixedHealthyMissingAndAllMissingAndZeroMatch_SinglePreflightAndSkipsMissing()
+    {
+        var model = BuildTopology(
+            new EndpointTopologyDefinition(OrdersEndpoint, DeadLetterEndpoint: SharedErrorsEndpoint),
+            new EndpointTopologyDefinition(BillingEndpoint, DeadLetterEndpoint: SharedErrorsEndpoint),
+            new EndpointTopologyDefinition(SharedErrorsEndpoint));
+
+        string ordersUri = TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, OrdersEndpoint);
+        string billingUri = TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, BillingEndpoint);
+        byte[] ordersBytes = CreateDlqBytes(Guid.CreateVersion7(), OrderCreatedUrn, OrdersEndpoint, DeadLetterReason.RetryExhausted, FixedNow);
+        byte[] billingBytes = CreateDlqBytes(Guid.CreateVersion7(), InvoiceIssuedUrn, BillingEndpoint, DeadLetterReason.RetryExhausted, FixedNow);
+
+        // 1. Mixed healthy (billing) + missing (orders): single preflight PeekAsync, replays billing, skips orders.
+        var mixedHarness = CreateHarness(model);
+        mixedHarness.DlqStore.ExistingServiceUris = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { billingUri };
+        mixedHarness.Seed(model.DlqMessageTypeUri, ordersBytes, Guid.CreateVersion7(), 1);
+        mixedHarness.Seed(model.DlqMessageTypeUri, billingBytes, Guid.CreateVersion7(), 2);
+
+        DeadLetterReplayResponse mixedResp = await mixedHarness.Service.ReplayDeadLettersAsync(
+            SharedErrorsEndpoint,
+            new DeadLetterReplayRequest(MaxCount: 10),
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(1, mixedHarness.DlqStore.PeekCalls);
+        Assert.AreEqual(1, mixedResp.ReplayedCount);
+        Assert.AreEqual(1, mixedResp.SkippedMissingTargetCount);
+        Assert.IsNotNull(mixedResp.MissingTargetEndpoints);
+        Assert.HasCount(1, mixedResp.MissingTargetEndpoints);
+        Assert.AreEqual(OrdersEndpoint, mixedResp.MissingTargetEndpoints[0]);
+        Assert.AreEqual(1, mixedHarness.TxFactory.CommittedCount);
+        Assert.AreEqual(0, mixedHarness.TxFactory.RolledBackCount);
+        Assert.HasCount(1, mixedHarness.DialogPool.Sent);
+        Assert.IsTrue(mixedHarness.DialogPool.Sent[0].Body.AsSpan().SequenceEqual(ordersBytes));
+
+        // 2. All matching entries target missing endpoint: throws EndpointNotFoundException BEFORE RECEIVE.
+        var allMissingHarness = CreateHarness(model);
+        allMissingHarness.DlqStore.ExistingServiceUris = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        allMissingHarness.Seed(model.DlqMessageTypeUri, ordersBytes, Guid.CreateVersion7(), 1);
+
+        EndpointNotFoundException missingEx = await Assert.ThrowsExactlyAsync<EndpointNotFoundException>(() =>
+            allMissingHarness.Service.ReplayDeadLettersAsync(
+                SharedErrorsEndpoint,
+                new DeadLetterReplayRequest(MaxCount: 10),
+                TestContext.CancellationToken));
+
+        Assert.AreEqual(OrdersEndpoint, missingEx.EndpointName);
+        Assert.AreEqual(ordersUri, missingEx.TargetServiceUri);
+        Assert.AreEqual(1, allMissingHarness.DlqStore.PeekCalls);
+        Assert.AreEqual(0, allMissingHarness.TxFactory.BeginTransactionCount);
+
+        // 3. Zero matching entries: 0 ServiceExistsAsync calls, 0 BeginTransactionAsync calls.
+        var zeroMatchHarness = CreateHarness(model);
+        zeroMatchHarness.Seed(model.DlqMessageTypeUri, billingBytes, Guid.CreateVersion7(), 1);
+
+        DeadLetterReplayResponse zeroResp = await zeroMatchHarness.Service.ReplayDeadLettersAsync(
+            SharedErrorsEndpoint,
+            new DeadLetterReplayRequest(MaxCount: 10, MessageType: OrderCreatedUrn),
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(0, zeroResp.ReplayedCount);
+        Assert.AreEqual(0, zeroResp.SkippedMissingTargetCount);
+        Assert.AreEqual(1, zeroMatchHarness.DlqStore.PeekCalls);
+        Assert.AreEqual(0, zeroMatchHarness.DlqStore.ServiceExistsCalls);
+        Assert.AreEqual(0, zeroMatchHarness.TxFactory.BeginTransactionCount);
+    }
+
+    [TestMethod]
+    public async Task ReplayDeadLettersAsync_ExplicitTargetInTopologyMissingInSql_ThrowsEndpointNotFoundBeforeReceive()
+    {
+        var model = BuildTopology(
+            new EndpointTopologyDefinition(OrdersEndpoint),
+            new EndpointTopologyDefinition(BillingEndpoint));
+        var harness = CreateHarness(model);
+        harness.DlqStore.ServiceExistsResult = false;
+        harness.Seed(
+            model.DlqMessageTypeUri,
+            CreateDlqBytes(Guid.CreateVersion7(), OrderCreatedUrn, OrdersEndpoint, DeadLetterReason.NonRetryableException, FixedNow),
+            Guid.CreateVersion7(),
+            1);
+
+        EndpointNotFoundException ex = await Assert.ThrowsExactlyAsync<EndpointNotFoundException>(() =>
+            harness.Service.ReplayDeadLettersAsync(
+                OrdersEndpoint,
+                new DeadLetterReplayRequest(TargetEndpoint: BillingEndpoint),
+                TestContext.CancellationToken));
+
+        Assert.AreEqual(BillingEndpoint, ex.EndpointName);
+        Assert.AreEqual(1, harness.DlqStore.ServiceExistsCalls);
+        Assert.AreEqual(0, harness.TxFactory.BeginTransactionCount);
+    }
+
+    [TestMethod]
+    public async Task ReplayDeadLettersAsync_ToctouEndpointNotFoundDuringDispatch_RollsBackSavepointRequeuesAllFifoAndCommits()
+    {
+        var model = BuildTopology(
+            new EndpointTopologyDefinition(OrdersEndpoint, DeadLetterEndpoint: SharedErrorsEndpoint),
+            new EndpointTopologyDefinition(BillingEndpoint, DeadLetterEndpoint: SharedErrorsEndpoint),
+            new EndpointTopologyDefinition(SharedErrorsEndpoint));
+        var harness = CreateHarness(model);
+        string ordersUri = TopologyModel.FormatEndpointServiceUri(model.ServicePrefix, OrdersEndpoint);
+
+        byte[] firstBytes = CreateDlqBytes(Guid.CreateVersion7(), OrderCreatedUrn, OrdersEndpoint, DeadLetterReason.RetryExhausted, FixedNow);
+        byte[] secondBytes = CreateDlqBytes(Guid.CreateVersion7(), InvoiceIssuedUrn, BillingEndpoint, DeadLetterReason.RetryExhausted, FixedNow);
+        harness.Seed(model.DlqMessageTypeUri, firstBytes, Guid.CreateVersion7(), 1);
+        harness.Seed(model.DlqMessageTypeUri, secondBytes, Guid.CreateVersion7(), 2);
+        harness.Dispatcher.ThrowOnNextSend = new EndpointNotFoundException(OrdersEndpoint, ordersUri);
+
+        await Assert.ThrowsExactlyAsync<EndpointNotFoundException>(() =>
+            harness.Service.ReplayDeadLettersAsync(
+                SharedErrorsEndpoint,
+                new DeadLetterReplayRequest(MaxCount: 10),
+                TestContext.CancellationToken));
+
+        Assert.Contains("sb_dlq_replay", harness.TxFactory.SavedSavepoints);
+        Assert.Contains("sb_dlq_replay", harness.TxFactory.RolledBackSavepoints);
+        Assert.AreEqual(1, harness.TxFactory.CommittedCount);
+        Assert.AreEqual(0, harness.TxFactory.RolledBackCount);
+        Assert.HasCount(2, harness.DialogPool.Sent);
+        Assert.IsTrue(harness.DialogPool.Sent[0].Body.AsSpan().SequenceEqual(firstBytes));
+        Assert.IsTrue(harness.DialogPool.Sent[1].Body.AsSpan().SequenceEqual(secondBytes));
+    }
+
+    [TestMethod]
     public async Task PurgeDeadLettersAsync_SelectiveByIdsTypeReasonAndQueueEntryKeys_PreservesRemainingFifo()
     {
         var model = BuildTopology(new EndpointTopologyDefinition(OrdersEndpoint));
@@ -802,6 +925,10 @@ public sealed class SelectiveDlqManagementServiceUnitTests
 
         public bool ServiceExistsResult { get; set; } = true;
 
+        public HashSet<string>? ExistingServiceUris { get; set; }
+
+        public int PeekCalls { get; private set; }
+
         public int ServiceExistsCalls { get; private set; }
 
         public void Seed(DeadLetterQueueEntry entry) => _entries.Add(entry);
@@ -816,6 +943,7 @@ public sealed class SelectiveDlqManagementServiceUnitTests
             Func<DeadLetterQueueEntry, bool>? predicate = null,
             CancellationToken cancellationToken = default)
         {
+            PeekCalls++;
             var matched = new List<DeadLetterQueueEntry>();
             int scanned = 0;
             long scannedBytes = 0;
@@ -858,7 +986,10 @@ public sealed class SelectiveDlqManagementServiceUnitTests
             CancellationToken cancellationToken = default)
         {
             ServiceExistsCalls++;
-            return Task.FromResult(ServiceExistsResult);
+            bool exists = ExistingServiceUris is not null
+                ? ExistingServiceUris.Contains(serviceUri)
+                : ServiceExistsResult;
+            return Task.FromResult(exists);
         }
     }
 
@@ -981,6 +1112,8 @@ public sealed class SelectiveDlqManagementServiceUnitTests
         public Task SendBatchAsync(IReadOnlyList<(string EndpointName, ReadOnlyMemory<byte> EnvelopeUtf8Bytes, string? PartitionKey)> messages, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
+        public Exception? ThrowOnNextSend { get; set; }
+
         public Task SendOnTransactionAsync(
             IBrokerTransactionContext transaction,
             string targetServiceUri,
@@ -988,6 +1121,12 @@ public sealed class SelectiveDlqManagementServiceUnitTests
             string? partitionKey = null,
             CancellationToken cancellationToken = default)
         {
+            if (ThrowOnNextSend is { } toThrow)
+            {
+                ThrowOnNextSend = null;
+                throw toThrow;
+            }
+
             Sent.Add((targetServiceUri, envelopeUtf8Bytes.ToArray()));
             return Task.CompletedTask;
         }
@@ -1009,6 +1148,10 @@ public sealed class SelectiveDlqManagementServiceUnitTests
         public int CommittedCount { get; set; }
 
         public int RolledBackCount { get; set; }
+
+        public List<string> SavedSavepoints { get; } = [];
+
+        public List<string> RolledBackSavepoints { get; } = [];
 
         public ValueTask<IBrokerConnectionSession> OpenSessionAsync(bool ensureXactAbortOff = false, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
@@ -1053,11 +1196,17 @@ public sealed class SelectiveDlqManagementServiceUnitTests
 
         public Task SafeRollbackAsync() => RollbackAsync();
 
-        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+        public Task SavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            owner?.SavedSavepoints.Add(savepointName);
+            return Task.CompletedTask;
+        }
 
-        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default) =>
-            Task.FromResult(true);
+        public Task<bool> TryRollbackToSavepointAsync(string savepointName, CancellationToken cancellationToken = default)
+        {
+            owner?.RolledBackSavepoints.Add(savepointName);
+            return Task.FromResult(true);
+        }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

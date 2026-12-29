@@ -665,10 +665,10 @@ public sealed class ServiceBoundariesAndSqlDecouplingUnitTests
             BeginTransactionAsync(cancellationToken);
 
         public Task ExecuteAutonomousAsync(Func<IBrokerTransactionContext, CancellationToken, Task> action, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            action(ScratchContext, cancellationToken);
 
         public Task<TResult> ExecuteAutonomousAsync<TResult>(Func<IBrokerTransactionContext, CancellationToken, Task<TResult>> action, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            action(ScratchContext, cancellationToken);
     }
 
     private sealed class InMemoryDeadLetterQueueStore : IDeadLetterQueueStore

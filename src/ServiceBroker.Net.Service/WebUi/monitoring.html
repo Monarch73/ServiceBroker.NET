@@ -1230,7 +1230,12 @@
     }
     function formatReplayNotice(d) {
       const targetPart = d.targetEndpoint ? `, target: ${d.targetEndpoint}` : '';
-      return `Replayed ${d.replayedCount} message(s), skipped ${d.skippedCount ?? 0} (${d.skippedUnparseableCount} unparseable), scanned ${d.scannedCount ?? 0}${targetPart}.`;
+      const missingCount = d.skippedMissingTargetCount ?? 0;
+      const missingNames = Array.isArray(d.missingTargetEndpoints) ? d.missingTargetEndpoints.filter(Boolean) : [];
+      const missingPart = missingCount > 0
+        ? `, ${missingCount} missing target${missingNames.length > 0 ? `: ${missingNames.join(', ')}` : ''}`
+        : '';
+      return `Replayed ${d.replayedCount} message(s), skipped ${d.skippedCount ?? 0} (${d.skippedUnparseableCount} unparseable${missingPart}), scanned ${d.scannedCount ?? 0}${targetPart}.`;
     }
     function formatPurgeNotice(d) {
       return `Purged ${d.purgedCount} DLQ entry(ies), skipped ${d.skippedCount ?? 0}, scanned ${d.scannedCount ?? 0}.`;

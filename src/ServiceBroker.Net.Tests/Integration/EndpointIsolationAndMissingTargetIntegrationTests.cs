@@ -14,6 +14,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ServiceBroker.Net.Client;
@@ -31,6 +32,7 @@ using ServiceBroker.Net.Protocol;
 using ServiceBroker.Net.Service;
 using ServiceBroker.Net.Service.Broker;
 using ServiceBroker.Net.Service.Configuration;
+using ServiceBroker.Net.Service.Health;
 using ServiceBroker.Net.Service.Infrastructure;
 using ServiceBroker.Net.Service.Management;
 using ServiceBroker.Net.Service.Persistence;
@@ -367,6 +369,198 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
         Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, $"Expected 404 NotFound, got {(int)response.StatusCode}.");
         Assert.AreEqual(1L, await CountQueueMessagesAsync(dbA.ConnectionString, "[sb].[q_replay_holder_dlq]", ct), "DLQ message must remain untouched.");
         Assert.AreEqual(0L, await CountQueueMessagesAsync(dbB.ConnectionString, "[sb].[q_orig_gone]", ct));
+    }
+
+    [TestMethod]
+    public async Task DlqReplay_MixedHealthyAndMissingTargets_ReplaysHealthySkipsMissingAndKeepsDlqEnabledAcrossRepeatedCalls()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("errs"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("gone", DeadLetterEndpoint: "errs"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("alive", DeadLetterEndpoint: "errs"));
+            },
+            mapManagementApi: true,
+            ct: ct);
+
+        // Seed 3 entries for 'gone' first so naive replay hits the missing target immediately, then 3 for 'alive'.
+        for (int i = 0; i < 3; i++)
+        {
+            await SeedDlqEntryAsync(server, "errs", "gone", $"gone-{i}", ct);
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            await SeedDlqEntryAsync(server, "errs", "alive", $"alive-{i}", ct);
+        }
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "gone", ct, includeDlq: true);
+
+        using var http = new HttpClient { BaseAddress = server.HttpAddress };
+        ServiceBrokerHealthCheck healthCheck = ActivatorUtilities.CreateInstance<ServiceBrokerHealthCheck>(server.Services);
+
+        using HttpResponseMessage first = await http.PostAsJsonAsync(
+            "/api/v1/endpoints/errs/dlq/replay",
+            new DeadLetterReplayRequest(MaxCount: 10),
+            JsonOptions,
+            ct);
+        Assert.AreEqual(HttpStatusCode.OK, first.StatusCode, $"Expected 200 OK on first mixed replay, got {(int)first.StatusCode}: {await first.Content.ReadAsStringAsync(ct)}");
+        DeadLetterReplayResponse? firstBody = await first.Content.ReadFromJsonAsync<DeadLetterReplayResponse>(JsonOptions, ct);
+        Assert.IsNotNull(firstBody);
+        Assert.AreEqual(3, firstBody.ReplayedCount);
+        Assert.AreEqual(3, firstBody.SkippedMissingTargetCount);
+        Assert.IsNotNull(firstBody.MissingTargetEndpoints);
+        Assert.Contains("gone", firstBody.MissingTargetEndpoints);
+        Assert.AreEqual(3L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_alive]", ct));
+        Assert.AreEqual(3L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_errs_dlq]", ct));
+
+        // 6 more calls (7 total): only 'gone' entries remain; must return 404 without disabling q_errs_dlq.
+        for (int call = 2; call <= 7; call++)
+        {
+            using HttpResponseMessage repeat = await http.PostAsJsonAsync(
+                "/api/v1/endpoints/errs/dlq/replay",
+                new DeadLetterReplayRequest(MaxCount: 10),
+                JsonOptions,
+                ct);
+            Assert.AreEqual(HttpStatusCode.NotFound, repeat.StatusCode, $"Call {call}: expected 404 NotFound, got {(int)repeat.StatusCode}: {await repeat.Content.ReadAsStringAsync(ct)}");
+        }
+
+        Assert.IsTrue(await IsQueueEnabledAsync(db.ConnectionString, "q_errs_dlq", ct), "q_errs_dlq must remain enabled after 7 replay calls.");
+        HealthCheckResult health = await healthCheck.CheckHealthAsync(new HealthCheckContext(), ct);
+        Assert.AreEqual(HealthStatus.Healthy, health.Status, $"Expected Healthy, got {health.Status}: {health.Description}");
+        Assert.AreEqual(3L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_errs_dlq]", ct));
+    }
+
+    [TestMethod]
+    public async Task DlqReplay_OnlyMissingTargets_Returns404AndKeepsDlqEnabledAcrossRepeatedCalls()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("errs"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("gone", DeadLetterEndpoint: "errs"));
+            },
+            mapManagementApi: true,
+            ct: ct);
+
+        for (int i = 0; i < 3; i++)
+        {
+            await SeedDlqEntryAsync(server, "errs", "gone", $"gone-{i}", ct);
+        }
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "gone", ct, includeDlq: true);
+
+        using var http = new HttpClient { BaseAddress = server.HttpAddress };
+        ServiceBrokerHealthCheck healthCheck = ActivatorUtilities.CreateInstance<ServiceBrokerHealthCheck>(server.Services);
+
+        for (int call = 1; call <= 6; call++)
+        {
+            using HttpResponseMessage response = await http.PostAsJsonAsync(
+                "/api/v1/endpoints/errs/dlq/replay",
+                new DeadLetterReplayRequest(MaxCount: 10),
+                JsonOptions,
+                ct);
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, $"Call {call}: expected 404 NotFound, got {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync(ct)}");
+        }
+
+        Assert.IsTrue(await IsQueueEnabledAsync(db.ConnectionString, "q_errs_dlq", ct), "q_errs_dlq must remain enabled after 6 replay calls.");
+        HealthCheckResult health = await healthCheck.CheckHealthAsync(new HealthCheckContext(), ct);
+        Assert.AreEqual(HealthStatus.Healthy, health.Status, $"Expected Healthy, got {health.Status}: {health.Description}");
+        Assert.AreEqual(3L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_errs_dlq]", ct));
+    }
+
+    [TestMethod]
+    public async Task DlqReplay_ExplicitTargetInTopologyDroppedInSql_FailsBeforeReceiveAndKeepsDlqEnabledAcrossRepeatedCalls()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.Endpoints.Add(new EndpointTopologyDefinition("errs"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("explicit-gone"));
+            },
+            mapManagementApi: true,
+            ct: ct);
+
+        for (int i = 0; i < 3; i++)
+        {
+            await SeedDlqEntryAsync(server, "errs", "errs", $"exp-{i}", ct);
+        }
+
+        await DropEndpointServiceAndQueueAsync(db.ConnectionString, "explicit-gone", ct, includeDlq: true);
+
+        using var http = new HttpClient { BaseAddress = server.HttpAddress };
+        ServiceBrokerHealthCheck healthCheck = ActivatorUtilities.CreateInstance<ServiceBrokerHealthCheck>(server.Services);
+
+        for (int call = 1; call <= 6; call++)
+        {
+            using HttpResponseMessage response = await http.PostAsJsonAsync(
+                "/api/v1/endpoints/errs/dlq/replay",
+                new DeadLetterReplayRequest(MaxCount: 10, TargetEndpoint: "explicit-gone"),
+                JsonOptions,
+                ct);
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, $"Call {call}: expected 404 NotFound, got {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync(ct)}");
+        }
+
+        Assert.IsTrue(await IsQueueEnabledAsync(db.ConnectionString, "q_errs_dlq", ct), "q_errs_dlq must remain enabled after 6 explicit-target replay calls.");
+        HealthCheckResult health = await healthCheck.CheckHealthAsync(new HealthCheckContext(), ct);
+        Assert.AreEqual(HealthStatus.Healthy, health.Status, $"Expected Healthy, got {health.Status}: {health.Description}");
+        Assert.AreEqual(3L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_errs_dlq]", ct));
+    }
+
+    [TestMethod]
+    public async Task DlqReplay_PermanentErrorAfterReceive_MessageTooLarge_RequeuesViaSavepointAndKeepsDlqEnabledAcrossRepeatedCalls()
+    {
+        CancellationToken ct = TestContext.CancellationToken;
+        await using IsolatedTestDatabase db = await SqlServerTestFixture.CreateIsolatedDatabaseAsync(ct);
+
+        const int maxBytes = 2048;
+        await using BrokerTestHost server = await BrokerTestHost.StartAsync(
+            db.ConnectionString,
+            opt =>
+            {
+                opt.MaxMessageSizeBytes = maxBytes;
+                opt.Endpoints.Add(new EndpointTopologyDefinition("errs"));
+                opt.Endpoints.Add(new EndpointTopologyDefinition("alive", DeadLetterEndpoint: "errs"));
+            },
+            mapManagementApi: true,
+            ct: ct);
+
+        // Size the original envelope strictly under 2048 bytes so adding replay headers pushes it above 2048 bytes.
+        var serializer = new SystemTextJsonMessageSerializer(maxMessageSizeBytes: 8192);
+        string padding = new('x', 1650);
+        await SeedDlqEntryAsync(server, "errs", "alive", padding, ct, serializer);
+
+        using var http = new HttpClient { BaseAddress = server.HttpAddress };
+        ServiceBrokerHealthCheck healthCheck = ActivatorUtilities.CreateInstance<ServiceBrokerHealthCheck>(server.Services);
+
+        for (int call = 1; call <= 6; call++)
+        {
+            using HttpResponseMessage response = await http.PostAsJsonAsync(
+                "/api/v1/endpoints/errs/dlq/replay",
+                new DeadLetterReplayRequest(MaxCount: 10),
+                JsonOptions,
+                ct);
+            Assert.IsFalse(response.IsSuccessStatusCode, $"Call {call}: expected failure for oversized replayed message.");
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, $"Call {call}: expected 400 BadRequest, got {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync(ct)}");
+        }
+
+        Assert.IsTrue(await IsQueueEnabledAsync(db.ConnectionString, "q_errs_dlq", ct), "q_errs_dlq must remain enabled after 6 MessageTooLargeException replay calls.");
+        HealthCheckResult health = await healthCheck.CheckHealthAsync(new HealthCheckContext(), ct);
+        Assert.AreEqual(HealthStatus.Healthy, health.Status, $"Expected Healthy, got {health.Status}: {health.Description}");
+        Assert.AreEqual(1L, await CountQueueMessagesAsync(db.ConnectionString, "[sb].[q_errs_dlq]", ct));
     }
 
     [TestMethod]
@@ -2150,6 +2344,49 @@ public sealed class EndpointIsolationAndMissingTargetIntegrationTests
         }
 
         return keys;
+    }
+
+    private static async Task SeedDlqEntryAsync(
+        BrokerTestHost server,
+        string holderEndpoint,
+        string originalEndpoint,
+        string commandId,
+        CancellationToken ct,
+        IMessageSerializer? customSerializer = null)
+    {
+        BrokerEngine engine = server.Services.GetRequiredService<BrokerEngine>();
+        DeadLetterRouter dlqRouter = server.Services.GetRequiredService<DeadLetterRouter>();
+        IBrokerTransactionFactory txFactory = server.Services.GetRequiredService<IBrokerTransactionFactory>();
+        IMessageSerializer serializer = customSerializer ?? server.Services.GetRequiredService<IMessageSerializer>();
+        EndpointTopologyModel holder = engine.CurrentModel.Endpoints.Single(e => e.EndpointName == holderEndpoint);
+
+        var envelope = new MessageEnvelope
+        {
+            EnvelopeVersion = MessageEnvelope.CurrentVersion,
+            MessageId = Guid.CreateVersion7(),
+            MessageType = CommandUrn,
+            MessageTypes = [CommandUrn],
+            SentAt = DateTimeOffset.UtcNow,
+            SourceService = "//servicebroker.net/services/broker/bus",
+            ContentType = serializer.ContentType,
+            Payload = serializer.SerializePayload(new IsoCommand(commandId), typeof(IsoCommand)),
+        };
+        var dlqEnvelope = new DeadLetterEnvelope(
+            DeadLetterEnvelope.CurrentVersion,
+            DateTimeOffset.UtcNow,
+            DeadLetterReason.RetryExhausted,
+            originalEndpoint,
+            TopologyModel.FormatEndpointServiceUri("//servicebroker.net", originalEndpoint),
+            Guid.CreateVersion7(),
+            1,
+            new FaultMetadata(typeof(InvalidOperationException).FullName!, "boom", null, 0, 0, "host"),
+            envelope,
+            null);
+        byte[] rawBytes = JsonSerializer.SerializeToUtf8Bytes(dlqEnvelope, DlqJsonOptions);
+
+        await txFactory.ExecuteAutonomousAsync(
+            (tx, innerCt) => dlqRouter.RequeueRawDeadLetterAsync(engine.CurrentModel, holder, tx, rawBytes, innerCt),
+            ct);
     }
 
     private static async Task DrainQueueAsync(string connStr, string qualifiedQueue, CancellationToken ct)

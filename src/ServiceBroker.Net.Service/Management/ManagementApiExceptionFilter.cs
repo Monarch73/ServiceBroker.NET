@@ -62,7 +62,7 @@ internal sealed partial class ManagementApiExceptionFilter : IEndpointFilter
                 detail: SensitiveDataRedactor.ScrubSecrets(ex.Message),
                 statusCode: StatusCodes.Status409Conflict);
         }
-        catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException)
+        catch (Exception ex) when (ex is ManagementOperationValidationException or ServiceBrokerConfigurationException or MessageTooLargeException or MessageSerializationException)
         {
             return Results.Problem(
                 title: ValidationFailedTitle,

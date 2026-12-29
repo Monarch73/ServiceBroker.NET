@@ -502,6 +502,44 @@ public sealed partial class SelectiveDlqApiAndWebUiUnitTests
         await app.StopAsync(ct);
     }
 
+    [TestMethod]
+    public async Task MonitoringWebUi_FormatReplayNotice_IncludesMissingTargetCountAndEndpointNames()
+    {
+        string html = Encoding.UTF8.GetString(LoadEmbeddedHtmlBytes());
+        Assert.Contains("skippedMissingTargetCount", html, StringComparison.Ordinal);
+        Assert.Contains("missingTargetEndpoints", html, StringComparison.Ordinal);
+
+        string scriptInner = ExtractSingleInlineScript(html);
+        int fnStart = scriptInner.IndexOf("function formatReplayNotice(d)", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, fnStart, "Expected formatReplayNotice(d) in monitoring.html.");
+        int fnEnd = scriptInner.IndexOf("\n    }", fnStart, StringComparison.Ordinal);
+        Assert.IsGreaterThan(fnStart, fnEnd, "Expected closing brace for formatReplayNotice(d).");
+        string fnSource = scriptInner[fnStart..(fnEnd + 6)];
+
+        string js =
+            fnSource
+            + "\nconst assert = require('node:assert/strict');"
+            + "\nassert.equal(formatReplayNotice({ replayedCount: 2, skippedCount: 1, skippedUnparseableCount: 1, scannedCount: 3 }), 'Replayed 2 message(s), skipped 1 (1 unparseable), scanned 3.');"
+            + "\nassert.equal(formatReplayNotice({ replayedCount: 3, skippedCount: 3, skippedUnparseableCount: 0, scannedCount: 6, skippedMissingTargetCount: 3, missingTargetEndpoints: ['gone'] }), 'Replayed 3 message(s), skipped 3 (0 unparseable, 3 missing target: gone), scanned 6.');"
+            + "\nassert.equal(formatReplayNotice({ replayedCount: 1, skippedCount: 2, skippedUnparseableCount: 0, scannedCount: 3, skippedMissingTargetCount: 2, missingTargetEndpoints: [] }), 'Replayed 1 message(s), skipped 2 (0 unparseable, 2 missing target), scanned 3.');";
+
+        var psi = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("-e");
+        psi.ArgumentList.Add(js);
+
+        using System.Diagnostics.Process proc = System.Diagnostics.Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start node process.");
+        string stderr = await proc.StandardError.ReadToEndAsync(TestContext.CancellationToken);
+        await proc.WaitForExitAsync(TestContext.CancellationToken);
+        Assert.AreEqual(0, proc.ExitCode, $"Node verification failed: {stderr}");
+    }
+
     private static void ConfigureApiKeyAuth(BrokerSecurityOptions security)
     {
         security.Management.Mode = ManagementAuthMode.ApiKey;
