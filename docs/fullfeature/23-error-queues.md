@@ -32,7 +32,8 @@ The gaps:
 1. **Messages without an endpoint have no error queue.** If the target endpoint of a one-time scheduled message is missing when it is due, the message is kept in `[sb].[ScheduledMessages]` with `Status = Failed`. The same happens to a delayed retry when both the endpoint and its DLQ are gone. The WebUI can only show and delete these messages.
 2. **The reason is only in the log** (`EventId 2017` and `2021`), not in the list.
 3. **"Replay all" is missing.** Operators have to click once per 50 messages.
-4. **One bad message stops a replay.** A replay is one SQL transaction. If one selected message has a missing target, the whole request fails with `404` and nothing is sent.
+4. **One oversized message stops a replay.** Messages with a missing target are skipped, but a replay is still one SQL transaction. If one message exceeds `MaxMessageSizeBytes` because of the added replay headers, the whole request fails with `400` and nothing is sent. The error does not name the message.
+5. **Many messages for missing endpoints block the ones behind them.** A replay only looks at the first `MaxDeadLetterScanCount` messages (default `5000`) or `MaxDeadLetterScanBytes` (default `64 MiB`). If all of them belong to missing endpoints, the request fails with `404`, and messages behind them that could be sent are not reached. Today an operator has to delete those messages or create the endpoint again first.
 
 ---
 
@@ -55,7 +56,7 @@ An operator can see every failed message in the WebUI, including why it failed, 
 
 ### 3.2 Resend Rules
 1. **All** means every failed message that was in the queue when the operator clicked, not only the visible rows. Work in batches and show progress. A message that fails again must not be tried again in the same run.
-2. **Each message has its own result.** A message that cannot be sent stays in the error queue with its new reason. All others are sent.
+2. **Each message has its own result.** A message that cannot be sent, for example because its target is missing or it is too large, stays in the error queue with its new reason and is named in the response. All others are sent.
 3. **No loss and no duplicates.** Removing the message from the error queue and sending it happen in one SQL transaction. Two operators who click at the same time must not send a message twice.
 4. **Same message, clean retry state.** Keep the `MessageId`, reset `sb-redelivery-count` and increase `sb-dlq-replay-count`, as DLQ replay does today.
 5. **Nothing disappears.** An event that no subscriber and no alternate endpoint would receive stays in the error queue.
@@ -82,7 +83,7 @@ An operator can see every failed message in the WebUI, including why it failed, 
 
 - **Queue shutdown by SQL Server:** DLQ and system queues run with `POISON_MESSAGE_HANDLING (STATUS = ON)`. Five rollbacks in a row disable the queue. A failing resend must therefore not roll back the `RECEIVE` again and again; roll back to a savepoint per message instead.
 - **Deadlocks:** a resend with several targets must take its dialogs in the same fixed order as all other sends.
-- **Selecting single messages:** a Service Broker queue can only be read in order. Reuse the bounded scan of Feature `08` (`MaxDeadLetterScanCount`, `MaxDeadLetterScanBytes`).
+- **Selecting single messages:** a Service Broker queue can only be read in order. Reuse the bounded scan of Feature `08` (`MaxDeadLetterScanCount`, `MaxDeadLetterScanBytes`), but continue behind messages that cannot be sent, so they do not block the others.
 - **Large messages:** the error envelope is bigger than the original message. A message close to the size limit must still fit.
 - **Name conflict:** an endpoint called `error` would use the same queue name. Reserve the name or choose a different one.
 - **Unnoticed growth:** nothing consumes the queue, so show its depth in the overview and offer a metric for alerts.
@@ -94,7 +95,7 @@ An operator can see every failed message in the WebUI, including why it failed, 
 | Layer | Tests |
 | :--- | :--- |
 | **Unit** | Envelope with the new optional fields; reasons; roles, read-only mode and audit entry; topology script contains queue, service and grants. |
-| **Integration (SQL Server)** | A scheduled message for a missing endpoint lands in the central error queue with its reason; after the endpoint is created, resending delivers it once; "all" with more than 500 messages; mix of good and still failing messages; two parallel resends send nothing twice; event without a receiver stays; repeated failing resends do not disable the queue. |
+| **Integration (SQL Server)** | A scheduled message for a missing endpoint lands in the central error queue with its reason; after the endpoint is created, resending delivers it once; "all" with more than 500 messages; mix of good and still failing messages; two parallel resends send nothing twice; event without a receiver stays; repeated failing resends do not disable the queue; one oversized message does not stop the others and is named in the response; messages behind more than `MaxDeadLetterScanCount` messages for a missing endpoint are still sent. |
 | **WebUI** | Resend selected and all, progress and result message, buttons hidden or disabled without the role or in read-only mode. |
 
 ---
