@@ -6,8 +6,8 @@ Security fixes are released for the latest minor version in each active release 
 
 | Artifact | Supported Versions | Unsupported |
 | :--- | :--- | :--- |
-| NuGet packages (`ServiceBroker.Net.*`) | `6.x` | `< 6.0` |
-| Container image (`ghcr.io/monarch73/servicebroker.net`) | `service/v6.x` | `< service/v6.0` |
+| NuGet packages (`ServiceBroker.Net.*`) | `8.x` | `< 8.0` |
+| Container image (`ghcr.io/monarch73/servicebroker.net`) | `service/v8.x` | `< service/v8.0` |
 
 ## Reporting a Vulnerability
 
@@ -23,7 +23,7 @@ Report vulnerabilities privately via **GitHub Private Vulnerability Reporting** 
 3. Expected response timeline:
    - **Acknowledgement:** within **72 hours**.
    - **Initial triage & severity assessment:** within **7 days**.
-   - **Coordinated fix & advisory:** patched via a new `6.x` release before public disclosure.
+   - **Coordinated fix & advisory:** patched via a new `8.x` release before public disclosure.
 
 ## Default Security Posture
 
@@ -44,7 +44,7 @@ Official container images pushed to GHCR by `.github/workflows/publish-service-d
 
 ```bash
 IMAGE="ghcr.io/monarch73/servicebroker.net"
-VERSION="6.1.0" # Replace with target release tag
+VERSION="8.0.0" # Replace with target release tag
 
 # 1. Resolve the immutable image digest
 DIGEST="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
@@ -65,5 +65,5 @@ Official NuGet packages (`ServiceBroker.Net.*`) are published exclusively from G
 
 ```bash
 # Verify a downloaded NuGet package attestation
-gh attestation verify ./ServiceBroker.Net.Client.6.1.0.nupkg --repo Monarch73/ServiceBroker.NET
+gh attestation verify ./ServiceBroker.Net.Client.8.0.0.nupkg --repo Monarch73/ServiceBroker.NET
 ```

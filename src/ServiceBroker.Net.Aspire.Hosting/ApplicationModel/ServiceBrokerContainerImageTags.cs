@@ -18,5 +18,5 @@ public static class ServiceBrokerContainerImageTags
     /// <summary>
     /// Default container image tag matching the current release of <c>ServiceBroker.Net.Service</c>.
     /// </summary>
-    public const string DefaultTag = "6.1.0";
+    public const string DefaultTag = "8.0.0";
 }

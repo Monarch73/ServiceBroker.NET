@@ -66,7 +66,7 @@ builder.Services.AddServiceBrokerClient(client =>
 Calling `builder.AddServiceBroker("servicebroker", sqlDb)` wires the following defaults without boilerplate:
 
 - **Idempotent `ENABLE_BROKER` SQL Script (`bool configureEnableBrokerScript = true`):** Uses `database.Resource.DatabaseName` to configure a single-batch idempotent `CREATE DATABASE` + `SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE` script via Aspire's public `WithCreationScript` API (zero reflection). Set `configureEnableBrokerScript: false` to opt out when supplying your own custom SQL creation script that already enables Service Broker.
-- **Container Image:** Runs `ghcr.io/monarch73/servicebroker.net:<default-tag>` (sourced from `ServiceBrokerContainerImageTags`, currently `6.0.5`, kept synchronized with each release).
+- **Container Image:** Runs `ghcr.io/monarch73/servicebroker.net:<default-tag>` (sourced from `ServiceBrokerContainerImageTags`, currently `8.0.0`, kept synchronized with each release).
 - **Named Endpoints & Dashboard Labels:**
   - `http` (container port `5000`): Management API, Monitoring WebUI, and health endpoints — labeled **`Monitoring WebUI`** in the Aspire Dashboard.
   - `grpc` (container port `5001`): HTTP/2 gRPC data plane — labeled **`gRPC Data Plane`** (details view) and exposed via `ServiceBrokerResource.ConnectionStringExpression`.

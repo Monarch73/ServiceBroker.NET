@@ -2,8 +2,8 @@ apiVersion: v2
 name: servicebroker
 description: Production Helm chart for ServiceBroker.Net.Service — a SQL Server Service Broker gRPC messaging platform for .NET.
 type: application
-version: 6.1.0
-appVersion: "6.1.0"
+version: 8.0.0
+appVersion: "8.0.0"
 keywords:
   - sql-server
   - service-broker

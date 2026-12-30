@@ -61,4 +61,4 @@ Expected response: `202 Accepted` with `Location: /orders/ORD-1001` and the publ
   - **Structured Logs**: `OrderSubmittedConsumer` log entries correlated with the active trace ID.
 - **Broker WebUI** (clickable **`Monitoring WebUI`** link on `servicebroker` in the Aspire Dashboard): Assigned a dynamic host port by DCP so multiple local runs never collide. Inspect queues, active gRPC streams, subscriptions, scheduled messages, and dead-letter queues.
 
-> **Broker-container telemetry:** Image `ghcr.io/monarch73/servicebroker.net:6.1.0` includes opt-in OpenTelemetry OTLP export (`OTEL_EXPORTER_OTLP_ENDPOINT`, wired via `.WithOtlpExporter()` in `AppHost/Program.cs`), so both client and broker-container traces and metrics appear in the Aspire Dashboard out of the box.
+> **Broker-container telemetry:** Image `ghcr.io/monarch73/servicebroker.net:8.0.0` includes opt-in OpenTelemetry OTLP export (`OTEL_EXPORTER_OTLP_ENDPOINT`, wired via `.WithOtlpExporter()` in `AppHost/Program.cs`), so both client and broker-container traces and metrics appear in the Aspire Dashboard out of the box.

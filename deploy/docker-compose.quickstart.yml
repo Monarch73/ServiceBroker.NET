@@ -1,6 +1,6 @@
 # All-in-One Quickstart Stack (Non-Production Only - NFR-022):
 # Starts SQL Server 2022, auto-provisions the [sb_test_e2e] database with Service Broker enabled,
-# pulls the pre-built ServiceBroker.Net.Service image from GHCR (latest), and builds/starts
+# pulls the pre-built ServiceBroker.Net.Service image from GHCR (8.0.0, overridable via SERVICEBROKER_IMAGE_TAG), and builds/starts
 # ServiceBroker.Net.TestBench for interactive local evaluation and E2E/MCP testing.
 #
 # Usage:
@@ -41,7 +41,7 @@ services:
       - servicebroker-quickstart-net
 
   servicebroker-service:
-    image: ghcr.io/monarch73/servicebroker.net:latest
+    image: ghcr.io/monarch73/servicebroker.net:${SERVICEBROKER_IMAGE_TAG:-8.0.0}
     depends_on:
       mssql-init:
         condition: service_completed_successfully

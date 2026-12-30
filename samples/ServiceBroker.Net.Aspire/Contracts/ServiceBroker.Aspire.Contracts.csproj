@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
-    <PackageReference Include="ServiceBroker.Net.Abstractions" Version="6.1.0" />
+    <PackageReference Include="ServiceBroker.Net.Abstractions" Version="8.0.0" />
   </ItemGroup>
 </Project>
